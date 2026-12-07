@@ -175,13 +175,3 @@ public class ConcurrencyBenchmarks
         Task.WaitAll(tasks);
     }
 }
-
-public class Program
-{
-    public static void Main(string[] args)
-    {
-        BenchmarkSwitcher
-            .FromTypes([typeof(EvaluationBenchmarks), typeof(ConcurrencyBenchmarks), typeof(ComparisonBenchmarks)])
-            .Run(args);
-    }
-}

@@ -1,175 +1,141 @@
 using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Jobs;
+using OpenFeature.Model;
+using OpenFeature.Providers.Flagd.Core;
+using static FlagdEvaluator.Benchmarks.UnifiedFixture;
 using Eval = FlagdEvaluator;
 
 namespace FlagdEvaluator.Benchmarks;
 
 /// <summary>
-/// Comparison benchmarks: old JsonLogic provider (json-everything) vs new WASM evaluator.
+/// Unified cross-language comparison suite (benchmarks/shared/SPEC.md), U1–U7:
+/// this repo's Wasmtime-based evaluator vs the published OpenFeature.Providers.Flagd.Core (NuGet).
 ///
-/// Mirrors the Java ComparisonBenchmark and Go comparison_test.go patterns:
-/// - X1: Simple flag (old vs new, single-threaded)
-/// - X2: Targeting evaluation (old vs new, single-threaded)
-/// - X3: Context size sweep (empty, small, large — old vs new)
-/// - X4: Concurrent targeting (4 threads)
-/// - X5: Concurrent large context (8 threads)
+/// Method names are <c>{Scenario}_{Impl}</c>; benchmarks/run-dotnet.sh relies on that to build
+/// the spec-schema JSON.
+///
+/// U6/U7 (concurrency): each invocation starts N tasks on the thread pool (min threads = core count,
+/// so N &lt;= cores run truly in parallel); each task performs <see cref="OpsPerThread"/> evaluations.
+/// <c>OperationsPerInvoke = N * OpsPerThread</c>, so the reported Mean is wall-clock time divided by the
+/// total number of evaluations, i.e. the inverse of aggregate throughput (ops/s = 1e9 / Mean).
+/// Per-thread latency is approximately Mean * N. Allocated bytes (MemoryDiagnoser uses the process-wide
+/// GC.GetTotalAllocatedBytes) are likewise per evaluation and include a negligible share of task overhead.
 /// </summary>
 [MemoryDiagnoser]
 public class ComparisonBenchmarks
 {
-    private Eval.FlagEvaluator _newEvaluator = null!;
-    private MinimalInProcessResolver _oldResolver = null!;
+    public const int OpsPerThread = 1000;
 
-    private Dictionary<string, object?> _emptyCtx = null!;
-    private Dictionary<string, object?> _smallCtx = null!;
-    private Dictionary<string, object?> _largeCtx = null!;
+    private Eval.FlagEvaluator _evaluator = null!;
+    private FlagdCore _core = null!;
 
-    private const string FlagConfig = """
-    {
-        "flags": {
-            "simple-bool": {
-                "state": "ENABLED",
-                "defaultVariant": "on",
-                "variants": { "on": true, "off": false }
-            },
-            "targeted-access": {
-                "state": "ENABLED",
-                "defaultVariant": "denied",
-                "variants": { "denied": false, "granted": true },
-                "targeting": {
-                    "if": [
-                        { "and": [
-                            { "==": [{ "var": "role" }, "admin"] },
-                            { "in": [{ "var": "tier" }, ["premium", "enterprise"]] }
-                        ]},
-                        "granted", null
-                    ]
-                }
-            }
-        }
-    }
-    """;
+    private Dictionary<string, object?> _evEmpty = null!, _evSmall = null!, _evLarge = null!, _evSemver = null!;
+    private EvaluationContext _coreEmpty = null!, _coreSmall = null!, _coreLarge = null!, _coreSemver = null!;
 
     [GlobalSetup]
     public void Setup()
     {
-        // New WASM evaluator
-        _newEvaluator = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions
-        {
-            PermissiveValidation = true,
-        });
-        _newEvaluator.UpdateState(FlagConfig);
+        _evaluator = NewEvaluator(FlagsJson);
+        _core = NewCore(FlagsJson);
 
-        // Old JsonLogic resolver
-        _oldResolver = new MinimalInProcessResolver();
-        _oldResolver.LoadFlags(FlagConfig);
+        _evEmpty = EvaluatorContext(Ctx.Empty);
+        _evSmall = EvaluatorContext(Ctx.Small);
+        _evLarge = EvaluatorContext(Ctx.Large);
+        _evSemver = EvaluatorContext(Ctx.SmallSemver);
+        _coreEmpty = CoreContext(Ctx.Empty);
+        _coreSmall = CoreContext(Ctx.Small);
+        _coreLarge = CoreContext(Ctx.Large);
+        _coreSemver = CoreContext(Ctx.SmallSemver);
 
-        // Contexts
-        _emptyCtx = new Dictionary<string, object?>();
-
-        _smallCtx = new Dictionary<string, object?>
-        {
-            ["targetingKey"] = "user-123",
-            ["role"] = "admin",
-            ["tier"] = "premium",
-            ["region"] = "us-east",
-            ["score"] = 85,
-        };
-
-        _largeCtx = new Dictionary<string, object?> { ["targetingKey"] = "user-123" };
-        _largeCtx["role"] = "admin";
-        _largeCtx["tier"] = "premium";
-        _largeCtx["region"] = "us-east";
-        _largeCtx["score"] = 85;
-        for (int i = 0; i < 100; i++)
-        {
-            object val = (i % 4) switch
-            {
-                0 => $"value_{i}",
-                1 => (object)(i * 7),
-                2 => (object)(i % 2 == 0),
-                _ => (object)(i * 1.5),
-            };
-            _largeCtx[$"attr_{i}"] = val;
-        }
+        // Fail loudly on any correctness difference (throws).
+        VerifyEvaluator(_evaluator);
+        VerifyCore(_core);
     }
 
     [GlobalCleanup]
-    public void Cleanup() => _newEvaluator.Dispose();
+    public void Cleanup() => _evaluator.Dispose();
 
-    // ========================================================================
-    // X1: Old vs New — Simple flag evaluation (single-threaded)
-    // ========================================================================
+    // U1: simple-bool, EMPTY
+    [Benchmark] public Eval.EvaluationResult U1_Evaluator() => _evaluator.EvaluateFlag("simple-bool", _evEmpty);
+    [Benchmark] public ResolutionDetails<bool> U1_FlagdCore() => _core.ResolveBoolean("simple-bool", false, _coreEmpty);
 
-    [Benchmark(Description = "X1: Old simple flag")]
-    public OldEvaluationResult X1_Old_Simple() => _oldResolver.Evaluate("simple-bool", _emptyCtx);
+    // U2: targeted-access, SMALL
+    [Benchmark] public Eval.EvaluationResult U2_Evaluator() => _evaluator.EvaluateFlag("targeted-access", _evSmall);
+    [Benchmark] public ResolutionDetails<bool> U2_FlagdCore() => _core.ResolveBoolean("targeted-access", false, _coreSmall);
 
-    [Benchmark(Description = "X1: New simple flag (pre-eval)")]
-    public Eval.EvaluationResult X1_New_Simple() => _newEvaluator.EvaluateFlag("simple-bool", _emptyCtx);
+    // U3: targeted-access, LARGE
+    [Benchmark] public Eval.EvaluationResult U3_Evaluator() => _evaluator.EvaluateFlag("targeted-access", _evLarge);
+    [Benchmark] public ResolutionDetails<bool> U3_FlagdCore() => _core.ResolveBoolean("targeted-access", false, _coreLarge);
 
-    // ========================================================================
-    // X2: Old vs New — Targeting evaluation (single-threaded, small context)
-    // ========================================================================
+    // U4: ab-test (fractional), SMALL
+    [Benchmark] public Eval.EvaluationResult U4_Evaluator() => _evaluator.EvaluateFlag("ab-test", _evSmall);
+    [Benchmark] public ResolutionDetails<string> U4_FlagdCore() => _core.ResolveString("ab-test", "fallback", _coreSmall);
 
-    [Benchmark(Description = "X2: Old targeting")]
-    public OldEvaluationResult X2_Old_Targeting() => _oldResolver.Evaluate("targeted-access", _smallCtx);
+    // U5: semver-gate, SMALL + appVersion=2.4.1
+    [Benchmark] public Eval.EvaluationResult U5_Evaluator() => _evaluator.EvaluateFlag("semver-gate", _evSemver);
+    [Benchmark] public ResolutionDetails<bool> U5_FlagdCore() => _core.ResolveBoolean("semver-gate", false, _coreSemver);
 
-    [Benchmark(Description = "X2: New targeting")]
-    public Eval.EvaluationResult X2_New_Targeting() => _newEvaluator.EvaluateFlag("targeted-access", _smallCtx);
+    // U6: targeted-access, SMALL, 4 concurrent threads
+    [Benchmark(OperationsPerInvoke = 4 * OpsPerThread)]
+    public void U6_Evaluator() => RunConcurrent(4, () => _evaluator.EvaluateFlag("targeted-access", _evSmall));
 
-    // ========================================================================
-    // X3: Context size sweep — Old resolver
-    // ========================================================================
+    [Benchmark(OperationsPerInvoke = 4 * OpsPerThread)]
+    public void U6_FlagdCore() => RunConcurrent(4, () => _core.ResolveBoolean("targeted-access", false, _coreSmall));
 
-    [Benchmark(Description = "X3: Old empty ctx")]
-    public OldEvaluationResult X3_Old_EmptyCtx() => _oldResolver.Evaluate("targeted-access", _emptyCtx);
+    // U7: targeted-access, LARGE, 16 concurrent threads
+    [Benchmark(OperationsPerInvoke = 16 * OpsPerThread)]
+    public void U7_Evaluator() => RunConcurrent(16, () => _evaluator.EvaluateFlag("targeted-access", _evLarge));
 
-    [Benchmark(Description = "X3: Old small ctx")]
-    public OldEvaluationResult X3_Old_SmallCtx() => _oldResolver.Evaluate("targeted-access", _smallCtx);
+    [Benchmark(OperationsPerInvoke = 16 * OpsPerThread)]
+    public void U7_FlagdCore() => RunConcurrent(16, () => _core.ResolveBoolean("targeted-access", false, _coreLarge));
 
-    [Benchmark(Description = "X3: Old large ctx")]
-    public OldEvaluationResult X3_Old_LargeCtx() => _oldResolver.Evaluate("targeted-access", _largeCtx);
-
-    // ========================================================================
-    // X3: Context size sweep — New evaluator
-    // ========================================================================
-
-    [Benchmark(Description = "X3: New empty ctx")]
-    public Eval.EvaluationResult X3_New_EmptyCtx() => _newEvaluator.EvaluateFlag("targeted-access", _emptyCtx);
-
-    [Benchmark(Description = "X3: New small ctx")]
-    public Eval.EvaluationResult X3_New_SmallCtx() => _newEvaluator.EvaluateFlag("targeted-access", _smallCtx);
-
-    [Benchmark(Description = "X3: New large ctx")]
-    public Eval.EvaluationResult X3_New_LargeCtx() => _newEvaluator.EvaluateFlag("targeted-access", _largeCtx);
-
-    // ========================================================================
-    // X4: Concurrent targeting — 4 threads
-    // ========================================================================
-
-    [Benchmark(Description = "X4: Old 4-thread targeting")]
-    public void X4_Old_Concurrent() => RunConcurrent(4, () => _oldResolver.Evaluate("targeted-access", _smallCtx));
-
-    [Benchmark(Description = "X4: New 4-thread targeting")]
-    public void X4_New_Concurrent() => RunConcurrent(4, () => _newEvaluator.EvaluateFlag("targeted-access", _smallCtx));
-
-    // ========================================================================
-    // X5: Concurrent large context — 8 threads
-    // ========================================================================
-
-    [Benchmark(Description = "X5: Old 8-thread large ctx")]
-    public void X5_Old_ConcurrentLarge() => RunConcurrent(8, () => _oldResolver.Evaluate("targeted-access", _largeCtx));
-
-    [Benchmark(Description = "X5: New 8-thread large ctx")]
-    public void X5_New_ConcurrentLarge() => RunConcurrent(8, () => _newEvaluator.EvaluateFlag("targeted-access", _largeCtx));
-
-    private static void RunConcurrent(int threads, Action action)
+    private static void RunConcurrent<T>(int threads, Func<T> op)
     {
         var tasks = new Task[threads];
-        for (int i = 0; i < threads; i++)
+        for (int t = 0; t < threads; t++)
         {
-            tasks[i] = Task.Run(action);
+            tasks[t] = Task.Run(() =>
+            {
+                for (int i = 0; i < OpsPerThread; i++) op();
+            });
         }
         Task.WaitAll(tasks);
     }
+}
+
+/// <summary>
+/// L1: replace the whole flag state with 1,000 generated flags on an already-initialized instance
+/// (evaluator.UpdateState / FlagdCore.SetConfigurations — the call a provider makes on every sync).
+/// Neither implementation short-circuits on an unchanged config, so re-applying the same JSON
+/// measures a full load each time. Mean is reported in ms by run-dotnet.sh.
+/// </summary>
+[MemoryDiagnoser]
+public class ComparisonLoadBenchmarks
+{
+    public const int FlagCount = 1000;
+
+    private Eval.FlagEvaluator _evaluator = null!;
+    private FlagdCore _core = null!;
+    private string _config = null!;
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        _config = GenerateFlags(FlagCount);
+        _evaluator = NewEvaluator();
+        _core = NewCore();
+    }
+
+    [GlobalCleanup]
+    public void Cleanup() => _evaluator.Dispose();
+
+    [Benchmark]
+    public Eval.UpdateStateResult L1_Evaluator()
+    {
+        var r = _evaluator.UpdateState(_config);
+        if (!r.Success) throw new InvalidOperationException(r.Error);
+        return r;
+    }
+
+    [Benchmark]
+    public IReadOnlyList<string> L1_FlagdCore() => _core.SetConfigurations(_config);
 }

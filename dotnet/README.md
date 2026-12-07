@@ -96,6 +96,23 @@ make test
 make bench
 ```
 
+### Unified comparison benchmark
+
+`ComparisonBenchmarks` / `ComparisonLoadBenchmarks` implement the cross-language suite in
+`benchmarks/shared/SPEC.md` (U1–U7, L1, M1), comparing this evaluator with the published
+`OpenFeature.Providers.Flagd.Core` NuGet package. Run from the repo root:
+
+```bash
+benchmarks/run-dotnet.sh [variant] [extra BenchmarkDotNet args]   # -> benchmarks/results/dotnet-<variant>.json
+benchmarks/run-dotnet.sh smoke --job dry                          # quick sanity run
+```
+
+U6/U7 run 4/16 thread-pool tasks x 1000 evaluations per invocation (`OperationsPerInvoke`), so
+the reported mean is wall-clock time per evaluation (inverse aggregate throughput). M1 reports the
+managed-heap delta (`GC.GetTotalMemory(true)`) after loading 10,000 flags, measured in a fresh
+process per implementation; the RSS delta is recorded in `notes` because the evaluator's WASM
+linear memory is native and not visible to the GC.
+
 ## Architecture
 
 - **WASM Instance Pool**: `BlockingCollection<WasmInstance>` sized to `ProcessorCount` for parallel evaluation
