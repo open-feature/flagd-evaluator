@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 datalogic-rs = "=4.0.21"
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
-serde_json = { version = "1.0", features = ["alloc"], default-features = false }
+serde_json = { version = "1.0", features = ["alloc", "float_roundtrip"], default-features = false }
 boon = "0.6"
 murmurhash3 = "0.0.5"
 thiserror = "2.0"
