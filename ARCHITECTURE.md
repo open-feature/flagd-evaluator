@@ -25,7 +25,8 @@ src/
 ├── memory.rs           # WASM memory management (alloc/dealloc, pointer packing)
 ├── storage/            # Thread-local flag state storage
 ├── operators/          # Custom JSON Logic operators (registered via datalogic_rs::Operator)
-│   ├── fractional.rs   # MurmurHash3-based consistent bucketing for A/B testing
+│   ├── cbor.rs         # Deterministic CBOR encoding of fractional bucketing inputs
+│   ├── fractional.rs   # MurmurHash3-over-CBOR consistent bucketing for A/B testing
 │   └── sem_ver.rs      # Semantic version comparison (=, !=, <, <=, >, >=, ^, ~)
 ├── model/              # Flag configuration data structures
 └── validation.rs       # JSON Schema validation against flagd schemas

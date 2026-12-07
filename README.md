@@ -141,6 +141,12 @@ All [flagd custom operators](https://flagd.dev/reference/specifications/custom-o
 
 Consistent hashing for A/B testing. Same key always maps to the same bucket.
 
+The bucketing input may be any non-null JSON value (string, number, boolean, object). It is
+encoded as deterministic CBOR and hashed with MurmurHash3, so buckets match every flagd
+implementation ([flagd#2011](https://github.com/open-feature/flagd/pull/2011)). Without an
+explicit input, `[$flagd.flagKey, targetingKey]` is used; a missing, empty or non-string
+`targetingKey` (or a `null` input) makes the operator return `null`, selecting the default variant.
+
 ```json
 {"fractional": [{"var": "targetingKey"}, ["control", 50, "treatment", 50]]}
 ```

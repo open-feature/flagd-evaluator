@@ -954,10 +954,19 @@ mod tests {
 
         evaluator.update_state(config).unwrap();
 
-        // Missing targetingKey - should use empty string
+        // Missing (or empty) targetingKey: the fractional shorthand has no
+        // bucketing input, returns null, and the default variant is used
+        // (flagd ADR fractional-non-string-rand-units).
         let result = evaluator.evaluate_flag("testFlag", json!({}));
-        assert_eq!(result.reason, ResolutionReason::TargetingMatch);
-        assert!(result.value == json!("variant-a") || result.value == json!("variant-b"));
+        assert_eq!(result.reason, ResolutionReason::Default);
+        assert_eq!(result.value, json!("variant-a"));
+
+        let result = evaluator.evaluate_flag("testFlag", json!({"targetingKey": ""}));
+        assert_eq!(result.reason, ResolutionReason::Default);
+
+        // A non-string targetingKey is rejected the same way.
+        let result = evaluator.evaluate_flag("testFlag", json!({"targetingKey": 42}));
+        assert_eq!(result.reason, ResolutionReason::Default);
     }
 
     #[test]

@@ -1615,7 +1615,7 @@ fn test_fractional_distribution_uniformity() {
 
     // 100k sequential keys — dense sample, fast, and tight enough for 10% tolerance.
     for i in 0u64..100_000 {
-        let key = format!("{}", i);
+        let key = json!(format!("{}", i));
         let bucket_str = fractional(&key, &bucket_defs).unwrap();
         let bucket_idx: usize = bucket_str.parse().unwrap();
         hits[bucket_idx] += 1;
@@ -1652,7 +1652,13 @@ fn test_fractional_boundary_hashes_do_not_panic() {
     ];
 
     // Keys chosen to produce boundary-adjacent hash values
-    for key in ["", "0", "a", "\0", "ffffffff"] {
+    for key in &[
+        json!(""),
+        json!("0"),
+        json!("a"),
+        json!("\0"),
+        json!("ffffffff"),
+    ] {
         let result = fractional(key, &buckets);
         assert!(result.is_ok(), "key={key:?} should not error: {:?}", result);
         assert!(
