@@ -170,7 +170,7 @@ impl FlagEvaluator {
     ///
     /// Raises:
     ///     ValueError: If parsing fails or the configuration is invalid
-    fn update_state(&mut self, py: Python, config: &str) -> PyResult<PyObject> {
+    fn update_state(&mut self, py: Python, config: &str) -> PyResult<Py<PyAny>> {
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
         let response = if config.trim_start().starts_with('{') {
             self.inner.update_state(config)
@@ -223,7 +223,7 @@ impl FlagEvaluator {
         py: Python,
         flag_key: String,
         context: &Bound<'_, PyDict>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let context_value: Value = pythonize::depythonize(context.as_any())?;
         let result = self.evaluate_optimized(&flag_key, &context_value);
 
@@ -354,7 +354,7 @@ impl FlagEvaluator {
     ///
     /// Returns:
     ///     dict: Flag-set metadata, or an empty dict if no metadata was present.
-    fn get_flag_set_metadata(&self, py: Python) -> PyResult<PyObject> {
+    fn get_flag_set_metadata(&self, py: Python) -> PyResult<Py<PyAny>> {
         pythonize::pythonize(py, &self.flag_set_metadata)
             .map(|bound| bound.unbind())
             .map_err(|e| {
@@ -382,7 +382,7 @@ fn evaluate_targeting(
     py: Python,
     targeting: &Bound<'_, PyDict>,
     context: &Bound<'_, PyDict>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     use ::flagd_evaluator::operators;
 
     // Convert Python dicts to JSON values
@@ -411,7 +411,7 @@ fn evaluate_targeting(
 
     // Evaluate using JSON Logic with custom operators
     let logic = operators::create_evaluator();
-    let result_dict = PyDict::new_bound(py);
+    let result_dict = PyDict::new(py);
 
     match logic.evaluate_json(&targeting_str, &context_str) {
         Ok(result) => {
