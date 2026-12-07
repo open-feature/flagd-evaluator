@@ -880,12 +880,15 @@ enum ExpectedType {
 
 /// Extracts the set of user-context keys that a compiled targeting rule references.
 ///
-/// Returns `None` if the rule uses `{"var": ""}` (entire context access),
-/// meaning the host must send the full context. Returns `Some(keys)` otherwise.
+/// Returns `None` if the keys the rule reads cannot be determined statically,
+/// meaning the host must send the full context: whole-context reads
+/// (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`),
+/// non-literal `missing` / `missing_some` key lists, and unknown custom
+/// operators. Returns `Some(keys)` otherwise.
 ///
 /// The returned keys are top-level context field names (first path segment),
-/// excluding `$flagd.*` paths (injected by enrichment) and internal prefixes.
-/// `targetingKey` is always included since the fractional operator uses it.
+/// excluding `$flagd` (injected by enrichment). `targetingKey` is always
+/// included since the fractional operator uses it.
 pub fn extract_required_context_keys(compiled: &CompiledLogic) -> Option<HashSet<String>> {
     let mut keys = HashSet::new();
     // Always include targetingKey (used by fractional operator)
@@ -901,7 +904,8 @@ pub fn extract_required_context_keys(compiled: &CompiledLogic) -> Option<HashSet
 
 /// Recursively walks a CompiledNode tree to collect referenced variable paths.
 ///
-/// Returns `false` if we encounter an empty-path var (meaning "send all context").
+/// Returns `false` if the rule may read keys that cannot be determined statically
+/// (meaning "send all context").
 #[allow(unreachable_patterns)] // forward-compatibility: new CompiledNode variants in future datalogic-rs versions
 fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
     match node {
@@ -952,6 +956,12 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
         }
 
         CompiledNode::CustomOperator(data) => {
+            // Only operators known to read the context through their arguments (plus
+            // fractional's implicit targetingKey / $flagd.flagKey, which are always
+            // provided) can be analysed. Anything else may read any key.
+            if !CONTEXT_SAFE_CUSTOM_OPERATORS.contains(&data.name.as_str()) {
+                return false;
+            }
             for arg in data.args.iter() {
                 if !walk_node_for_vars(arg, keys) {
                     return false;
@@ -975,14 +985,13 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
             default_value,
             ..
         } => {
-            let path = segments_to_path(segments);
-            if path.is_empty() {
+            // Segments are pre-split: var splits "a.b" into ["a", "b"], while val and
+            // exists keep "a.b" as one literal key. The first segment is the
+            // top-level context key either way.
+            let Some(first) = segments.first() else {
                 return false; // {"var": ""} — entire context access
-            }
-            let first_key = path.split('.').next().unwrap_or(&path).to_string();
-            if !first_key.starts_with("$flagd") {
-                keys.insert(first_key);
-            }
+            };
+            insert_context_key(keys, &segment_key(first));
             if let Some(default) = default_value {
                 if !walk_node_for_vars(default, keys) {
                     return false;
@@ -993,14 +1002,10 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
 
         // datalogic-rs 4.0.18: dedicated compiled exists node
         CompiledNode::CompiledExists(data) => {
-            let path = segments_to_path(&data.segments);
-            if path.is_empty() {
+            let Some(first) = data.segments.first() else {
                 return false;
-            }
-            let first_key = path.split('.').next().unwrap_or(&path).to_string();
-            if !first_key.starts_with("$flagd") {
-                keys.insert(first_key);
-            }
+            };
+            insert_context_key(keys, &segment_key(first));
             true
         }
 
@@ -1022,17 +1027,30 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
     }
 }
 
-/// Reconstructs a dotted path string from a slice of `PathSegment`s.
-fn segments_to_path(segments: &[PathSegment]) -> String {
-    segments
-        .iter()
-        .map(|s| match s {
-            PathSegment::Field(f) => f.as_ref().to_string(),
-            PathSegment::FieldOrIndex(f, _) => f.as_ref().to_string(),
-            PathSegment::Index(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+/// Custom operators whose context reads are covered by walking their arguments.
+///
+/// `fractional` also reads `targetingKey` and `$flagd.flagKey` from the root
+/// context when no bucketing key is given; both are always part of the
+/// filtered context. `sem_ver` resolves `{"var": ...}` arguments, which are
+/// walked like any other var node.
+const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] = &["fractional", "sem_ver"];
+
+/// Returns the context key a path segment refers to.
+fn segment_key(segment: &PathSegment) -> String {
+    match segment {
+        PathSegment::Field(f) | PathSegment::FieldOrIndex(f, _) => f.as_ref().to_string(),
+        PathSegment::Index(i) => i.to_string(),
+    }
+}
+
+/// Records a top-level context key as required.
+///
+/// `$flagd` is skipped: the evaluator injects it during enrichment, replacing
+/// any user-supplied value. Keys that merely start with `$flagd` are user keys.
+fn insert_context_key(keys: &mut HashSet<String>, key: &str) {
+    if key != "$flagd" {
+        keys.insert(key.to_string());
+    }
 }
 
 /// Collects the key names passed to `missing` / `missing_some`.
@@ -1049,10 +1067,7 @@ fn collect_literal_key_names(node: &CompiledNode, keys: &mut HashSet<String>) ->
         if path.is_empty() {
             return;
         }
-        let first_key = path.split('.').next().unwrap_or(path);
-        if !first_key.starts_with("$flagd") {
-            keys.insert(first_key.to_string());
-        }
+        insert_context_key(keys, path.split('.').next().unwrap_or(path));
     };
     match value {
         JsonValue::String(path) => insert(path.as_str()),
@@ -1159,6 +1174,71 @@ mod tests {
         );
         assert_eq!(
             required_keys(json!({"missing_some": [1, {"merge": [["x"], [{"var": "y"}]]}]})),
+            None
+        );
+    }
+
+    #[test]
+    fn val_and_exists_keep_dotted_keys_literal() {
+        // var splits on dots, val and exists treat the string as one literal key.
+        assert_eq!(
+            required_keys(json!({"var": "user.tier"})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"val": "user.tier"})),
+            keys(&["targetingKey", "user.tier"])
+        );
+        assert_eq!(
+            required_keys(json!({"exists": "user.tier"})),
+            keys(&["targetingKey", "user.tier"])
+        );
+        assert_eq!(
+            required_keys(json!({"val": ["user", "tier"]})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"exists": ["user", "tier"]})),
+            keys(&["targetingKey", "user"])
+        );
+    }
+
+    #[test]
+    fn only_the_flagd_key_itself_is_skipped() {
+        assert_eq!(
+            required_keys(json!({"==": [{"var": "$flagd.flagKey"}, {"var": "$flagdUser"}]})),
+            keys(&["$flagdUser", "targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": ["$flagd.timestamp", "$flagd_x"]})),
+            keys(&["$flagd_x", "targetingKey"])
+        );
+    }
+
+    #[test]
+    fn known_custom_operators_are_analysed() {
+        assert_eq!(
+            required_keys(json!({"fractional": [["a", 50], ["b", 50]]})),
+            keys(&["targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"fractional": [
+                {"cat": [{"var": "$flagd.flagKey"}, {"var": "email"}]},
+                ["a", 50],
+                ["b", 50]
+            ]})),
+            keys(&["email", "targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"sem_ver": [{"var": "app.version"}, ">=", "1.0.0"]})),
+            keys(&["app", "targetingKey"])
+        );
+    }
+
+    #[test]
+    fn unknown_custom_operators_need_full_context() {
+        assert_eq!(
+            required_keys(json!({"if": [{"no_such_op": ["x"]}, "a", "b"]})),
             None
         );
     }
