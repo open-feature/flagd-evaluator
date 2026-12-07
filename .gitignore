@@ -47,3 +47,6 @@ temp/
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Unified benchmark results (benchmarks/run-*.sh)
+benchmarks/results/

@@ -182,7 +182,18 @@ cargo bench                          # all suites
 cargo bench --bench evaluation       # evaluation only
 cargo bench -- --quick               # quick run
 # HTML reports: target/criterion/
+
+# Unified cross-language scenarios (benchmarks/shared/SPEC.md)
+benchmarks/run-rust.sh [variant]      # -> benchmarks/results/rust-<variant>.json
+benchmarks/run-rust.sh smoke --quick  # fast sanity run
 ```
+
+`benches/unified.rs` covers U1-U7, L1 and M1 for the native `FlagEvaluator` (no flagd-core
+exists for Rust). Each op is `evaluate_flag(key, ctx.clone())` (the API takes an owned context,
+so the clone is part of the op). U6/U7 build one evaluator per thread, as a multi-threaded
+native host would, and report per-thread ns/op plus aggregate ops/s. bytes/op and M1 (retained
+live heap after loading 10k flags) come from a counting global allocator in the bench binary
+that is only active outside the timed loops.
 
 ### Java
 ```bash

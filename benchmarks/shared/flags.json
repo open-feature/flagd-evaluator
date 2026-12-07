@@ -1,0 +1,46 @@
+{
+  "flags": {
+    "simple-bool": {
+      "state": "ENABLED",
+      "defaultVariant": "on",
+      "variants": { "on": true, "off": false }
+    },
+    "targeted-access": {
+      "state": "ENABLED",
+      "defaultVariant": "denied",
+      "variants": { "denied": false, "granted": true },
+      "targeting": {
+        "if": [
+          {
+            "and": [
+              { "==": [{ "var": "role" }, "admin"] },
+              { "in": [{ "var": "tier" }, ["premium", "enterprise"]] }
+            ]
+          },
+          "granted",
+          null
+        ]
+      }
+    },
+    "ab-test": {
+      "state": "ENABLED",
+      "defaultVariant": "control",
+      "variants": { "control": "control", "treatment": "treatment" },
+      "targeting": {
+        "fractional": [
+          { "cat": [{ "var": "$flagd.flagKey" }, { "var": "targetingKey" }] },
+          ["control", 50],
+          ["treatment", 50]
+        ]
+      }
+    },
+    "semver-gate": {
+      "state": "ENABLED",
+      "defaultVariant": "old",
+      "variants": { "old": false, "new": true },
+      "targeting": {
+        "if": [{ "sem_ver": [{ "var": "appVersion" }, ">=", "2.3.0"] }, "new", null]
+      }
+    }
+  }
+}

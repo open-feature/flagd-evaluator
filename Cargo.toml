@@ -69,6 +69,10 @@ harness = false
 name = "scale"
 harness = false
 
+[[bench]]
+name = "unified"
+harness = false
+
 [profile.release]
 # Optimize for speed instead of size for better runtime performance
 opt-level = 2
