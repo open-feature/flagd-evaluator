@@ -16,10 +16,10 @@
 
 package dev.openfeature.flagd.evaluator;
 
-import com.dylibso.chicory.runtime.ExportFunction;
-import com.dylibso.chicory.runtime.Instance;
-import com.dylibso.chicory.runtime.Memory;
-import com.dylibso.chicory.wasm.Parser;
+import run.endive.runtime.ExportFunction;
+import run.endive.runtime.Instance;
+import run.endive.runtime.Memory;
+import run.endive.wasm.Parser;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -31,7 +31,7 @@ import java.nio.file.Path;
 
 /**
  * Example demonstrating how to use the flagd-evaluator WebAssembly module
- * with Chicory (pure Java WASM runtime).
+ * with Endive (pure Java WASM runtime, formerly Chicory).
  * 
  * <p>This class shows the complete workflow for:
  * <ul>
@@ -45,9 +45,9 @@ import java.nio.file.Path;
  * <h2>Maven Dependencies</h2>
  * <pre>{@code
  * <dependency>
- *     <groupId>com.dylibso.chicory</groupId>
+ *     <groupId>run.endive</groupId>
  *     <artifactId>runtime</artifactId>
- *     <version>1.0.0</version>
+ *     <version>1.3.0</version>
  * </dependency>
  * <dependency>
  *     <groupId>com.google.code.gson</groupId>

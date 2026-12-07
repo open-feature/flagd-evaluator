@@ -2,17 +2,17 @@
 
 flagd-evaluator is a Rust-based feature flag evaluation engine designed to replace per-language JSON Logic implementations with a single core — one implementation to maintain, one test suite, consistent behavior across all languages. Thin wrapper libraries keep language-specific code minimal. It ships as:
 
-- **WASM module** (~2.4MB) — for Java (Chicory), Go (wazero), JavaScript, .NET, and other WASM runtimes
+- **WASM module** (~2.4MB) — for Java (Endive), Go (wazero), JavaScript, .NET, and other WASM runtimes
 - **Native bindings** — Python (PyO3), with more planned
 - **Rust library** — direct API for Rust consumers
 
-The best integration strategy is chosen per language based on benchmarks. For example, Python benchmarks showed PyO3 native bindings outperform WASM via wasmtime-py, while Go (wazero) and Java (Chicory) perform well with embedded WASM. Each wrapper must meet or exceed the performance of the language-native approach it replaces. Cross-language [benchmarks](BENCHMARKS.md) validate this.
+The best integration strategy is chosen per language based on benchmarks. For example, Python benchmarks showed PyO3 native bindings outperform WASM via wasmtime-py, while Go (wazero) and Java (Endive) perform well with embedded WASM. Each wrapper must meet or exceed the performance of the language-native approach it replaces. Cross-language [benchmarks](BENCHMARKS.md) validate this.
 
 ## Design Principles
 
 1. **WASM-First** — Compiled to WebAssembly for cross-language portability
 2. **No External Dependencies** — Single WASM file, no JNI, no JavaScript bindings
-3. **Chicory Compatible** — Works with pure Java WASM runtimes (no native code)
+3. **Endive Compatible** — Works with pure Java WASM runtimes (no native code)
 4. **Memory Safe** — Explicit alloc/dealloc, no panics, all errors returned as JSON
 5. **Size Optimized** — Aggressive compilation flags (`opt-level = "z"`, LTO, `panic = "abort"`)
 
@@ -185,7 +185,7 @@ This WASM module is embedded in multiple language providers. The general integra
 
 **Memory lifecycle**: Host application owns all memory allocation/deallocation decisions. WASM module only allocates result memory internally.
 
-See `examples/java/FlagdEvaluatorExample.java` for a complete Java (Chicory) integration example. See `python/README.md` for native Python bindings via PyO3.
+See `examples/java/FlagdEvaluatorExample.java` for a complete Java (Endive) integration example. See `python/README.md` for native Python bindings via PyO3.
 
 ## Dependencies
 
@@ -197,7 +197,7 @@ See `examples/java/FlagdEvaluatorExample.java` for a complete Java (Chicory) int
 | `serde`, `serde_json` | — | JSON serialization (no_std compatible with alloc) |
 | `boon` | 0.6 | JSON Schema validation |
 | `murmurhash3` | — | Hash function for fractional operator |
-| `ahash` | — | Hash table implementation (SIMD-disabled for Chicory) |
+| `ahash` | — | Hash table implementation (SIMD disabled for the WASM build, see `.cargo/config.toml`) |
 | `getrandom` | — | Random number generation for WASM |
 
 ### Dev

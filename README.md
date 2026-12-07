@@ -11,7 +11,7 @@ Thin wrapper libraries expose the evaluator via WASM runtimes or native bindings
 
 | Language | Runtime | Install | Docs |
 |----------|---------|---------|------|
-| **Java** | Chicory (pure JVM) | `dev.openfeature:flagd-evaluator-java` | [java/README.md](java/README.md) |
+| **Java** | Endive (pure JVM) | `dev.openfeature:flagd-evaluator-java` | [java/README.md](java/README.md) |
 | **Go** | wazero (pure Go) | `go get github.com/open-feature/flagd-evaluator/go` | [go/README.md](go/README.md) |
 | **.NET** | Wasmtime | NuGet (coming soon) | [dotnet/README.md](dotnet/README.md) |
 | **Python** | PyO3 (native) | `pip install flagd-evaluator` | [python/README.md](python/README.md) |
@@ -204,7 +204,7 @@ Apache License, Version 2.0 — see [LICENSE](LICENSE).
 ## Acknowledgments
 
 - [datalogic-rs](https://github.com/cozylogic/datalogic-rs) — JSON Logic engine
-- [Chicory](https://github.com/dylibso/chicory) — Pure Java WASM runtime
+- [Endive](https://github.com/bytecodealliance/endive) — Pure Java WASM runtime (formerly Chicory)
 - [wazero](https://wazero.io/) — Pure Go WASM runtime
 - [PyO3](https://pyo3.rs/) — Rust-Python bindings
 - [OpenFeature](https://openfeature.dev/) — Open standard for feature flag management

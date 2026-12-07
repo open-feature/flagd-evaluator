@@ -4,7 +4,7 @@ Java library for [flagd-evaluator](https://github.com/open-feature/flagd-evaluat
 
 ## Overview
 
-This library provides a standalone Java artifact that bundles the flagd-evaluator WASM module and Chicory runtime, making it easy to evaluate feature flags in Java applications without manual WASM management.
+This library provides a standalone Java artifact that bundles the flagd-evaluator WASM module and the Endive runtime, making it easy to evaluate feature flags in Java applications without manual WASM management.
 
 ## Features
 
@@ -12,7 +12,7 @@ This library provides a standalone Java artifact that bundles the flagd-evaluato
 - ✅ **Type-safe API** - Generic evaluation methods with compile-time type checking
 - ✅ **Bundled WASM module** - No need to manually copy WASM files
 - ✅ **Thread-safe** - Safe for concurrent use
-- ✅ **JIT compiled** - Uses Chicory's JIT compiler for performance
+- ✅ **AOT compiled** - Uses Endive's build-time compiler to translate WASM to JVM bytecode
 - ✅ **Full feature support** - All flagd evaluation features including targeting rules
 - ✅ **Performance benchmarks** - JMH benchmarks for tracking performance over time
 - ✅ **Context key filtering** - Only serializes context fields referenced by targeting rules
@@ -31,9 +31,9 @@ Add the dependency to your `pom.xml`:
 ```
 
 This library includes:
-- **OpenFeature SDK** (1.19.2) - Provides core types and context management
-- **Chicory WASM Runtime** (1.6.1) - Pure Java WebAssembly runtime with JIT compilation
-- **Jackson** (2.18.2) - JSON serialization with custom OpenFeature serializers
+- **OpenFeature SDK** (1.23.0) - Provides core types and context management
+- **Endive WASM Runtime** (1.3.0) - Pure Java WebAssembly runtime (formerly Chicory) with build-time compilation
+- **Jackson** (2.23.0) - JSON serialization with custom OpenFeature serializers
 - **flagd-evaluator WASM module** - Bundled in the JAR
 - **JMH Benchmarks** (1.37) - Performance benchmarking suite (test scope)
 
@@ -259,7 +259,7 @@ The build process:
 This library bundles:
 
 1. **WASM Module**: The flagd-evaluator compiled to WebAssembly
-2. **Chicory Runtime**: Pure Java WASM runtime with JIT compilation
+2. **Endive Runtime**: Pure Java WASM runtime (formerly Chicory); the module is compiled to JVM bytecode at build time
 3. **OpenFeature SDK**: Official OpenFeature SDK for type-safe flag evaluation
 4. **Host Functions**: 1 required host function for WASM interop (`host::get_current_time_unix_seconds`)
 5. **Jackson Serialization**: Custom serializers for OpenFeature types
@@ -267,7 +267,7 @@ This library bundles:
 
 At runtime:
 - WASM module is loaded from classpath during class initialization
-- Chicory JIT compiles the WASM to optimized bytecode
+- The WASM is pre-compiled to JVM bytecode at build time by the `endive-compiler-maven-plugin`
 - Custom Jackson serializers handle OpenFeature SDK types (`ImmutableMetadata`, `LayeredEvaluationContext`)
 - Each `FlagEvaluator` instance creates its own WASM instance
 - `updateState()` populates three caches: pre-evaluated results, required context keys per flag, and flag index mappings
@@ -278,7 +278,7 @@ At runtime:
 ## Performance
 
 - **Startup**: WASM module compiled once during class loading (~100ms)
-- **Memory**: ~3MB for WASM module + Chicory runtime
+- **Memory**: ~3MB for WASM module + Endive runtime
 - **Static flags**: ~0.02 µs via pre-evaluation cache (no WASM call)
 - **Targeting flags**: ~12.8 µs with context key filtering (1000+ attribute context)
 
@@ -342,7 +342,7 @@ The JUnit-based benchmark test suite is also available:
 
 - [flagd-evaluator](https://github.com/open-feature/flagd-evaluator) - Rust-based WASM evaluator
 - [OpenFeature Java SDK](https://github.com/open-feature/java-sdk) - Official OpenFeature SDK for Java
-- [Chicory](https://github.com/dylibso/chicory) - Pure Java WASM runtime
+- [Endive](https://github.com/bytecodealliance/endive) - Pure Java WASM runtime (formerly Chicory)
 - [OpenFeature](https://openfeature.dev) - Vendor-agnostic feature flagging
 
 ## License

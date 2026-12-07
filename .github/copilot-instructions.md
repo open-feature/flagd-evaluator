@@ -4,7 +4,7 @@ This document provides comprehensive context about the flagd-evaluator repositor
 
 ## Overview of the Repository
 
-flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Chicory, Go/wazero) or native bindings (Python/PyO3). The best integration strategy is chosen per language based on benchmarks — e.g., Python benchmarks showed PyO3 native bindings outperform WASM (wasmtime-py), while Go and Java perform well with their WASM runtimes. See [BENCHMARKS.md](../BENCHMARKS.md) for the full comparison matrix.
+flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Endive, Go/wazero) or native bindings (Python/PyO3). The best integration strategy is chosen per language based on benchmarks — e.g., Python benchmarks showed PyO3 native bindings outperform WASM (wasmtime-py), while Go and Java perform well with their WASM runtimes. See [BENCHMARKS.md](../BENCHMARKS.md) for the full comparison matrix.
 
 The evaluator is used across all OpenFeature flagd providers to ensure uniform evaluation behavior regardless of the programming language being used. For detailed information about how providers use this evaluator, see the <a href="https://github.com/open-feature/flagd/blob/main/docs/reference/specifications/providers.md">providers.md documentation</a> in the flagd docs.
 
@@ -83,7 +83,7 @@ Key characteristics:
 | Build commands, code style, commit conventions, PR process | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 | Benchmark matrix, performance expectations, scale testing | [BENCHMARKS.md](../BENCHMARKS.md) |
 | Python bindings (PyO3), building, testing, CI/CD | [python/README.md](../python/README.md) |
-| Java library, Chicory integration | [java/README.md](../java/README.md) |
+| Java library, Endive integration | [java/README.md](../java/README.md) |
 | API reference, usage examples, custom operators | [README.md](../README.md) |
 | Host function requirements (timestamp, random) | [HOST_FUNCTIONS.md](../HOST_FUNCTIONS.md) |
 
@@ -91,7 +91,7 @@ Key characteristics:
 
 - **<a href="https://jsonlogic.com/">JSON Logic</a>** - The rule evaluation engine
 - **<a href="https://github.com/cozylogic/datalogic-rs">datalogic-rs</a>** - Rust implementation of JSON Logic
-- **<a href="https://github.com/nicknisi/chicory">Chicory</a>** - Pure Java WebAssembly runtime (no JNI required)
+- **<a href="https://github.com/bytecodealliance/endive">Endive</a>** (formerly Chicory) - Pure Java WebAssembly runtime (no JNI required)
 - **<a href="https://pyo3.rs/">PyO3</a>** - Rust-Python native bindings
 
 ## Relationship to flagd Ecosystem
@@ -108,7 +108,7 @@ This repository is a critical component of the larger <a href="https://openfeatu
 
 Language-specific providers embed this evaluator. The integration approach is chosen per language based on benchmark results:
 
-- **Java** - WASM via Chicory (pure Java runtime, no JNI)
+- **Java** - WASM via Endive (pure Java runtime, no JNI)
 - **Go** - WASM via wazero (pure Go runtime)
 - **Python** - Native bindings via PyO3 (benchmarks showed 5–10× faster than wasmtime-py)
 - **JavaScript/TypeScript** - WASM via Node.js or browser WASM runtimes
@@ -404,14 +404,14 @@ Avoid including:
 
 ## Important Considerations
 
-### Chicory Compatibility
+### Endive Compatibility
 
-This evaluator is designed to work with <a href="https://github.com/nicknisi/chicory">Chicory</a>, a pure Java WebAssembly runtime that requires **no JNI** or native dependencies. To ensure compatibility:
+This evaluator is designed to work with <a href="https://github.com/bytecodealliance/endive">Endive</a> (formerly Chicory), a pure Java WebAssembly runtime that requires **no JNI** or native dependencies. To ensure compatibility:
 
 - Avoid WASM features that require JavaScript bindings (`wasm-bindgen`)
 - Don't use browser-specific APIs
 - Keep the module self-contained with no external imports (except memory)
-- Test with Chicory when making significant changes
+- Test with Endive when making significant changes
 
 ### Optimization for Performance
 
@@ -437,5 +437,5 @@ This ensures the WASM module never crashes the host application.
 - <a href="https://flagd.dev/reference/flag-definitions/">Flag Definitions Schema</a>
 - <a href="https://jsonlogic.com/">JSON Logic</a>
 - <a href="https://github.com/cozylogic/datalogic-rs">datalogic-rs</a>
-- <a href="https://github.com/nicknisi/chicory">Chicory WASM Runtime</a>
+- <a href="https://github.com/bytecodealliance/endive">Endive WASM Runtime</a>
 - <a href="https://pyo3.rs/">PyO3 Rust-Python bindings</a>

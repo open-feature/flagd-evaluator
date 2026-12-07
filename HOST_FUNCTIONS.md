@@ -1,6 +1,6 @@
 # Host Functions
 
-The flagd-evaluator WASM module requires the host environment to provide certain functions. These are imported by the WASM module and must be implemented by the runtime (e.g., Java/Chicory, Go/wazero, JavaScript, .NET/Wasmtime).
+The flagd-evaluator WASM module requires the host environment to provide certain functions. These are imported by the WASM module and must be implemented by the runtime (e.g., Java/Endive, Go/wazero, JavaScript, .NET/Wasmtime).
 
 ## Import Overview
 
@@ -24,7 +24,7 @@ Provides the current Unix timestamp (seconds since epoch) for `$flagd.timestamp`
 
 ## Implementation Examples
 
-### Java (Chicory)
+### Java (Endive)
 
 ```java
 HostFunction timeFunc = new HostFunction(

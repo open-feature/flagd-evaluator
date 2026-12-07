@@ -1,6 +1,6 @@
 """Python WASM-based flag evaluator using wasmtime.
 
-Mirrors the Go (wazero) and Java (Chicory) implementations: filter context
+Mirrors the Go (wazero) and Java (Endive) implementations: filter context
 on the host side, serialize only needed keys as JSON, call into the shared
 flagd-evaluator WASM binary.
 """
