@@ -15,7 +15,7 @@ test: wasm
 	npx vitest run
 
 bench: wasm
-	npx tsx benchmarks/comparison.bench.ts
+	node --expose-gc --import tsx benchmarks/unified.bench.ts
 
 clean:
 	rm -rf node_modules dist $(WASM_TARGET)
