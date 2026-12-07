@@ -98,11 +98,14 @@
         </dependency>
 
         <!-- Baseline for the unified comparison benchmark (benchmarks/shared/SPEC.md):
-             the published flagd-core, as used by the flagd in-process provider. -->
+             the published flagd-core, as used by the flagd in-process provider.
+             Optional: it is bundled into the shaded benchmarks jar but must not become a
+             transitive dependency of the published flagd-evaluator-java artifact. -->
         <dependency>
             <groupId>dev.openfeature.contrib.tools</groupId>
             <artifactId>flagd-core</artifactId>
             <version>${flagd-core.version}</version>
+            <optional>true</optional>
         </dependency>
 
         <!-- Maintained fork of json-logic-java (gzsombor); used directly only by the
