@@ -1,7 +1,7 @@
 /**
  * MinimalInProcessResolver — matches the actual @openfeature/flagd-core v1.2.0 evaluation path.
  *
- * Uses json-logic-engine v4.0.2 with AOT compilation via engine.build().
+ * Uses json-logic-engine 5.0.7 (the version pinned by @openfeature/flagd-core 5.0.0) with AOT compilation via engine.build().
  * The build() call happens once at load time per flag, NOT per evaluation.
  * Evaluation calls the compiled function directly with a plain JS object — zero serialization.
  */
