@@ -16,10 +16,12 @@
 //! ## Module Organization
 //!
 //! Each operator is implemented in its own file for easier maintenance:
+//! - `cbor.rs`: Deterministic CBOR encoding of fractional bucketing inputs
 //! - `common.rs`: Shared utilities and helper functions
 //! - `fractional.rs`: Fractional/percentage-based bucket assignment
 //! - `sem_ver.rs`: Semantic version comparison
 
+pub mod cbor;
 mod common;
 pub mod fractional;
 mod sem_ver;

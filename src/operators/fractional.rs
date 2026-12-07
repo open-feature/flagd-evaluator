@@ -1,11 +1,13 @@
 //! Fractional operator for percentage-based bucket assignment.
 //!
 //! The fractional operator uses consistent hashing to assign users to buckets
-//! for A/B testing scenarios.
+//! for A/B testing scenarios. The bucketing input is encoded as deterministic
+//! CBOR (see [`super::cbor`]) and hashed with MurmurHash3, as specified by
+//! flagd (open-feature/flagd#2011).
 
+use super::cbor::{bucketing_hash, implicit_bucketing_hash};
 use super::common::OperatorResult;
 use datalogic_rs::{ContextStack, Error as DataLogicError, Evaluator, Operator};
-use murmurhash3::murmurhash3_x86_32;
 use serde_json::Value;
 
 /// Custom operator for fractional/percentage-based bucket assignment.
@@ -27,24 +29,30 @@ impl Operator for FractionalOperator {
             ));
         }
 
-        // Evaluate the first argument to determine bucketing key logic
+        // Evaluate the first argument to determine the bucketing input
+        // (flagd ADR "fractional-non-string-rand-units"):
+        // - null: rejected; the operator returns null so the default variant is used
+        // - array: no explicit input; bucket on [flagKey, targetingKey], which
+        //   requires a non-empty string targetingKey (otherwise null)
+        // - anything else (string, number, boolean, object): explicit input
         let evaluated_first = evaluator.evaluate(&args[0], context)?;
-        let (bucket_key, start_index) = if let Value::String(s) = &evaluated_first {
-            // Explicit bucketing key provided
-            (s.clone(), 1)
-        } else {
-            // Fallback: use flagKey + targetingKey from context data
-            let data = context.root().data().clone();
-            let targeting_key = data
-                .get("targetingKey")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let flag_key = data
-                .get("$flagd")
-                .and_then(|v| v.get("flagKey"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            (format!("{}{}", flag_key, targeting_key), 0)
+        let (hash, start_index) = match evaluated_first {
+            Value::Null => return Ok(Value::Null),
+            Value::Array(_) => {
+                let root = context.root();
+                let data = root.data();
+                let targeting_key = match data.get("targetingKey") {
+                    Some(Value::String(s)) if !s.is_empty() => s,
+                    _ => return Ok(Value::Null),
+                };
+                let flag_key = data
+                    .get("$flagd")
+                    .and_then(|v| v.get("flagKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                (implicit_bucketing_hash(flag_key, targeting_key), 0)
+            }
+            explicit => (bucketing_hash(&explicit), 1),
         };
 
         // Parse bucket definitions from remaining arguments
@@ -84,7 +92,7 @@ impl Operator for FractionalOperator {
             }
         }
 
-        match fractional(&bucket_key, &bucket_values) {
+        match distribute(hash, &bucket_values) {
             Ok(bucket_name) => Ok(Value::String(bucket_name)),
             Err(e) => Err(DataLogicError::Custom(e)),
         }
@@ -111,7 +119,8 @@ impl Operator for FractionalOperator {
 /// (2,147,483,647).
 ///
 /// # Arguments
-/// * `bucket_key` - The key to use for bucket assignment (e.g., user ID)
+/// * `hash_input` - The bucketing input (e.g. a user ID); any JSON value,
+///   hashed via its deterministic CBOR encoding
 /// * `buckets` - Array of [name, weight, name, weight, ...] values
 ///
 /// # Returns
@@ -123,7 +132,12 @@ impl Operator for FractionalOperator {
 /// ```
 /// This will consistently assign "user123" to either "control" or "treatment"
 /// based on its hash value.
-pub fn fractional(bucket_key: &str, buckets: &[Value]) -> Result<String, String> {
+pub fn fractional(hash_input: &Value, buckets: &[Value]) -> Result<String, String> {
+    distribute(bucketing_hash(hash_input), buckets)
+}
+
+/// Selects a bucket for a precomputed bucketing hash.
+fn distribute(hash: u32, buckets: &[Value]) -> Result<String, String> {
     if buckets.is_empty() {
         return Err("Fractional operator requires at least one bucket".to_string());
     }
@@ -179,8 +193,8 @@ pub fn fractional(bucket_key: &str, buckets: &[Value]) -> Result<String, String>
         ));
     }
 
-    // Hash the bucket key using MurmurHash3 (seed=0, matches Apache Commons MurmurHash3.hash32x86)
-    let hash: u32 = murmurhash3_x86_32(bucket_key.as_bytes(), 0);
+    // `hash` is MurmurHash3 x86_32 (seed 0) over the deterministic CBOR
+    // encoding of the bucketing input (see `cbor::bucketing_hash`).
 
     // Map the 32-bit hash uniformly into [0, totalWeight) using integer arithmetic.
     // This replaces the previous float-based approach (abs(hash)/i32::MAX * 100)
@@ -205,6 +219,11 @@ pub fn fractional(bucket_key: &str, buckets: &[Value]) -> Result<String, String>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Buckets on an explicit string input, as `{"fractional": ["<key>", ...]}` does.
+    fn fractional(key: &str, buckets: &[Value]) -> Result<String, String> {
+        super::fractional(&Value::from(key), buckets)
+    }
 
     #[test]
     fn test_fractional_50_50_consistent() {
@@ -351,7 +370,7 @@ mod tests {
         // Verify the formula: bucket_value = (hash as u64 * totalWeight) >> 32
         // for a known hash, so the algorithm is pinned against regression.
         let key = "test-key";
-        let hash = murmurhash3_x86_32(key.as_bytes(), 0);
+        let hash = bucketing_hash(&json!(key));
         let total_weight: u64 = 100;
         let expected_bucket_value = (hash as u64 * total_weight) >> 32;
 
