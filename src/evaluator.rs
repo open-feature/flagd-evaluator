@@ -926,6 +926,22 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
             if matches!(opcode, OpCode::Var | OpCode::Val | OpCode::Exists) {
                 return false;
             }
+            // missing / missing_some take key names as plain strings, not var nodes.
+            // {"missing": ["a", "b"]} or {"missing": [["a", "b"]]}: every arg is a
+            // key name or a list of key names.
+            if *opcode == OpCode::Missing {
+                return args.iter().all(|arg| collect_literal_key_names(arg, keys));
+            }
+            // {"missing_some": [min, ["a", "b"]]}: only the second arg holds key names.
+            if *opcode == OpCode::MissingSome {
+                return match &args[..] {
+                    [min, names, ..] => {
+                        walk_node_for_vars(min, keys) && collect_literal_key_names(names, keys)
+                    }
+                    // Fewer than two args: evaluates to [] without reading the context.
+                    _ => args.iter().all(|arg| walk_node_for_vars(arg, keys)),
+                };
+            }
             // Walk all args
             for arg in args.iter() {
                 if !walk_node_for_vars(arg, keys) {
@@ -1019,6 +1035,34 @@ fn segments_to_path(segments: &[PathSegment]) -> String {
         .join(".")
 }
 
+/// Collects the key names passed to `missing` / `missing_some`.
+///
+/// The operators read dotted paths (`"user.tier"`) from the context, so the
+/// top-level key is the first segment. Returns `false` if the names are not a
+/// literal (string or array of strings) and are only known at runtime.
+fn collect_literal_key_names(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
+    let CompiledNode::Value { value } = node else {
+        return false;
+    };
+    let mut insert = |path: &str| {
+        // An empty path resolves to the whole context, which always exists.
+        if path.is_empty() {
+            return;
+        }
+        let first_key = path.split('.').next().unwrap_or(path);
+        if !first_key.starts_with("$flagd") {
+            keys.insert(first_key.to_string());
+        }
+    };
+    match value {
+        JsonValue::String(path) => insert(path.as_str()),
+        JsonValue::Array(items) => items.iter().filter_map(|v| v.as_str()).for_each(insert),
+        // Other literals are ignored by the operators.
+        _ => {}
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,6 +1118,49 @@ mod tests {
     fn dynamic_val_and_exists_paths_need_full_context() {
         assert_eq!(required_keys(json!({"val": {"var": "which"}})), None);
         assert_eq!(required_keys(json!({"exists": {"var": "which"}})), None);
+    }
+
+    #[test]
+    fn missing_key_names_are_required() {
+        // Regression: missing/missing_some take key names as strings, which were
+        // never counted as required keys.
+        assert_eq!(
+            required_keys(json!({"if": [{"missing": ["x", "y.z"]}, "a", "b"]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": [["x", "y"]]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": "x"})),
+            keys(&["targetingKey", "x"])
+        );
+        assert_eq!(
+            required_keys(json!({"if": [{"missing_some": [1, ["x", "y"]]}, "a", "b"]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [{"var": "min"}, ["x"]]})),
+            keys(&["min", "targetingKey", "x"])
+        );
+    }
+
+    #[test]
+    fn non_literal_missing_key_names_need_full_context() {
+        assert_eq!(required_keys(json!({"missing": {"var": "names"}})), None);
+        assert_eq!(
+            required_keys(json!({"missing": ["x", {"var": "which"}]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [1, {"var": "names"}]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [1, {"merge": [["x"], [{"var": "y"}]]}]})),
+            None
+        );
     }
 
     #[test]

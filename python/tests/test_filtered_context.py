@@ -353,10 +353,6 @@ EXTRACTION_REGRESSIONS = {
         {"if": [{"==": [{"var": {"var": "which"}}, 1]}, "b", "a"]},
         {"which": "x", "x": 1},
     ),
-}
-
-# Known limitations, documented as strict xfails.
-KNOWN_GAPS = {
     "missing": ({"if": [{"missing": ["x", "y"]}, "a", "b"]}, {"x": 1, "y": 2}),
     "missing_some": ({"if": [{"missing_some": [1, ["x", "y"]]}, "a", "b"]}, {"x": 1}),
 }
@@ -381,10 +377,3 @@ def test_required_key_extraction_regressions(name):
     filtered, full = _filtered_and_full(*EXTRACTION_REGRESSIONS[name])
     assert filtered == full
     assert filtered["variant"] == "b"
-
-
-@pytest.mark.xfail(strict=True, reason="required-key extraction misses non-var key references")
-@pytest.mark.parametrize("name", sorted(KNOWN_GAPS))
-def test_known_required_key_gaps(name):
-    filtered, full = _filtered_and_full(*KNOWN_GAPS[name])
-    assert filtered == full
