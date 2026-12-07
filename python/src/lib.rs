@@ -47,35 +47,45 @@ struct FlagEvaluator {
     flag_set_metadata: HashMap<String, serde_json::Value>,
 }
 
+/// Work prepared (while holding the GIL) for a single flag evaluation.
+enum PreparedEvaluation {
+    /// Result is already known (pre-evaluated static/disabled flag).
+    Done(EvaluationResult),
+    /// Filtered, pre-enriched context; evaluate by index when one is known.
+    Filtered { index: Option<u32>, context: Value },
+    /// Full context conversion; required keys unknown for this flag.
+    Full(Value),
+}
+
 impl FlagEvaluator {
     /// Builds a filtered context Value containing only the required keys,
     /// plus $flagd enrichment and targetingKey.
+    ///
+    /// Only the values of the required keys are read from the Python dict and
+    /// converted, so the cost is independent of the total context size.
     fn build_filtered_context(
         flag_key: &str,
-        context: &Value,
+        context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
-    ) -> Value {
-        let ctx_obj = context.as_object();
+    ) -> PyResult<Value> {
         let mut filtered = Map::new();
 
         // Copy only the required keys from the original context
-        if let Some(obj) = ctx_obj {
-            for key in required_keys {
-                if key.starts_with("$flagd") {
-                    continue;
-                }
-                if let Some(val) = obj.get(key) {
-                    filtered.insert(key.clone(), val.clone());
-                }
+        for key in required_keys {
+            if key.starts_with("$flagd") {
+                continue;
+            }
+            if let Some(val) = context.get_item(key.as_str())? {
+                filtered.insert(key.clone(), pythonize::depythonize(&val)?);
             }
         }
 
         // Ensure targetingKey is always present (default to empty string)
         if !filtered.contains_key("targetingKey") {
-            let targeting_key = ctx_obj
-                .and_then(|o| o.get("targetingKey"))
-                .cloned()
-                .unwrap_or(Value::String(String::new()));
+            let targeting_key = match context.get_item("targetingKey")? {
+                Some(val) => pythonize::depythonize(&val)?,
+                None => Value::String(String::new()),
+            };
             filtered.insert("targetingKey".to_string(), targeting_key);
         }
 
@@ -86,34 +96,59 @@ impl FlagEvaluator {
         flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
         filtered.insert("$flagd".to_string(), Value::Object(flagd_props));
 
-        Value::Object(filtered)
+        Ok(Value::Object(filtered))
+    }
+
+    /// Prepares an evaluation: checks the pre-evaluated cache first, then converts
+    /// only the required context keys when they are known, falling back to a full
+    /// context conversion otherwise. Requires the GIL (reads the Python dict).
+    fn prepare(&self, flag_key: &str, context: &Bound<'_, PyDict>) -> PyResult<PreparedEvaluation> {
+        // Fast path: return cached result for static/disabled flags
+        // without touching the context at all.
+        if let Some(cached) = self.pre_evaluated_cache.get(flag_key) {
+            return Ok(PreparedEvaluation::Done(cached.clone()));
+        }
+
+        // Filtered path: only convert the context keys the targeting rule references
+        if let Some(required_keys) = self.required_context_keys.get(flag_key) {
+            let context = Self::build_filtered_context(flag_key, context, required_keys)?;
+            let index = self.flag_indices.get(flag_key).copied();
+            return Ok(PreparedEvaluation::Filtered { index, context });
+        }
+
+        // Full path (no optimization data available for this flag)
+        Ok(PreparedEvaluation::Full(pythonize::depythonize(
+            context.as_any(),
+        )?))
+    }
+
+    /// Runs the Rust evaluation for a prepared evaluation. Does not touch Python objects.
+    fn run(&self, flag_key: &str, prepared: PreparedEvaluation) -> EvaluationResult {
+        match prepared {
+            PreparedEvaluation::Done(result) => result,
+            // Index-based evaluation path (context already has $flagd)
+            PreparedEvaluation::Filtered {
+                index: Some(index),
+                context,
+            } => self.inner.evaluate_flag_by_index(index, context),
+            // Pre-enriched evaluation (context already has $flagd)
+            PreparedEvaluation::Filtered {
+                index: None,
+                context,
+            } => self.inner.evaluate_flag_pre_enriched(flag_key, context),
+            PreparedEvaluation::Full(context) => self.inner.evaluate_flag(flag_key, context),
+        }
     }
 
     /// Evaluates a flag using the optimized path: pre-evaluated cache, filtered context,
     /// and index-based evaluation when possible. Falls back to full evaluation otherwise.
-    fn evaluate_optimized(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        // Fast path: return cached result for static/disabled flags
-        if let Some(cached) = self.pre_evaluated_cache.get(flag_key) {
-            return cached.clone();
-        }
-
-        // Check if we can use filtered context serialization
-        if let Some(required_keys) = self.required_context_keys.get(flag_key) {
-            let filtered_context = Self::build_filtered_context(flag_key, context, required_keys);
-
-            // If we also have a flag index, use the index-based evaluation path
-            if let Some(&index) = self.flag_indices.get(flag_key) {
-                return self.inner.evaluate_flag_by_index(index, filtered_context);
-            }
-
-            // Otherwise use pre-enriched evaluation (context already has $flagd)
-            return self
-                .inner
-                .evaluate_flag_pre_enriched(flag_key, filtered_context);
-        }
-
-        // Full evaluation path (no optimization data available for this flag)
-        self.inner.evaluate_flag(flag_key, context.clone())
+    fn evaluate_optimized(
+        &self,
+        flag_key: &str,
+        context: &Bound<'_, PyDict>,
+    ) -> PyResult<EvaluationResult> {
+        let prepared = self.prepare(flag_key, context)?;
+        Ok(self.run(flag_key, prepared))
     }
 
     /// Updates the host-side caches from an `UpdateStateResponse`.
@@ -224,8 +259,7 @@ impl FlagEvaluator {
         flag_key: String,
         context: &Bound<'_, PyDict>,
     ) -> PyResult<Py<PyAny>> {
-        let context_value: Value = pythonize::depythonize(context.as_any())?;
-        let result = self.evaluate_optimized(&flag_key, &context_value);
+        let result = self.evaluate_optimized(&flag_key, context)?;
 
         // Convert result to Python dict
         pythonize::pythonize(py, &result)
@@ -253,8 +287,7 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         default_value: bool,
     ) -> PyResult<bool> {
-        let context_value: Value = pythonize::depythonize(context.as_any())?;
-        let result = self.evaluate_optimized(&flag_key, &context_value);
+        let result = self.evaluate_optimized(&flag_key, context)?;
 
         if result.error_code.is_some() {
             return Ok(default_value);
@@ -281,8 +314,7 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         default_value: String,
     ) -> PyResult<String> {
-        let context_value: Value = pythonize::depythonize(context.as_any())?;
-        let result = self.evaluate_optimized(&flag_key, &context_value);
+        let result = self.evaluate_optimized(&flag_key, context)?;
 
         if result.error_code.is_some() {
             return Ok(default_value);
@@ -309,8 +341,7 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         default_value: i64,
     ) -> PyResult<i64> {
-        let context_value: Value = pythonize::depythonize(context.as_any())?;
-        let result = self.evaluate_optimized(&flag_key, &context_value);
+        let result = self.evaluate_optimized(&flag_key, context)?;
 
         if result.error_code.is_some() {
             return Ok(default_value);
@@ -337,8 +368,7 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         default_value: f64,
     ) -> PyResult<f64> {
-        let context_value: Value = pythonize::depythonize(context.as_any())?;
-        let result = self.evaluate_optimized(&flag_key, &context_value);
+        let result = self.evaluate_optimized(&flag_key, context)?;
 
         if result.error_code.is_some() {
             return Ok(default_value);
