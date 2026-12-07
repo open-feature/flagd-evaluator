@@ -31,9 +31,9 @@ Add the dependency to your `pom.xml`:
 ```
 
 This library includes:
-- **OpenFeature SDK** (1.19.2) - Provides core types and context management
+- **OpenFeature SDK** (1.23.0) - Provides core types and context management
 - **Endive WASM Runtime** (1.3.0) - Pure Java WebAssembly runtime (formerly Chicory) with build-time compilation
-- **Jackson** (2.18.2) - JSON serialization with custom OpenFeature serializers
+- **Jackson** (2.23.0) - JSON serialization with custom OpenFeature serializers
 - **flagd-evaluator WASM module** - Bundled in the JAR
 - **JMH Benchmarks** (1.37) - Performance benchmarking suite (test scope)
 

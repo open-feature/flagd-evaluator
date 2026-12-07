@@ -647,7 +647,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     private <T> ProviderEvaluation<T> toProviderEvaluation(EvaluationResult<T> result, T defaultValue) {
-        ProviderEvaluation.ProviderEvaluationBuilder<T> builder = ProviderEvaluation.<T>builder()
+        ProviderEvaluation.ProviderEvaluationBuilder<T, ?, ?> builder = ProviderEvaluation.<T>builder()
                 .value(result.getValue() != null ? result.getValue() : defaultValue)
                 .variant(result.getVariant())
                 .reason(result.getReason());
