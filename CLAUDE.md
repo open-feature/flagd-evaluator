@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Chicory, Go/wazero, JS, .NET) or native bindings (Python/PyO3). The best integration strategy is chosen per language based on benchmarks — e.g., Python benchmarks showed PyO3 native bindings outperform WASM (wasmtime-py), while Go and Java perform well with their WASM runtimes. See [BENCHMARKS.md](BENCHMARKS.md) for the full comparison matrix.
+flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Endive, Go/wazero, JS, .NET) or native bindings (Python/PyO3). The best integration strategy is chosen per language based on benchmarks — e.g., Python benchmarks showed PyO3 native bindings outperform WASM (wasmtime-py), while Go and Java perform well with their WASM runtimes. See [BENCHMARKS.md](BENCHMARKS.md) for the full comparison matrix.
 
 ## Quick Reference
 
@@ -118,7 +118,7 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 | Build commands, code style, commit conventions, PR process | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Benchmark matrix, performance expectations, scale testing | [BENCHMARKS.md](BENCHMARKS.md) |
 | Python bindings (PyO3), building, testing, CI/CD | [python/README.md](python/README.md) |
-| Java library, Chicory integration | [java/README.md](java/README.md) |
+| Java library, Endive integration | [java/README.md](java/README.md) |
 | API reference, usage examples, custom operators | [README.md](README.md) |
 | Host function requirements (timestamp, random) | [HOST_FUNCTIONS.md](HOST_FUNCTIONS.md) |
 
@@ -129,4 +129,4 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 - [Flag Definitions Schema](https://flagd.dev/reference/flag-definitions/)
 - [JSON Logic](https://jsonlogic.com/)
 - [datalogic-rs](https://github.com/cozylogic/datalogic-rs)
-- [Chicory WASM Runtime](https://github.com/nicknisi/chicory)
+- [Endive WASM Runtime](https://github.com/bytecodealliance/endive) (formerly Chicory)
