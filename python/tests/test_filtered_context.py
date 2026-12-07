@@ -344,25 +344,25 @@ def test_update_state_switches_paths():
     assert evaluator.evaluate("f", {"tier": "premium"})["value"] is True
 
 
-# --- Known limitations of required-key extraction (core, not the binding) ---
-# extract_required_context_keys() in src/evaluator.rs does not mark these rules
-# as needing the full context, so every wrapper's filtered path drops keys the
-# rule actually reads. Documented here as strict xfails.
+# --- Required-key extraction regressions (core, not the binding) ---
+# extract_required_context_keys() in src/evaluator.rs once missed the keys these
+# rules read, so every wrapper's filtered path dropped them.
 
-KNOWN_GAPS = {
-    "missing": ({"if": [{"missing": ["x", "y"]}, "a", "b"]}, {"x": 1, "y": 2}),
-    "missing_some": ({"if": [{"missing_some": [1, ["x", "y"]]}, "a", "b"]}, {"x": 1}),
+EXTRACTION_REGRESSIONS = {
     "dynamic_var": (
         {"if": [{"==": [{"var": {"var": "which"}}, 1]}, "b", "a"]},
         {"which": "x", "x": 1},
     ),
 }
 
+# Known limitations, documented as strict xfails.
+KNOWN_GAPS = {
+    "missing": ({"if": [{"missing": ["x", "y"]}, "a", "b"]}, {"x": 1, "y": 2}),
+    "missing_some": ({"if": [{"missing_some": [1, ["x", "y"]]}, "a", "b"]}, {"x": 1}),
+}
 
-@pytest.mark.xfail(strict=True, reason="required-key extraction misses non-var key references")
-@pytest.mark.parametrize("name", sorted(KNOWN_GAPS))
-def test_known_required_key_gaps(name):
-    rule, ctx = KNOWN_GAPS[name]
+
+def _filtered_and_full(rule, ctx):
     results = []
     for transform in (lambda r: r, _force_full_context):
         evaluator = FlagEvaluator(permissive=True)
@@ -373,4 +373,18 @@ def test_known_required_key_gaps(name):
             )
         )
         results.append(evaluator.evaluate("f", ctx))
-    assert results[0] == results[1]
+    return results
+
+
+@pytest.mark.parametrize("name", sorted(EXTRACTION_REGRESSIONS))
+def test_required_key_extraction_regressions(name):
+    filtered, full = _filtered_and_full(*EXTRACTION_REGRESSIONS[name])
+    assert filtered == full
+    assert filtered["variant"] == "b"
+
+
+@pytest.mark.xfail(strict=True, reason="required-key extraction misses non-var key references")
+@pytest.mark.parametrize("name", sorted(KNOWN_GAPS))
+def test_known_required_key_gaps(name):
+    filtered, full = _filtered_and_full(*KNOWN_GAPS[name])
+    assert filtered == full

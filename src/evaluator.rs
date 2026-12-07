@@ -917,24 +917,16 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
         }
 
         CompiledNode::BuiltinOperator { opcode, args } => {
-            // For Var and Exists opcodes, extract the variable path from the first arg
-            if *opcode == OpCode::Var || *opcode == OpCode::Exists {
-                if let Some(first_arg) = args.first() {
-                    if let Some(var_path) = extract_var_path(first_arg) {
-                        if var_path.is_empty() {
-                            // {"var": ""} — entire context access
-                            return false;
-                        }
-                        // Extract top-level key (everything before first '.')
-                        let first_key = var_path.split('.').next().unwrap_or(&var_path).to_string();
-                        // Skip $flagd paths (injected by enrichment, not from user context)
-                        if !first_key.starts_with("$flagd") {
-                            keys.insert(first_key);
-                        }
-                    }
-                }
+            // datalogic-rs compiles every var/val/exists with a literal path into a
+            // CompiledVar / CompiledExists node (handled below). One that is still a
+            // BuiltinOperator has a path computed at runtime, e.g.
+            // {"var": {"var": "which"}} or {"var": {"cat": [...]}}, or a form such as
+            // {"val": ""} / {"var": null} that reads the whole context. Any key may be
+            // read, so the host must send everything.
+            if matches!(opcode, OpCode::Var | OpCode::Val | OpCode::Exists) {
+                return false;
             }
-            // Walk all args (including default values in var args[1])
+            // Walk all args
             for arg in args.iter() {
                 if !walk_node_for_vars(arg, keys) {
                     return false;
@@ -1027,33 +1019,68 @@ fn segments_to_path(segments: &[PathSegment]) -> String {
         .join(".")
 }
 
-/// Extracts the variable path string from a CompiledNode that represents a var argument.
-///
-/// In datalogic-rs 4.0, `{"var": "email"}` compiles to
-/// `BuiltinOperator { opcode: Var, args: [Value { value: "email" }] }`.
-/// This function extracts "email" from the first argument.
-fn extract_var_path(node: &CompiledNode) -> Option<String> {
-    match node {
-        CompiledNode::Value { value } => {
-            // String path: {"var": "email"} or {"var": "user.name"}
-            if let Some(s) = value.as_str() {
-                Some(s.to_string())
-            } else if value.is_null() {
-                // {"var": null} is equivalent to {"var": ""}
-                Some(String::new())
-            } else {
-                // Numeric or array path — treat as needing full context for safety
-                None
-            }
-        }
-        CompiledNode::Array { nodes } => {
-            // {"var": ["path"]} — extract from first element
-            if let Some(first) = nodes.first() {
-                extract_var_path(first)
-            } else {
-                Some(String::new())
-            }
-        }
-        _ => None, // Dynamic var path — can't determine statically
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn required_keys(rule: serde_json::Value) -> Option<Vec<String>> {
+        let compiled = create_evaluator().compile(&rule).unwrap();
+        extract_required_context_keys(&compiled).map(|keys| {
+            let mut keys: Vec<String> = keys.into_iter().collect();
+            keys.sort();
+            keys
+        })
+    }
+
+    fn keys(list: &[&str]) -> Option<Vec<String>> {
+        let mut keys: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        keys.sort();
+        Some(keys)
+    }
+
+    #[test]
+    fn literal_var_paths_are_required() {
+        assert_eq!(
+            required_keys(json!({"==": [{"var": "user.tier"}, {"var": ["country", "US"]}]})),
+            keys(&["country", "targetingKey", "user"])
+        );
+    }
+
+    #[test]
+    fn dynamic_var_path_needs_full_context() {
+        // Regression: the inner {"var": "which"} was collected, the outer lookup
+        // (whose key is only known at runtime) was skipped silently.
+        assert_eq!(
+            required_keys(json!({"==": [{"var": {"var": "which"}}, 1]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"var": {"cat": ["user.", {"var": "field"}]}})),
+            None
+        );
+        // A path built from literals only is constant-folded into a static path.
+        assert_eq!(
+            required_keys(json!({"var": {"cat": ["user", ".", "tier"]}})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"var": [{"var": "which"}, "fallback"]})),
+            None
+        );
+    }
+
+    #[test]
+    fn dynamic_val_and_exists_paths_need_full_context() {
+        assert_eq!(required_keys(json!({"val": {"var": "which"}})), None);
+        assert_eq!(required_keys(json!({"exists": {"var": "which"}})), None);
+    }
+
+    #[test]
+    fn whole_context_reads_need_full_context() {
+        assert_eq!(required_keys(json!({"var": ""})), None);
+        assert_eq!(required_keys(json!({"var": null})), None);
+        assert_eq!(required_keys(json!({"val": ""})), None);
+        assert_eq!(required_keys(json!({"val": []})), None);
     }
 }
