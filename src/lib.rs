@@ -954,10 +954,11 @@ mod tests {
 
         evaluator.update_state(config).unwrap();
 
-        // Missing targetingKey - should use empty string
+        // Missing targetingKey: fractional has no bucketing value, returns null and
+        // the default variant is used (flagd core/pkg/evaluator/fractional.go).
         let result = evaluator.evaluate_flag("testFlag", json!({}));
-        assert_eq!(result.reason, ResolutionReason::TargetingMatch);
-        assert!(result.value == json!("variant-a") || result.value == json!("variant-b"));
+        assert_eq!(result.reason, ResolutionReason::Default);
+        assert_eq!(result.value, json!("variant-a"));
     }
 
     #[test]

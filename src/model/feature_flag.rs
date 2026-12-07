@@ -60,6 +60,12 @@ pub struct FeatureFlag {
     #[serde(skip)]
     pub compiled_targeting: Option<Arc<CompiledLogic>>,
 
+    /// Targeting compiled by flagd-evaluation-engine, used for evaluation
+    /// (skipped during serialization). `compiled_targeting` is still used for
+    /// required-context-key extraction and static pre-evaluation.
+    #[serde(skip)]
+    pub engine_targeting: Option<flagd_evaluation_engine::CompiledTargeting>,
+
     /// Optional metadata associated with the flag
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
@@ -96,6 +102,7 @@ impl FeatureFlag {
     ///     variants: HashMap::new(),
     ///     targeting: Some(json!({"==": [1, 1]})),
     ///     compiled_targeting: None,
+    ///     engine_targeting: None,
     ///     metadata: HashMap::new(),
     /// };
     ///
@@ -132,6 +139,7 @@ impl FeatureFlag {
     ///     variants: HashMap::new(),
     ///     targeting: Some(json!({"==": [1, 1]})),
     ///     compiled_targeting: None,
+    ///     engine_targeting: None,
     ///     metadata: HashMap::new(),
     /// };
     ///
@@ -240,6 +248,7 @@ impl ParsingResult {
 
         // Create a shared DataLogic engine for compiling targeting rules
         let engine = create_evaluator();
+        let operator = flagd_evaluation_engine::Operator::new();
 
         // Parse each flag and set its key
         let mut flags = HashMap::new();
@@ -268,6 +277,9 @@ impl ParsingResult {
             if let Some(ref targeting) = flag.targeting {
                 // Only compile non-empty targeting rules
                 if !targeting.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                    // Uncompilable rules fall back to compiling at evaluation time,
+                    // which reports the error per evaluation.
+                    flag.engine_targeting = operator.compile(targeting).ok();
                     match engine.compile(targeting) {
                         Ok(compiled) => {
                             flag.compiled_targeting = Some(compiled);
@@ -608,6 +620,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: Some(json!({"==": [1, 1]})),
             compiled_targeting: None,
+            engine_targeting: None,
             metadata: HashMap::new(),
         };
 
@@ -625,6 +638,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            engine_targeting: None,
             metadata: HashMap::new(),
         };
 
@@ -676,6 +690,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            engine_targeting: None,
             metadata: HashMap::new(),
         };
 
@@ -686,6 +701,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            engine_targeting: None,
             metadata: HashMap::new(),
         };
 
@@ -705,6 +721,7 @@ mod tests {
             variants,
             targeting: Some(json!({"==": [1, 1]})),
             compiled_targeting: None,
+            engine_targeting: None,
             metadata: HashMap::new(),
         };
 

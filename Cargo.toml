@@ -18,6 +18,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 datalogic-rs = "=4.0.21"
+# Targeting evaluation. Pinned to open-feature/rust-sdk-contrib#202 (compiled rules,
+# JSON context input, no clock on wasm32); switch to the crates.io release once published.
+flagd-evaluation-engine = { git = "https://github.com/open-feature/rust-sdk-contrib", rev = "0bf0f7466b0e062ae4ed3d7e7e687c2671076a47" }
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
 serde_json = { version = "1.0", features = ["alloc"], default-features = false }
 boon = "0.6"

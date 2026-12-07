@@ -57,6 +57,8 @@ pub struct FlagEvaluator {
     logic: DataLogic,
     /// Index-to-flag-key mapping for O(1) evaluate_by_index lookups
     flag_index_map: Vec<String>,
+    /// flagd-evaluation-engine targeting evaluator
+    engine: flagd_evaluation_engine::Operator,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -66,6 +68,7 @@ impl std::fmt::Debug for FlagEvaluator {
             .field("validation_mode", &self.validation_mode)
             .field("logic", &"<DataLogic>")
             .field("flag_index_map", &self.flag_index_map)
+            .field("engine", &"<flagd_evaluation_engine::Operator>")
             .finish()
     }
 }
@@ -82,6 +85,7 @@ impl FlagEvaluator {
             validation_mode,
             logic: create_evaluator(),
             flag_index_map: Vec::new(),
+            engine: flagd_evaluation_engine::Operator::new(),
         }
     }
 
@@ -401,17 +405,18 @@ impl FlagEvaluator {
             context
         };
 
-        // Evaluate targeting using the instance's DataLogic engine
-        let eval_result = if let Some(ref compiled) = flag.compiled_targeting {
-            // Fast path: use pre-compiled targeting with evaluate_owned (no JSON serialization)
-            self.logic.evaluate_owned(compiled, eval_context)
-        } else {
-            // Fallback: compile at runtime (for flags created without pre-compilation)
-            let targeting = flag.targeting.as_ref().unwrap();
-            let rule_str = targeting.to_string();
-            let context_str = eval_context.to_string();
-            self.logic.evaluate_json(&rule_str, &context_str)
-        };
+        // Evaluate targeting with flagd-evaluation-engine against the enriched
+        // JSON context (host-provided $flagd.timestamp, nulls preserved).
+        let eval_result = match &flag.engine_targeting {
+            Some(compiled) => self.engine.evaluate_json(compiled, &eval_context),
+            // Fallback: compile at runtime (flags created without pre-compilation)
+            None => self
+                .engine
+                .compile(flag.targeting.as_ref().unwrap())
+                .and_then(|compiled| self.engine.evaluate_json(&compiled, &eval_context)),
+        }
+        // The engine returns the variant name, or None for a null result
+        .map(|variant| variant.map(JsonValue::String).unwrap_or(JsonValue::Null));
 
         match eval_result {
             Ok(result) => {
