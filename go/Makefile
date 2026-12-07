@@ -1,4 +1,4 @@
-.PHONY: build wasm test bench bench-comparison fmt lint clean
+.PHONY: build wasm test bench bench-unified fmt lint clean
 
 # Build the WASM binary from the Rust source
 wasm:
@@ -13,9 +13,10 @@ test:
 bench:
 	go test -bench=. -benchmem -count=3 ./...
 
-# Run comparison benchmarks (requires diegoholiveira/jsonlogic/v3)
-bench-comparison:
-	go test -tags comparison -bench=. -benchmem -count=3 ./...
+# Run the unified cross-language comparison benchmark vs published flagd/core
+# (separate module in ../benchmarks/go; writes ../benchmarks/results/go-current.json)
+bench-unified:
+	../benchmarks/run-go.sh
 
 # Format code
 fmt:
