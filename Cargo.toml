@@ -17,7 +17,7 @@ categories = ["wasm", "web-programming"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-datalogic-rs = "=4.0.19"
+datalogic-rs = "=4.0.21"
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
 serde_json = { version = "1.0", features = ["alloc"], default-features = false }
 boon = "0.6"
@@ -26,7 +26,7 @@ thiserror = "2.0"
 # Override ahash to avoid SIMD/AES-NI instructions that break Chicory WASM compatibility
 # ahash is pulled in by boon and uses AES-NI by default
 # We disable default features and use compile-time-rng to avoid runtime randomness
-ahash = { version = "0.8.12", default-features = false, features = ["compile-time-rng"] }
+ahash = { version = "0.8.16", default-features = false, features = ["compile-time-rng"] }
 serde_yaml = "0.9"
 
 # Provide a custom getrandom backend for wasm32 so ahash's runtime-rng feature
@@ -39,7 +39,7 @@ getrandom = "0.4"
 wasm-bindgen-test = "0.3"
 assert_cmd = "2.0"
 predicates = "3.0"
-cucumber = "0.22.1"
+cucumber = "0.23"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 async-trait = "0.1"
 glob = "0.3"
