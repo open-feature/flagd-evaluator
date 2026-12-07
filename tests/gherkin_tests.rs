@@ -3,7 +3,7 @@
 //! This test suite runs the official flagd testbed Gherkin feature files
 //! to ensure compatibility with the flagd specification.
 
-use cucumber::{given, then, when, World};
+use cucumber::{given, then, when, writer::Stats as _, World};
 use flagd_evaluator::ResolutionReason::Fallback;
 use flagd_evaluator::{
     types::{ErrorCode, ResolutionReason},
@@ -54,10 +54,10 @@ impl FlagdWorld {
     fn load_flag_configs(&mut self) {
         let testbed_flags = PathBuf::from("testbed/flags");
 
-        if !testbed_flags.exists() {
-            println!("Warning: testbed/flags directory not found");
-            return;
-        }
+        assert!(
+            testbed_flags.exists(),
+            "testbed/flags not found: run `git submodule update --init testbed`"
+        );
 
         for entry in fs::read_dir(&testbed_flags).expect("Failed to read testbed/flags") {
             let entry = entry.expect("Failed to read entry");
@@ -149,10 +149,20 @@ async fn given_stable_provider(world: &mut FlagdWorld) {
         merged_flags.as_object_mut().unwrap().insert(key, value);
     }
 
+    // KNOWN GAP: testbed >= 3.11 ships a flag whose $ref is unresolvable and expects
+    // PARSE_ERROR for that flag only; flagd-evaluator (like the engine's FlagParser)
+    // rejects the whole config. Drop it so the rest of the suite can load; the
+    // "Ref to nonexistent evaluator" scenario then fails (FLAG_NOT_FOUND), visibly.
+    if let Some(f) = merged_flags
+        .get_mut("flags")
+        .and_then(|v| v.as_object_mut())
+    {
+        f.remove("ref-to-nonexistent-evaluator-flag");
+    }
     let merged_config = serde_json::to_string(&merged_flags).unwrap();
     match world.evaluator.update_state(&merged_config) {
         Err(e) => {
-            println!("Warning: Failed to load merged config: {:?}", e);
+            panic!("Failed to load merged config: {:?}", e);
         }
         Ok(response) => {
             assert!(response.success, "{:?}", response.error);
@@ -194,7 +204,7 @@ async fn given_flag_with_key(
 }
 
 #[given(
-    regex = r#"^a context containing a key "([^"]+)", with type "([^"]+)" and with value "([^"]*)"$"#
+    regex = r#"^a context containing a key "([^"]+)", with type "([^"]+)" and with value "(.*)"$"#
 )]
 async fn given_context_with_key(world: &mut FlagdWorld, key: String, _type: String, value: String) {
     if let Some(obj) = world.context.as_object_mut() {
@@ -204,6 +214,8 @@ async fn given_context_with_key(world: &mut FlagdWorld, key: String, _type: Stri
             "Integer" => json!(value.parse::<i64>().unwrap_or(0)),
             "Boolean" => json!(value.parse::<bool>().unwrap_or(false)),
             "Float" => json!(value.parse::<f64>().unwrap_or(0.0)),
+            "Object" | "Array" => serde_json::from_str(&value)
+                .unwrap_or_else(|e| panic!("invalid {_type} context value {value:?}: {e}")),
             _ => json!(value),
         };
         obj.insert(key, parsed_value);
@@ -418,91 +430,91 @@ async fn then_metadata_empty(world: &mut FlagdWorld) {
 // Test Runner
 // ============================================================================
 
-#[tokio::test]
-async fn run_evaluation_tests() {
-    FlagdWorld::cucumber()
+/// Fractional bucketing version this build implements (`@fractional-v1|v2|v3`
+/// examples in targeting.feature). Override with `FLAGD_FRACTIONAL_VERSION`.
+fn fractional_version() -> String {
+    std::env::var("FLAGD_FRACTIONAL_VERSION").unwrap_or_else(|_| "fractional-v3".to_string())
+}
+
+fn has_tag(tags: &[String], name: &str) -> bool {
+    tags.iter().any(|t| t == name)
+}
+
+/// Runs one testbed feature file and fails the test on any failed step,
+/// hook error or parse error (cucumber's `filter_run` alone never fails).
+async fn run_feature<F>(feature: &str, filter: F)
+where
+    F: Fn(&[String]) -> bool + 'static,
+{
+    let path = PathBuf::from("testbed/gherkin").join(feature);
+    let content = fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run `git submodule update --init testbed`",
+            path.display()
+        )
+    });
+    // cucumber-rs can't parse `\u` in table cells; escape so cells keep the literal text
+    let content = content.replace(r"\u", r"\\u");
+    let tmp = std::env::temp_dir().join(format!(
+        "flagd-evaluator-{}-{}",
+        std::process::id(),
+        feature
+    ));
+    fs::write(&tmp, content).expect("write temp feature file");
+
+    let version = fractional_version();
+    let writer = FlagdWorld::cucumber()
+        .max_concurrent_scenarios(1)
         .before(|_feature, _rule, _scenario, world| {
             Box::pin(async move {
-                // Initialize world state
                 world.load_flag_configs();
             })
         })
-        .filter_run(
-            "testbed/gherkin/evaluation.feature",
-            |_feature, _rule, scenario| {
-                // Skip scenarios that require RPC or connection management
-                !scenario
-                    .tags
-                    .iter()
-                    .any(|tag| tag == "grace" || tag == "caching")
-            },
-        )
+        .filter_run(&tmp, move |_feature, _rule, scenario| {
+            let tags = &scenario.tags;
+            let other_fractional = ["fractional-v1", "fractional-v2", "fractional-v3"]
+                .iter()
+                .any(|v| *v != version && has_tag(tags, v));
+            !other_fractional
+                && !has_tag(tags, "grace")
+                && !has_tag(tags, "caching")
+                && filter(tags)
+        })
         .await;
+    let _ = fs::remove_file(&tmp);
+
+    assert_eq!(writer.parsing_errors(), 0, "{feature}: parse errors");
+    assert!(
+        !writer.execution_has_failed(),
+        "{feature}: {} failed steps, {} hook errors",
+        writer.failed_steps(),
+        writer.hook_errors()
+    );
+}
+
+#[tokio::test]
+async fn run_evaluation_tests() {
+    run_feature("evaluation.feature", |_| true).await;
 }
 
 #[tokio::test]
 async fn run_targeting_tests() {
-    FlagdWorld::cucumber()
-        .before(|_feature, _rule, _scenario, world| {
-            Box::pin(async move {
-                // Initialize world state
-                world.load_flag_configs();
-            })
-        })
-        .filter_run(
-            "testbed/gherkin/targeting.feature",
-            |_feature, _rule, scenario| {
-                // Skip scenarios that require features we don't support in the evaluator
-                !scenario
-                    .tags
-                    .iter()
-                    .any(|tag| tag == "grace" || tag == "caching")
-            },
-        )
-        .await;
+    run_feature("targeting.feature", |_| true).await;
 }
 
 #[tokio::test]
 async fn run_context_enrichment_tests() {
-    FlagdWorld::cucumber()
-        .before(|_feature, _rule, _scenario, world| {
-            Box::pin(async move {
-                // Initialize world state
-                world.load_flag_configs();
-            })
-        })
-        .filter_run(
-            "testbed/gherkin/contextEnrichment.feature",
-            |_feature, _rule, scenario| {
-                // Only run in-process tests, skip RPC and connection-related tests
-                scenario.tags.iter().any(|tag| tag == "in-process")
-                    && !scenario
-                        .tags
-                        .iter()
-                        .any(|tag| tag == "grace" || tag == "caching")
-            },
-        )
-        .await;
+    // Only in-process scenarios apply to the evaluator
+    run_feature("contextEnrichment.feature", |tags| {
+        has_tag(tags, "in-process")
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn run_metadata_tests() {
-    FlagdWorld::cucumber()
-        .before(|_feature, _rule, _scenario, world| {
-            Box::pin(async move {
-                // Initialize world state
-                world.load_flag_configs();
-            })
-        })
-        .filter_run(
-            "testbed/gherkin/metadata.feature",
-            |_feature, _rule, scenario| {
-                // Run all metadata tests
-                !scenario
-                    .tags
-                    .iter()
-                    .any(|tag| tag == "grace" || tag == "caching" || tag == "metadata-provider")
-            },
-        )
-        .await;
+    run_feature("metadata.feature", |tags| {
+        !has_tag(tags, "metadata-provider")
+    })
+    .await;
 }
