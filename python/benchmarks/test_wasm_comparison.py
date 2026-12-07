@@ -1,109 +1,62 @@
-"""Head-to-head benchmarks: PyO3 vs WASM vs Pure Python (json-logic).
+"""Head-to-head benchmarks: PyO3 vs WASM vs pure Python (openfeature-flagd-core).
 
 Run with: pytest benchmarks/test_wasm_comparison.py --benchmark-only -v
 
 Three implementations compared:
   - PyO3:   Rust native bindings via pyo3/maturin
   - WASM:   wasmtime-py driving the shared flagd-evaluator.wasm binary
-  - Python: panzi-json-logic (what the flagd Python provider uses today)
+  - Python: openfeature-flagd-core (what the flagd Python provider uses today)
 """
 
-import time
+import json
 
 import pytest
 from flagd_evaluator import FlagEvaluator
-from json_logic.apply import apply as jsonLogic
+from openfeature.contrib.tools.flagd.core import FlagdCore
+from openfeature.evaluation_context import EvaluationContext
 
 from flagd_evaluator_wasm import WasmFlagEvaluator
 
 
 # ---------------------------------------------------------------------------
-# Pure Python flag evaluator — simulates what flagd Python provider does
+# Pure Python baseline: published openfeature-flagd-core (what the flagd
+# Python provider's in-process resolver uses)
 # ---------------------------------------------------------------------------
 
 
 class PythonFlagEvaluator:
-    """Minimal flag evaluator using panzi-json-logic.
-
-    No caching, no context filtering — just dict lookups + jsonLogic().
-    This represents the realistic baseline for a pure-Python provider.
-    """
+    """Adapter exposing FlagdCore through the evaluate_<type>(key, ctx, default) API."""
 
     def __init__(self):
-        self._flags = {}
+        self._core = FlagdCore()
 
     def update_state(self, config):
-        self._flags = config.get("flags", {})
+        self._core.set_flags_and_get_changed_keys(json.dumps(config))
+
+    @staticmethod
+    def _ctx(context):
+        attrs = dict(context)
+        return EvaluationContext(attrs.pop("targetingKey", None), attrs)
 
     def evaluate(self, flag_key, context):
-        flag = self._flags.get(flag_key)
-        if flag is None:
-            return {
-                "value": None,
-                "variant": "",
-                "reason": "FLAG_NOT_FOUND",
-                "errorCode": "FLAG_NOT_FOUND",
-            }
-
-        if flag.get("state") == "DISABLED":
-            default_variant = flag["defaultVariant"]
-            return {
-                "value": flag["variants"][default_variant],
-                "variant": default_variant,
-                "reason": "DISABLED",
-            }
-
-        targeting = flag.get("targeting")
-        if targeting:
-            # Enrich context like the WASM evaluator does
-            ctx = dict(context)
-            ctx.setdefault("targetingKey", "")
-            ctx["$flagd"] = {
-                "flagKey": flag_key,
-                "timestamp": int(time.time()),
-            }
-            variant = jsonLogic(targeting, ctx)
-            if isinstance(variant, str) and variant in flag["variants"]:
-                return {
-                    "value": flag["variants"][variant],
-                    "variant": variant,
-                    "reason": "TARGETING_MATCH",
-                }
-
-        default_variant = flag["defaultVariant"]
+        details = self._core.resolve_object_value(flag_key, {}, self._ctx(context))
         return {
-            "value": flag["variants"][default_variant],
-            "variant": default_variant,
-            "reason": "STATIC",
+            "value": details.value,
+            "variant": details.variant,
+            "reason": details.reason,
         }
 
     def evaluate_bool(self, flag_key, context, default):
-        result = self.evaluate(flag_key, context)
-        if result.get("errorCode"):
-            return default
-        value = result.get("value")
-        return value if isinstance(value, bool) else default
+        return self._core.resolve_boolean_value(flag_key, default, self._ctx(context)).value
 
     def evaluate_string(self, flag_key, context, default):
-        result = self.evaluate(flag_key, context)
-        if result.get("errorCode"):
-            return default
-        value = result.get("value")
-        return value if isinstance(value, str) else default
+        return self._core.resolve_string_value(flag_key, default, self._ctx(context)).value
 
     def evaluate_int(self, flag_key, context, default):
-        result = self.evaluate(flag_key, context)
-        if result.get("errorCode"):
-            return default
-        value = result.get("value")
-        return int(value) if isinstance(value, (int, float)) else default
+        return self._core.resolve_integer_value(flag_key, default, self._ctx(context)).value
 
     def evaluate_float(self, flag_key, context, default):
-        result = self.evaluate(flag_key, context)
-        if result.get("errorCode"):
-            return default
-        value = result.get("value")
-        return float(value) if isinstance(value, (int, float)) else default
+        return self._core.resolve_float_value(flag_key, default, self._ctx(context)).value
 
 
 # ---------------------------------------------------------------------------

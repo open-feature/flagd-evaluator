@@ -331,12 +331,13 @@ class TestConcurrentBenchmarks:
 
 
 # ---------------------------------------------------------------------------
-# Comparison benchmark (optional -- skips if library not installed)
+# Raw targeting (evaluate_targeting) benchmarks
+# The pure-Python baseline (flagd-core) lives in benchmarks/unified/.
 # ---------------------------------------------------------------------------
 
 
 class TestComparisonBenchmarks:
-    """Compare native flagd-evaluator against panzi-json-logic (used by flagd Python provider)."""
+    """Raw JSON Logic targeting evaluation via evaluate_targeting()."""
 
     def test_bench_native_json_logic(self, benchmark):
         """Baseline: evaluate a simple rule with the native evaluator."""
@@ -348,15 +349,6 @@ class TestComparisonBenchmarks:
         assert result["success"] is True
         assert result["result"] is True
 
-    def test_bench_panzi_json_logic(self, benchmark):
-        """Compare: evaluate the same rule with panzi-json-logic (flagd Python provider)."""
-        from json_logic import jsonLogic
-
-        rule = {"==": [{"var": "tier"}, "premium"]}
-        data = {"tier": "premium"}
-        result = benchmark(jsonLogic, rule, data)
-        assert result is True
-
     def test_bench_native_simple_small_context(self, benchmark, small_context):
         """Native: simple rule with small 5-attribute context."""
         from flagd_evaluator import evaluate_targeting
@@ -366,14 +358,6 @@ class TestComparisonBenchmarks:
         assert result["success"] is True
         assert result["result"] is True
 
-    def test_bench_panzi_simple_small_context(self, benchmark, small_context):
-        """panzi-json-logic: simple rule with small 5-attribute context."""
-        from json_logic import jsonLogic
-
-        rule = {"==": [{"var": "tier"}, "premium"]}
-        result = benchmark(jsonLogic, rule, small_context)
-        assert result is True
-
     def test_bench_native_simple_large_context(self, benchmark, large_context):
         """Native: simple rule with large 100+ attribute context (serialization cost)."""
         from flagd_evaluator import evaluate_targeting
@@ -382,14 +366,6 @@ class TestComparisonBenchmarks:
         result = benchmark(evaluate_targeting, targeting, large_context)
         assert result["success"] is True
         assert result["result"] is True
-
-    def test_bench_panzi_simple_large_context(self, benchmark, large_context):
-        """panzi-json-logic: simple rule with large 100+ attribute context."""
-        from json_logic import jsonLogic
-
-        rule = {"==": [{"var": "tier"}, "premium"]}
-        result = benchmark(jsonLogic, rule, large_context)
-        assert result is True
 
     def test_bench_native_complex_targeting(self, benchmark):
         """Native: complex nested if/and/or targeting rule."""
@@ -416,28 +392,3 @@ class TestComparisonBenchmarks:
         result = benchmark(evaluate_targeting, targeting, context)
         assert result["success"] is True
         assert result["result"] == "standard"
-
-    def test_bench_panzi_complex_targeting(self, benchmark):
-        """panzi-json-logic: complex nested if/and/or targeting rule."""
-        from json_logic import jsonLogic
-
-        rule = {
-            "if": [
-                {"and": [
-                    {"==": [{"var": "tier"}, "premium"]},
-                    {">": [{"var": "score"}, 90]},
-                ]},
-                "premium",
-                {"if": [
-                    {"or": [
-                        {"==": [{"var": "tier"}, "standard"]},
-                        {">": [{"var": "score"}, 50]},
-                    ]},
-                    "standard",
-                    "basic",
-                ]},
-            ]
-        }
-        data = {"tier": "premium", "score": 85}
-        result = benchmark(jsonLogic, rule, data)
-        assert result == "standard"

@@ -32,5 +32,5 @@ dev = [
     "pytest>=8.4",
     "pytest-benchmark>=5.2",
     "wasmtime>=51.0",
-    "panzi-json-logic>=1.0.1",
+    "openfeature-flagd-core>=2.0.0",
 ]
