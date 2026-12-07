@@ -9,12 +9,12 @@
     "bench": "tsx benchmarks/comparison.bench.ts"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
-    "json-logic-engine": "4.0.6",
-    "tinybench": "^3.0.0",
-    "tsx": "^4.0.0",
-    "typescript": "^5.0.0",
-    "vitest": "^3.0.0"
+    "@types/node": "^26.6.11",
+    "json-logic-engine": "5.0.7",
+    "tinybench": "^6.2.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=20.0.0"

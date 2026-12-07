@@ -97,6 +97,21 @@ function makeLargeCtx(size: number): Record<string, unknown> {
   return ctx;
 }
 
+function resultRows(bench: Bench) {
+  return bench.tasks.map((t) => {
+    const r = t.result;
+    if (r.state !== "completed" && r.state !== "aborted-with-statistics") {
+      return { Name: t.name, "ops/sec": r.state, "avg (ns)": NaN, "p99 (ns)": NaN };
+    }
+    return {
+      Name: t.name,
+      "ops/sec": Math.round(r.throughput.mean).toLocaleString(),
+      "avg (ns)": Math.round(r.latency.mean * 1e6),
+      "p99 (ns)": Math.round(r.latency.p999 * 1e6),
+    };
+  });
+}
+
 // ============================================================================
 // Benchmark runner
 // ============================================================================
@@ -128,14 +143,7 @@ async function main() {
     oldResolver.evaluate("simple-flag");
   });
   await x1.run();
-  console.table(
-    x1.tasks.map((t) => ({
-      Name: t.name,
-      "ops/sec": Math.round(t.result!.hz).toLocaleString(),
-      "avg (ns)": Math.round(t.result!.mean * 1e6),
-      "p99 (ns)": Math.round(t.result!.p999 * 1e6),
-    })),
-  );
+  console.table(resultRows(x1));
 
   // ========================================================================
   // X2: Targeting with small context (5 attrs)
@@ -155,14 +163,7 @@ async function main() {
     oldResolver.evaluate("targeting-flag", smallCtx);
   });
   await x2.run();
-  console.table(
-    x2.tasks.map((t) => ({
-      Name: t.name,
-      "ops/sec": Math.round(t.result!.hz).toLocaleString(),
-      "avg (ns)": Math.round(t.result!.mean * 1e6),
-      "p99 (ns)": Math.round(t.result!.p999 * 1e6),
-    })),
-  );
+  console.table(resultRows(x2));
 
   // ========================================================================
   // X3: Context size sweep
@@ -192,14 +193,7 @@ async function main() {
     });
   }
   await x3.run();
-  console.table(
-    x3.tasks.map((t) => ({
-      Name: t.name,
-      "ops/sec": Math.round(t.result!.hz).toLocaleString(),
-      "avg (ns)": Math.round(t.result!.mean * 1e6),
-      "p99 (ns)": Math.round(t.result!.p999 * 1e6),
-    })),
-  );
+  console.table(resultRows(x3));
 
   // ========================================================================
   // X4: Mixed workload (80% static + 20% targeting)
@@ -237,14 +231,7 @@ async function main() {
     oldResolver.evaluate(flagKey, smallCtx);
   });
   await x4.run();
-  console.table(
-    x4.tasks.map((t) => ({
-      Name: t.name,
-      "ops/sec": Math.round(t.result!.hz).toLocaleString(),
-      "avg (ns)": Math.round(t.result!.mean * 1e6),
-      "p99 (ns)": Math.round(t.result!.p999 * 1e6),
-    })),
-  );
+  console.table(resultRows(x4));
 
   // ========================================================================
   // Summary
