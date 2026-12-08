@@ -190,7 +190,25 @@ FlagEvaluator permissiveEvaluator = new FlagEvaluator(
 );
 ```
 
-## API Reference
+### Compile Cache (opt-in)
+
+```java
+FlagEvaluator evaluator = FlagEvaluator.builder()
+    .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+    .compileCache(true)        // default off
+    .compileCacheLimit(1000)   // optional: most flags one pool instance keeps compiled (0 = unbounded)
+    .build();
+```
+
+With the compile cache, `updateState` validates and parses the configuration once, on a single
+pool instance, and the host keeps each targeting flag's definition (a content hash plus a
+self-contained payload) in an immutable snapshot. Pool instances hold no flag state: each compiles
+a flag the first time it evaluates it and serves later calls from its own cache. Static, disabled
+and constant-folded flags, unknown flags (`FLAG_NOT_FOUND` with flag-set metadata) and
+`changedFlags` are answered on the host. Updates get cheaper and memory scales with the flags
+actually evaluated, at the cost of one compilation per flag and instance on first use. Results are
+identical to the default mode.
+
 
 ### FlagEvaluator
 
@@ -200,6 +218,8 @@ Main class for flag evaluation.
 
 - `FlagEvaluator()` - Creates evaluator with strict validation
 - `FlagEvaluator(ValidationMode mode)` - Creates evaluator with specified validation mode
+- `FlagEvaluator(ValidationMode mode, int poolSize)` - Also sets the WASM instance pool size
+- `FlagEvaluator.builder()` - Builder for the options above plus `compileCache(boolean)` and `compileCacheLimit(int)`
 
 #### Methods
 
@@ -335,7 +355,8 @@ cd java
 ./mvnw -DskipTests package          # builds the WASM module, the library and target/benchmarks.jar
 
 # Unified cross-language comparison vs the published flagd-core (benchmarks/shared/SPEC.md):
-# UnifiedVerify, then ComparisonBenchmark (U1-U7, L1) and RetainedMemory (M1)
+# UnifiedVerify, then ComparisonBenchmark (U1-U7, L1), RetainedMemory (M1) and CompileCacheMiss (MISS)
+# for evaluator, evaluator-cache (compile cache) and flagd-core
 # -> benchmarks/results/java-<variant>.json
 ../benchmarks/run-java.sh [variant]
 # quick smoke run:
@@ -343,7 +364,8 @@ JMH_ARGS="-wi 1 -w 200ms -i 1 -r 200ms" ../benchmarks/run-java.sh smoke
 
 # Individual entry points
 java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.UnifiedVerify
-java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.RetainedMemory evaluator   # or flagd-core
+java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.RetainedMemory evaluator   # or evaluator-cache, evaluator-cache-worst, flagd-core
+java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.CompileCacheMiss
 java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
 java -jar target/benchmarks.jar -l                                # list all benchmarks
 ```
@@ -362,6 +384,11 @@ java -jar target/benchmarks.jar -l                                # list all ben
 ## Thread Safety
 
 `FlagEvaluator` is thread-safe and can be shared across threads. All evaluation and state update operations are synchronized.
+
+With the compile cache, `updateState` borrows a single pool instance (evaluations continue on the
+others), then publishes the new host-held state with one volatile write and bumps a generation;
+each instance clears its compile cache lazily on its next use. Cache entries are keyed by content
+hash, so an evaluation racing with an update sees the old or the new flag, never a mix.
 
 ## Future Improvements
 

@@ -1,0 +1,371 @@
+package dev.openfeature.flagd.evaluator;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import dev.openfeature.contrib.tools.flagd.api.FlagStoreException;
+import dev.openfeature.sdk.EvaluationContext;
+import dev.openfeature.sdk.ImmutableContext;
+import dev.openfeature.sdk.ProviderEvaluation;
+import dev.openfeature.sdk.Value;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Compile-cache mode ({@link FlagEvaluator.Builder#compileCache(boolean)}) must behave exactly
+ * like the default stateful mode. Mirrors the .NET {@code CompileCacheTests} and Go
+ * {@code TestCompileCacheMatchesStateful}.
+ */
+class CompileCacheTest {
+
+    private static final String CONFIG = "{\n"
+            + "  \"$evaluators\": {\"isAdmin\": {\"==\": [{\"var\": \"role\"}, \"admin\"]}},\n"
+            + "  \"metadata\": {\"flagSetId\": \"set-1\"},\n"
+            + "  \"flags\": {\n"
+            + "    \"simple\": {\"state\": \"ENABLED\", \"defaultVariant\": \"on\", \"variants\": {\"on\": true, \"off\": false}},\n"
+            + "    \"off\": {\"state\": \"DISABLED\", \"defaultVariant\": \"on\", \"variants\": {\"on\": true}},\n"
+            + "    \"const\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": \"A\", \"b\": \"B\"},\n"
+            + "      \"targeting\": {\"if\": [{\"==\": [1, 1]}, \"b\", \"a\"]}},\n"
+            + "    \"single-bucket\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": \"A\", \"b\": \"B\"},\n"
+            + "      \"targeting\": {\"fractional\": [[\"b\", 100]]}},\n"
+            + "    \"targeted\": {\"state\": \"ENABLED\", \"defaultVariant\": \"denied\", \"variants\": {\"denied\": false, \"granted\": true},\n"
+            + "      \"targeting\": {\"if\": [{\"$ref\": \"isAdmin\"}, \"granted\", null]}},\n"
+            + "    \"ab\": {\"state\": \"ENABLED\", \"defaultVariant\": \"control\", \"variants\": {\"control\": \"c\", \"treatment\": \"t\"},\n"
+            + "      \"targeting\": {\"fractional\": [{\"cat\": [{\"var\": \"$flagd.flagKey\"}, {\"var\": \"targetingKey\"}]}, [\"control\", 50], [\"treatment\", 50]]}},\n"
+            + "    \"meta\": {\"state\": \"ENABLED\", \"defaultVariant\": \"x\", \"variants\": {\"x\": 1, \"y\": 2},\n"
+            + "      \"metadata\": {\"owner\": \"team-a\"},\n"
+            + "      \"targeting\": {\"if\": [{\">\": [{\"var\": \"score\"}, 50]}, \"y\", null]}}\n"
+            + "  }\n"
+            + "}";
+
+    // "targeted" now defaults to granted for non-admins; "off" is removed.
+    private static final String NEXT_CONFIG = CONFIG
+            .replace("\"granted\", null", "\"denied\", \"granted\"")
+            .replace("\"off\": {\"state\": \"DISABLED\", \"defaultVariant\": \"on\", \"variants\": {\"on\": true}},", "");
+
+    private static final List<String> KEYS =
+            Arrays.asList("simple", "off", "const", "single-bucket", "targeted", "ab", "meta", "missing");
+    private static final List<String> TARGETING_KEYS = Arrays.asList("single-bucket", "targeted", "ab", "meta");
+
+    private static final EvaluationContext[] CONTEXTS = {
+        context("u1", "role", new Value("admin"), "score", new Value(90)),
+        context("u2", "role", new Value("user"), "score", new Value(10)),
+        new ImmutableContext(),
+    };
+
+    private static final ObjectMapper CANONICAL = new ObjectMapper()
+            .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
+
+    private final FlagEvaluator stateful = create(false, 2, 0, true);
+    private final FlagEvaluator cached = create(true, 2, 0, true);
+
+    @AfterEach
+    void tearDown() {
+        stateful.close();
+        cached.close();
+    }
+
+    private static FlagEvaluator create(boolean cache, int poolSize, int limit, boolean permissive) {
+        return FlagEvaluator.builder()
+                .validationMode(permissive ? FlagEvaluator.ValidationMode.PERMISSIVE : FlagEvaluator.ValidationMode.STRICT)
+                .poolSize(poolSize)
+                .compileCache(cache)
+                .compileCacheLimit(limit)
+                .build();
+    }
+
+    private static EvaluationContext context(String targetingKey, String k1, Value v1, String k2, Value v2) {
+        Map<String, Value> attrs = new HashMap<>();
+        attrs.put(k1, v1);
+        attrs.put(k2, v2);
+        return new ImmutableContext(targetingKey, attrs);
+    }
+
+    /** JSON of a result with object keys sorted, for order-insensitive deep comparison. */
+    private static String canonical(EvaluationResult<?> r) throws Exception {
+        Map<String, Object> m = new TreeMap<>();
+        m.put("value", r.getValue() instanceof Value ? ((Value) r.getValue()).asObject() : r.getValue());
+        m.put("variant", r.getVariant());
+        m.put("reason", r.getReason());
+        m.put("errorCode", r.getErrorCode());
+        m.put("errorMessage", r.getErrorMessage());
+        m.put("flagMetadata", r.getFlagMetadata() == null ? null : r.getFlagMetadata().asUnmodifiableMap());
+        return CANONICAL.writeValueAsString(m);
+    }
+
+    private void assertAllEqual() throws Exception {
+        for (String key : KEYS) {
+            for (EvaluationContext ctx : CONTEXTS) {
+                for (int i = 0; i < 3; i++) { // miss, then hits on either instance
+                    for (Class<?> type : Arrays.asList(Object.class, Boolean.class, String.class, Value.class)) {
+                        String a = canonical(stateful.evaluateFlag(type, key, ctx));
+                        String b = canonical(cached.evaluateFlag(type, key, ctx));
+                        assertThat(b).as("flag %s, type %s, context %s", key, type.getSimpleName(), ctx.asMap())
+                                .isEqualTo(a);
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<String> sorted(List<String> keys) {
+        List<String> copy = new ArrayList<>(keys);
+        copy.sort(null);
+        return copy;
+    }
+
+    @Test
+    void matchesStateful() throws Exception {
+        UpdateStateResult r1 = stateful.updateState(CONFIG);
+        UpdateStateResult r2 = cached.updateState(CONFIG);
+        assertThat(r1.isSuccess()).isTrue();
+        assertThat(r2.isSuccess()).isTrue();
+        assertThat(r2.getChangedFlags()).containsExactlyElementsOf(sorted(r1.getChangedFlags()));
+        assertThat(r2.getChangedFlags()).hasSize(7);
+        assertThat(cached.getFlagSetMetadata()).isEqualTo(stateful.getFlagSetMetadata());
+
+        assertAllEqual();
+
+        // Changed flags across updates: "targeted" changed, "off" removed.
+        r1 = stateful.updateState(NEXT_CONFIG);
+        r2 = cached.updateState(NEXT_CONFIG);
+        assertThat(r2.getChangedFlags()).containsExactlyElementsOf(sorted(r1.getChangedFlags()));
+        assertThat(r2.getChangedFlags()).containsExactly("off", "targeted");
+
+        assertAllEqual();
+        assertThat(cached.evaluateFlag(Boolean.class, "targeted", CONTEXTS[1]).getVariant()).isEqualTo("granted");
+    }
+
+    @Test
+    void matchesStatefulWithJsonContexts() throws Exception {
+        stateful.updateState(CONFIG);
+        cached.updateState(CONFIG);
+        for (String key : KEYS) {
+            for (String ctx : Arrays.asList(null, "", "{\"role\":\"admin\",\"targetingKey\":\"u1\",\"score\":90}",
+                    "{\"role\":\"user\",\"score\":10}")) {
+                for (int i = 0; i < 3; i++) {
+                    assertThat(canonical(cached.evaluateFlag(Object.class, key, ctx)))
+                            .as("flag %s, context %s", key, ctx)
+                            .isEqualTo(canonical(stateful.evaluateFlag(Object.class, key, ctx)));
+                }
+            }
+        }
+    }
+
+    @Test
+    void matchesStatefulThroughTheEvaluatorInterface() throws Exception {
+        stateful.setFlags(CONFIG);
+        cached.setFlags(CONFIG);
+        for (String key : KEYS) {
+            for (EvaluationContext ctx : CONTEXTS) {
+                ProviderEvaluation<Boolean> a = stateful.resolveBooleanValue(key, false, ctx);
+                ProviderEvaluation<Boolean> b = cached.resolveBooleanValue(key, false, ctx);
+                assertThat(b).usingRecursiveComparison().as("flag %s", key).isEqualTo(a);
+                ProviderEvaluation<String> c = stateful.resolveStringValue(key, "d", ctx);
+                ProviderEvaluation<String> d = cached.resolveStringValue(key, "d", ctx);
+                assertThat(d).usingRecursiveComparison().as("flag %s", key).isEqualTo(c);
+            }
+        }
+    }
+
+    @Test
+    void unchangedConfigReportsNoChangedFlags() throws Exception {
+        stateful.updateState(CONFIG);
+        cached.updateState(CONFIG);
+        assertThat(stateful.updateState(CONFIG).getChangedFlags()).isEmpty();
+        assertThat(cached.updateState(CONFIG).getChangedFlags()).isEmpty();
+    }
+
+    @Test
+    void constantFoldingPreEvaluatesContextIndependentRules() throws Exception {
+        UpdateStateResult r = cached.updateState(CONFIG);
+        assertThat(r.getPreEvaluated()).containsKeys("const", "simple", "off");
+        assertThat(r.getPreEvaluated().get("const").getVariant()).isEqualTo("b");
+        // A single-bucket fractional depends on the targeting key: never folded.
+        assertThat(r.getPreEvaluated()).doesNotContainKey("single-bucket");
+
+        // Folded flags are served by the host without compiling anything.
+        assertThat(cached.evaluateFlag(String.class, "const", CONTEXTS[0]).getValue()).isEqualTo("B");
+        assertThat(cached.compileCacheCount()).isZero();
+    }
+
+    @Test
+    void flagNotFoundCarriesFlagSetMetadata() throws Exception {
+        stateful.updateState(CONFIG);
+        cached.updateState(CONFIG);
+        EvaluationResult<Object> a = stateful.evaluateFlag(Object.class, "missing", CONTEXTS[0]);
+        EvaluationResult<Object> b = cached.evaluateFlag(Object.class, "missing", CONTEXTS[0]);
+
+        assertThat(b.getReason()).isEqualTo("FLAG_NOT_FOUND");
+        assertThat(b.getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
+        assertThat(b.getErrorMessage()).isEqualTo("Flag 'missing' not found in configuration");
+        assertThat(b.getFlagMetadata().getString("flagSetId")).isEqualTo("set-1");
+        assertThat(canonical(b)).isEqualTo(canonical(a));
+        assertThat(cached.compileCacheCount()).isZero();
+    }
+
+    @Test
+    void beforeFirstUpdateMatchesStateful() throws Exception {
+        for (EvaluationContext ctx : CONTEXTS) {
+            assertThat(canonical(cached.evaluateFlag(Object.class, "any", ctx)))
+                    .isEqualTo(canonical(stateful.evaluateFlag(Object.class, "any", ctx)));
+        }
+        assertThat(canonical(cached.evaluateFlag(Object.class, "any", "{}")))
+                .isEqualTo(canonical(stateful.evaluateFlag(Object.class, "any", "{}")));
+        assertThat(cached.getFlagSetMetadata()).isEqualTo(stateful.getFlagSetMetadata());
+    }
+
+    @Test
+    void missesCompileOnEveryInstanceThenHit() throws Exception {
+        stateful.updateState(CONFIG);
+        cached.updateState(CONFIG);
+        assertThat(cached.getPoolSize()).isEqualTo(2);
+
+        // Each of the 2 instances misses once per targeting flag and compiles it.
+        cached.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[0]);
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+
+        // Everything after that is a hit on whichever instance serves it: nothing new compiles.
+        assertAllEqual();
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+    }
+
+    @Test
+    void updateClearsInstanceCachesLazily() throws Exception {
+        stateful.updateState(CONFIG);
+        cached.updateState(CONFIG);
+        cached.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[0]);
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+
+        stateful.updateState(NEXT_CONFIG);
+        cached.updateState(NEXT_CONFIG);
+        // Instances are not touched by the update itself ...
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+
+        // ... each clears its cache on its next use, then compiles the new definition.
+        cached.evaluateOnEveryInstance(List.of("targeted"), CONTEXTS[1]);
+        assertThat(cached.compileCacheCount()).isEqualTo(2);
+        assertThat(cached.evaluateFlag(Boolean.class, "targeted", CONTEXTS[1]).getVariant()).isEqualTo("granted");
+        assertAllEqual();
+    }
+
+    @Test
+    void compileCacheLimitBoundsEachInstance() throws Exception {
+        try (FlagEvaluator limited = create(true, 1, 2, true)) {
+            limited.updateState(CONFIG);
+            limited.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[0]);
+            assertThat(limited.compileCacheCount()).isLessThanOrEqualTo(2);
+
+            stateful.updateState(CONFIG);
+            for (int round = 0; round < 3; round++) {
+                for (String key : TARGETING_KEYS) {
+                    assertThat(canonical(limited.evaluateFlag(Object.class, key, CONTEXTS[0])))
+                            .isEqualTo(canonical(stateful.evaluateFlag(Object.class, key, CONTEXTS[0])));
+                    assertThat(limited.compileCacheCount()).isLessThanOrEqualTo(2);
+                }
+            }
+        }
+        assertThatThrownBy(() -> create(true, 1, -1, true)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void failedUpdateKeepsPreviousState() throws Exception {
+        String valid = "{\"flags\": {\"targeted\": {\"state\": \"ENABLED\", \"defaultVariant\": \"denied\","
+                + " \"variants\": {\"denied\": false, \"granted\": true},"
+                + " \"targeting\": {\"if\": [{\"==\": [{\"var\": \"role\"}, \"admin\"]}, \"granted\", \"denied\"]}}}}";
+        try (FlagEvaluator strict = create(true, 2, 0, false)) {
+            assertThat(strict.updateState(valid).isSuccess()).isTrue();
+            assertThat(strict.evaluateFlag(Boolean.class, "targeted", CONTEXTS[0]).getVariant()).isEqualTo("granted");
+
+            String bad = "{\"flags\": {\"x\": {\"state\": \"NOPE\"}}}";
+            // Same contract as stateful mode: a rejected configuration throws.
+            assertThatThrownBy(() -> strict.updateState(bad))
+                    .isInstanceOf(EvaluatorException.class)
+                    .hasMessageContaining("x");
+            assertThatThrownBy(() -> strict.setFlags(bad)).isInstanceOf(FlagStoreException.class);
+
+            assertThat(strict.evaluateFlag(Boolean.class, "targeted", CONTEXTS[0]).getVariant()).isEqualTo("granted");
+            assertThat(strict.evaluateFlag(Object.class, "x", CONTEXTS[0]).getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
+            // The next good update still diffs against the last good state.
+            assertThat(strict.updateState(valid).getChangedFlags()).isEmpty();
+        }
+    }
+
+    @Test
+    void concurrentEvaluationsDuringUpdatesNeverMix() throws Exception {
+        try (FlagEvaluator ev = create(true, 4, 0, true)) {
+            ev.updateState(CONFIG);
+            AtomicBoolean stop = new AtomicBoolean();
+            AtomicInteger errors = new AtomicInteger();
+            AtomicInteger evaluations = new AtomicInteger();
+            AtomicReference<String> firstError = new AtomicReference<>();
+            ExecutorService executor = Executors.newFixedThreadPool(8);
+            try {
+                List<Future<?>> workers = new ArrayList<>();
+                for (int t = 0; t < 8; t++) {
+                    final int thread = t;
+                    workers.add(executor.submit(() -> {
+                        EvaluationContext ctx = CONTEXTS[thread % 3];
+                        while (!stop.get()) {
+                            for (String key : KEYS) {
+                                EvaluationResult<Object> r;
+                                try {
+                                    r = ev.evaluateFlag(Object.class, key, ctx);
+                                } catch (EvaluatorException e) {
+                                    throw new RuntimeException(e);
+                                }
+                                evaluations.incrementAndGet();
+                                boolean ok;
+                                switch (key) {
+                                    case "missing":
+                                        ok = "FLAG_NOT_FOUND".equals(r.getErrorCode());
+                                        break;
+                                    case "off": // removed by NEXT_CONFIG: either still there or not found
+                                        ok = "DISABLED".equals(r.getReason()) || "FLAG_NOT_FOUND".equals(r.getReason());
+                                        break;
+                                    case "targeted": // either definition, but never a mix
+                                        ok = ("granted".equals(r.getVariant()) && Boolean.TRUE.equals(r.getValue()))
+                                                || ("denied".equals(r.getVariant()) && Boolean.FALSE.equals(r.getValue()));
+                                        break;
+                                    default:
+                                        ok = !r.isError();
+                                        break;
+                                }
+                                if (!ok && errors.incrementAndGet() == 1) {
+                                    firstError.set(key + " t" + thread + ": " + r);
+                                }
+                            }
+                        }
+                    }));
+                }
+                for (int i = 0; i < 20; i++) {
+                    assertThat(ev.updateState(i % 2 == 0 ? NEXT_CONFIG : CONFIG).isSuccess()).isTrue();
+                    Thread.sleep(5);
+                }
+                stop.set(true);
+                for (Future<?> f : workers) {
+                    f.get(30, TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(errors.get()).as(firstError.get()).isZero();
+            assertThat(evaluations.get()).isPositive();
+        }
+    }
+}
