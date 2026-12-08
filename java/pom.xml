@@ -86,12 +86,6 @@
             <artifactId>wasm</artifactId>
             <version>${endive.version}</version>
         </dependency>
-        <dependency>
-            <groupId>run.endive</groupId>
-            <artifactId>compiler</artifactId>
-            <version>${endive.version}</version>
-        </dependency>
-
         <!-- Endive Redline (experimental): runs the Cranelift native code that the build-time
              compiler bundles for six platforms. Endive picks the runner at runtime: Panama (FFM)
              on Java 25+, jffi below; without a usable runner, or on another platform, it falls
@@ -124,17 +118,13 @@
             <version>${jackson.version}</version>
         </dependency>
 
-        <!-- JMH -->
+        <!-- JMH benchmarks (src/jmh/java, compiled as test sources; packaged into
+             target/benchmarks.jar, never into the published artifact) -->
         <dependency>
             <groupId>org.openjdk.jmh</groupId>
             <artifactId>jmh-core</artifactId>
             <version>${jmh.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.openjdk.jmh</groupId>
-            <artifactId>jmh-generator-annprocess</artifactId>
-            <version>${jmh.version}</version>
-            <scope>provided</scope>
+            <scope>test</scope>
         </dependency>
 
         <!-- Tests (still allowed, but not benchmarks) -->
@@ -153,24 +143,21 @@
         </dependency>
 
         <!-- Baseline for the unified comparison benchmark (benchmarks/shared/SPEC.md):
-             the published flagd-core, as used by the flagd in-process provider.
-             Optional: it is bundled into the shaded benchmarks jar but must not become a
-             transitive dependency of the published flagd-evaluator-java artifact. -->
+             the published flagd-core, as used by the flagd in-process provider. -->
         <dependency>
             <groupId>dev.openfeature.contrib.tools</groupId>
             <artifactId>flagd-core</artifactId>
             <version>${flagd-core.version}</version>
-            <optional>true</optional>
+            <scope>test</scope>
         </dependency>
 
-        <!-- Maintained fork of json-logic-java (gzsombor); used directly only by the
-             ResolverComparisonTest reference resolver in src/test. Kept at compile scope
-             because flagd-core needs it at runtime (a test-scoped direct declaration
-             would demote flagd-core's transitive copy to test scope). -->
+        <!-- Maintained fork of json-logic-java (gzsombor); used directly by the
+             ResolverComparisonTest reference resolver in src/test and by flagd-core. -->
         <dependency>
             <groupId>io.github.gzsombor</groupId>
             <artifactId>json-logic-java</artifactId>
             <version>1.2.0</version>
+            <scope>test</scope>
         </dependency>
 
         <dependency>
@@ -293,12 +280,12 @@
                     </execution>
                     <execution>
                         <id>copy-unified-bench-fixture</id>
-                        <phase>generate-resources</phase>
+                        <phase>generate-test-resources</phase>
                         <goals>
                             <goal>copy-resources</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.outputDirectory}/unified-bench</outputDirectory>
+                            <outputDirectory>${project.build.testOutputDirectory}/unified-bench</outputDirectory>
                             <resources>
                                 <resource>
                                     <directory>${project.basedir}/../benchmarks/shared</directory>
@@ -352,29 +339,48 @@
                             </sources>
                         </configuration>
                     </execution>
+                    <!-- JMH benchmarks and the unified-benchmark entry points: test sources, so
+                         neither they nor their dependencies end up in the published jar/pom -->
+                    <execution>
+                        <id>add-jmh-source</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>add-test-source</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.basedir}/src/jmh/java</source>
+                            </sources>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 
-            <!-- JMH fat JAR -->
+            <!-- JMH fat JAR (target/benchmarks.jar, used by benchmarks/run-java.sh): main + test
+                 classes and the test classpath. Not attached, so never installed or deployed. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-shade-plugin</artifactId>
-                <version>3.6.2</version>
+                <artifactId>maven-assembly-plugin</artifactId>
+                <version>3.8.0</version>
                 <executions>
                     <execution>
+                        <id>benchmarks-jar</id>
                         <phase>package</phase>
                         <goals>
-                            <goal>shade</goal>
+                            <goal>single</goal>
                         </goals>
                         <configuration>
                             <finalName>benchmarks</finalName>
-                            <transformers>
-                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                            <appendAssemblyId>false</appendAssemblyId>
+                            <attach>false</attach>
+                            <descriptors>
+                                <descriptor>src/jmh/assembly/benchmarks.xml</descriptor>
+                            </descriptors>
+                            <archive>
+                                <manifest>
                                     <mainClass>org.openjdk.jmh.Main</mainClass>
-                                </transformer>
-                                <!-- merge META-INF/services (json-logic compiler providers used by flagd-core) -->
-                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
-                            </transformers>
+                                </manifest>
+                            </archive>
                         </configuration>
                     </execution>
                 </executions>

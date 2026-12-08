@@ -2,7 +2,7 @@
 
 A single Rust-based feature flag evaluation engine that replaces per-language JSON Logic implementations with one core — one implementation, one test suite, consistent behavior everywhere.
 
-[![CI](https://github.com/open-feature-forking/flagd-evaluator/actions/workflows/ci.yml/badge.svg)](https://github.com/open-feature-forking/flagd-evaluator/actions/workflows/ci.yml)
+[![CI](https://github.com/open-feature/flagd-evaluator/actions/workflows/ci.yml/badge.svg)](https://github.com/open-feature/flagd-evaluator/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 ## Language Packages

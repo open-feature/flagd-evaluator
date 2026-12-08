@@ -46,7 +46,9 @@ first use; start the JVM with `--enable-native-access=ALL-UNNAMED` to silence it
 off-heap, so size containers by RSS, not just `-Xmx`. As native memory grows, Redline requests garbage
 collections with `System.gc()` (tune with `-Dendive.redline.gcThreshold=<bytes>`; `-XX:+DisableExplicitGC`
 turns these off).
-- **JMH Benchmarks** (1.37) - Performance benchmarking suite (test scope)
+
+The published jar has no benchmark code. JMH, flagd-core and json-logic-java are test-scoped and only
+go into `target/benchmarks.jar` (see [Running Benchmarks](#running-benchmarks)).
 
 ## Usage
 
@@ -307,7 +309,7 @@ Context enrichment (`$flagd.flagKey`, `$flagd.timestamp`, `targetingKey`) is als
 
 ### WASM Evaluator vs Native JsonLogic
 
-JMH benchmark (`ResolverComparisonBenchmark`) comparing this WASM-based evaluator against a native Java JsonLogic implementation (`json-logic-java`) with a `LayeredEvaluationContext` containing 1000+ attributes:
+Historical numbers from an earlier JMH benchmark (since removed) comparing this WASM-based evaluator against a native Java JsonLogic resolver (`json-logic-java`, now kept as `ResolverComparisonTest` in `src/test`) with a `LayeredEvaluationContext` containing 1000+ attributes. For current numbers against the published flagd-core, run `ComparisonBenchmark` (below):
 
 | Scenario | Native JsonLogic | WASM Evaluator | Speedup |
 |---|---|---|---|
@@ -323,25 +325,39 @@ Key observations:
 
 ### Running Benchmarks
 
+The JMH benchmarks live in `src/jmh/java` and are compiled with the test sources, so neither they nor
+JMH, flagd-core or json-logic-java are part of the published artifact. `./mvnw package` bundles them,
+the library and the test classpath into the self-contained `target/benchmarks.jar` (not installed or
+deployed).
+
 ```bash
-# Build the JMH fat JAR
 cd java
-./mvnw clean package
+./mvnw -DskipTests package          # builds the WASM module, the library and target/benchmarks.jar
 
 # Unified cross-language comparison vs the published flagd-core (benchmarks/shared/SPEC.md):
-# U1-U7 evaluation, L1 load, M1 retained memory -> benchmarks/results/java-<variant>.json
+# UnifiedVerify, then ComparisonBenchmark (U1-U7, L1) and RetainedMemory (M1)
+# -> benchmarks/results/java-<variant>.json
 ../benchmarks/run-java.sh [variant]
-# or just the JMH part:
+# quick smoke run:
+JMH_ARGS="-wi 1 -w 200ms -i 1 -r 200ms" ../benchmarks/run-java.sh smoke
+
+# Individual entry points
+java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.UnifiedVerify
+java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.RetainedMemory evaluator   # or flagd-core
 java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
-
-# Run the evaluator benchmarks (layered context, simple context, serialization)
-java -jar target/benchmarks.jar FlagEvaluatorJmhBenchmark
+java -jar target/benchmarks.jar -l                                # list all benchmarks
 ```
 
-The JUnit-based benchmark test suite is also available:
-```bash
-./mvnw test -Dtest=FlagEvaluatorBenchmarkTest
-```
+| JMH class | What it measures |
+|---|---|
+| `ComparisonBenchmark` | Unified scenarios U1-U7 and L1, this evaluator vs flagd-core, via the flagd-api `Evaluator` interface |
+| `EvaluationBenchmark` | Evaluation scenarios E3, E6, E7, E10, E11 |
+| `ContextSizeBenchmark` | Effect of context size on evaluation |
+| `OperatorBenchmark` | Custom operators (fractional, sem_ver, starts_with, ends_with), O1-O6 |
+| `StateManagementBenchmark` | `updateState()` cost |
+| `ConcurrencyBenchmark` | Concurrent evaluation, C1-C6 |
+| `ConcurrencyJmhBenchmark` | Throughput ceiling under contention, C7-C10 |
+| `ConcurrentFlagEvaluatorBenchmark` | Thread scaling (1/2/4/8), read/write contention |
 
 ## Thread Safety
 

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Self-contained JMH jar (target/benchmarks.jar): the library, the benchmark classes from
+     src/jmh/java (compiled with the test sources) and the test classpath, so JMH, flagd-core and
+     json-logic are available to the benchmarks without being dependencies of the published jar. -->
+<assembly xmlns="http://maven.apache.org/ASSEMBLY/2.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/ASSEMBLY/2.2.0 https://maven.apache.org/xsd/assembly-2.2.0.xsd">
+    <id>benchmarks</id>
+    <formats>
+        <format>jar</format>
+    </formats>
+    <includeBaseDirectory>false</includeBaseDirectory>
+    <containerDescriptorHandlers>
+        <!-- merge META-INF/services (json-logic compiler providers used by flagd-core) -->
+        <containerDescriptorHandler>
+            <handlerName>metaInf-services</handlerName>
+        </containerDescriptorHandler>
+    </containerDescriptorHandlers>
+    <fileSets>
+        <fileSet>
+            <directory>${project.build.outputDirectory}</directory>
+            <outputDirectory>/</outputDirectory>
+        </fileSet>
+        <fileSet>
+            <directory>${project.build.testOutputDirectory}</directory>
+            <outputDirectory>/</outputDirectory>
+        </fileSet>
+    </fileSets>
+    <dependencySets>
+        <dependencySet>
+            <outputDirectory>/</outputDirectory>
+            <useProjectArtifact>false</useProjectArtifact>
+            <unpack>true</unpack>
+            <scope>test</scope>
+            <excludes>
+                <!-- unit-test only -->
+                <exclude>org.junit.*:*</exclude>
+                <exclude>org.opentest4j:*</exclude>
+                <exclude>org.apiguardian:*</exclude>
+                <exclude>org.assertj:*</exclude>
+                <exclude>net.bytebuddy:*</exclude>
+                <exclude>io.cucumber:*</exclude>
+                <exclude>org.picocontainer:*</exclude>
+                <exclude>dev.openfeature.contrib.tools:flagd-api-testkit</exclude>
+            </excludes>
+            <unpackOptions>
+                <excludes>
+                    <exclude>META-INF/MANIFEST.MF</exclude>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>module-info.class</exclude>
+                    <exclude>META-INF/versions/*/module-info.class</exclude>
+                </excludes>
+            </unpackOptions>
+        </dependencySet>
+    </dependencySets>
+</assembly>

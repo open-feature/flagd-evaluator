@@ -46,7 +46,7 @@ This project adheres to the [OpenFeature Code of Conduct](https://github.com/ope
 ### Clone and Setup
 
 ```bash
-git clone https://github.com/open-feature-forking/flagd-evaluator.git
+git clone https://github.com/open-feature/flagd-evaluator.git
 cd flagd-evaluator
 cargo build
 ```
