@@ -62,16 +62,10 @@ func TestBoundaryOversizedFlagKey(t *testing.T) {
 	for _, m := range apiModes {
 		t.Run(m.name, func(t *testing.T) {
 			e := newBoundaryEvaluator(t, m.opts)
+			// Both modes answer unknown flags on the host, whatever the key length.
 			res, err := e.EvaluateFlag(long, map[string]any{"targetingKey": "u"})
-			switch {
-			case err != nil:
-				// Stateful mode asks WASM; the key does not fit its buffer.
-				if !strings.Contains(err.Error(), "flag key too large") {
-					t.Fatalf("want a 'flag key too large' error, got %v", err)
-				}
-			case res.ErrorCode != evaluator.ErrorFlagNotFound:
-				// Compile-cache mode answers unknown flags on the host.
-				t.Fatalf("want FLAG_NOT_FOUND, got %+v", res)
+			if err != nil || res.ErrorCode != evaluator.ErrorFlagNotFound {
+				t.Fatalf("want FLAG_NOT_FOUND, got %+v / %v", res, err)
 			}
 			if v, _, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": 1, "want": 1}); err != nil || v != "ON" {
 				t.Fatalf("after oversized key: got %q/%v", v, err)

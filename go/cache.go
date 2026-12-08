@@ -73,15 +73,6 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	snap := buildCacheSnapshot(&res.UpdateStateResult)
 	snap.generation = gen
 	snap.hashes = res.Hashes
-	for k, v := range res.FlagSetMetadata {
-		if len(k) > 0 && k[0] == '$' {
-			continue
-		}
-		if snap.notFoundMeta == nil {
-			snap.notFoundMeta = map[string]interface{}{}
-		}
-		snap.notFoundMeta[k] = v
-	}
 	snap.cacheFlags = make(map[string]cacheEntry, len(res.CacheFlags))
 	for k, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}

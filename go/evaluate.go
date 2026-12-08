@@ -71,8 +71,8 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 // evaluateFlagInto evaluates a flag. A result produced by WASM is written to
 // out (allocated when nil), so a caller that only reads the result can keep
 // it on its stack. Results answered on the host (pre-evaluated cache, unknown
-// flags in compile-cache mode) are shared and returned as is; fresh reports
-// whether the returned result (and its FlagMetadata) is owned by the caller.
+// flags) are shared or carry shared metadata; fresh reports whether the
+// returned result (and its FlagMetadata) is owned by the caller.
 func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, fresh bool, err error) {
 	// Load caches atomically (lock-free)
 	snap := e.cache.Load()
@@ -82,15 +82,16 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		return cached, false, nil
 	}
 
-	// Compile-cache mode: unknown flags are answered here, without WASM.
+	// Unknown flags are answered here, without WASM (any key length).
 	var entry cacheEntry
 	if snap.cacheFlags != nil {
 		var ok bool
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
-			return &EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
-				ErrorMessage: fmt.Sprintf("Flag '%s' not found in configuration", flagKey),
-				FlagMetadata: snap.notFoundMeta}, false, nil
+			return flagNotFound(snap, flagKey, out), false, nil
 		}
+	} else if _, ok := snap.flagIndex[flagKey]; !ok && snap.loaded {
+		// Stateful mode: every flag of the configuration has an index.
+		return flagNotFound(snap, flagKey, out), false, nil
 	}
 
 	// Acquire an instance from the pool
@@ -102,17 +103,20 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// (Compile-cache mode: instances carry no state; the snapshot is used as is.)
 	if !e.compileCache && snap.generation != inst.generation {
 		snap = e.cache.Load()
-		// Re-check pre-eval cache — flag may now be static
+		// Re-check pre-eval cache — flag may now be static, or gone
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
 			return cached, false, nil
+		}
+		if _, ok := snap.flagIndex[flagKey]; !ok && snap.loaded {
+			return flagNotFound(snap, flagKey, out), false, nil
 		}
 	}
 
 	// Serialize the context into the instance's reusable scratch buffer.
 	var contextBytes []byte
-	requiredKeys, filtered := snap.requiredCtxKey[flagKey]
+	plan, filtered := snap.requiredCtxKey[flagKey]
 	if filtered && len(ctx) > 0 {
-		contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, requiredKeys, flagKey)
+		contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
 		inst.keepScratch(contextBytes)
 	} else if len(ctx) > 0 {
 		contextBytes, err = json.Marshal(ctx)
@@ -151,6 +155,19 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		return nil, false, err
 	}
 	return out, true, nil
+}
+
+// flagNotFound is the FLAG_NOT_FOUND result of the core for a flag that is
+// not in the configuration, written to out (allocated when nil). Its
+// FlagMetadata is the snapshot's shared map.
+func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *EvaluationResult {
+	if out == nil {
+		out = new(EvaluationResult)
+	}
+	*out = EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
+		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
+		FlagMetadata: snap.notFoundMeta}
+	return out
 }
 
 // evaluateByIndex calls the evaluate_by_index WASM export on a specific instance.
@@ -204,8 +221,18 @@ func evaluateReusable(ctx context.Context, inst *wasmInstance, flagKey string, c
 		}
 	}()
 
-	if err := writeStringToPreallocBuffer(inst.module, inst.flagKeyBufPtr, maxFlagKeySize, flagKey); err != nil {
-		return fmt.Errorf("flag key too large: %w", err)
+	keyPtr := inst.flagKeyBufPtr
+	if len(flagKey) > maxFlagKeySize {
+		// The core has no key length limit; a key that does not fit the
+		// pre-allocated buffer gets its own allocation.
+		ptr, n, err := writeToWasm(ctx, inst.module, inst.allocFn, []byte(flagKey))
+		if err != nil {
+			return fmt.Errorf("failed to write flag key: %w", err)
+		}
+		defer inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
+		keyPtr = ptr
+	} else if err := writeStringToPreallocBuffer(inst.module, keyPtr, maxFlagKeySize, flagKey); err != nil {
+		return fmt.Errorf("failed to write flag key: %w", err)
 	}
 
 	contextPtr, contextLen, err := inst.writeContext(contextBytes)
@@ -214,7 +241,7 @@ func evaluateReusable(ctx context.Context, inst *wasmInstance, flagKey string, c
 	}
 
 	packed, err := inst.call(ctx, inst.evalReusableFn,
-		uint64(inst.flagKeyBufPtr), uint64(len(flagKey)),
+		uint64(keyPtr), uint64(len(flagKey)),
 		uint64(contextPtr), uint64(contextLen))
 	if err != nil {
 		return fmt.Errorf("evaluate_reusable call failed: %w", err)
@@ -240,21 +267,20 @@ func readEvalResult(ctx context.Context, inst *wasmInstance, packed uint64, out 
 	return nil
 }
 
-// appendFilteredContext appends a JSON context with only the required keys,
-// plus targetingKey and $flagd enrichment, to b.
-func appendFilteredContext(b []byte, ctx map[string]interface{}, requiredKeys []string, flagKey string) []byte {
+// appendFilteredContext appends a JSON context with only the flag's required
+// keys, plus targetingKey and $flagd enrichment, to b. Keys and the flag key
+// come pre-escaped from the plan.
+func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) []byte {
 	b = append(b, '{')
 
 	// Write required keys from context (targetingKey and $flagd.* are
-	// excluded from requiredKeys when the snapshot is built).
-	for _, key := range requiredKeys {
+	// excluded from the plan).
+	for i, key := range plan.keys {
 		val, exists := ctx[key]
 		if !exists {
 			continue
 		}
-		b = append(b, '"')
-		b = append(b, key...)
-		b = append(b, `":`...)
+		b = append(b, plan.fields[i]...)
 		b = appendJSONValue(b, val)
 		b = append(b, ',')
 	}
@@ -268,9 +294,7 @@ func appendFilteredContext(b []byte, ctx map[string]interface{}, requiredKeys []
 	}
 
 	// $flagd enrichment
-	b = append(b, `,"$flagd":{"flagKey":"`...)
-	b = append(b, flagKey...)
-	b = append(b, `","timestamp":`...)
+	b = append(b, plan.flagdPrefix...)
 	b = strconv.AppendInt(b, time.Now().Unix(), 10)
 	b = append(b, '}', '}')
 	return b

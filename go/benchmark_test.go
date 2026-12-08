@@ -1,7 +1,9 @@
 package evaluator
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -344,6 +346,47 @@ func BenchmarkE11_MissingFlag(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		e.EvaluateFlag("nonexistent", emptyCtx)
+	}
+}
+
+// E12: Unknown flag key with a configuration loaded, in both modes, through
+// EvaluateFlag and the flagd-api; "long" is a key over the 256-byte flag
+// key buffer. Unknown keys are answered on the host, without WASM.
+func BenchmarkE12_UnknownFlag(b *testing.B) {
+	keys := []struct{ name, key string }{
+		{"short", "nonexistent"},
+		{"long", strings.Repeat("k", 300)},
+	}
+	modes := []struct {
+		name string
+		opts []Option
+	}{
+		{"stateful", []Option{WithPermissiveValidation()}},
+		{"compile-cache", []Option{WithPermissiveValidation(), WithCompileCache()}},
+	}
+	for _, m := range modes {
+		e, err := NewFlagEvaluator(m.opts...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { e.Close() })
+		if _, err := e.UpdateState(simpleTargetingConfig); err != nil {
+			b.Fatal(err)
+		}
+		for _, k := range keys {
+			b.Run(m.name+"/"+k.name+"/EvaluateFlag", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					e.EvaluateFlag(k.key, smallCtx)
+				}
+			})
+			b.Run(m.name+"/"+k.name+"/ResolveBooleanValue", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					e.ResolveBooleanValue(context.Background(), k.key, smallCtx)
+				}
+			})
+		}
 	}
 }
 

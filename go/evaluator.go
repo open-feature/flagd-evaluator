@@ -53,13 +53,36 @@ type wasmInstance struct {
 type cacheSnapshot struct {
 	generation      uint64
 	preEvaluated    map[string]*EvaluationResult
-	requiredCtxKey  map[string][]string // flag -> context keys to forward (targetingKey/$flagd.* excluded); present = filter
+	requiredCtxKey  map[string]*contextPlan // flag -> how to write its filtered context; present = filter
 	flagIndex       map[string]uint32
 	binTable        []*binaryFlag // per flag index; nil: JSON results only
 	flagSetMetadata map[string]interface{}
 	cacheFlags      map[string]cacheEntry  // compile-cache mode only
 	hashes          map[string]string      // compile-cache mode only
-	notFoundMeta    map[string]interface{} // compile-cache mode only: flag-set metadata without $ keys
+	notFoundMeta    map[string]interface{} // flag-set metadata without $ keys, for FLAG_NOT_FOUND
+	loaded          bool                   // built from a successful configuration: unknown flags are answered on the host
+}
+
+// contextPlan is the precomputed, per-configuration part of a flag's filtered
+// context document: the JSON-escaped field names of the context keys to
+// forward (targetingKey and $flagd.* excluded) and the escaped $flagd prefix.
+type contextPlan struct {
+	keys        []string // context keys to forward, as in the context map
+	fields      [][]byte // `"<escaped key>":` for each of keys
+	flagdPrefix []byte   // `,"$flagd":{"flagKey":"<escaped flag key>","timestamp":`
+}
+
+func newContextPlan(flagKey string, keys []string) *contextPlan {
+	p := &contextPlan{keys: keys, fields: make([][]byte, len(keys))}
+	for i, k := range keys {
+		b := append(make([]byte, 0, len(k)+3), '"')
+		b = appendEscapedJSONString(b, k)
+		p.fields[i] = append(b, '"', ':')
+	}
+	b := append(make([]byte, 0, len(flagKey)+40), `,"$flagd":{"flagKey":"`...)
+	b = appendEscapedJSONString(b, flagKey)
+	p.flagdPrefix = append(b, `","timestamp":`...)
+	return p
 }
 
 // FlagEvaluator evaluates feature flags using a pool of flagd-evaluator WASM
@@ -142,7 +165,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	// Store empty cache
 	e.cache.Store(&cacheSnapshot{
 		preEvaluated:   make(map[string]*EvaluationResult),
-		requiredCtxKey: make(map[string][]string),
+		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
 	})
 
@@ -379,8 +402,9 @@ func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte)
 func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	snap := &cacheSnapshot{
 		preEvaluated:   make(map[string]*EvaluationResult),
-		requiredCtxKey: make(map[string][]string),
+		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
+		loaded:         true,
 	}
 
 	if result.PreEvaluated != nil {
@@ -388,7 +412,7 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	}
 
 	if result.RequiredContextKeys != nil {
-		keyCache := make(map[string][]string, len(result.RequiredContextKeys))
+		keyCache := make(map[string]*contextPlan, len(result.RequiredContextKeys))
 		for flagKey, keys := range result.RequiredContextKeys {
 			// Deduplicated; targetingKey and $flagd.* are written separately.
 			forward := make([]string, 0, len(keys))
@@ -400,7 +424,7 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 				seen[k] = true
 				forward = append(forward, k)
 			}
-			keyCache[flagKey] = forward
+			keyCache[flagKey] = newContextPlan(flagKey, forward)
 		}
 		snap.requiredCtxKey = keyCache
 	}
@@ -411,6 +435,17 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 
 	if result.FlagSetMetadata != nil {
 		snap.flagSetMetadata = result.FlagSetMetadata
+	}
+	// FLAG_NOT_FOUND carries the flag-set metadata without $ keys, as in the
+	// core (nil when empty).
+	for k, v := range result.FlagSetMetadata {
+		if len(k) > 0 && k[0] == '$' {
+			continue
+		}
+		if snap.notFoundMeta == nil {
+			snap.notFoundMeta = map[string]interface{}{}
+		}
+		snap.notFoundMeta[k] = v
 	}
 
 	return snap
