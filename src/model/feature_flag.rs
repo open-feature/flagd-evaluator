@@ -282,17 +282,20 @@ impl ParsingResult {
     ) -> Result<FeatureFlag, String> {
         flag.key = Some(flag_name.to_string());
 
-        // Resolve $ref references in targeting rules if evaluators exist
+        // Resolve $ref references in targeting rules if evaluators exist.
+        // A $ref that cannot be resolved (unknown evaluator, circular or too
+        // deep) fails only this flag, at evaluation time: its targeting stays
+        // unresolved and uncompiled, and the `$ref` operator it still
+        // contains is a PARSE_ERROR when the flag is evaluated (as in flagd,
+        // whose `$ref` substitution leaves unknown references in place).
         if !evaluators.is_empty() && flag.targeting.is_some() {
             let targeting = flag.targeting.take().unwrap();
             let mut visited = std::collections::HashSet::new();
             match Self::resolve_refs(&targeting, evaluators, &mut visited, 0) {
                 Ok(resolved) => flag.targeting = Some(resolved),
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to resolve $ref in flag '{}': {}",
-                        flag_name, e
-                    ))
+                Err(_) => {
+                    flag.targeting = Some(targeting);
+                    return Ok(flag);
                 }
             }
         }
@@ -972,11 +975,15 @@ mod tests {
             }
         }"#;
 
-        let result = ParsingResult::parse(config);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("nonExistentRule"));
-        assert!(err.contains("not found"));
+        // Only the flag fails, when it is evaluated: the set still loads,
+        // with the unresolved targeting left uncompiled.
+        let result = ParsingResult::parse(config).unwrap();
+        let flag = &result.flags["testFlag"];
+        assert!(flag.compiled_targeting.is_none());
+        assert_eq!(
+            flag.targeting.as_ref().unwrap()["if"][0],
+            serde_json::json!({"$ref": "nonExistentRule"})
+        );
     }
 
     #[test]
@@ -1002,10 +1009,8 @@ mod tests {
             }
         }"#;
 
-        let result = ParsingResult::parse(config);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("Circular reference"));
+        let result = ParsingResult::parse(config).unwrap();
+        assert!(result.flags["testFlag"].compiled_targeting.is_none());
     }
 
     #[test]
