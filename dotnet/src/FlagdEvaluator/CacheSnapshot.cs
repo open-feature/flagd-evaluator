@@ -12,6 +12,8 @@ internal sealed class CacheSnapshot
     /// <summary>Per targeting flag, the context keys it reads (prepared for serialization).</summary>
     internal IReadOnlyDictionary<string, ContextFilter> ContextFilters { get; init; }
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
+    /// <summary>Stateful mode with binary results: the variant table, by flag index (null otherwise).</summary>
+    internal FlagTableEntry[]? VariantTable { get; init; }
     internal IReadOnlyDictionary<string, object>? FlagSetMetadata { get; init; }
 
     // Compile-cache mode only (null otherwise): the host-held "cold storage".
@@ -33,7 +35,7 @@ internal sealed class CacheSnapshot
     /// <summary>
     /// Builds a cache snapshot from an UpdateStateResult.
     /// </summary>
-    internal static CacheSnapshot Build(UpdateStateResult result, ulong generation)
+    internal static CacheSnapshot Build(UpdateStateResult result, ulong generation, FlagTableEntry[]? variantTable = null)
     {
         var preEvaluated = result.PreEvaluated != null
             ? new Dictionary<string, EvaluationResult>(result.PreEvaluated)
@@ -58,6 +60,7 @@ internal sealed class CacheSnapshot
             PreEvaluated = preEvaluated,
             ContextFilters = filters,
             FlagIndices = flagIndices,
+            VariantTable = variantTable,
             FlagSetMetadata = result.FlagSetMetadata,
         };
     }
@@ -68,4 +71,5 @@ internal sealed class CacheSnapshot
 /// and the UTF-8 payload (canonical rule with <c>$ref</c>s resolved, variants, default variant and
 /// merged metadata) that <c>eval_compile</c> compiles on a miss.
 /// </summary>
-internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload);
+/// <see cref="Table"/> is the flag's variant table entry for binary results (null when they are off).
+internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload, FlagTableEntry? Table = null);
