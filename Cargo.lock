@@ -567,7 +567,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flagd-evaluator"
-version = "0.1.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "assert_cmd",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "flagd-evaluator-py"
-version = "0.1.0-alpha.0"
+version = "0.2.0"
 dependencies = [
  "flagd-evaluator",
  "pyo3",
