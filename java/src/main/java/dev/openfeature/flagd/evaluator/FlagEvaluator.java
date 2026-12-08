@@ -73,6 +73,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private static final Map<Class, JavaType> JAVA_TYPE_MAP = new HashMap<>();
     private static final EvaluationContextSerializer CONTEXT_SERIALIZER = new EvaluationContextSerializer();
     private static final EvaluationContext EMPTY_CONTEXT = new ImmutableContext();
+    private static final byte[] EMPTY_BYTES = new byte[0];
 
     // ThreadLocal buffers for reducing allocations
     private static final ThreadLocal<ByteArrayOutputStream> JSON_BUFFER =
@@ -100,6 +101,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 .constructParametricType(EvaluationResult.class, Boolean.class));
         JAVA_TYPE_MAP.put(Value.class, OBJECT_MAPPER.getTypeFactory()
                 .constructParametricType(EvaluationResult.class, Value.class));
+        JAVA_TYPE_MAP.put(Object.class, OBJECT_MAPPER.getTypeFactory()
+                .constructParametricType(EvaluationResult.class, Object.class));
     }
 
     /**
@@ -118,7 +121,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final long contextBufferPtr;
         long generation; // stamped during updateState
 
-        WasmInstance(Instance instance) {
+        // Compile-cache exports (null when the module lacks them or compile-cache mode is off)
+        final ExportFunction prepareFlagsFunction;
+        final ExportFunction evalCachedFunction;
+        final ExportFunction evalCompileFunction;
+        final ExportFunction clearCacheFunction;
+        final ExportFunction cacheLenFunction;
+        // Compile-cache bookkeeping, touched only by the thread that has this instance checked
+        // out: the snapshot generation this instance's cache belongs to, and how many flags it
+        // has compiled since the last clear.
+        long cacheGeneration;
+        int cacheCount;
+
+        WasmInstance(Instance instance, boolean compileCache) {
             this.instance = instance;
             this.updateStateFunction = instance.export("update_state");
             this.evaluateReusableFunction = instance.export("evaluate_reusable");
@@ -133,6 +148,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 // Older WASM module without evaluate_by_index
             }
             this.evaluateByIndexFunction = evalByIndex;
+
+            this.prepareFlagsFunction = compileCache ? instance.export("prepare_flags") : null;
+            this.evalCachedFunction = compileCache ? instance.export("eval_cached") : null;
+            this.evalCompileFunction = compileCache ? instance.export("eval_compile") : null;
+            this.clearCacheFunction = compileCache ? instance.export("clear_cache") : null;
+            this.cacheLenFunction = compileCache ? instance.export("cache_len") : null;
 
             this.flagKeyBufferPtr = allocFunction.apply(MAX_FLAG_KEY_SIZE)[0];
             this.contextBufferPtr = allocFunction.apply(MAX_CONTEXT_SIZE)[0];
@@ -154,20 +175,57 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final Map<String, Integer> flagIndices;
         final Map<String, Object> flagSetMetadata;
 
+        // Compile-cache mode only (null otherwise): the host-held "cold storage".
+        /** Targeting flags by key: content hash plus the payload an instance compiles on a miss. */
+        final Map<String, CompiledFlagEntry> cacheFlags;
+        /** Definition hash of every flag (including pre-evaluated ones), for changedFlags. */
+        final Map<String, String> hashes;
+        /** Flag-set metadata without internal {@code $} keys, returned with FLAG_NOT_FOUND. */
+        final ImmutableMetadata notFoundMetadata;
+
         CacheSnapshot(long generation,
                       Map<String, EvaluationResult<Object>> preEvaluated,
                       Map<String, Set<String>> requiredContextKeys,
                       Map<String, Integer> flagIndices,
                       Map<String, Object> flagSetMetadata) {
+            this(generation, preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, null, null, null);
+        }
+
+        CacheSnapshot(long generation,
+                      Map<String, EvaluationResult<Object>> preEvaluated,
+                      Map<String, Set<String>> requiredContextKeys,
+                      Map<String, Integer> flagIndices,
+                      Map<String, Object> flagSetMetadata,
+                      Map<String, CompiledFlagEntry> cacheFlags,
+                      Map<String, String> hashes,
+                      ImmutableMetadata notFoundMetadata) {
             this.generation = generation;
             this.preEvaluated = preEvaluated;
             this.requiredContextKeys = requiredContextKeys;
             this.flagIndices = flagIndices;
             this.flagSetMetadata = flagSetMetadata;
+            this.cacheFlags = cacheFlags;
+            this.hashes = hashes;
+            this.notFoundMetadata = notFoundMetadata;
         }
 
         static final CacheSnapshot EMPTY = new CacheSnapshot(
             0, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
+    }
+
+    /**
+     * A targeting flag in compile-cache mode: its 64-bit content hash (the instance-side cache
+     * key) and the UTF-8 payload (canonical rule with {@code $ref}s resolved, variants, default
+     * variant and merged metadata) that {@code eval_compile} compiles on a miss.
+     */
+    private static final class CompiledFlagEntry {
+        final long hash;
+        final byte[] payload;
+
+        CompiledFlagEntry(long hash, byte[] payload) {
+            this.hash = hash;
+            this.payload = payload;
+        }
     }
 
     // Pool of WASM instances
@@ -182,6 +240,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     // Serializes updateState calls
     private final ReentrantLock updateLock = new ReentrantLock();
+
+    // Compile-cache mode (see Builder#compileCache)
+    private final boolean compileCache;
+    private final int compileCacheLimit;
 
     /**
      * Creates a new flag evaluator with strict validation mode and default pool size.
@@ -206,24 +268,130 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param poolSize       the number of WASM instances in the pool
      */
     public FlagEvaluator(ValidationMode validationMode, int poolSize) {
+        this(validationMode, poolSize, false, 0);
+    }
+
+    private FlagEvaluator(ValidationMode validationMode, int poolSize, boolean compileCache, int compileCacheLimit) {
         if (poolSize < 1) {
             throw new IllegalArgumentException("Pool size must be >= 1, got " + poolSize);
         }
+        if (compileCacheLimit < 0) {
+            throw new IllegalArgumentException("Compile cache limit must be >= 0, got " + compileCacheLimit);
+        }
         this.poolSize = poolSize;
         this.pool = new ArrayBlockingQueue<>(poolSize);
+        this.compileCache = compileCache;
+        this.compileCacheLimit = compileCacheLimit;
 
         for (int i = 0; i < poolSize; i++) {
-            WasmInstance inst = createWasmInstance(validationMode);
+            WasmInstance inst = createWasmInstance(validationMode, compileCache);
             pool.add(inst);
+        }
+    }
+
+    /**
+     * Returns a builder for a {@link FlagEvaluator} with non-default options, such as the
+     * opt-in compile cache.
+     *
+     * <pre>{@code
+     * FlagEvaluator evaluator = FlagEvaluator.builder()
+     *     .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+     *     .compileCache(true)
+     *     .build();
+     * }</pre>
+     *
+     * @return a new builder with the defaults of {@link #FlagEvaluator()}
+     */
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * Builder for {@link FlagEvaluator}. Defaults: strict validation, pool size = available
+     * processors, compile cache off.
+     */
+    public static final class Builder {
+        private ValidationMode validationMode = ValidationMode.STRICT;
+        private int poolSize = Runtime.getRuntime().availableProcessors();
+        private boolean compileCache;
+        private int compileCacheLimit;
+
+        private Builder() {
+        }
+
+        /**
+         * Sets the validation mode (default {@link ValidationMode#STRICT}).
+         *
+         * @param validationMode the validation mode
+         * @return this builder
+         */
+        public Builder validationMode(ValidationMode validationMode) {
+            if (validationMode == null) {
+                throw new IllegalArgumentException("validationMode must not be null");
+            }
+            this.validationMode = validationMode;
+            return this;
+        }
+
+        /**
+         * Sets the number of WASM instances in the pool (default: available processors).
+         *
+         * @param poolSize the pool size, at least 1
+         * @return this builder
+         */
+        public Builder poolSize(int poolSize) {
+            this.poolSize = poolSize;
+            return this;
+        }
+
+        /**
+         * Enables the compile cache (default off).
+         *
+         * <p>With the cache, {@link FlagEvaluator#updateState(String)} validates and parses the
+         * configuration once, on a single WASM instance, and the host keeps every targeting
+         * flag's definition ("cold storage"). WASM instances hold no flag state: each compiles a
+         * flag the first time it evaluates it and serves later calls from its own cache. Static,
+         * disabled and constant-folded flags and unknown flags are answered on the host. This
+         * makes updates cheaper and keeps memory proportional to the flags actually evaluated,
+         * at the cost of one compilation per flag and instance on first use.
+         *
+         * @param compileCache whether to use the compile cache
+         * @return this builder
+         */
+        public Builder compileCache(boolean compileCache) {
+            this.compileCache = compileCache;
+            return this;
+        }
+
+        /**
+         * With {@link #compileCache(boolean)}: the most flags one instance keeps compiled
+         * (default 0 = unbounded). When an instance reaches the limit it clears its cache
+         * before compiling the next flag.
+         *
+         * @param compileCacheLimit the per-instance limit, 0 for none
+         * @return this builder
+         */
+        public Builder compileCacheLimit(int compileCacheLimit) {
+            this.compileCacheLimit = compileCacheLimit;
+            return this;
+        }
+
+        /**
+         * Creates the evaluator.
+         *
+         * @return a new {@link FlagEvaluator}
+         */
+        public FlagEvaluator build() {
+            return new FlagEvaluator(validationMode, poolSize, compileCache, compileCacheLimit);
         }
     }
 
     /**
      * Creates a single WASM instance configured with the given validation mode.
      */
-    private static WasmInstance createWasmInstance(ValidationMode validationMode) {
+    private static WasmInstance createWasmInstance(ValidationMode validationMode, boolean compileCache) {
         Instance instance = WasmRuntime.createInstance();
-        WasmInstance inst = new WasmInstance(instance);
+        WasmInstance inst = new WasmInstance(instance, compileCache);
         ExportFunction setValidationMode = instance.export("set_validation_mode");
         setValidationMode.apply(validationMode.getValue());
         return inst;
@@ -249,6 +417,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
+            }
+            if (compileCache) {
+                return updateStateCached(configBytes);
             }
 
             // Drain all instances from pool
@@ -383,6 +554,18 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return (EvaluationResult<T>) (EvaluationResult<?>) cached;
         }
 
+        // Compile-cache mode (after the first successful update): host-held state
+        if (snap.cacheFlags != null) {
+            CompiledFlagEntry entry = snap.cacheFlags.get(flagKey);
+            if (entry == null) {
+                return flagNotFound(snap, flagKey);
+            }
+            // The WASM module enriches a context without $flagd itself.
+            byte[] contextBytes = contextJson == null || contextJson.isEmpty()
+                    ? EMPTY_BYTES : contextJson.getBytes(StandardCharsets.UTF_8);
+            return evaluateCached(type, snap, flagKey, entry, contextBytes);
+        }
+
         // Acquire instance from pool
         WasmInstance inst;
         try {
@@ -487,24 +670,34 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
         try {
             long packedResult = inst.evaluateByIndexFunction.apply(flagIndex, contextPtr, contextLen)[0];
-            int resultPtr = (int) (packedResult >>> 32);
-            int resultLen = (int) (packedResult & 0xFFFFFFFFL);
 
-            // Copy the result out of WASM memory, then free it.
-            byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
-            inst.deallocFunction.apply(resultPtr, resultLen);
-
-            // Fast path: decode the common primitive result without Jackson.
-            EvaluationResult<T> fast = MinimalResultDecoder.decode(type, resultBytes, resultLen);
-            if (fast != null) {
-                return fast;
-            }
-            // Fallback: full Jackson parse over the same bytes.
-            String resultJson = new String(resultBytes, StandardCharsets.UTF_8);
-            return OBJECT_MAPPER.readValue(resultJson, JAVA_TYPE_MAP.get(type));
+            return readResult(type, inst, packedResult);
         } catch (Exception e) {
             throw new EvaluatorException("Failed to evaluate flag by index: " + flagIndex, e);
         }
+    }
+
+    /**
+     * Copies a packed result out of WASM memory, frees it, and decodes it: the common primitive
+     * result via {@link MinimalResultDecoder}, anything else via Jackson.
+     */
+    private static <T> EvaluationResult<T> readResult(Class<T> type, WasmInstance inst, long packedResult)
+            throws java.io.IOException {
+        int resultPtr = (int) (packedResult >>> 32);
+        int resultLen = (int) (packedResult & 0xFFFFFFFFL);
+
+        // Copy the result out of WASM memory, then free it.
+        byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
+        inst.deallocFunction.apply(resultPtr, resultLen);
+
+        // Fast path: decode the common primitive result without Jackson.
+        EvaluationResult<T> fast = MinimalResultDecoder.decode(type, resultBytes, resultLen);
+        if (fast != null) {
+            return fast;
+        }
+        // Fallback: full Jackson parse over the same bytes.
+        String resultJson = new String(resultBytes, StandardCharsets.UTF_8);
+        return OBJECT_MAPPER.readValue(resultJson, JAVA_TYPE_MAP.get(type));
     }
 
     /**
@@ -527,6 +720,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
             if (cached != null) {
                 return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+            }
+
+            // Compile-cache mode (after the first successful update): host-held state
+            if (snap.cacheFlags != null) {
+                CompiledFlagEntry entry = snap.cacheFlags.get(flagKey);
+                if (entry == null) {
+                    return flagNotFound(snap, flagKey);
+                }
+                byte[] contextBytes = serializeContextBytes(snap, flagKey, context);
+                return evaluateCached(type, snap, flagKey, entry, contextBytes);
             }
 
             // Acquire instance from pool
@@ -575,6 +778,259 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throw e;
         } catch (Exception e) {
             throw new EvaluatorException("Failed to serialize context", e);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────
+    // Compile-cache mode (Builder#compileCache)
+    //
+    // updateState validates and parses the configuration once (prepare_flags on a single
+    // instance) and keeps, per targeting flag, a self-contained payload and its 64-bit content
+    // hash in an immutable CacheSnapshot ("cold storage"), published with one volatile write.
+    // WASM instances hold no flag state: each compiles a flag on first use (eval_compile) and
+    // serves later calls from its own cache (eval_cached). Every update bumps the generation; an
+    // instance clears its cache lazily the next time it is used with a newer snapshot.
+    //
+    // Thread safety: evaluations read the snapshot once (lock-free) and use only that snapshot;
+    // cache entries are keyed by content hash, so an evaluation racing with an update yields the
+    // old or the new result, never a mix. Per-instance cache bookkeeping is touched only by the
+    // thread that has checked the instance out of the pool. Updates are serialized by updateLock
+    // and borrow a single instance, so evaluations keep running on the others during an update.
+    // ─────────────────────────────────────────────────────────
+
+    /** Compile-cache update; called with updateLock held. A failure keeps the previous state. */
+    private UpdateStateResult updateStateCached(byte[] configBytes) throws EvaluatorException {
+        PrepareResult prepared;
+        WasmInstance inst = takeInstance();
+        try {
+            long configPtr = inst.allocFunction.apply(configBytes.length)[0];
+            try {
+                inst.memory.write((int) configPtr, configBytes);
+                long packed = inst.prepareFlagsFunction.apply(configPtr, configBytes.length)[0];
+                int resultPtr = (int) (packed >>> 32);
+                int resultLen = (int) (packed & 0xFFFFFFFFL);
+                byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
+                inst.deallocFunction.apply(resultPtr, resultLen);
+                prepared = OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
+            } catch (Exception e) {
+                throw new EvaluatorException("Failed to update state", e);
+            } finally {
+                inst.deallocFunction.apply(configPtr, configBytes.length);
+            }
+        } finally {
+            pool.add(inst);
+        }
+        if (!prepared.isSuccess()) {
+            throw new EvaluatorException(
+                    prepared.getError() != null ? prepared.getError() : "prepare_flags returned success=false");
+        }
+
+        Map<String, String> hashes = prepared.getHashes() != null ? prepared.getHashes() : Collections.emptyMap();
+        CacheSnapshot old = this.cache;
+        Map<String, String> oldHashes = old.hashes != null ? old.hashes : Collections.emptyMap();
+
+        // changedFlags: added, removed, or definition hash differs.
+        List<String> changed = new ArrayList<>();
+        for (Map.Entry<String, String> e : hashes.entrySet()) {
+            if (!e.getValue().equals(oldHashes.get(e.getKey()))) {
+                changed.add(e.getKey());
+            }
+        }
+        for (String key : oldHashes.keySet()) {
+            if (!hashes.containsKey(key)) {
+                changed.add(key);
+            }
+        }
+        Collections.sort(changed);
+
+        Map<String, CompiledFlagEntry> cacheFlags = new HashMap<>();
+        if (prepared.getCacheFlags() != null) {
+            for (Map.Entry<String, PrepareResult.PreparedFlag> e : prepared.getCacheFlags().entrySet()) {
+                PrepareResult.PreparedFlag f = e.getValue();
+                cacheFlags.put(e.getKey(), new CompiledFlagEntry(
+                        f.getHash().longValue(), f.getPayload().getBytes(StandardCharsets.UTF_8)));
+            }
+        }
+
+        ImmutableMetadata notFoundMetadata = null;
+        if (prepared.getFlagSetMetadata() != null) {
+            Map<String, Object> visible = new HashMap<>();
+            for (Map.Entry<String, Object> e : prepared.getFlagSetMetadata().entrySet()) {
+                if (!e.getKey().startsWith("$")) {
+                    visible.put(e.getKey(), e.getValue());
+                }
+            }
+            if (!visible.isEmpty()) {
+                try {
+                    notFoundMetadata = OBJECT_MAPPER.convertValue(visible, ImmutableMetadata.class);
+                } catch (IllegalArgumentException e) {
+                    throw new EvaluatorException("Failed to convert flag-set metadata", e);
+                }
+            }
+        }
+
+        UpdateStateResult result = new UpdateStateResult();
+        result.setSuccess(true);
+        result.setChangedFlags(changed);
+        result.setPreEvaluated(prepared.getPreEvaluated());
+        result.setRequiredContextKeys(prepared.getRequiredContextKeys());
+        result.setFlagSetMetadata(prepared.getFlagSetMetadata());
+
+        long gen = generation.incrementAndGet();
+        CacheSnapshot base = buildCacheSnapshot(gen, result);
+        this.cache = new CacheSnapshot(gen, base.preEvaluated, base.requiredContextKeys, base.flagIndices,
+                base.flagSetMetadata, Collections.unmodifiableMap(cacheFlags),
+                Collections.unmodifiableMap(new HashMap<>(hashes)), notFoundMetadata);
+        return result;
+    }
+
+    /** FLAG_NOT_FOUND answered by the host, without WASM, with the flag-set metadata. */
+    private static <T> EvaluationResult<T> flagNotFound(CacheSnapshot snap, String flagKey) {
+        EvaluationResult<T> r = new EvaluationResult<>();
+        r.setReason("FLAG_NOT_FOUND");
+        r.setErrorCode("FLAG_NOT_FOUND");
+        r.setErrorMessage("Flag '" + flagKey + "' not found in configuration");
+        r.setFlagMetadata(snap.notFoundMetadata);
+        return r;
+    }
+
+    /**
+     * Serializes the context: filtered to the flag's required keys and enriched on the host when
+     * the keys are known, else in full (the WASM module then enriches it).
+     */
+    private byte[] serializeContextBytes(CacheSnapshot snap, String flagKey, EvaluationContext context)
+            throws java.io.IOException {
+        EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
+        Set<String> requiredKeys = snap.requiredContextKeys.get(flagKey);
+        String json = requiredKeys != null
+                ? EvaluationContextSerializer.serializeFiltered(ctx, requiredKeys, flagKey)
+                : serializeFullContext(ctx);
+        return json.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private <T> EvaluationResult<T> evaluateCached(
+            Class<T> type, CacheSnapshot snap, String flagKey, CompiledFlagEntry entry, byte[] contextBytes)
+            throws EvaluatorException {
+        if (contextBytes.length > MAX_CONTEXT_SIZE) {
+            throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+        }
+        WasmInstance inst = takeInstance();
+        try {
+            return evaluateCachedOn(type, inst, snap.generation, entry, contextBytes);
+        } catch (Exception e) {
+            throw new EvaluatorException("Failed to evaluate flag: " + flagKey, e);
+        } finally {
+            pool.add(inst);
+        }
+    }
+
+    /**
+     * Evaluates a flag through this instance's compile cache ({@code eval_cached}); on a miss
+     * compiles the payload, caches it and evaluates ({@code eval_compile}). The context is written
+     * once and reused on a miss. The cache is cleared first when it belongs to an older snapshot
+     * generation, or when the limit (&gt; 0) is reached.
+     */
+    private <T> EvaluationResult<T> evaluateCachedOn(
+            Class<T> type, WasmInstance inst, long generation, CompiledFlagEntry entry, byte[] contextBytes)
+            throws java.io.IOException {
+        // Content-addressed entries stay correct across generations; clearing only drops flags the
+        // current configuration may no longer use. Only move forward, so a caller still holding an
+        // older snapshot does not wipe a cache that is already current.
+        if (generation > inst.cacheGeneration || (compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit)) {
+            inst.clearCacheFunction.apply();
+            inst.cacheGeneration = Math.max(inst.cacheGeneration, generation);
+            inst.cacheCount = 0;
+        }
+
+        long contextPtr = 0;
+        int contextLen = contextBytes.length;
+        if (contextLen > 0) {
+            inst.memory.write((int) inst.contextBufferPtr, contextBytes);
+            contextPtr = inst.contextBufferPtr;
+        }
+
+        long packed = inst.evalCachedFunction.apply(entry.hash, contextPtr, contextLen)[0];
+        if (packed != 0) {
+            return readResult(type, inst, packed);
+        }
+
+        long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
+        try {
+            inst.memory.write((int) flagPtr, entry.payload);
+            packed = inst.evalCompileFunction.apply(entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen)[0];
+            inst.cacheCount++;
+            return readResult(type, inst, packed);
+        } finally {
+            inst.deallocFunction.apply(flagPtr, entry.payload.length);
+        }
+    }
+
+    private WasmInstance takeInstance() throws EvaluatorException {
+        try {
+            return pool.take();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new EvaluatorException("Interrupted while acquiring WASM instance", e);
+        }
+    }
+
+    /** Takes every instance out of the pool (blocks until all are free). */
+    private List<WasmInstance> drainPool() throws EvaluatorException {
+        List<WasmInstance> instances = new ArrayList<>(poolSize);
+        try {
+            for (int i = 0; i < poolSize; i++) {
+                instances.add(takeInstance());
+            }
+        } catch (EvaluatorException e) {
+            pool.addAll(instances);
+            throw e;
+        }
+        return instances;
+    }
+
+    /**
+     * Total number of flags compiled across all pool instances (compile-cache mode diagnostics;
+     * 0 otherwise). Blocks evaluations while it runs.
+     */
+    int compileCacheCount() throws EvaluatorException {
+        List<WasmInstance> instances = drainPool();
+        try {
+            int total = 0;
+            for (WasmInstance inst : instances) {
+                if (inst.cacheLenFunction != null) {
+                    total += (int) inst.cacheLenFunction.apply()[0];
+                }
+            }
+            return total;
+        } finally {
+            pool.addAll(instances);
+        }
+    }
+
+    /**
+     * Evaluates each flag once on every pool instance: the worst-case compile-cache fill
+     * (diagnostics and benchmarks). Blocks evaluations while it runs.
+     */
+    void evaluateOnEveryInstance(Iterable<String> flagKeys, EvaluationContext context) throws EvaluatorException {
+        CacheSnapshot snap = this.cache;
+        if (snap.cacheFlags == null) {
+            throw new IllegalStateException("compile-cache mode with a loaded configuration required");
+        }
+        List<WasmInstance> instances = drainPool();
+        try {
+            for (WasmInstance inst : instances) {
+                for (String key : flagKeys) {
+                    CompiledFlagEntry entry = snap.cacheFlags.get(key);
+                    if (entry != null) {
+                        evaluateCachedOn(Object.class, inst, snap.generation, entry,
+                                serializeContextBytes(snap, key, context));
+                    }
+                }
+            }
+        } catch (java.io.IOException e) {
+            throw new EvaluatorException("Failed to evaluate", e);
+        } finally {
+            pool.addAll(instances);
         }
     }
 

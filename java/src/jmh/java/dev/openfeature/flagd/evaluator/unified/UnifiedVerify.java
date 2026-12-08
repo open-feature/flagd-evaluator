@@ -9,9 +9,9 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Pre-flight correctness check for the unified benchmark: evaluates every U-scenario on both
- * implementations, prints the results side by side, and exits non-zero if either implementation
- * deviates from the spec's expected value or the two disagree on value, variant or reason.
+ * Pre-flight correctness check for the unified benchmark: evaluates every U-scenario on every
+ * implementation, prints the results side by side, and exits non-zero if any implementation
+ * deviates from the spec's expected value or disagrees with flagd-core on value, variant or reason.
  *
  * <pre>java -cp target/benchmarks.jar dev.openfeature.flagd.evaluator.unified.UnifiedVerify</pre>
  */
@@ -21,7 +21,10 @@ public final class UnifiedVerify {
     }
 
     public static void main(String[] args) throws Exception {
-        String[] impls = {UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_FLAGD_CORE};
+        // flagd-core last: every other implementation is compared against it.
+        String[] impls = {UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_EVALUATOR_CACHE,
+            UnifiedFixtures.IMPL_FLAGD_CORE};
+        int ref = impls.length - 1;
         List<List<ProviderEvaluation<?>>> results = new ArrayList<>();
         for (String impl : impls) {
             Evaluator e = UnifiedFixtures.create(impl);
@@ -49,15 +52,17 @@ public final class UnifiedVerify {
         System.out.println("flagd-core compileTargeting (provider AUTO mode): "
                 + UnifiedFixtures.flagdCoreCompileTargeting());
         for (int i = 0; i < names.length; i++) {
-            ProviderEvaluation<?> a = results.get(0).get(i);
-            ProviderEvaluation<?> b = results.get(1).get(i);
-            boolean same = Objects.equals(a.getValue(), b.getValue())
-                    && Objects.equals(a.getVariant(), b.getVariant())
-                    && Objects.equals(a.getReason(), b.getReason());
-            agree &= same;
-            System.out.printf("%-6s %-10s %s%n", names[i], impls[0], UnifiedFixtures.describe(a));
-            System.out.printf("%-6s %-10s %s%s%n", "", impls[1], UnifiedFixtures.describe(b),
-                    same ? "" : "   <-- MISMATCH (value/variant/reason)");
+            ProviderEvaluation<?> b = results.get(ref).get(i);
+            for (int j = 0; j < ref; j++) {
+                ProviderEvaluation<?> a = results.get(j).get(i);
+                boolean same = Objects.equals(a.getValue(), b.getValue())
+                        && Objects.equals(a.getVariant(), b.getVariant())
+                        && Objects.equals(a.getReason(), b.getReason());
+                agree &= same;
+                System.out.printf("%-6s %-15s %s%s%n", j == 0 ? names[i] : "", impls[j], UnifiedFixtures.describe(a),
+                        same ? "" : "   <-- MISMATCH vs " + impls[ref] + " (value/variant/reason)");
+            }
+            System.out.printf("%-6s %-15s %s%n", "", impls[ref], UnifiedFixtures.describe(b));
         }
 
         boolean ok = agree;
