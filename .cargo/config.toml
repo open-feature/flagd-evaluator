@@ -1,6 +1,7 @@
 # Cargo configuration for flagd-evaluator
 
-# Disable SIMD for WASM target (Chicory doesn't support V128/SIMD128)
+# Disable SIMD for the WASM target: not every runtime handles v128 instructions
+# (Endive Redline failed to compile them, see #106), so the module stays SIMD-free.
 # Use "custom" getrandom backend: ahash's runtime-rng feature calls getrandom to
 # augment its compile-time seed. We provide a stub that fills with zeros — safe for
 # HashMap seeding in a deterministic evaluator, and avoids pulling in wasm-bindgen.

@@ -52,11 +52,7 @@ done
 prop() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" "$JAVA_DIR/pom.xml" | head -n 1; }
 PROJECT_VERSION="$(sed -n '/<artifactId>flagd-evaluator-java<\/artifactId>/{n;s:.*<version>\(.*\)</version>.*:\1:p}' "$JAVA_DIR/pom.xml" | head -n 1)"
 GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-if [[ -n "$(prop endive.version)" ]]; then
-  WASM_RUNTIME="endive $(prop endive.version)"
-else
-  WASM_RUNTIME="chicory $(prop chicory.version)"
-fi
+WASM_RUNTIME="endive $(prop endive.version)"
 FLAGD_CORE_VERSION="$(prop flagd-core.version)"
 COMPILE="$(sed -n 's/^flagd-core compileTargeting (provider AUTO mode): //p' "$WORK/verify.txt")"
 BACKEND="$(sed -n 's/^evaluator wasm backend: //p' "$WORK/verify.txt")"

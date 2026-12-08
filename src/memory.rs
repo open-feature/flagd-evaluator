@@ -1,7 +1,7 @@
 //! Memory management for WASM linear memory.
 //!
 //! This module provides functions for allocating and deallocating memory
-//! that can be called from the host (e.g., Java via Chicory). It also
+//! that can be called from the host (e.g., Java via Endive). It also
 //! provides utilities for packing and unpacking pointer+length pairs.
 
 use std::alloc::{alloc, dealloc as std_dealloc, Layout};
@@ -22,7 +22,7 @@ use thiserror::Error;
 ///
 /// # Example
 /// ```
-/// // From Java/Chicory:
+/// // From Java/Endive:
 /// // long ptr = instance.export("alloc").apply(100)[0];
 /// ```
 #[no_mangle]
