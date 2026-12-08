@@ -1,6 +1,14 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "github>open-feature/community-tooling"
+  ],
+  "packageRules": [
+    {
+      "description": "datalogic-rs is the evaluation engine and changes behaviour within minor releases: always review",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["datalogic-rs"],
+      "automerge": false
+    }
   ]
 }
