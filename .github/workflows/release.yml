@@ -218,14 +218,30 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # Releases created by release-please with GITHUB_TOKEN don't trigger other
-  # workflows, so python-wheels.yml's own triggers never see them. Publish from
-  # here, only when the python package itself was released.
-  publish-python:
-    name: Publish Python package
+  # workflows, so the python package is built and published from here, only
+  # when it was itself released. Publishing uses PyPI trusted publishing
+  # (OIDC), as python-sdk-contrib does: no token secret.
+  build-python:
+    name: Build Python package
     needs: release-please
     if: needs.release-please.outputs.python_release_created == 'true'
     uses: ./.github/workflows/python-wheels.yml
-    with:
-      publish: true
-    secrets:
-      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish-python:
+    name: Publish Python package
+    needs: build-python
+    runs-on: ubuntu-latest
+    environment: publish
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: wheels-*
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: dist
