@@ -64,6 +64,11 @@
       "matchPackageNames": ["datalogic-rs"],
       "groupName": null,
       "automerge": false
+    },
+    {
+      "description": "requires-python is the supported Python range, not a dependency: never bump it (a bump to the latest Python drops every older version)",
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
     }
   ]
 }
