@@ -2,56 +2,31 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FluentAssertions;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace FlagdEvaluator.Tests;
 
 /// <summary>
 /// Parity of the binary evaluation result with the JSON result (issue #136, ARCHITECTURE.md
-/// "Binary Evaluation Result"): every flag of every testbed flag file, the evaluator testkit flags
-/// and the edge cases of tests/binary_result_tests.rs, against every context of
-/// tests/fixtures/binary-result-contexts.json, evaluated through the binary path and the JSON path
-/// in both modes (stateful and compile cache). Results must be equal field for field, metadata
-/// compared as a map.
+/// "Binary Evaluation Result"): every flag of tests/fixtures/binary-result-edge-flags.json and, when
+/// the flagd-testbed submodule is checked out, of every testbed flag file and the evaluator testkit
+/// flags, against every context of tests/fixtures/binary-result-contexts.json (plus none), through
+/// the binary path and the JSON path, in both modes (stateful and compile cache, miss and hit).
+/// Results must be equal field for field, metadata compared as a map. The files used and the number
+/// of comparisons are written to the test output.
 /// </summary>
-public class BinaryResultParityTests
+public class BinaryResultParityTests(ITestOutputHelper output)
 {
-    // Same flags as edge_case_config() in tests/binary_result_tests.rs.
-    private const string EdgeCases = """
-    {
-      "metadata": {"flagSetId": "edge", "version": 3, "$internal": "hidden"},
-      "flags": {
-        "disabled": {"state": "DISABLED", "variants": {"on": true, "off": false}, "defaultVariant": "on", "metadata": {"owner": "a"}},
-        "static-no-default": {"state": "ENABLED", "variants": {"on": true, "off": false}},
-        "targeting-null-no-default": {"state": "ENABLED", "variants": {"on": true, "off": false},
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "on", null]}},
-        "targeting-null-default": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "on", null]}},
-        "unknown-variant": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "nope", "on"]}},
-        "empty-variant-default": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "", "on"]}},
-        "empty-variant-no-default": {"state": "ENABLED", "variants": {"on": true, "off": false},
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "", "on"]}},
-        "non-string-variant-names": {"state": "ENABLED", "variants": {"1": "one", "true": "yes", "2.5": "two and a half"}, "defaultVariant": "1",
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, true, {"if": [{"==": [{"var": "tier"}, "basic"]}, 2.5, 1]}]}},
-        "objects-and-metadata": {"state": "ENABLED",
-          "variants": {"a": {"nested": {"list": [1, 2.5, "x", null], "deep": {"k": true}}}, "b": [1, 2, 3], "z": null,
-                       "big": 12345678901234567890, "neg": -1.5e300},
-          "defaultVariant": "a", "metadata": {"owner": "b", "version": 7, "flagSetId": "override"},
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "b",
-            {"if": [{"==": [{"var": "tier"}, "basic"]}, "big", {"if": [{"==": [{"var": "color"}, "red"]}, "z", "neg"]}]}]}},
-        "unicode-variants": {"state": "ENABLED", "variants": {"é": 1, "😀": 2, "Ａ": 3, "Z": 4}, "defaultVariant": "Z",
-          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "😀",
-            {"if": [{"==": [{"var": "tier"}, "basic"]}, "Ａ", "é"]}]}},
-        "fractional": {"state": "ENABLED", "variants": {"red": "r", "blue": "b", "green": "g"}, "defaultVariant": "red",
-          "targeting": {"fractional": [["red", 33], ["blue", 33], ["green", 34]]}},
-        "full-context": {"state": "ENABLED", "variants": {"some": 1, "none": 0}, "defaultVariant": "none",
-          "targeting": {"if": [{"var": ""}, "some", "none"]}},
-        "operator-error": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
-          "targeting": {"throw": "boom"}}
-      }
-    }
-    """;
+    // Outcomes (reason/errorCode/has variant) the binary path must have produced. Static and
+    // disabled flags are answered from preEvaluated on the host, so these are targeting outcomes.
+    private static readonly string[] ExpectedOutcomes =
+    [
+        "DEFAULT/-/variant",
+        "DEFAULT/-/no variant",
+        "TARGETING_MATCH/-/variant",
+        "ERROR/PARSE_ERROR/no variant",
+        "ERROR/GENERAL/no variant",
+    ];
 
     private static string RepoRoot()
     {
@@ -61,33 +36,33 @@ public class BinaryResultParityTests
         return dir?.FullName ?? throw new InvalidOperationException("repository root not found");
     }
 
-    public static TheoryData<string, bool> Configs()
+    private static bool TestbedPresent(string root)
     {
-        var root = RepoRoot();
         var flags = Path.Combine(root, "testbed", "flags");
-        if (!Directory.Exists(flags))
-            throw new InvalidOperationException("testbed submodule missing: run `git submodule update --init testbed`");
-        var data = new TheoryData<string, bool>();
-        var files = Directory.GetFiles(flags, "*.json").OrderBy(f => f, StringComparer.Ordinal)
-            .Append(Path.Combine(root, "testbed", "evaluator", "flags", "testkit-flags.json"))
-            .Select(f => Path.GetRelativePath(root, f))
-            .Append("edge-cases");
-        foreach (var file in files)
-        {
-            data.Add(file, false);
-            data.Add(file, true);
-        }
-        return data;
+        return Directory.Exists(flags) && Directory.EnumerateFiles(flags, "*.json").Any();
     }
 
-    private static List<Dictionary<string, object?>> Contexts()
+    /// <summary>The flag files: the testbed ones when the submodule is checked out, then the edge flags.</summary>
+    private static List<string> ConfigFiles(string root)
     {
-        var text = File.ReadAllText(Path.Combine(RepoRoot(), "tests", "fixtures", "binary-result-contexts.json"));
+        var files = new List<string>();
+        if (TestbedPresent(root))
+        {
+            files.AddRange(Directory.GetFiles(Path.Combine(root, "testbed", "flags"), "*.json").OrderBy(f => f, StringComparer.Ordinal));
+            files.Add(Path.Combine(root, "testbed", "evaluator", "flags", "testkit-flags.json"));
+        }
+        files.Add(Path.Combine(root, "tests", "fixtures", "binary-result-edge-flags.json"));
+        return files.Select(f => Path.GetRelativePath(root, f)).ToList();
+    }
+
+    private static List<Dictionary<string, object?>?> Contexts(string root)
+    {
+        var text = File.ReadAllText(Path.Combine(root, "tests", "fixtures", "binary-result-contexts.json"));
         using var doc = JsonDocument.Parse(text);
-        var contexts = new List<Dictionary<string, object?>>();
+        var contexts = new List<Dictionary<string, object?>?>();
         foreach (var ctx in doc.RootElement.EnumerateArray())
             contexts.Add(ctx.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value.Clone()));
-        contexts.Add(null!); // no context at all
+        contexts.Add(null); // no context at all
         return contexts;
     }
 
@@ -102,6 +77,9 @@ public class BinaryResultParityTests
         _ => n.DeepClone(),
     };
 
+    private static string Outcome(EvaluationResult r) =>
+        $"{r.Reason}/{r.ErrorCode ?? "-"}/{(r.Variant.Length > 0 ? "variant" : "no variant")}";
+
     private static FlagEvaluator New(bool cache, bool binary) => new(new FlagEvaluatorOptions
     {
         PoolSize = 2,
@@ -111,39 +89,56 @@ public class BinaryResultParityTests
     });
 
     [Theory]
-    [MemberData(nameof(Configs))]
-    public void BinaryResultMatchesJsonResult(string file, bool cache)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BinaryResultMatchesJsonResult(bool cache)
     {
-        var config = file == "edge-cases" ? EdgeCases : File.ReadAllText(Path.Combine(RepoRoot(), file));
+        var root = RepoRoot();
+        var files = ConfigFiles(root);
+        var contexts = Contexts(root);
+        bool testbed = TestbedPresent(root);
+
         using var bin = New(cache, binary: true);
         using var json = New(cache, binary: false);
         bin.UsesBinaryResult.Should().BeTrue("the module has the binary result exports");
         json.UsesBinaryResult.Should().BeFalse();
+        var decoded = new HashSet<string>();
+        bin.BinaryResultObserver = r => decoded.Add(Outcome(r));
 
-        var a = bin.UpdateState(config);
-        var b = json.UpdateState(config);
-        a.Success.Should().Be(b.Success, a.Error ?? b.Error);
-        if (!a.Success)
-            return;
-
-        using var doc = JsonDocument.Parse(config);
-        var keys = doc.RootElement.GetProperty("flags").EnumerateObject().Select(p => p.Name).Append("no-such-flag").ToList();
         int compared = 0;
-        foreach (var key in keys)
+        foreach (var file in files)
         {
-            foreach (var ctx in Contexts())
+            var config = File.ReadAllText(Path.Combine(root, file));
+            var a = bin.UpdateState(config);
+            var b = json.UpdateState(config);
+            a.Success.Should().BeTrue($"{file}: {a.Error}");
+            b.Success.Should().BeTrue($"{file}: {b.Error}");
+
+            using var doc = JsonDocument.Parse(config);
+            var keys = doc.RootElement.GetProperty("flags").EnumerateObject().Select(p => p.Name).Append("no-such-flag");
+            foreach (var key in keys)
             {
-                for (int i = 0; i < 2; i++) // compile-cache miss, then hit
+                foreach (var ctx in contexts)
                 {
-                    var expected = json.EvaluateFlag(key, ctx);
-                    var actual = bin.EvaluateFlag(key, ctx);
-                    Canonical(actual).Should().Be(Canonical(expected),
-                        $"{file}, flag {key}, context {JsonSerializer.Serialize(ctx)}");
-                    compared++;
+                    for (int i = 0; i < 2; i++) // compile-cache miss, then hit
+                    {
+                        var expected = json.EvaluateFlag(key, ctx);
+                        var actual = bin.EvaluateFlag(key, ctx);
+                        Canonical(actual).Should().Be(Canonical(expected),
+                            $"{file}, flag {key}, context {JsonSerializer.Serialize(ctx)}");
+                        compared++;
+                    }
                 }
             }
         }
-        compared.Should().BeGreaterThan(0);
+
+        output.WriteLine($"mode: {(cache ? "compile cache" : "stateful")}; testbed submodule: {(testbed ? "present" : "absent, fixtures only")}");
+        output.WriteLine($"flag files ({files.Count}): {string.Join(", ", files)}");
+        output.WriteLine($"comparisons: {compared}");
+        output.WriteLine($"binary outcomes: {string.Join(", ", decoded.OrderBy(o => o, StringComparer.Ordinal))}");
+
+        compared.Should().BeGreaterThan(testbed ? 1000 : 50);
+        ExpectedOutcomes.Except(decoded).Should().BeEmpty("every outcome class must come through the binary path");
     }
 
     [Theory]
@@ -152,7 +147,7 @@ public class BinaryResultParityTests
     public void BinaryResultMetadataIsACopyPerResult(bool cache)
     {
         using var ev = New(cache, binary: true);
-        ev.UpdateState(EdgeCases).Success.Should().BeTrue();
+        ev.UpdateState(File.ReadAllText(Path.Combine(RepoRoot(), "tests", "fixtures", "binary-result-edge-flags.json"))).Success.Should().BeTrue();
         var first = ev.EvaluateFlag("objects-and-metadata", new() { ["tier"] = "premium" });
         first.FlagMetadata!.Clear();
         first.FlagMetadata["owner"] = JsonSerializer.SerializeToElement("mutated");

@@ -127,7 +127,7 @@ public sealed partial class FlagEvaluator
         try
         {
             return entry.Table != null
-                ? inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit)
+                ? Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit))
                 : inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
         }
         finally

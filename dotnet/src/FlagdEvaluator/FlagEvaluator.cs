@@ -37,6 +37,15 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <summary>Whether evaluations use the binary result exports (diagnostics and tests).</summary>
     internal bool UsesBinaryResult => _binaryResult;
 
+    /// <summary>Tests only: called with every result rebuilt from a binary result code.</summary>
+    internal Action<EvaluationResult>? BinaryResultObserver { get; set; }
+
+    private EvaluationResult Observed(EvaluationResult result)
+    {
+        BinaryResultObserver?.Invoke(result);
+        return result;
+    }
+
     /// <summary>
     /// Creates a new flag evaluator with the given options.
     /// </summary>
@@ -174,7 +183,7 @@ public sealed partial class FlagEvaluator : IDisposable
             {
                 var table = snap.VariantTable;
                 if (table != null && flagIndex < table.Length)
-                    return inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]);
+                    return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
                 return inst.CallEvaluateByIndex(flagIndex, contextBytes);
             }
             return inst.CallEvaluateReusable(flagKey, contextBytes);
