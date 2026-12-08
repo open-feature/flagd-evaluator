@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Text;
 using System.Text.Json;
 
 namespace FlagdEvaluator;
@@ -17,7 +15,7 @@ namespace FlagdEvaluator;
 public sealed partial class FlagEvaluator : IDisposable
 {
     private readonly WasmRuntime _runtime;
-    private readonly BlockingCollection<WasmInstance> _pool;
+    private readonly InstancePool _pool;
     private readonly int _poolSize;
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
@@ -47,13 +45,13 @@ public sealed partial class FlagEvaluator : IDisposable
         _compileCacheLimit = Math.Max(0, opts.CompileCacheLimit);
 
         _runtime = new WasmRuntime();
-        _pool = new BlockingCollection<WasmInstance>(_poolSize);
+        _pool = new InstancePool();
         _cache = new CacheSnapshot();
 
         for (int i = 0; i < _poolSize; i++)
         {
             var instance = new WasmInstance(_runtime, _permissiveValidation, _compileCache);
-            _pool.Add(instance);
+            _pool.Return(instance);
         }
     }
 
@@ -115,7 +113,7 @@ public sealed partial class FlagEvaluator : IDisposable
                 // Return all instances to pool
                 foreach (var inst in instances)
                 {
-                    _pool.Add(inst);
+                    _pool.Return(inst);
                 }
             }
         }
@@ -157,41 +155,34 @@ public sealed partial class FlagEvaluator : IDisposable
                     return cached;
             }
 
-            var contextBytes = SerializeContext(snap, flagKey, context);
-            snap.RequiredContextKeys.TryGetValue(flagKey, out var requiredKeys);
+            snap.ContextFilters.TryGetValue(flagKey, out var filter);
+            var contextBytes = SerializeContext(filter, context);
 
             // Pick evaluation path
-            string resultJson;
-            if (snap.FlagIndices.TryGetValue(flagKey, out var flagIndex)
+            if (filter != null
                 && inst.HasEvaluateByIndex
-                && requiredKeys != null)
+                && snap.FlagIndices.TryGetValue(flagKey, out var flagIndex))
             {
-                resultJson = inst.CallEvaluateByIndex(flagIndex, contextBytes);
+                return inst.CallEvaluateByIndex(flagIndex, contextBytes);
             }
-            else
-            {
-                var flagKeyBytes = Encoding.UTF8.GetBytes(flagKey);
-                resultJson = inst.CallEvaluateReusable(flagKeyBytes, contextBytes);
-            }
-
-            return JsonSerializer.Deserialize<EvaluationResult>(resultJson)
-                ?? throw new EvaluatorException("Failed to deserialize evaluation result");
+            return inst.CallEvaluateReusable(flagKey, contextBytes);
         }
         finally
         {
-            _pool.Add(inst);
+            _pool.Return(inst);
         }
     }
 
     /// <summary>
     /// Serializes the context: filtered to the flag's required keys when known, else in full.
+    /// The span points into a per-thread buffer, valid until the next serialization on this thread.
     /// </summary>
-    private static byte[] SerializeContext(CacheSnapshot snap, string flagKey, Dictionary<string, object?>? context)
+    private static ReadOnlySpan<byte> SerializeContext(ContextFilter? filter, Dictionary<string, object?>? context)
     {
         if (context == null || context.Count == 0)
-            return Array.Empty<byte>();
-        if (snap.RequiredContextKeys.TryGetValue(flagKey, out var requiredKeys))
-            return ContextSerializer.SerializeFiltered(context, requiredKeys, flagKey);
+            return ReadOnlySpan<byte>.Empty;
+        if (filter != null)
+            return ContextSerializer.SerializeFiltered(context, filter);
         return ContextSerializer.Serialize(context);
     }
 
@@ -255,7 +246,6 @@ public sealed partial class FlagEvaluator : IDisposable
                 inst.Dispose();
             }
         }
-        _pool.Dispose();
         _runtime.Dispose();
     }
 }

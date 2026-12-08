@@ -30,7 +30,7 @@ public sealed partial class FlagEvaluator
             }
             finally
             {
-                _pool.Add(inst);
+                _pool.Return(inst);
             }
 
             var prepared = JsonSerializer.Deserialize<PrepareResult>(resultJson)
@@ -89,7 +89,7 @@ public sealed partial class FlagEvaluator
             {
                 Generation = baseSnap.Generation,
                 PreEvaluated = baseSnap.PreEvaluated,
-                RequiredContextKeys = baseSnap.RequiredContextKeys,
+                ContextFilters = baseSnap.ContextFilters,
                 FlagIndices = baseSnap.FlagIndices,
                 FlagSetMetadata = baseSnap.FlagSetMetadata,
                 CacheFlags = cacheFlags,
@@ -116,21 +116,18 @@ public sealed partial class FlagEvaluator
             };
         }
 
-        var contextBytes = SerializeContext(snap, flagKey, context);
+        snap.ContextFilters.TryGetValue(flagKey, out var filter);
+        var contextBytes = SerializeContext(filter, context);
 
         var inst = _pool.Take();
-        string resultJson;
         try
         {
-            resultJson = inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
+            return inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
         }
         finally
         {
-            _pool.Add(inst);
+            _pool.Return(inst);
         }
-
-        return JsonSerializer.Deserialize<EvaluationResult>(resultJson)
-            ?? throw new EvaluatorException("Failed to deserialize evaluation result");
     }
 
     /// <summary>
@@ -146,7 +143,7 @@ public sealed partial class FlagEvaluator
         }
         finally
         {
-            foreach (var inst in instances) _pool.Add(inst);
+            foreach (var inst in instances) _pool.Return(inst);
         }
     }
 
@@ -168,13 +165,16 @@ public sealed partial class FlagEvaluator
                 foreach (var key in keys)
                 {
                     if (snap.CacheFlags.TryGetValue(key, out var entry))
-                        inst.CallEvaluateCached(entry, SerializeContext(snap, key, context), snap.Generation, _compileCacheLimit);
+                        {
+                        snap.ContextFilters.TryGetValue(key, out var filter);
+                        inst.CallEvaluateCached(entry, SerializeContext(filter, context), snap.Generation, _compileCacheLimit);
+                    }
                 }
             }
         }
         finally
         {
-            foreach (var inst in instances) _pool.Add(inst);
+            foreach (var inst in instances) _pool.Return(inst);
         }
     }
 
