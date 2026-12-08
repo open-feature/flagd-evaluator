@@ -243,7 +243,7 @@ async fn given_metadata_provider(world: &mut FlagdWorld) {
 }
 
 #[given(
-    regex = r#"^an? (Boolean|String|Integer|Float|Object)-flag with key "([^"]+)" and a (?:default|fallback) value "([^"]*)"$"#
+    regex = r#"^an? (Boolean|String|Integer|Float|Object)-flag with key "([^"]+)" and a (?:default|fallback) value "(.*)"$"#
 )]
 async fn given_flag_with_key(
     world: &mut FlagdWorld,
@@ -339,7 +339,7 @@ fn last_result(world: &FlagdWorld) -> &EvaluationResult {
 /// The value the caller ends up with: the resolved value, or the code
 /// default when the evaluator resolved no value (error, disabled flag, or
 /// no default variant).
-#[then(regex = r#"^the resolved details value should be "([^"]*)"$"#)]
+#[then(regex = r#"^the resolved details value should be "(.*)"$"#)]
 async fn then_resolved_value(world: &mut FlagdWorld, expected: String) {
     let result = last_result(world);
     let flag_type = world.flag_type.as_deref().expect("no flag type set");
@@ -465,33 +465,53 @@ async fn run_feature(feature: PathBuf, required_tag: Option<&'static str>) {
 
 #[tokio::test]
 async fn run_evaluator_tests() {
-    run_feature(testbed("evaluator/gherkin"), None).await;
+    run_feature(escaped_features("evaluator/gherkin"), None).await;
 }
 
 #[tokio::test]
 async fn run_evaluation_tests() {
-    run_feature(testbed("gherkin/evaluation.feature"), None).await;
+    run_feature(escaped_features("gherkin/evaluation.feature"), None).await;
 }
 
-/// Copies a feature file with `\u` escaped as `\\u`: the gherkin parser used
-/// by cucumber-rs rejects `\u` in table cells, so cells keep the literal
-/// `\uXXXX` text.
-fn escaped_feature(relative: &str, name: &str) -> PathBuf {
-    let content = fs::read_to_string(testbed(relative))
-        .unwrap_or_else(|e| panic!("failed to read {}: {}", relative, e));
-    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    fs::write(&target, content.replace(r"\u", r"\\u"))
-        .unwrap_or_else(|e| panic!("failed to write {:?}: {}", target, e));
+/// Copies a feature file, or a directory of feature files, to the target
+/// directory with the table-cell escapes the gherkin parser used by
+/// cucumber-rs rejects rewritten: `\"` becomes `"` (the testbed escapes
+/// quotes in JSON cells), and `\u` becomes `\\u`, so cells keep the
+/// literal `\uXXXX` text.
+fn escaped_features(relative: &str) -> PathBuf {
+    let source = testbed(relative);
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("testbed")
+        .join(relative);
+    let files: Vec<PathBuf> = if source.is_dir() {
+        fs::create_dir_all(&target).expect("failed to create the feature directory");
+        fs::read_dir(&source)
+            .unwrap_or_else(|e| panic!("failed to read {:?}: {}", source, e))
+            .map(|entry| entry.expect("failed to read a feature entry").path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("feature"))
+            .collect()
+    } else {
+        fs::create_dir_all(target.parent().unwrap())
+            .expect("failed to create the feature directory");
+        vec![source.clone()]
+    };
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {:?}: {}", file, e));
+        let escaped = content.replace(r#"\""#, "\"").replace(r"\u", r"\\u");
+        let out = if source.is_dir() {
+            target.join(file.file_name().unwrap())
+        } else {
+            target.clone()
+        };
+        fs::write(&out, escaped).unwrap_or_else(|e| panic!("failed to write {:?}: {}", out, e));
+    }
     target
 }
 
 #[tokio::test]
 async fn run_targeting_tests() {
-    run_feature(
-        escaped_feature("gherkin/targeting.feature", "targeting.feature"),
-        None,
-    )
-    .await;
+    run_feature(escaped_features("gherkin/targeting.feature"), None).await;
 }
 
 /// Context enrichment is evaluated by the evaluator only for in-process
