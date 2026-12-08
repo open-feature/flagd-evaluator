@@ -76,8 +76,8 @@ harness = false
 [profile.release]
 # opt-level 3 + one codegen unit: half the WASM size of opt-level 2 with 16
 # units, and the same speed or faster on wazero, Endive and Endive Redline.
-# Release builds are meant to ship this output as-is (no wasm-opt), so tests,
-# benchmarks and releases use the same binary.
+# Releases ship this output as-is (no wasm-opt), so tests, benchmarks and
+# releases all use the same binary.
 opt-level = 3
 lto = true
 codegen-units = 1
