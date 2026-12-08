@@ -17,7 +17,7 @@ categories = ["wasm", "web-programming"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-datalogic-rs = "=4.0.21"
+datalogic-rs = { version = "=5.9.0", default-features = false, features = ["serde_json", "ext-array", "ext-object", "ext-control", "ext-math", "error-handling"] }
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
 serde_json = { version = "1.0", features = ["alloc", "float_roundtrip"], default-features = false }
 boon = "0.6"
@@ -80,5 +80,4 @@ lto = true
 codegen-units = 16
 strip = true
 panic = "abort"
-
 

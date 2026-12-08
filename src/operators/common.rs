@@ -1,56 +1,61 @@
-//! Common utilities and helper functions for custom operators.
+//! String prefix/suffix operators.
 //!
-//! This module provides shared functionality used by all custom operators,
-//! including variable resolution from the context stack.
+//! datalogic-rs 4 shipped `starts_with` / `ends_with` built in; in 5.x they
+//! live in the `ext-string` family, which coerces non-string arguments to
+//! their string form (`starts_with(123, "1")` is `true`). flagd treats a
+//! non-string argument as no match, so this crate leaves `ext-string` out and
+//! registers these operators with the 4.x semantics: a non-string argument
+//! reads as the empty string, and fewer than two arguments is an error.
 
-use datalogic_rs::{ContextStack, Error as DataLogicError};
-use serde_json::Value;
+use datalogic_rs::bumpalo::Bump;
+use datalogic_rs::operator::EvalContext;
+use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue, Error};
 
-/// Type alias for operator results using datalogic_rs Error type.
-pub type OperatorResult<T> = std::result::Result<T, DataLogicError>;
+fn string_op<'a>(
+    args: &[&'a DataValue<'a>],
+    arena: &'a Bump,
+    op: impl Fn(&str, &str) -> bool,
+) -> datalogic_rs::Result<&'a DataValue<'a>> {
+    let [text, pattern, ..] = args else {
+        return Err(Error::invalid_arguments("Invalid Arguments"));
+    };
+    let text = text.as_str().unwrap_or("");
+    let pattern = pattern.as_str().unwrap_or("");
+    Ok(arena.bool(op(text, pattern)))
+}
 
-/// Resolves a variable path from the context data, or returns the string value directly.
-///
-/// This helper function handles both direct string values and variable references
-/// (like `{"var": "path.to.value"}`) for the custom operators.
-pub fn resolve_string_from_context(
-    value: &Value,
-    context: &ContextStack,
-) -> OperatorResult<String> {
-    match value {
-        Value::String(s) => Ok(s.clone()),
-        Value::Object(obj) if obj.contains_key("var") => {
-            let var_path = obj.get("var").and_then(|v| v.as_str()).ok_or_else(|| {
-                DataLogicError::InvalidArguments("var reference must be a string".into())
-            })?;
+/// `{"starts_with": [text, prefix]}`
+pub struct StartsWithOperator;
 
-            // Get root data and navigate the path
-            let root_ref = context.root();
-            let data = root_ref.data();
-            let mut current = data;
-            for part in var_path.split('.') {
-                current = current.get(part).ok_or_else(|| {
-                    DataLogicError::VariableNotFound(format!(
-                        "Variable '{}' not found in data",
-                        var_path
-                    ))
-                })?;
-            }
+impl CustomOperator for StartsWithOperator {
+    fn evaluate<'a>(
+        &self,
+        args: &[&'a DataValue<'a>],
+        _context: &mut EvalContext<'_, 'a>,
+        arena: &'a Bump,
+    ) -> datalogic_rs::Result<&'a DataValue<'a>> {
+        string_op(args, arena, |t, p| t.starts_with(p))
+    }
 
-            match current {
-                Value::String(s) => Ok(s.clone()),
-                Value::Number(n) => Ok(n.to_string()),
-                Value::Null => Ok(String::new()),
-                _ => Err(DataLogicError::TypeError(format!(
-                    "Variable '{}' must be a string or number",
-                    var_path
-                ))),
-            }
-        }
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Null => Ok(String::new()),
-        _ => Err(DataLogicError::InvalidArguments(
-            "Value must be a string, number, null, or var reference".into(),
-        )),
+    fn info(&self) -> CustomOperatorInfo {
+        CustomOperatorInfo::pure()
+    }
+}
+
+/// `{"ends_with": [text, suffix]}`
+pub struct EndsWithOperator;
+
+impl CustomOperator for EndsWithOperator {
+    fn evaluate<'a>(
+        &self,
+        args: &[&'a DataValue<'a>],
+        _context: &mut EvalContext<'_, 'a>,
+        arena: &'a Bump,
+    ) -> datalogic_rs::Result<&'a DataValue<'a>> {
+        string_op(args, arena, |t, s| t.ends_with(s))
+    }
+
+    fn info(&self) -> CustomOperatorInfo {
+        CustomOperatorInfo::pure()
     }
 }

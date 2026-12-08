@@ -225,6 +225,25 @@ pub unsafe fn string_from_memory(ptr: *const u8, len: u32) -> Result<String, &'s
         .map_err(|_| "Invalid UTF-8 in memory")
 }
 
+/// Borrows a UTF-8 string from WASM memory without copying it.
+///
+/// # Safety
+/// `ptr` must point to `len` readable bytes that stay valid and unchanged for
+/// the returned lifetime.
+pub unsafe fn str_from_memory<'a>(ptr: *const u8, len: u32) -> Result<&'a str, &'static str> {
+    if ptr.is_null() {
+        return Err("Null pointer provided");
+    }
+
+    if len == 0 {
+        return Ok("");
+    }
+
+    // SAFETY: the caller guarantees `len` readable bytes at `ptr`.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    std::str::from_utf8(slice).map_err(|_| "Invalid UTF-8 in memory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

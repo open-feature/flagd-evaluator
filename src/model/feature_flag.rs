@@ -4,8 +4,8 @@
 //! configurations as defined in the [flagd specification](https://flagd.dev/reference/flag-definitions/).
 
 use crate::limits::MAX_REF_DEPTH;
-use crate::operators::create_evaluator;
-use datalogic_rs::CompiledLogic;
+use crate::operators::engine;
+use datalogic_rs::Logic;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,7 +58,7 @@ pub struct FeatureFlag {
 
     /// Pre-compiled targeting logic for fast evaluation (skipped during serialization)
     #[serde(skip)]
-    pub compiled_targeting: Option<Arc<CompiledLogic>>,
+    pub compiled_targeting: Option<Arc<Logic>>,
 
     /// Optional metadata associated with the flag
     #[serde(default)]
@@ -238,8 +238,8 @@ impl ParsingResult {
             .as_object()
             .ok_or_else(|| "'flags' must be an object".to_string())?;
 
-        // Create a shared DataLogic engine for compiling targeting rules
-        let engine = create_evaluator();
+        // The shared engine compiles every rule (and later evaluates it)
+        let engine = engine();
 
         // Parse each flag and set its key
         let mut flags = HashMap::new();
@@ -268,7 +268,7 @@ impl ParsingResult {
             if let Some(ref targeting) = flag.targeting {
                 // Only compile non-empty targeting rules
                 if !targeting.as_object().map(|o| o.is_empty()).unwrap_or(false) {
-                    match engine.compile(targeting) {
+                    match engine.compile_arc(targeting) {
                         Ok(compiled) => {
                             flag.compiled_targeting = Some(compiled);
                         }

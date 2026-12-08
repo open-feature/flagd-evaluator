@@ -191,8 +191,6 @@ pub fn get_current_time() -> u64 {
     }
 }
 
-use serde_json::Value;
-
 pub mod limits;
 use limits::{MAX_CONFIG_BYTES, MAX_CONTEXT_BYTES};
 
@@ -526,20 +524,23 @@ pub extern "C" fn evaluate_by_index(
     string_to_memory(&result.to_json_string())
 }
 
-/// Parses an evaluation context from a WASM memory pointer.
+/// Reads an evaluation context (JSON text) from a WASM memory pointer,
+/// without copying it. The JSON is parsed later, straight into the
+/// evaluation arena.
 ///
-/// Returns `Ok(Value::Null)` when the pointer is null or the length is zero (no context
-/// provided). Returns `Err(EvaluationResult)` for any size, UTF-8, or JSON error.
+/// Returns `Ok("")` when the pointer is null or the length is zero (no context
+/// provided). Returns `Err(EvaluationResult)` for a size or UTF-8 error.
 ///
 /// # Safety
-/// `context_ptr` must point to valid memory of at least `context_len` bytes, or be null.
+/// `context_ptr` must point to valid memory of at least `context_len` bytes, or be null,
+/// and stay valid for the returned lifetime.
 #[allow(clippy::result_large_err)]
-unsafe fn parse_context_from_memory(
+unsafe fn context_from_memory<'a>(
     context_ptr: *const u8,
     context_len: u32,
-) -> Result<Value, EvaluationResult> {
+) -> Result<&'a str, EvaluationResult> {
     if context_ptr.is_null() || context_len == 0 {
-        return Ok(Value::Null);
+        return Ok("");
     }
 
     if context_len as usize > MAX_CONTEXT_BYTES {
@@ -553,17 +554,10 @@ unsafe fn parse_context_from_memory(
     }
 
     // SAFETY: The caller guarantees valid memory regions
-    let context_str = unsafe { string_from_memory(context_ptr, context_len) }.map_err(|e| {
+    unsafe { memory::str_from_memory(context_ptr, context_len) }.map_err(|e| {
         EvaluationResult::error(
             ErrorCode::ParseError,
             format!("Failed to read context: {}", e),
-        )
-    })?;
-
-    serde_json::from_str(&context_str).map_err(|e| {
-        EvaluationResult::error(
-            ErrorCode::ParseError,
-            format!("Failed to parse context JSON: {}", e),
         )
     })
 }
@@ -586,12 +580,12 @@ fn evaluate_by_index_internal(
             }
 
             // SAFETY: The caller guarantees valid memory regions
-            let context = match unsafe { parse_context_from_memory(context_ptr, context_len) } {
+            let context = match unsafe { context_from_memory(context_ptr, context_len) } {
                 Ok(v) => v,
                 Err(e) => return e,
             };
 
-            eval.evaluate_flag_by_index(flag_index, context)
+            eval.evaluate_flag_by_index_str(flag_index, context)
         })
     });
 
@@ -646,16 +640,16 @@ fn evaluate_internal(
             // Skip parsing when the flag has no targeting rules — context is unused.
             // SAFETY: The caller guarantees valid memory regions
             let context = if flag.is_some_and(|f| f.targeting.is_none()) {
-                Value::Null
+                ""
             } else {
-                match unsafe { parse_context_from_memory(context_ptr, context_len) } {
+                match unsafe { context_from_memory(context_ptr, context_len) } {
                     Ok(v) => v,
                     Err(e) => return e,
                 }
             };
 
             // Evaluate using the evaluator instance
-            eval.evaluate_flag(&flag_key, context)
+            eval.evaluate_flag_str(&flag_key, context, true)
         })
     });
 
@@ -674,7 +668,7 @@ fn evaluate_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     // ============================================================================
     // Library tests using FlagEvaluator directly
@@ -1341,7 +1335,7 @@ mod tests {
 #[cfg(test)]
 mod wasm_tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::sync::Mutex;
 
     /// Serialize all WASM tests because they share a process-global evaluator.
@@ -1671,6 +1665,61 @@ mod optimization_tests {
         let compiled = engine.compile(&rule).unwrap();
         let result = extract_required_context_keys(&compiled);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_extract_keys_dynamic_var_returns_none() {
+        // A var path computed at evaluation time may read any key: send all.
+        let engine = create_evaluator();
+        let rule = json!({"==": [{"var": {"cat": ["ro", "le"]}}, "admin"]});
+        let compiled = engine.compile(&rule).unwrap();
+        assert!(extract_required_context_keys(&compiled).is_none());
+    }
+
+    #[test]
+    fn test_extract_keys_missing_paths() {
+        // `missing` reads its literal paths (datalogic 4 extraction skipped them).
+        let engine = create_evaluator();
+        let rule = json!({"if": [{"missing": ["email", "user.id"]}, "off", "on"]});
+        let compiled = engine.compile(&rule).unwrap();
+        let keys = extract_required_context_keys(&compiled).unwrap();
+        assert!(keys.contains("email"));
+        assert!(keys.contains("user"));
+    }
+
+    #[test]
+    fn test_str_context_matches_value_context() {
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+        let config = r#"{"flags": {
+            "t": {"state": "ENABLED", "defaultVariant": "off",
+                  "variants": {"on": true, "off": false},
+                  "targeting": {"if": [{"and": [{"==": [{"var": "role"}, "admin"]},
+                      {"sem_ver": [{"var": "v"}, ">=", "1.2.0"]},
+                      {"starts_with": [{"var": "email"}, "a@"]}]}, "on", null]}},
+            "ab": {"state": "ENABLED", "defaultVariant": "a",
+                  "variants": {"a": "a", "b": "b"},
+                  "targeting": {"fractional": [["a", 50], ["b", 50]]}}}}"#;
+        let response = evaluator.update_state(config).unwrap();
+        let indices = response.flag_indices.unwrap();
+        for ctx in [
+            json!({"role": "admin", "v": "1.3.0", "email": "a@x", "targetingKey": "u1"}),
+            json!({"role": "user", "targetingKey": "u2"}),
+            json!({}),
+            json!({"targetingKey": "u3", "$flagd": {"flagKey": "ab", "timestamp": 1}}),
+        ] {
+            for key in ["t", "ab"] {
+                let by_value = evaluator.evaluate_flag_pre_enriched(key, ctx.clone());
+                let by_str = evaluator.evaluate_flag_by_index_str(indices[key], &ctx.to_string());
+                assert_eq!(by_value.value, by_str.value, "{key} {ctx}");
+                assert_eq!(by_value.variant, by_str.variant, "{key} {ctx}");
+                assert_eq!(by_value.reason, by_str.reason, "{key} {ctx}");
+                let always = evaluator.evaluate_flag(key, ctx.clone());
+                let always_str = evaluator.evaluate_flag_str(key, &ctx.to_string(), true);
+                assert_eq!(always.variant, always_str.variant, "{key} {ctx}");
+            }
+        }
+        let bad = evaluator.evaluate_flag_by_index_str(indices["t"], "{not json");
+        assert_eq!(bad.error_code, Some(ErrorCode::ParseError));
     }
 
     #[test]

@@ -27,6 +27,8 @@
 //! `1.0` and `1` hash identically, and `-0.0` becomes `0`); anything else is
 //! encoded as a float.
 
+use datalogic_rs::datavalue::NumberValue;
+use datalogic_rs::DataValue;
 use serde_json::{Map, Number, Value};
 
 const MAJOR_UNSIGNED: u8 = 0;
@@ -201,6 +203,64 @@ fn f32_to_f16_exact(f: f32) -> Option<u16> {
         return Some(sign | (significand >> shift) as u16);
     }
     None
+}
+
+/// Computes the fractional bucketing hash of an arena value (datalogic 5
+/// operator arguments), byte-identical to [`bucketing_hash`] on the
+/// equivalent `serde_json::Value`.
+pub fn bucketing_hash_data(value: &DataValue<'_>) -> u32 {
+    let mut out = Vec::with_capacity(32);
+    encode_data_into(value, &mut out);
+    murmurhash3::murmurhash3_x86_32(&out, 0)
+}
+
+/// Encodes an arena value as deterministic CBOR; see [`encode`].
+pub fn encode_data(value: &DataValue<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    encode_data_into(value, &mut out);
+    out
+}
+
+fn encode_data_into(value: &DataValue<'_>, out: &mut Vec<u8>) {
+    match value {
+        DataValue::Null => out.push(SIMPLE_NULL),
+        DataValue::Bool(false) => out.push(SIMPLE_FALSE),
+        DataValue::Bool(true) => out.push(SIMPLE_TRUE),
+        DataValue::String(s) => encode_text(s, out),
+        DataValue::Number(NumberValue::Integer(i)) => encode_signed(*i, out),
+        DataValue::Number(NumberValue::Float(f)) => encode_f64(*f, out),
+        DataValue::Array(items) => {
+            write_head(MAJOR_ARRAY, items.len() as u64, out);
+            for item in items.iter() {
+                encode_data_into(item, out);
+            }
+        }
+        DataValue::Object(entries) => {
+            // An arena object can carry duplicate keys (serde_json keeps the
+            // last one): sort stably, then keep the last of each run.
+            let mut sorted: Vec<&(&str, DataValue<'_>)> = entries.iter().collect();
+            sorted.sort_by(|(a, _), (b, _)| {
+                a.len()
+                    .cmp(&b.len())
+                    .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+            });
+            let mut deduped: Vec<&(&str, DataValue<'_>)> = Vec::with_capacity(sorted.len());
+            for entry in sorted {
+                match deduped.last_mut() {
+                    Some(last) if last.0 == entry.0 => *last = entry,
+                    _ => deduped.push(entry),
+                }
+            }
+            write_head(MAJOR_MAP, deduped.len() as u64, out);
+            for (key, item) in deduped {
+                encode_text(key, out);
+                encode_data_into(item, out);
+            }
+        }
+        // Not produced by JSON parsing; hash a stable placeholder.
+        #[allow(unreachable_patterns)]
+        _ => out.push(SIMPLE_NULL),
+    }
 }
 
 /// Writes a CBOR head: major type plus argument in its shortest form.
