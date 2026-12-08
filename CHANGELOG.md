@@ -14,4 +14,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support for fractional operator
 - CLI tool for testing and development
 
-[Unreleased]: https://github.com/open-feature-forking/flagd-evaluator/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/open-feature/flagd-evaluator/compare/v0.1.0...HEAD

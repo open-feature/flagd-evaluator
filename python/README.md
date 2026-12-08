@@ -1,6 +1,6 @@
 # flagd-evaluator Python Bindings
 
-Native Python bindings for the [flagd-evaluator](https://github.com/open-feature-forking/flagd-evaluator) library, providing high-performance feature flag evaluation with JSON Logic support.
+Native Python bindings for the [flagd-evaluator](https://github.com/open-feature/flagd-evaluator) library, providing high-performance feature flag evaluation with JSON Logic support.
 
 ## Features
 
@@ -243,6 +243,6 @@ Contributions are welcome! Please see the main repository's [CONTRIBUTING.md](..
 
 ## Related
 
-- [Main flagd-evaluator repository](https://github.com/open-feature-forking/flagd-evaluator)
+- [Main flagd-evaluator repository](https://github.com/open-feature/flagd-evaluator)
 - [PyO3 Documentation](https://pyo3.rs)
 - [JSON Logic](https://jsonlogic.com/)
