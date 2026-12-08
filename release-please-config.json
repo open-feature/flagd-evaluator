@@ -196,6 +196,8 @@
     "go": {
       "release-type": "go",
       "package-name": "flagd-evaluator-go",
+      "component": "go",
+      "tag-separator": "/",
       "prerelease": true,
       "prerelease-type": "alpha",
       "bump-minor-pre-major": true,
