@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openfeature.contrib.tools.flagd.api.Evaluator;
 import dev.openfeature.contrib.tools.flagd.core.FlagdCore;
 import dev.openfeature.flagd.evaluator.FlagEvaluator;
+import dev.openfeature.flagd.evaluator.WasmRuntime;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.ImmutableContext;
 import dev.openfeature.sdk.LayeredEvaluationContext;
@@ -98,12 +99,27 @@ public final class UnifiedFixtures {
     public static Evaluator create(String impl) {
         switch (impl) {
             case IMPL_EVALUATOR:
+                evaluatorBackend();
                 return new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
             case IMPL_FLAGD_CORE:
                 return new FlagdCore(false, flagdCoreCompileTargeting());
             default:
                 throw new IllegalArgumentException("Unknown impl: " + impl);
         }
+    }
+
+    /**
+     * The evaluator's WASM backend (Redline native code or bytecode), logged to stderr.
+     * With {@code -Dflagd.expectBackend=redline-native|bytecode} a different backend fails the run.
+     */
+    public static String evaluatorBackend() {
+        String backend = WasmRuntime.backend();
+        System.err.println("[evaluator] wasm backend: " + backend);
+        String expected = System.getProperty("flagd.expectBackend");
+        if (expected != null && !backend.startsWith(expected)) {
+            throw new IllegalStateException("expected wasm backend " + expected + " but got " + backend);
+        }
+        return backend;
     }
 
     /** Mirrors the flagd provider's CompileTargetingMode.AUTO resolution (InProcessResolver). */

@@ -45,6 +45,7 @@ public final class UnifiedVerify {
 
         String[] names = {"U1", "U2/U6", "U3/U7", "U4", "U5"};
         boolean agree = true;
+        System.out.println("evaluator wasm backend: " + UnifiedFixtures.evaluatorBackend());
         System.out.println("flagd-core compileTargeting (provider AUTO mode): "
                 + UnifiedFixtures.flagdCoreCompileTargeting());
         for (int i = 0; i < names.length; i++) {
