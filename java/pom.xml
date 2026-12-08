@@ -239,15 +239,11 @@
                             <goal>exec</goal>
                         </goals>
                         <configuration>
-                            <executable>cargo</executable>
+                            <!-- Remaps local paths out of the binary; see the script. -->
+                            <executable>bash</executable>
                             <workingDirectory>${project.basedir}/..</workingDirectory>
                             <arguments>
-                                <argument>build</argument>
-                                <argument>--target</argument>
-                                <argument>wasm32-unknown-unknown</argument>
-                                <argument>--no-default-features</argument>
-                                <argument>--release</argument>
-                                <argument>--lib</argument>
+                                <argument>scripts/build-wasm.sh</argument>
                             </arguments>
                         </configuration>
                     </execution>

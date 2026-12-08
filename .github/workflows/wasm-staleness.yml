@@ -8,6 +8,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/config.toml'
+      - 'scripts/build-wasm.sh'
       - 'flagd_evaluator.wasm'
       - 'go/flagd_evaluator.wasm'
       - '.github/workflows/wasm-staleness.yml'
@@ -18,6 +19,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/config.toml'
+      - 'scripts/build-wasm.sh'
       - 'flagd_evaluator.wasm'
       - 'go/flagd_evaluator.wasm'
       - '.github/workflows/wasm-staleness.yml'
@@ -51,7 +53,7 @@ jobs:
             ${{ runner.os }}-cargo-wasm-staleness-
 
       - name: Build WASM from source
-        run: cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+        run: ./scripts/build-wasm.sh
 
       - name: Compare SHA256 hashes
         run: |
@@ -70,9 +72,9 @@ jobs:
             echo ""
             echo "::warning::The committed flagd_evaluator.wasm is stale — it does not match the WASM built from the current Rust source."
             echo "::warning::This is expected during development. The release-please workflow will rebuild and commit the binary on the release PR."
-            echo "::warning::A binary built outside CI never matches byte for byte: it embeds the absolute \$CARGO_HOME path of the machine that built it."
+            echo "::warning::Build with ./scripts/build-wasm.sh: it remaps local paths, so a local build matches CI byte for byte."
             echo ""
-            echo "To update locally: cargo build --target wasm32-unknown-unknown --no-default-features --release --lib && cp target/wasm32-unknown-unknown/release/flagd_evaluator.wasm ."
+            echo "To update locally: ./scripts/build-wasm.sh && cp target/wasm32-unknown-unknown/release/flagd_evaluator.wasm ."
           else
             echo "WASM binary is up to date."
           fi

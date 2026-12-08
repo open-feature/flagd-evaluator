@@ -4,7 +4,7 @@ WASM_DST := src/FlagdEvaluator/flagd_evaluator.wasm
 .PHONY: wasm build test bench clean
 
 wasm:
-	cargo build --manifest-path ../Cargo.toml --target wasm32-unknown-unknown --no-default-features --release --lib
+	../scripts/build-wasm.sh
 	cp $(WASM_SRC) $(WASM_DST)
 
 build:
