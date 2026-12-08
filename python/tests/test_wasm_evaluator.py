@@ -4,8 +4,12 @@ Mirrors test_basic.py and test_flag_evaluation.py to ensure API parity
 between the PyO3 (FlagEvaluator) and WASM (WasmFlagEvaluator) implementations.
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
+import flagd_evaluator_wasm
 from flagd_evaluator_wasm import WasmFlagEvaluator
 
 
@@ -528,3 +532,231 @@ class TestBufferBounds:
         assert bounded_evaluator.evaluate_string(key, {"email": "u4999"}, "d") == "v" * 200
         big = {"email": "admin@example.com", "pad": "p" * (_MAX_CONTEXT // 2)}
         assert bounded_evaluator.evaluate("unknown", big)["errorCode"] == "FLAG_NOT_FOUND"
+
+
+# ---------------------------------------------------------------------------
+# Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md)
+# ---------------------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _testbed_present() -> bool:
+    return (_ROOT / "testbed" / "flags").is_dir() and any((_ROOT / "testbed" / "flags").glob("*.json"))
+
+
+def _binary_configs():
+    """The binary-result edge flags plus, when the flagd-testbed submodule is
+    checked out, every testbed flag file, as (name, dict)."""
+    files = []
+    if _testbed_present():
+        files += sorted((_ROOT / "testbed" / "flags").glob("*.json"))
+        files.append(_ROOT / "testbed" / "evaluator" / "flags" / "testkit-flags.json")
+    files.append(_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json")
+    return [(str(f.relative_to(_ROOT)), json.loads(f.read_text())) for f in files]
+
+
+_BINARY_CONTEXTS = json.loads(
+    (_ROOT / "tests" / "fixtures" / "binary-result-contexts.json").read_text()
+)
+
+
+def _canonical(result: dict) -> tuple:
+    """Top-level key order plus the JSON text with sorted keys.
+
+    Metadata is compared as a dict (the core serializes it from a hash map in
+    no fixed order); the JSON text tells apart values Python's == does not
+    (True vs 1, 1 vs 1.0).
+    """
+    return list(result), json.dumps(result, sort_keys=True)
+
+
+def _reaches_core_enrichment(evaluator: WasmFlagEvaluator, key: str, context: dict) -> bool:
+    """True when the wrapper leaves context enrichment to the core: an empty
+    context, or a flag off the index path (evaluate_reusable).
+
+    The core then calls the host's get_current_time_unix_seconds, whose Python
+    implementation returns a list instead of an int; wasmtime-py raises a
+    TypeError and the trap leaves the instance unusable. That is a separate,
+    pre-existing bug on both paths; the parity test skips these evaluations.
+    """
+    if key in evaluator._pre_evaluated:
+        return False
+    return (
+        not context
+        or key not in evaluator._flag_indices
+        or key not in evaluator._required_context_keys
+    )
+
+
+def _outcome(result: dict) -> str:
+    return f"{result['reason']}/{result.get('errorCode')}/{'variant' in result}"
+
+
+def _binary_parity(binary: WasmFlagEvaluator, reference: WasmFlagEvaluator):
+    """Evaluate every flag of every config against every context on both
+    evaluators. Returns (mismatches, number of checks, outcomes decoded from
+    binary results)."""
+    decoded = set()
+    decode = flagd_evaluator_wasm._decode_binary_result
+
+    def recording_decode(code, flag, read_message):
+        result = decode(code, flag, read_message)
+        if result is not None:
+            decoded.add(_outcome(result))
+        return result
+
+    mismatches = []
+    checked = 0
+    original = flagd_evaluator_wasm._decode_binary_result
+    flagd_evaluator_wasm._decode_binary_result = recording_decode
+    try:
+        for name, config in _binary_configs():
+            a = binary.update_state(config)
+            b = reference.update_state(config)
+            assert a["success"], f"{name}: {a.get('error')}"
+            assert a["flagIndices"] == b["flagIndices"], name
+            for key in [*config["flags"], "no-such-flag"]:
+                for context in _BINARY_CONTEXTS:
+                    if _reaches_core_enrichment(reference, key, context):
+                        continue
+                    got = binary.evaluate(key, context)
+                    want = reference.evaluate(key, context)
+                    if _canonical(got) != _canonical(want):
+                        mismatches.append((name, key, context, got, want))
+                    checked += 1
+    finally:
+        flagd_evaluator_wasm._decode_binary_result = original
+    return mismatches, checked, decoded
+
+
+@pytest.fixture(scope="module")
+def binary_pair():
+    binary = WasmFlagEvaluator(permissive=True)
+    reference = WasmFlagEvaluator(permissive=True, binary_result=False)
+    yield binary, reference
+    binary.close()
+    reference.close()
+
+
+class TestBinaryResult:
+    def test_used_when_the_module_has_the_exports(self, binary_pair):
+        binary, reference = binary_pair
+        assert binary._eval_by_index_bin_fn is not None
+        assert reference._eval_by_index_bin_fn is None
+
+    def test_matches_the_json_result(self, binary_pair):
+        mismatches, checked, decoded = _binary_parity(*binary_pair)
+        assert not mismatches, mismatches[:5]
+        assert checked > (1000 if _testbed_present() else 50)
+        # Static and disabled flags are answered from preEvaluated on the host,
+        # so the binary path sees the outcomes of flags with targeting.
+        for expected in (
+            "DEFAULT/None/True",
+            "DEFAULT/None/False",
+            "TARGETING_MATCH/None/True",
+            "ERROR/PARSE_ERROR/False",
+            "ERROR/GENERAL/False",
+        ):
+            assert expected in decoded, (expected, decoded)
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            pytest.param(lambda r: r.pop("flagMetadata", None), id="drops-metadata"),
+            pytest.param(lambda r: r.pop("errorMessage", None), id="drops-message"),
+            pytest.param(
+                lambda r: r.update(reason="DEFAULT") if r["reason"] == "TARGETING_MATCH" else None,
+                id="wrong-reason",
+            ),
+            pytest.param(
+                lambda r: r.update(value=not r["value"]) if isinstance(r.get("value"), bool) else None,
+                id="wrong-value",
+            ),
+        ],
+    )
+    def test_parity_catches_a_broken_decoder(self, binary_pair, monkeypatch, broken):
+        decode = flagd_evaluator_wasm._decode_binary_result
+
+        def broken_decode(code, flag, read_message):
+            result = decode(code, flag, read_message)
+            if result is not None:
+                broken(result)
+            return result
+
+        monkeypatch.setattr(flagd_evaluator_wasm, "_decode_binary_result", broken_decode)
+        mismatches, _, _ = _binary_parity(*binary_pair)
+        assert mismatches
+
+    def test_hands_out_fresh_values_and_metadata(self, binary_pair):
+        binary, _ = binary_pair
+        config = json.loads(
+            (_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
+        )
+        binary.update_state(config)
+        assert binary.evaluate("objects-and-metadata", {"color": "blue"})["variant"] == "neg"
+        result = binary.evaluate("objects-and-metadata", {"tier": "premium"})
+        assert result["value"] == [1, 2, 3]
+        result["value"].append(4)
+        result["flagMetadata"]["owner"] = "mutated"
+        again = binary.evaluate("objects-and-metadata", {"tier": "premium"})
+        assert again["value"] == [1, 2, 3]
+        assert again["flagMetadata"]["owner"] == "b"
+        # Nested values are copied deeply.
+        flag = flagd_evaluator_wasm._BinaryFlag(
+            {"key": "f", "variants": [["a", {"nested": {"list": [1, 2.5, "x", None]}}]]}
+        )
+        decode = flagd_evaluator_wasm._decode_binary_result
+        decode(2 << 24, flag, None)["value"]["nested"]["list"].clear()
+        assert decode(2 << 24, flag, None)["value"]["nested"]["list"] == [1, 2.5, "x", None]
+
+    def test_decodes_the_documented_bit_layout(self):
+        decode = flagd_evaluator_wasm._decode_binary_result
+        flag = flagd_evaluator_wasm._BinaryFlag(
+            {"key": "f", "variants": [["off", False], ["on", {"a": 1}]], "flagMetadata": {"team": "x"}}
+        )
+        message = lambda: "boom"  # noqa: E731
+        assert decode(1 | (2 << 24), flag, message) == {
+            "value": {"a": 1},
+            "variant": "on",
+            "reason": "TARGETING_MATCH",
+            "flagMetadata": {"team": "x"},
+        }
+        assert decode(0 | (0 << 24), flag, message)["reason"] == "STATIC"
+        assert decode(0xFFFFFF | (1 << 24), flag, message) == {
+            "value": None,
+            "reason": "DEFAULT",
+            "flagMetadata": {"team": "x"},
+        }
+        assert decode(0xFFFFFF | (3 << 24) | (1 << 27) | (1 << 30), flag, message) == {
+            "value": None,
+            "reason": "DISABLED",
+            "errorCode": "FLAG_NOT_FOUND",
+            "errorMessage": "boom",
+            "flagMetadata": {"team": "x"},
+        }
+        assert decode(0xFFFFFF | (4 << 24) | (2 << 27) | (1 << 30), flag, message) == {
+            "value": None,
+            "reason": "ERROR",
+            "errorCode": "PARSE_ERROR",
+            "errorMessage": "boom",
+        }
+        assert decode(0x07FFFFFF, flag, message) is None  # CACHE_MISS
+        assert decode(5, flag, message) is None  # index past the table
+        assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code
+
+    def test_falls_back_to_json_without_the_exports(self):
+        evaluator = WasmFlagEvaluator(binary_result=False)
+        evaluator.update_state({
+            "flags": {
+                "t": {
+                    "state": "ENABLED",
+                    "variants": {"on": True, "off": False},
+                    "defaultVariant": "off",
+                    "targeting": {"if": [{"==": [{"var": "email"}, "a"]}, "on", "off"]},
+                }
+            }
+        })
+        assert evaluator._binary_table == []
+        assert evaluator.evaluate("t", {"email": "a"})["reason"] == "TARGETING_MATCH"
+        evaluator.close()
