@@ -114,17 +114,35 @@ public class BoundaryTests
         var admin = new Dictionary<string, object?> { ["role"] = "admin", ["targetingKey"] = "a" };
         var user = new Dictionary<string, object?> { ["role"] = "user", ["targetingKey"] = "u" };
 
-        var task = Task.WhenAll(Enumerable.Range(0, 16).Select(t => Task.Run(() =>
+        // Dedicated threads, not the thread pool: tests in other classes run in parallel and can
+        // occupy every pool thread (CompileCacheTests.ConcurrentEvaluationsDuringUpdates keeps 8
+        // busy), and on a 2-core CI runner the pool then adds threads for queued work about once a
+        // second. Pool tasks made this test wait for threads, not for instances, past its timeout.
+        Exception? failure = null;
+        var threads = Enumerable.Range(0, 16).Select(t => new Thread(() =>
         {
-            for (int i = 0; i < 500; i++)
+            try
             {
-                bool isAdmin = (i + t) % 2 == 0;
-                var r = ev.EvaluateFlag("targeted", isAdmin ? admin : user);
-                r.Variant.Should().Be(isAdmin ? "granted" : "denied");
+                for (int i = 0; i < 500; i++)
+                {
+                    bool isAdmin = (i + t) % 2 == 0;
+                    var r = ev.EvaluateFlag("targeted", isAdmin ? admin : user);
+                    r.Variant.Should().Be(isAdmin ? "granted" : "denied");
+                }
             }
-        })));
-        task.Wait(TimeSpan.FromSeconds(60)).Should().BeTrue("the pool must not deadlock");
-        task.GetAwaiter().GetResult();
+            catch (Exception e)
+            {
+                Interlocked.CompareExchange(ref failure, e, null);
+            }
+        }) { IsBackground = true }).ToArray();
+        foreach (var th in threads) th.Start();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        foreach (var th in threads)
+        {
+            var left = deadline - DateTime.UtcNow;
+            th.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero).Should().BeTrue("the pool must not deadlock");
+        }
+        failure.Should().BeNull();
     }
 
     public static TheoryData<string> ResultJson() => new()

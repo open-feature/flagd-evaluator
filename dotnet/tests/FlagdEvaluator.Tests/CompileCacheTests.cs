@@ -250,7 +250,10 @@ public class CompileCacheTests : IDisposable
         var errors = 0;
         string? firstError = null;
 
-        var workers = Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        // LongRunning: dedicated threads, so these 8 busy loops don't hold thread-pool threads that
+        // this test's own continuations and tests running in parallel need (on a 2-core runner the
+        // pool grows by about one thread a second).
+        var workers = Enumerable.Range(0, 8).Select(t => Task.Factory.StartNew(() =>
         {
             var ctx = Contexts[t % 3];
             while (!cts.IsCancellationRequested)
@@ -271,7 +274,7 @@ public class CompileCacheTests : IDisposable
                     if (!ok && Interlocked.Increment(ref errors) == 1) firstError = $"{key} t{t}: {JsonSerializer.Serialize(r)}";
                 }
             }
-        })).ToArray();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
         for (int i = 0; i < 20; i++)
         {
