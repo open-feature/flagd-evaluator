@@ -132,6 +132,76 @@ def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Host functions (see HOST_FUNCTIONS.md)
+#
+# wasmtime-py converts a host function's return value by the result count of
+# its FuncType: None for no results, a single value for one result, and a
+# sequence only for several results. Returning [x] for one result raises
+# TypeError inside the call, which traps and leaves the instance unusable.
+# ---------------------------------------------------------------------------
+
+
+def _get_current_time_unix_seconds() -> int:
+    """host::get_current_time_unix_seconds: Unix time in whole seconds."""
+    return int(time.time())
+
+
+def _date_now_millis(_self: int) -> float:
+    """Legacy Date.getTime shim: Unix time in whole milliseconds, as f64."""
+    return float(time.time_ns() // 1_000_000)
+
+
+def _get_random_values(caller, _self: int, buf_ptr: int) -> None:
+    """Legacy getrandom shim: 32 random bytes into WASM memory."""
+    caller["memory"].write(caller, os.urandom(32), buf_ptr)
+
+
+def _wbindgen_throw(caller, ptr: int, length: int) -> None:
+    data = caller["memory"].read(caller, ptr, ptr + length)
+    msg = bytes(data).decode("utf-8", errors="replace")
+    raise RuntimeError(f"WASM threw: {msg}")
+
+
+def _noop(_arg: int) -> None:
+    return None
+
+
+_I32 = wasmtime.ValType.i32()
+_I64 = wasmtime.ValType.i64()
+_F64 = wasmtime.ValType.f64()
+
+# (module, name or name prefix, params, results, callback, access_caller).
+# Names ending in "_" are prefixes: the wasm-bindgen hash suffix varies.
+_HOST_FUNCTIONS = (
+    ("host", "get_current_time_unix_seconds", [], [_I64], _get_current_time_unix_seconds, False),
+    # Legacy wasm-bindgen shims, absent from current builds.
+    ("__wbindgen_placeholder__", "__wbg_getRandomValues_", [_I32, _I32], [], _get_random_values, True),
+    ("__wbindgen_placeholder__", "__wbg_new_0_", [], [_I32], lambda: 0, False),
+    ("__wbindgen_placeholder__", "__wbg_getTime_", [_I32], [_F64], _date_now_millis, False),
+    ("__wbindgen_placeholder__", "__wbg___wbindgen_throw_", [_I32, _I32], [], _wbindgen_throw, True),
+    ("__wbindgen_placeholder__", "__wbindgen_object_drop_ref", [_I32], [], _noop, False),
+    ("__wbindgen_placeholder__", "__wbindgen_describe", [_I32], [], _noop, False),
+    ("__wbindgen_externref_xform__", "__wbindgen_externref_table_grow", [_I32], [_I32], lambda _delta: 128, False),
+    ("__wbindgen_externref_xform__", "__wbindgen_externref_table_set_null", [_I32], [], _noop, False),
+)
+
+
+def _host_function(store: wasmtime.Store, module: str, name: str):
+    """The host function for an import, or None if there is none."""
+    for mod, pattern, params, results, callback, access_caller in _HOST_FUNCTIONS:
+        if mod != module:
+            continue
+        if name == pattern or (pattern.endswith("_") and name.startswith(pattern)):
+            return wasmtime.Func(
+                store,
+                wasmtime.FuncType(params, results),
+                callback,
+                access_caller=access_caller,
+            )
+    return None
+
+
 class WasmFlagEvaluator:
     """Feature flag evaluator backed by the flagd-evaluator WASM module.
 
@@ -149,10 +219,11 @@ class WasmFlagEvaluator:
         self._store = wasmtime.Store(engine)
         linker = wasmtime.Linker(engine)
 
-        # Register host functions before instantiation
-        self._register_host_functions(linker)
-
         module = wasmtime.Module.from_file(engine, str(_WASM_PATH))
+
+        # Register host functions before instantiation
+        self._register_host_functions(linker, module)
+
         instance = linker.instantiate(self._store, module)
 
         # Look up WASM exports
@@ -215,129 +286,22 @@ class WasmFlagEvaluator:
     # Host function registration
     # ------------------------------------------------------------------
 
-    def _register_host_functions(self, linker: wasmtime.Linker):
-        """Register the 9 host functions required by the WASM module."""
-        store = self._store
-        i32 = wasmtime.ValType.i32()
-        i64 = wasmtime.ValType.i64()
-        f64 = wasmtime.ValType.f64()
+    def _register_host_functions(self, linker: wasmtime.Linker, module: wasmtime.Module):
+        """Define a host function for every function import of the module.
 
-        # --- Module "host" ---
-        linker.define(
-            store,
-            "host",
-            "get_current_time_unix_seconds",
-            wasmtime.Func(
-                store,
-                wasmtime.FuncType([], [i64]),
-                lambda: [int(time.time())],
-            ),
-        )
-
-        # --- Module "__wbindgen_placeholder__" ---
-        wbp = "__wbindgen_placeholder__"
-
-        # getRandomValues(self: i32, buffer_ptr: i32) -> void
-        # Needs access_caller=True to write random bytes into WASM memory
-        def _get_random_values(caller, _self_ref, buf_ptr):
-            mem = caller["memory"]
-            random_bytes = os.urandom(32)
-            mem.write(caller, random_bytes, buf_ptr)
-
-        linker.define(
-            store,
-            wbp,
-            "__wbg_getRandomValues_1c61fac11405ffdc",
-            wasmtime.Func(
-                store,
-                wasmtime.FuncType([i32, i32], []),
-                _get_random_values,
-                access_caller=True,
-            ),
-        )
-
-        # new_0() -> i32  (Date constructor stub)
-        linker.define(
-            store,
-            wbp,
-            "__wbg_new_0_23cedd11d9b40c9d",
-            wasmtime.Func(store, wasmtime.FuncType([], [i32]), lambda: [0]),
-        )
-
-        # getTime(self: i32) -> f64  (Date.getTime in millis)
-        linker.define(
-            store,
-            wbp,
-            "__wbg_getTime_ad1e9878a735af08",
-            wasmtime.Func(
-                store,
-                wasmtime.FuncType([i32], [f64]),
-                lambda _s: [time.time() * 1000.0],
-            ),
-        )
-
-        # __wbindgen_throw(ptr: i32, len: i32) -> void
-        # Needs access_caller=True to read error message from WASM memory
-        def _wbindgen_throw(caller, ptr, length):
-            mem = caller["memory"]
-            data = mem.read(caller, ptr, ptr + length)
-            msg = bytes(data).decode("utf-8", errors="replace")
-            raise RuntimeError(f"WASM threw: {msg}")
-
-        linker.define(
-            store,
-            wbp,
-            "__wbg___wbindgen_throw_dd24417ed36fc46e",
-            wasmtime.Func(
-                store,
-                wasmtime.FuncType([i32, i32], []),
-                _wbindgen_throw,
-                access_caller=True,
-            ),
-        )
-
-        # object_drop_ref(idx: i32) -> void
-        linker.define(
-            store,
-            wbp,
-            "__wbindgen_object_drop_ref",
-            wasmtime.Func(
-                store, wasmtime.FuncType([i32], []), lambda _idx: None
-            ),
-        )
-
-        # describe(idx: i32) -> void
-        linker.define(
-            store,
-            wbp,
-            "__wbindgen_describe",
-            wasmtime.Func(
-                store, wasmtime.FuncType([i32], []), lambda _idx: None
-            ),
-        )
-
-        # --- Module "__wbindgen_externref_xform__" ---
-        xform = "__wbindgen_externref_xform__"
-
-        # table_grow(delta: i32) -> i32
-        linker.define(
-            store,
-            xform,
-            "__wbindgen_externref_table_grow",
-            wasmtime.Func(
-                store, wasmtime.FuncType([i32], [i32]), lambda _d: [128]
-            ),
-        )
-
-        # table_set_null(idx: i32) -> void
-        linker.define(
-            store,
-            xform,
-            "__wbindgen_externref_table_set_null",
-            wasmtime.Func(
-                store, wasmtime.FuncType([i32], []), lambda _idx: None
-            ),
-        )
+        See HOST_FUNCTIONS.md: current builds import only
+        host::get_current_time_unix_seconds; the wasm-bindgen shims are kept
+        for older builds, matched by name prefix as the hash suffixes change
+        between builds (as in the Java and .NET wrappers).
+        """
+        for imp in module.imports:
+            func = _host_function(self._store, imp.module, imp.name)
+            if func is None:
+                raise RuntimeError(
+                    f"WASM module imports {imp.module}::{imp.name}, "
+                    "which has no host function"
+                )
+            linker.define(self._store, imp.module, imp.name, func)
 
     # ------------------------------------------------------------------
     # Memory helpers
