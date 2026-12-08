@@ -31,4 +31,10 @@ public sealed class FlagEvaluatorOptions
     /// instance would exceed it, its whole cache is dropped. 0 (the default) means unbounded.
     /// </summary>
     public int CompileCacheLimit { get; set; }
+
+    /// <summary>
+    /// Use the binary evaluation result exports when the module has them (default). False forces
+    /// the JSON result path; for parity tests and benchmarks.
+    /// </summary>
+    internal bool UseBinaryResult { get; set; } = true;
 }

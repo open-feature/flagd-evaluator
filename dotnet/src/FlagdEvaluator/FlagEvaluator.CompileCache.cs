@@ -68,7 +68,11 @@ public sealed partial class FlagEvaluator
             if (prepared.CacheFlags != null)
             {
                 foreach (var (key, f) in prepared.CacheFlags)
-                    cacheFlags[key] = new CompiledFlagEntry(f.Hash, System.Text.Encoding.UTF8.GetBytes(f.Payload));
+                {
+                    var payload = System.Text.Encoding.UTF8.GetBytes(f.Payload);
+                    cacheFlags[key] = new CompiledFlagEntry(f.Hash, payload,
+                        _binaryResult ? BinaryResult.FromPayload(payload) : null);
+                }
             }
 
             Dictionary<string, JsonElement>? notFoundMeta = null;
@@ -122,7 +126,9 @@ public sealed partial class FlagEvaluator
         var inst = _pool.Take();
         try
         {
-            return inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
+            return entry.Table != null
+                ? Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit))
+                : inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
         }
         finally
         {

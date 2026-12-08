@@ -20,6 +20,7 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
     private readonly int _compileCacheLimit;
+    private readonly bool _binaryResult;
     private readonly object _updateLock = new();
 
     // Host-side caches — swapped atomically on UpdateState
@@ -32,6 +33,18 @@ public sealed partial class FlagEvaluator : IDisposable
     /// Number of WASM instances in the evaluation pool.
     /// </summary>
     public int PoolSize => _poolSize;
+
+    /// <summary>Whether evaluations use the binary result exports (diagnostics and tests).</summary>
+    internal bool UsesBinaryResult => _binaryResult;
+
+    /// <summary>Tests only: called with every result rebuilt from a binary result code.</summary>
+    internal Action<EvaluationResult>? BinaryResultObserver { get; set; }
+
+    private EvaluationResult Observed(EvaluationResult result)
+    {
+        BinaryResultObserver?.Invoke(result);
+        return result;
+    }
 
     /// <summary>
     /// Creates a new flag evaluator with the given options.
@@ -48,11 +61,14 @@ public sealed partial class FlagEvaluator : IDisposable
         _pool = new InstancePool();
         _cache = new CacheSnapshot();
 
+        bool binary = opts.UseBinaryResult;
         for (int i = 0; i < _poolSize; i++)
         {
             var instance = new WasmInstance(_runtime, _permissiveValidation, _compileCache);
+            binary &= _compileCache ? instance.HasBinaryCacheResult : instance.HasBinaryResult;
             _pool.Return(instance);
         }
+        _binaryResult = binary;
     }
 
     /// <summary>
@@ -103,8 +119,10 @@ public sealed partial class FlagEvaluator : IDisposable
                     inst.Generation = gen;
                 }
 
-                // Build and atomically swap cache
-                _cache = CacheSnapshot.Build(result, gen);
+                // Build and atomically swap cache. Every instance holds the same state, so one
+                // instance's variant table serves all.
+                var table = _binaryResult ? instances[0].CallVariantTable() : null;
+                _cache = CacheSnapshot.Build(result, gen, table);
 
                 return result;
             }
@@ -163,6 +181,9 @@ public sealed partial class FlagEvaluator : IDisposable
                 && inst.HasEvaluateByIndex
                 && snap.FlagIndices.TryGetValue(flagKey, out var flagIndex))
             {
+                var table = snap.VariantTable;
+                if (table != null && flagIndex < table.Length)
+                    return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
                 return inst.CallEvaluateByIndex(flagIndex, contextBytes);
             }
             return inst.CallEvaluateReusable(flagKey, contextBytes);

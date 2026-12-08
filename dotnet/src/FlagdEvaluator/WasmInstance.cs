@@ -31,6 +31,13 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
 
+    // Binary result exports (issue #136); null with an older module, which then uses the JSON path
+    private readonly Func<int, int, int, int>? _evaluateByIndexBin;
+    private readonly Func<long>? _variantTable;
+    private readonly Func<long>? _binaryResultMessage;
+    private readonly Func<long, int, int, int>? _evalCachedBin;
+    private readonly Func<long, int, int, int, int, int>? _evalCompileBin;
+
     // Pre-allocated buffers in WASM linear memory
     internal int FlagKeyBufferPtr { get; }
     internal int ContextBufferPtr { get; }
@@ -77,6 +84,15 @@ internal sealed class WasmInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'cache_len'");
         }
 
+        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin");
+        _variantTable = instance.GetFunction<long>("variant_table");
+        _binaryResultMessage = instance.GetFunction<long>("binary_result_message");
+        if (compileCache)
+        {
+            _evalCachedBin = instance.GetFunction<long, int, int, int>("eval_cached_bin");
+            _evalCompileBin = instance.GetFunction<long, int, int, int, int, int>("eval_compile_bin");
+        }
+
         // Pre-allocate buffers
         FlagKeyBufferPtr = _alloc(MaxFlagKeySize);
         ContextBufferPtr = _alloc(MaxContextSize);
@@ -91,6 +107,58 @@ internal sealed class WasmInstance : IDisposable
     }
 
     internal bool HasEvaluateByIndex => _evaluateByIndex != null;
+
+    /// <summary>The module has the binary result exports of the stateful path.</summary>
+    internal bool HasBinaryResult => _evaluateByIndexBin != null && _variantTable != null && _binaryResultMessage != null;
+
+    /// <summary>The module has the binary result exports of the compile-cache path.</summary>
+    internal bool HasBinaryCacheResult => _evalCachedBin != null && _evalCompileBin != null && _binaryResultMessage != null;
+
+    /// <summary>
+    /// The variant table of this instance's current state (variant_table), parsed straight from
+    /// WASM memory, then freed. Call after a successful update_state.
+    /// </summary>
+    internal FlagTableEntry[] CallVariantTable()
+    {
+        if (_variantTable == null)
+            throw new EvaluatorException("variant_table export not available");
+        long packed = _variantTable();
+        int ptr = (int)((ulong)packed >> 32);
+        int len = (int)((ulong)packed & 0xFFFFFFFFL);
+        try
+        {
+            return BinaryResult.ParseVariantTable(_memory.GetSpan(ptr, len));
+        }
+        finally
+        {
+            _dealloc(ptr, len);
+        }
+    }
+
+    /// <summary>
+    /// Evaluates a flag by index with a binary result (evaluate_by_index_bin): one export call, no
+    /// result memory to read or free. An error message, if any, costs one more call.
+    /// </summary>
+    internal EvaluationResult CallEvaluateByIndexBinary(uint flagIndex, ReadOnlySpan<byte> context, FlagTableEntry entry)
+    {
+        var (contextPtr, contextLen) = WriteContext(context);
+        int code = _evaluateByIndexBin!((int)flagIndex, contextPtr, contextLen);
+        return BinaryResult.Decode(code, entry, _readMessage ??= ReadBinaryMessage);
+    }
+
+    private Func<string>? _readMessage;
+
+    /// <summary>
+    /// The error message of the last binary result: a module-owned buffer, not freed, valid until
+    /// the next binary evaluation call on this instance.
+    /// </summary>
+    private string ReadBinaryMessage()
+    {
+        long packed = _binaryResultMessage!();
+        int ptr = (int)((ulong)packed >> 32);
+        int len = (int)((ulong)packed & 0xFFFFFFFFL);
+        return len == 0 ? "" : Encoding.UTF8.GetString(_memory.GetSpan(ptr, len));
+    }
 
     /// <summary>
     /// Calls update_state on this WASM instance. Allocates memory for the config,
@@ -176,15 +244,7 @@ internal sealed class WasmInstance : IDisposable
         if (_evalCached == null || _evalCompile == null || _clearCache == null)
             throw new EvaluatorException("compile-cache exports not available");
 
-        // Content-addressed entries stay correct across generations; clearing only drops flags the
-        // current configuration may no longer use. Only move forward, so a caller still holding an
-        // older snapshot does not wipe a cache that is already current.
-        if (generation > _cacheGeneration || (limit > 0 && _cacheCount >= limit))
-        {
-            _clearCache();
-            _cacheGeneration = Math.Max(_cacheGeneration, generation);
-            _cacheCount = 0;
-        }
+        ClearCacheIfStale(generation, limit);
 
         var (contextPtr, contextLen) = WriteContext(context);
         long packed = _evalCached((long)entry.Hash, contextPtr, contextLen);
@@ -202,6 +262,49 @@ internal sealed class WasmInstance : IDisposable
         finally
         {
             _dealloc(flagPtr, entry.Payload.Length);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="CallEvaluateCached"/> with binary results (eval_cached_bin, and eval_compile_bin
+    /// on a miss), rebuilt from the flag's table entry.
+    /// </summary>
+    internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ulong generation, int limit)
+    {
+        if (_evalCachedBin == null || _evalCompileBin == null || _clearCache == null)
+            throw new EvaluatorException("binary compile-cache exports not available");
+
+        ClearCacheIfStale(generation, limit);
+
+        var (contextPtr, contextLen) = WriteContext(context);
+        int code = _evalCachedBin((long)entry.Hash, contextPtr, contextLen);
+        if (code != BinaryResult.CacheMiss)
+            return BinaryResult.Decode(code, entry.Table!, _readMessage ??= ReadBinaryMessage);
+
+        int flagPtr = _alloc(entry.Payload.Length);
+        WriteBytes(flagPtr, entry.Payload);
+        try
+        {
+            code = _evalCompileBin((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen);
+            _cacheCount++;
+        }
+        finally
+        {
+            _dealloc(flagPtr, entry.Payload.Length);
+        }
+        return BinaryResult.Decode(code, entry.Table!, _readMessage ??= ReadBinaryMessage);
+    }
+
+    // Content-addressed entries stay correct across generations; clearing only drops flags the
+    // current configuration may no longer use. Only move forward, so a caller still holding an
+    // older snapshot does not wipe a cache that is already current.
+    private void ClearCacheIfStale(ulong generation, int limit)
+    {
+        if (generation > _cacheGeneration || (limit > 0 && _cacheCount >= limit))
+        {
+            _clearCache!();
+            _cacheGeneration = Math.Max(_cacheGeneration, generation);
+            _cacheCount = 0;
         }
     }
 
