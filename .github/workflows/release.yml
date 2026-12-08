@@ -23,7 +23,6 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
       pr: ${{ steps.release.outputs.pr }}
-      python_release_created: ${{ steps.release.outputs['python--release_created'] }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release
@@ -216,32 +215,3 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # Releases created by release-please with GITHUB_TOKEN don't trigger other
-  # workflows, so the python package is built and published from here, only
-  # when it was itself released. Publishing uses PyPI trusted publishing
-  # (OIDC), as python-sdk-contrib does: no token secret.
-  build-python:
-    name: Build Python package
-    needs: release-please
-    if: needs.release-please.outputs.python_release_created == 'true'
-    uses: ./.github/workflows/python-wheels.yml
-
-  publish-python:
-    name: Publish Python package
-    needs: build-python
-    runs-on: ubuntu-latest
-    environment: publish
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: wheels-*
-          merge-multiple: true
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
-        with:
-          packages-dir: dist

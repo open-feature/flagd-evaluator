@@ -68,31 +68,6 @@ wheels = [
 ]
 
 [[package]]
-name = "flagd-evaluator"
-version = "0.1.0.dev0"
-source = { editable = "." }
-
-[package.dev-dependencies]
-dev = [
-    { name = "maturin" },
-    { name = "openfeature-flagd-core" },
-    { name = "pytest" },
-    { name = "pytest-benchmark" },
-    { name = "wasmtime" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "maturin", specifier = ">=1.16,<2.0" },
-    { name = "openfeature-flagd-core", specifier = ">=2.0.0" },
-    { name = "pytest", specifier = ">=8.4" },
-    { name = "pytest-benchmark", specifier = ">=5.2" },
-    { name = "wasmtime", specifier = ">=51.0" },
-]
-
-[[package]]
 name = "iniconfig"
 version = "2.3.1"
 source = { registry = "https://pypi.org/simple" }
@@ -278,6 +253,31 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/89/5b/defdba9f4fc0039d8ed925def0684cca964a87b1510307e852c96cf505a1/openfeature_flagd_core-2.0.0.tar.gz", hash = "sha256:b416396949ee766f791ade3c5880fb15407b774349ee13b72f5e76ccfe932ca8", size = 12825, upload-time = "2026-10-15T21:14:21.969Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7e/93/b3b06ad61d5fed8d7c444ba0bfeaa2a73d0d991c26eb3026866b9b054190/openfeature_flagd_core-2.0.0-py3-none-any.whl", hash = "sha256:1f7198cac5fd5a25907afb3500075223a8b271b960c736d05f75002ab1427214", size = 14837, upload-time = "2026-10-15T21:14:20.431Z" },
+]
+
+[[package]]
+name = "openfeature-flagd-evaluator"
+version = "0.1.0.dev0"
+source = { editable = "." }
+
+[package.dev-dependencies]
+dev = [
+    { name = "maturin" },
+    { name = "openfeature-flagd-core" },
+    { name = "pytest" },
+    { name = "pytest-benchmark" },
+    { name = "wasmtime" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "maturin", specifier = ">=1.16,<2.0" },
+    { name = "openfeature-flagd-core", specifier = ">=2.0.0" },
+    { name = "pytest", specifier = ">=8.4" },
+    { name = "pytest-benchmark", specifier = ">=5.2" },
+    { name = "wasmtime", specifier = ">=51.0" },
 ]
 
 [[package]]
