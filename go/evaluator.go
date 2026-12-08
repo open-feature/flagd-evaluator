@@ -22,9 +22,16 @@ type wasmInstance struct {
 	updateStateFn  api.Function
 	evalReusableFn api.Function
 	evalByIndexFn  api.Function // nil if unavailable
-	flagKeyBufPtr  uint32
-	contextBufPtr  uint32
-	generation     uint64 // set during UpdateState
+
+	// Binary result exports; nil if unavailable (JSON path).
+	evalByIndexBinFn api.Function
+	variantTableFn   api.Function
+	binMessageFn     api.Function
+	evalCachedBinFn  api.Function
+	evalCompileBinFn api.Function
+	flagKeyBufPtr    uint32
+	contextBufPtr    uint32
+	generation       uint64 // set during UpdateState
 
 	// Per-call scratch, reused across evaluations: the instance is held by one
 	// goroutine at a time (pool checkout), so none of these need locking.
@@ -48,6 +55,7 @@ type cacheSnapshot struct {
 	preEvaluated    map[string]*EvaluationResult
 	requiredCtxKey  map[string][]string // flag -> context keys to forward (targetingKey/$flagd.* excluded); present = filter
 	flagIndex       map[string]uint32
+	binTable        []*binaryFlag // per flag index; nil: JSON results only
 	flagSetMetadata map[string]interface{}
 	cacheFlags      map[string]cacheEntry  // compile-cache mode only
 	hashes          map[string]string      // compile-cache mode only
@@ -83,6 +91,7 @@ type FlagEvaluator struct {
 
 	compileCache      bool
 	compileCacheLimit int
+	jsonResultsOnly   bool
 }
 
 // NewFlagEvaluator creates a new flag evaluator with the given options.
@@ -127,6 +136,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		evaluationTimeout:    cfg.evaluationTimeout,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
+		jsonResultsOnly:      cfg.jsonResultsOnly,
 	}
 
 	// Store empty cache
@@ -206,6 +216,16 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 		evalByIndexFn:  evalByIndexFn,
 		flagKeyBufPtr:  flagKeyBufPtr,
 		contextBufPtr:  contextBufPtr,
+
+		variantTableFn: mod.ExportedFunction("variant_table"),
+		binMessageFn:   mod.ExportedFunction("binary_result_message"),
+	}
+	if inst.binMessageFn != nil && !e.jsonResultsOnly {
+		if inst.variantTableFn != nil {
+			inst.evalByIndexBinFn = mod.ExportedFunction("evaluate_by_index_bin")
+		}
+		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
+		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
 	}
 	if e.compileCache {
 		inst.prepareFn = mod.ExportedFunction("prepare_flags")
@@ -288,6 +308,13 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 		return result, nil
 	}
 
+	// Variant table for binary results, read once from the first instance
+	// (all instances get the same state). Without it, JSON results are used.
+	var binTable []*binaryFlag
+	if instances[0].evalByIndexBinFn != nil {
+		binTable, _ = fetchVariantTable(e.ctx, instances[0], result.FlagIndices)
+	}
+
 	// Update remaining instances in parallel
 	if len(instances) > 1 {
 		var wg sync.WaitGroup
@@ -306,6 +333,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 
 	snap := buildCacheSnapshot(result)
 	snap.generation = gen
+	snap.binTable = binTable
 
 	for _, inst := range instances {
 		inst.generation = gen

@@ -137,7 +137,13 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	if snap.cacheFlags != nil {
 		err = e.evaluateCached(callCtx, inst, snap, entry, contextBytes, out)
 	} else if flagIndex, hasIndex := snap.flagIndex[flagKey]; hasIndex && inst.evalByIndexFn != nil && filtered {
-		err = evaluateByIndex(callCtx, inst, flagIndex, contextBytes, out)
+		var done bool
+		if int(flagIndex) < len(snap.binTable) && inst.evalByIndexBinFn != nil {
+			done, err = evaluateByIndexBin(callCtx, inst, flagIndex, snap.binTable[flagIndex], contextBytes, out)
+		}
+		if !done && err == nil {
+			err = evaluateByIndex(callCtx, inst, flagIndex, contextBytes, out)
+		}
 	} else {
 		err = evaluateReusable(callCtx, inst, flagKey, contextBytes, out)
 	}
@@ -166,6 +172,28 @@ func evaluateByIndex(ctx context.Context, inst *wasmInstance, flagIndex uint32, 
 	}
 
 	return readEvalResult(ctx, inst, packed, out)
+}
+
+// evaluateByIndexBin calls the evaluate_by_index_bin WASM export and rebuilds
+// the result from the code and the flag's variant table: one WASM call, no
+// result memory. done is false when the code does not fit the table (the
+// caller then uses the JSON path).
+func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint32, flag *binaryFlag, contextBytes []byte, out *EvaluationResult) (done bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			done, err = false, fmt.Errorf("WASM panic: %v", r)
+		}
+	}()
+
+	contextPtr, contextLen, err := inst.writeContext(contextBytes)
+	if err != nil {
+		return false, err
+	}
+	code, err := inst.call(ctx, inst.evalByIndexBinFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
+	if err != nil {
+		return false, fmt.Errorf("evaluate_by_index_bin call failed: %w", err)
+	}
+	return decodeBinary(ctx, inst, uint32(code), flag, out), nil
 }
 
 // evaluateReusable calls the evaluate_reusable WASM export on a specific instance.

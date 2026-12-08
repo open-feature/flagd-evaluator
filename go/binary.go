@@ -1,0 +1,208 @@
+package evaluator
+
+// Binary evaluation result (ARCHITECTURE.md, "Binary Evaluation Result").
+//
+// evaluate_by_index_bin, eval_cached_bin and eval_compile_bin return one
+// non-negative i32 instead of a JSON result: no result memory, no dealloc, no
+// JSON parse. The host rebuilds the result from the code and a per-flag
+// variant table: from the variant_table export after each successful
+// update_state (stateful mode), or from the flag's prepare_flags payload
+// (compile-cache mode).
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"sort"
+)
+
+const (
+	binVariantMask = 0xFFFFFF // bits 0-23: variant index
+	binNoVariant   = 0xFFFFFF // no variant (value null)
+	binReasonShift = 24       // bits 24-26: reason
+	binErrorShift  = 27       // bits 27-29: error code
+	binFieldMask   = 0x7
+	binHasMessage  = 1 << 30    // bit 30: read the message with binary_result_message
+	binSignBit     = 1 << 31    // always 0 in a valid code
+	binCacheMiss   = 0x07FFFFFF // eval_cached_bin: hash not cached
+)
+
+// withJSONResultsOnly disables the binary result path (parity tests).
+func withJSONResultsOnly() Option {
+	return func(c *evaluatorConfig) { c.jsonResultsOnly = true }
+}
+
+// binReasons maps reason codes 0-6; 7 is not a reason (CACHE_MISS).
+var binReasons = [8]string{
+	ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled,
+	ReasonError, ReasonFlagNotFound, ReasonFallback, "",
+}
+
+// binErrorCodes maps error codes 1-4; 0 is "no error", 5-7 are unassigned.
+var binErrorCodes = [8]string{
+	"", ErrorFlagNotFound, ErrorParseError, ErrorTypeMismatch, ErrorGeneral, "", "", "",
+}
+
+// binaryFlag is one flag's variant table, ready to build results. It is
+// shared by all evaluations and never handed out: object and array values
+// and the metadata are copied per result, as the JSON path returns fresh ones.
+type binaryFlag struct {
+	names    []string
+	values   []interface{}
+	copy     []bool // value is an object or array
+	metadata map[string]interface{}
+}
+
+// variantTableEntry is one entry of the variant_table export's JSON array.
+type variantTableEntry struct {
+	Key          string                 `json:"key"`
+	Variants     [][]json.RawMessage    `json:"variants"`
+	FlagMetadata map[string]interface{} `json:"flagMetadata"`
+}
+
+// newBinaryFlag builds a table entry from [name, value] pairs in table order.
+func newBinaryFlag(names []string, values []interface{}, metadata map[string]interface{}) *binaryFlag {
+	f := &binaryFlag{names: names, values: values, copy: make([]bool, len(values))}
+	for i, v := range values {
+		switch v.(type) {
+		case map[string]interface{}, []interface{}:
+			f.copy[i] = true
+		}
+	}
+	if len(metadata) > 0 {
+		f.metadata = metadata
+	}
+	return f
+}
+
+// parseVariantTable parses the variant_table export's JSON array and checks
+// it against the flag indices of the same update_state. It returns nil (use
+// the JSON path) when the table does not fit them.
+func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFlag, error) {
+	var entries []variantTableEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, fmt.Errorf("failed to parse variant table: %w", err)
+	}
+	if len(entries) != len(flagIndices) {
+		return nil, fmt.Errorf("variant table has %d entries, state has %d flags", len(entries), len(flagIndices))
+	}
+	table := make([]*binaryFlag, len(entries))
+	for key, idx := range flagIndices {
+		if int(idx) >= len(entries) || entries[idx].Key != key {
+			return nil, fmt.Errorf("variant table does not match flag index %d (%q)", idx, key)
+		}
+		e := entries[idx]
+		names := make([]string, len(e.Variants))
+		values := make([]interface{}, len(e.Variants))
+		for i, pair := range e.Variants {
+			if len(pair) != 2 {
+				return nil, fmt.Errorf("variant table entry %q: malformed variant", key)
+			}
+			if err := json.Unmarshal(pair[0], &names[i]); err != nil {
+				return nil, fmt.Errorf("variant table entry %q: %w", key, err)
+			}
+			if err := json.Unmarshal(pair[1], &values[i]); err != nil {
+				return nil, fmt.Errorf("variant table entry %q: %w", key, err)
+			}
+		}
+		table[idx] = newBinaryFlag(names, values, e.FlagMetadata)
+	}
+	return table, nil
+}
+
+// binaryFlagFromPayload builds a compile-cache flag's table entry from its
+// prepare_flags payload: variants sorted by name byte-wise (sort.Strings,
+// as the core does), metadata = the payload's merged metadata.
+func binaryFlagFromPayload(payload []byte) (*binaryFlag, error) {
+	var p struct {
+		Variants map[string]interface{} `json:"variants"`
+		Metadata map[string]interface{} `json:"metadata"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(p.Variants))
+	for name := range p.Variants {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	values := make([]interface{}, len(names))
+	for i, name := range names {
+		values[i] = p.Variants[name]
+	}
+	return newBinaryFlag(names, values, p.Metadata), nil
+}
+
+// decodeBinary rebuilds the result a code stands for into out. It returns
+// false for a code that does not fit the layout or the table; the caller then
+// uses the JSON path.
+func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binaryFlag, out *EvaluationResult) bool {
+	if code&binSignBit != 0 {
+		return false
+	}
+	reason := binReasons[(code>>binReasonShift)&binFieldMask]
+	if reason == "" {
+		return false
+	}
+	errBits := (code >> binErrorShift) & binFieldMask
+	errorCode := binErrorCodes[errBits]
+	if errBits != 0 && errorCode == "" {
+		return false
+	}
+	*out = EvaluationResult{Reason: reason, ErrorCode: errorCode}
+	if index := code & binVariantMask; index != binNoVariant {
+		if int(index) >= len(f.names) {
+			return false
+		}
+		out.Variant = f.names[index]
+		out.Value = f.values[index]
+		if f.copy[index] {
+			out.Value = deepCopyJSON(out.Value)
+		}
+	}
+	if code&binHasMessage != 0 {
+		msg, ok := readBinaryMessage(ctx, inst)
+		if !ok {
+			return false
+		}
+		out.ErrorMessage = msg
+	}
+	if f.metadata != nil {
+		switch reason {
+		case ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled:
+			out.FlagMetadata = maps.Clone(f.metadata) // flat: string, number, bool
+		}
+	}
+	return true
+}
+
+// readBinaryMessage copies the error message of the instance's last binary
+// result (a module-owned buffer: not freed).
+func readBinaryMessage(ctx context.Context, inst *wasmInstance) (string, bool) {
+	packed, err := inst.call(ctx, inst.binMessageFn)
+	if err != nil {
+		return "", false
+	}
+	ptr, n := unpackPtrLen(packed)
+	view, ok := inst.module.Memory().Read(ptr, n)
+	if !ok {
+		return "", false
+	}
+	return string(view), true
+}
+
+// fetchVariantTable reads the variant table of inst's current state.
+func fetchVariantTable(ctx context.Context, inst *wasmInstance, flagIndices map[string]uint32) ([]*binaryFlag, error) {
+	packed, err := inst.call(ctx, inst.variantTableFn)
+	if err != nil {
+		return nil, fmt.Errorf("variant_table call failed: %w", err)
+	}
+	ptr, n := unpackPtrLen(packed)
+	defer inst.call(ctx, inst.deallocFn, uint64(ptr), uint64(n))
+	view, ok := inst.module.Memory().Read(ptr, n)
+	if !ok {
+		return nil, fmt.Errorf("variant table read failed at ptr=%d len=%d", ptr, n)
+	}
+	return parseVariantTable(view, flagIndices)
+}
