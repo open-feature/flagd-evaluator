@@ -113,6 +113,8 @@ pub struct FlagEvaluator {
     /// Top-level context keys each targeting flag reads (always including
     /// `targetingKey`). Flags missing from the map need the full context.
     required_context_keys: HashMap<String, Box<[String]>>,
+    /// PROTOTYPE (binary result): sorted variant names per flag index.
+    variant_names: Vec<Vec<String>>,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -140,6 +142,7 @@ impl FlagEvaluator {
             logic: create_evaluator(),
             flag_index_map: Vec::new(),
             required_context_keys: HashMap::new(),
+            variant_names: Vec::new(),
         }
     }
 
@@ -237,6 +240,14 @@ impl FlagEvaluator {
         };
 
         // Store the index-to-key mapping for evaluate_by_index lookups
+        self.variant_names = index_to_key
+            .iter()
+            .map(|k| {
+                let mut v: Vec<String> = new_parsing_result.flags[k].variants.keys().cloned().collect();
+                v.sort();
+                v
+            })
+            .collect();
         self.flag_index_map = index_to_key;
 
         // Keep the required keys to filter contexts passed to the native API
@@ -1252,6 +1263,132 @@ impl FlagEvaluator {
             JsonValue::Object(_) => "object",
         }
     }
+}
+
+// ===================== PROTOTYPE (local measurement only) =====================
+impl FlagEvaluator {
+    /// PROTOTYPE: sorted variant names per flag index (for the host variant table).
+    pub fn proto_variant_table(&self) -> Vec<(String, Vec<(String, JsonValue)>)> {
+        let state = self.state.as_ref().unwrap();
+        self.flag_index_map
+            .iter()
+            .zip(&self.variant_names)
+            .map(|(k, names)| {
+                let f = &state.flags[k];
+                (k.clone(), names.iter().map(|n| (n.clone(), f.variants[n].clone())).collect())
+            })
+            .collect()
+    }
+
+    /// PROTOTYPE binary result: Ok(code) = reason<<24 | variant_index, or
+    /// Err(result) for anything not expressible (errors, no variant).
+    pub fn proto_eval_binary(&self, index: u32, context: &str) -> Result<u32, EvaluationResult> {
+        let r = self.evaluate_flag_by_index_str(index, context);
+        if r.error_code.is_some() || r.error_message.is_some() {
+            return Err(r);
+        }
+        let Some(variant) = r.variant.as_deref() else { return Err(r) };
+        let names = &self.variant_names[index as usize];
+        let Ok(vi) = names.binary_search_by(|n| n.as_str().cmp(variant)) else { return Err(r) };
+        let reason = match r.reason {
+            ResolutionReason::Static => 0,
+            ResolutionReason::Default => 1,
+            ResolutionReason::TargetingMatch => 2,
+            ResolutionReason::Disabled => 3,
+            _ => return Err(r),
+        };
+        Ok((reason << 24) | vi as u32)
+    }
+
+    /// PROTOTYPE: run one step of the evaluation `iters` times (cumulative
+    /// steps; take deltas). Returns a checksum so nothing is optimized out.
+    ///
+    /// 0 arena reset | 1 +parse | 2 +$flagd scan | 3 +enrich (forced) |
+    /// 4 parse+scan+datalogic eval | 5 full evaluate_flag_by_index_str |
+    /// 6 5+to_json_string | 7 6+alloc/copy/dealloc | 8 serialize only |
+    /// 9 alloc/copy/dealloc only (61 B) | 10 5 + serde_json::to_writer into reused Vec |
+    /// 11 binary (proto_eval_binary)
+    pub fn proto_split(&self, index: u32, context: &str, step: u32, iters: u32) -> u64 {
+        use std::hint::black_box;
+        let flag_key = self.flag_index_map[index as usize].as_str();
+        let state = self.state.as_ref().unwrap();
+        let flag = &state.flags[flag_key];
+        let compiled: &Logic = flag.compiled_targeting.as_ref().unwrap();
+        let engine = self.logic.engine();
+        let mut sum = 0u64;
+        let pre = self.evaluate_flag_by_index_str(index, context);
+        let pre_json = pre.to_json_string();
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        for _ in 0..iters {
+            let context = black_box(context);
+            match step {
+                0..=4 => with_arena(|arena| {
+                    if step == 0 {
+                        sum += 1;
+                        return;
+                    }
+                    let v = DataValue::from_str(context, arena).unwrap();
+                    let data: &DataValue<'_> = arena.alloc(v);
+                    if step == 1 {
+                        sum += black_box(data).as_object().map_or(0, |o| o.len()) as u64;
+                        return;
+                    }
+                    let has = data
+                        .as_object()
+                        .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
+                    sum += has as u64;
+                    if step == 2 {
+                        return;
+                    }
+                    if step == 3 {
+                        let e = Self::enrich_data(flag_key, data, arena);
+                        sum += black_box(e).as_object().map_or(0, |o| o.len()) as u64;
+                        return;
+                    }
+                    let r = engine.evaluate(compiled, data, arena).unwrap();
+                    if let DataValue::String(s) = r {
+                        sum += s.len() as u64;
+                    }
+                }),
+                5 => {
+                    let r = self.evaluate_flag_by_index_str(index, context);
+                    sum += r.variant.map_or(0, |v| v.len()) as u64;
+                }
+                6 => {
+                    let r = self.evaluate_flag_by_index_str(index, context);
+                    sum += r.to_json_string().len() as u64;
+                }
+                7 => {
+                    let r = self.evaluate_flag_by_index_str(index, context);
+                    sum += proto_alloc_copy_free(&r.to_json_string());
+                }
+                8 => sum += black_box(&pre).to_json_string().len() as u64,
+                9 => {
+                    sum += proto_alloc_copy_free(black_box(&pre_json));
+                }
+                10 => {
+                    let r = self.evaluate_flag_by_index_str(index, context);
+                    buf.clear();
+                    serde_json::to_writer(&mut buf, &r).unwrap();
+                    sum += buf.len() as u64;
+                }
+                11 => sum += self.proto_eval_binary(index, context).unwrap_or(0) as u64,
+                _ => {}
+            }
+        }
+        sum
+    }
+}
+
+/// PROTOTYPE: what string_to_memory + host dealloc do, without the 32-bit pointer packing.
+fn proto_alloc_copy_free(s: &str) -> u64 {
+    let len = s.len() as u32;
+    let ptr = crate::wasm_alloc(len.max(1));
+    // SAFETY: ptr was just allocated with len bytes.
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), ptr, len as usize) };
+    let ptr = std::hint::black_box(ptr);
+    crate::wasm_dealloc(ptr, len.max(1));
+    len as u64
 }
 
 impl Default for FlagEvaluator {

@@ -2116,3 +2116,105 @@ mod adversarial_wasm_tests {
         );
     }
 }
+
+// ===================== PROTOTYPE exports (local measurement only) =====================
+
+/// Out-slot: [result_ptr, result_len] written by the prototype exports.
+static mut PROTO_OUT: [u32; 2] = [0, 0];
+
+#[cfg(target_family = "wasm")]
+thread_local! {
+    static PROTO_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(64 * 1024));
+}
+
+#[cfg(target_family = "wasm")]
+fn proto_write_fixed(result: &EvaluationResult) -> (u32, u32) {
+    PROTO_BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        serde_json::to_writer(&mut *b, result).unwrap();
+        (b.as_ptr() as u32, b.len() as u32)
+    })
+}
+
+/// Address of the out-slot (two u32: ptr, len).
+#[no_mangle]
+pub extern "C" fn proto_out_slot() -> u32 {
+    // SAFETY: only the address is taken.
+    unsafe { core::ptr::addr_of!(PROTO_OUT) as u32 }
+}
+
+/// (b) Returns the result pointer as i32; the length goes to out-slot[1]. Caller deallocs.
+#[no_mangle]
+pub extern "C" fn proto_eval_ptr(flag_index: u32, context_ptr: *const u8, context_len: u32) -> u32 {
+    let result = evaluate_by_index_internal(flag_index, context_ptr, context_len);
+    let (ptr, len) = unpack_ptr_len(string_to_memory(&result.to_json_string()));
+    // SAFETY: single-threaded WASM.
+    unsafe { PROTO_OUT[1] = len };
+    ptr as u32
+}
+
+/// (c) Result JSON in a reused buffer, returned as packed u64; no dealloc.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn proto_eval_fixed_packed(flag_index: u32, context_ptr: *const u8, context_len: u32) -> u64 {
+    let result = evaluate_by_index_internal(flag_index, context_ptr, context_len);
+    let (p, l) = proto_write_fixed(&result);
+    ((p as u64) << 32) | l as u64
+}
+
+/// (d) Result JSON in a reused buffer; returns the length, ptr in out-slot[0]; no dealloc.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn proto_eval_fixed(flag_index: u32, context_ptr: *const u8, context_len: u32) -> u32 {
+    let result = evaluate_by_index_internal(flag_index, context_ptr, context_len);
+    let (p, l) = proto_write_fixed(&result);
+    // SAFETY: single-threaded WASM.
+    unsafe { PROTO_OUT[0] = p };
+    l
+}
+
+/// Binary result: bit31 clear => reason<<24 | variant index (sorted variant names).
+/// bit31 set => JSON fallback in the reused buffer, length = low 31 bits, ptr in out-slot[0].
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn proto_eval_bin(flag_index: u32, context_ptr: *const u8, context_len: u32) -> u32 {
+    let r = wasm_evaluator::with_evaluator(|eval| {
+        // SAFETY: caller guarantees valid memory.
+        let ctx = match unsafe { context_from_memory(context_ptr, context_len) } {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        eval.proto_eval_binary(flag_index, ctx)
+    });
+    match r {
+        Ok(code) => code,
+        Err(result) => {
+            let (p, l) = proto_write_fixed(&result);
+            // SAFETY: single-threaded WASM.
+            unsafe { PROTO_OUT[0] = p };
+            l | 0x8000_0000
+        }
+    }
+}
+
+/// JSON {flagKey: [[variantName, value], ...]} in sorted-name order (variant table for the host).
+#[no_mangle]
+pub extern "C" fn proto_variant_table() -> u64 {
+    let t = wasm_evaluator::with_evaluator(|eval| eval.proto_variant_table());
+    let m: serde_json::Map<String, serde_json::Value> = t
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::to_value(v).unwrap()))
+        .collect();
+    string_to_memory(&serde_json::Value::Object(m).to_string())
+}
+
+/// In-WASM step timing: runs step `step` `iters` times inside one call.
+#[no_mangle]
+pub extern "C" fn proto_split(flag_index: u32, context_ptr: *const u8, context_len: u32, step: u32, iters: u32) -> u64 {
+    wasm_evaluator::with_evaluator(|eval| {
+        // SAFETY: caller guarantees valid memory.
+        let ctx = unsafe { context_from_memory(context_ptr, context_len) }.unwrap_or("");
+        eval.proto_split(flag_index, ctx, step, iters)
+    })
+}
