@@ -77,7 +77,7 @@
       "bump-minor-pre-major": true,
       "include-component-in-tag": true,
       "include-v-in-tag": true,
-      "changelog-path": "java/CHANGELOG.md",
+      "changelog-path": "CHANGELOG.md",
       "changelog-sections": [
         {
           "type": "feat",
@@ -139,7 +139,7 @@
       "bump-minor-pre-major": true,
       "include-component-in-tag": true,
       "include-v-in-tag": true,
-      "changelog-path": "python/CHANGELOG.md",
+      "changelog-path": "CHANGELOG.md",
       "changelog-sections": [
         {
           "type": "feat",
@@ -201,7 +201,7 @@
       "bump-minor-pre-major": true,
       "include-component-in-tag": true,
       "include-v-in-tag": true,
-      "changelog-path": "go/CHANGELOG.md",
+      "changelog-path": "CHANGELOG.md",
       "changelog-sections": [
         {
           "type": "feat",
@@ -263,7 +263,7 @@
       "bump-minor-pre-major": true,
       "include-component-in-tag": true,
       "include-v-in-tag": true,
-      "changelog-path": "js/CHANGELOG.md",
+      "changelog-path": "CHANGELOG.md",
       "changelog-sections": [
         {
           "type": "feat",
@@ -325,7 +325,7 @@
       "bump-minor-pre-major": true,
       "include-component-in-tag": true,
       "include-v-in-tag": true,
-      "changelog-path": "dotnet/CHANGELOG.md",
+      "changelog-path": "CHANGELOG.md",
       "extra-files": [
         "dotnet/src/FlagdEvaluator/FlagdEvaluator.csproj"
       ],
