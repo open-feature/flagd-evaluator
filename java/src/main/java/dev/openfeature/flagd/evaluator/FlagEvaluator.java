@@ -6,6 +6,7 @@ import run.endive.runtime.Memory;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationContextSerializer;
@@ -126,6 +127,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ExportFunction evalCompileFunction;
         final ExportFunction clearCacheFunction;
         final ExportFunction cacheLenFunction;
+
+        // Binary-result exports (null when the module lacks them or binary results are off)
+        final ExportFunction evaluateByIndexBinFunction;
+        final ExportFunction variantTableFunction;
+        final ExportFunction binaryMessageFunction;
+        final ExportFunction evalCachedBinFunction;
+        final ExportFunction evalCompileBinFunction;
         // Compile-cache bookkeeping, touched only by the thread that has this instance checked
         // out: the snapshot generation this instance's cache belongs to, and how many flags it
         // has compiled since the last clear.
@@ -137,7 +145,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ContextWriter context = new ContextWriter(4096);
         byte[] result = new byte[256];
 
-        WasmInstance(Instance instance, boolean compileCache) {
+        WasmInstance(Instance instance, boolean compileCache, boolean binaryResult) {
             this.instance = instance;
             this.updateStateFunction = instance.export("update_state");
             this.evaluateReusableFunction = instance.export("evaluate_reusable");
@@ -158,6 +166,35 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.evalCompileFunction = compileCache ? instance.export("eval_compile") : null;
             this.clearCacheFunction = compileCache ? instance.export("clear_cache") : null;
             this.cacheLenFunction = compileCache ? instance.export("cache_len") : null;
+
+            ExportFunction byIndexBin = null;
+            ExportFunction variantTable = null;
+            ExportFunction message = null;
+            ExportFunction cachedBin = null;
+            ExportFunction compileBin = null;
+            if (binaryResult) {
+                try {
+                    byIndexBin = instance.export("evaluate_by_index_bin");
+                    variantTable = instance.export("variant_table");
+                    message = instance.export("binary_result_message");
+                    if (compileCache) {
+                        cachedBin = instance.export("eval_cached_bin");
+                        compileBin = instance.export("eval_compile_bin");
+                    }
+                } catch (Exception e) {
+                    // Older WASM module without the binary-result exports: JSON results only
+                    byIndexBin = null;
+                    variantTable = null;
+                    message = null;
+                    cachedBin = null;
+                    compileBin = null;
+                }
+            }
+            this.evaluateByIndexBinFunction = byIndexBin;
+            this.variantTableFunction = variantTable;
+            this.binaryMessageFunction = message;
+            this.evalCachedBinFunction = cachedBin;
+            this.evalCompileBinFunction = compileBin;
 
             this.flagKeyBufferPtr = allocFunction.apply(MAX_FLAG_KEY_SIZE)[0];
             this.contextBufferPtr = allocFunction.apply(MAX_CONTEXT_SIZE)[0];
@@ -180,6 +217,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final Map<String, Object> flagSetMetadata;
         /** Per targeting flag with known required keys: everything the hot path needs, in one lookup. */
         final Map<String, FlagPlan> plans;
+        /** Variant table entries by flag key; null when binary results are not in use. */
+        final Map<String, BinaryResult.Flag> binaryFlags;
 
         // Compile-cache mode only (null otherwise): the host-held "cold storage".
         /** Targeting flags by key: content hash plus the payload an instance compiles on a miss. */
@@ -194,7 +233,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                       Map<String, Set<String>> requiredContextKeys,
                       Map<String, Integer> flagIndices,
                       Map<String, Object> flagSetMetadata) {
-            this(generation, preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, null, null, null);
+            this(generation, preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, null, null, null, null);
         }
 
         CacheSnapshot(long generation,
@@ -204,20 +243,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                       Map<String, Object> flagSetMetadata,
                       Map<String, CompiledFlagEntry> cacheFlags,
                       Map<String, String> hashes,
-                      ImmutableMetadata notFoundMetadata) {
+                      ImmutableMetadata notFoundMetadata,
+                      Map<String, BinaryResult.Flag> binaryFlags) {
             this.generation = generation;
             this.preEvaluated = preEvaluated;
             this.requiredContextKeys = requiredContextKeys;
             this.flagIndices = flagIndices;
             this.flagSetMetadata = flagSetMetadata;
-            this.plans = buildPlans(requiredContextKeys, flagIndices);
+            this.plans = buildPlans(requiredContextKeys, flagIndices, binaryFlags);
+            this.binaryFlags = binaryFlags;
             this.cacheFlags = cacheFlags;
             this.hashes = hashes;
             this.notFoundMetadata = notFoundMetadata;
         }
 
         private static Map<String, FlagPlan> buildPlans(
-                Map<String, Set<String>> requiredContextKeys, Map<String, Integer> flagIndices) {
+                Map<String, Set<String>> requiredContextKeys, Map<String, Integer> flagIndices,
+                Map<String, BinaryResult.Flag> binaryFlags) {
             if (requiredContextKeys.isEmpty()) {
                 return Collections.emptyMap();
             }
@@ -225,7 +267,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             for (Map.Entry<String, Set<String>> e : requiredContextKeys.entrySet()) {
                 Integer index = flagIndices.get(e.getKey());
                 plans.put(e.getKey(), new FlagPlan(index != null ? index : -1,
-                        new ContextWriter.Plan(e.getKey(), e.getValue())));
+                        new ContextWriter.Plan(e.getKey(), e.getValue()),
+                        binaryFlags != null ? binaryFlags.get(e.getKey()) : null));
             }
             return plans;
         }
@@ -237,31 +280,37 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Host-side data for one targeting flag whose required context keys are known: its
      * {@code evaluate_by_index} index (-1 if none), the precomputed parts of its context
-     * document, and the strings its results repeat.
+     * document, the strings its results repeat, and its variant table entry for binary results
+     * (null when binary results are not in use).
      */
     private static final class FlagPlan {
         final int index;
         final ContextWriter.Plan context;
         final MinimalResultDecoder.StringCache strings = new MinimalResultDecoder.StringCache();
+        final BinaryResult.Flag binary;
 
-        FlagPlan(int index, ContextWriter.Plan context) {
+        FlagPlan(int index, ContextWriter.Plan context, BinaryResult.Flag binary) {
             this.index = index;
             this.context = context;
+            this.binary = binary;
         }
     }
 
     /**
      * A targeting flag in compile-cache mode: its 64-bit content hash (the instance-side cache
      * key) and the UTF-8 payload (canonical rule with {@code $ref}s resolved, variants, default
-     * variant and merged metadata) that {@code eval_compile} compiles on a miss.
+     * variant and merged metadata) that {@code eval_compile} compiles on a miss, plus the variant
+     * table entry built from that payload for binary results (null when not in use).
      */
     private static final class CompiledFlagEntry {
         final long hash;
         final byte[] payload;
+        final BinaryResult.Flag binary;
 
-        CompiledFlagEntry(long hash, byte[] payload) {
+        CompiledFlagEntry(long hash, byte[] payload, BinaryResult.Flag binary) {
             this.hash = hash;
             this.payload = payload;
+            this.binary = binary;
         }
     }
 
@@ -282,6 +331,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // Compile-cache mode (see Builder#compileCache)
     private final boolean compileCache;
     private final int compileCacheLimit;
+
+    // Binary evaluation results (see BinaryResult); on unless turned off for tests
+    private final boolean binaryResult;
 
     /**
      * Creates a new flag evaluator with strict validation mode and default pool size.
@@ -306,10 +358,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param poolSize       the number of WASM instances in the pool
      */
     public FlagEvaluator(ValidationMode validationMode, int poolSize) {
-        this(validationMode, poolSize, false, 0);
+        this(validationMode, poolSize, false, 0, true, false);
     }
 
-    private FlagEvaluator(ValidationMode validationMode, int poolSize, boolean compileCache, int compileCacheLimit) {
+    private FlagEvaluator(ValidationMode validationMode, int poolSize, boolean compileCache, int compileCacheLimit,
+                          boolean binaryResult, boolean bytecode) {
         if (poolSize < 1) {
             throw new IllegalArgumentException("Pool size must be >= 1, got " + poolSize);
         }
@@ -320,9 +373,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         this.pool = new InstancePool<>(poolSize);
         this.compileCache = compileCache;
         this.compileCacheLimit = compileCacheLimit;
+        this.binaryResult = binaryResult;
 
         for (int i = 0; i < poolSize; i++) {
-            WasmInstance inst = createWasmInstance(validationMode, compileCache);
+            WasmInstance inst = createWasmInstance(validationMode, compileCache, binaryResult, bytecode);
             pool.add(inst);
         }
     }
@@ -353,6 +407,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         private int poolSize = Runtime.getRuntime().availableProcessors();
         private boolean compileCache;
         private int compileCacheLimit;
+        private boolean binaryResult = true;
+        private boolean bytecode;
 
         private Builder() {
         }
@@ -419,17 +475,33 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          *
          * @return a new {@link FlagEvaluator}
          */
+        /**
+         * Whether to use binary evaluation results when the WASM module has the exports (default
+         * true). Off: JSON results only. For tests that compare both paths.
+         */
+        Builder binaryResult(boolean binaryResult) {
+            this.binaryResult = binaryResult;
+            return this;
+        }
+
+        /** Run on the generated JVM bytecode, never on Redline native code. For tests. */
+        Builder bytecode(boolean bytecode) {
+            this.bytecode = bytecode;
+            return this;
+        }
+
         public FlagEvaluator build() {
-            return new FlagEvaluator(validationMode, poolSize, compileCache, compileCacheLimit);
+            return new FlagEvaluator(validationMode, poolSize, compileCache, compileCacheLimit, binaryResult, bytecode);
         }
     }
 
     /**
      * Creates a single WASM instance configured with the given validation mode.
      */
-    private static WasmInstance createWasmInstance(ValidationMode validationMode, boolean compileCache) {
-        Instance instance = WasmRuntime.createInstance();
-        WasmInstance inst = new WasmInstance(instance, compileCache);
+    private static WasmInstance createWasmInstance(
+            ValidationMode validationMode, boolean compileCache, boolean binaryResult, boolean bytecode) {
+        Instance instance = bytecode ? WasmRuntime.createBytecodeInstance() : WasmRuntime.createInstance();
+        WasmInstance inst = new WasmInstance(instance, compileCache, binaryResult);
         ExportFunction setValidationMode = instance.export("set_validation_mode");
         setValidationMode.apply(validationMode.getValue());
         return inst;
@@ -495,9 +567,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     CompletableFuture.allOf(futures).join();
                 }
 
+                // Variant table for binary results: the same on every instance (same configuration)
+                Map<String, BinaryResult.Flag> binaryFlags = readVariantTable(instances.get(0));
+
                 // Increment generation, stamp on cache and all instances
                 long gen = generation.incrementAndGet();
-                CacheSnapshot newCache = buildCacheSnapshot(gen, result);
+                CacheSnapshot newCache = buildCacheSnapshot(gen, result, binaryFlags);
                 for (WasmInstance inst : instances) {
                     inst.generation = gen;
                 }
@@ -547,7 +622,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Builds an immutable CacheSnapshot from an UpdateStateResult.
      */
-    private static CacheSnapshot buildCacheSnapshot(long generation, UpdateStateResult result) {
+    private static CacheSnapshot buildCacheSnapshot(
+            long generation, UpdateStateResult result, Map<String, BinaryResult.Flag> binaryFlags) {
         Map<String, EvaluationResult<Object>> preEval = result.getPreEvaluated();
         if (preEval == null) preEval = Collections.emptyMap();
 
@@ -568,7 +644,32 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, Object> flagSetMeta = result.getFlagSetMetadata();
         if (flagSetMeta == null) flagSetMeta = Collections.emptyMap();
 
-        return new CacheSnapshot(generation, preEval, keySets, indices, flagSetMeta);
+        return new CacheSnapshot(generation, preEval, keySets, indices, flagSetMeta, null, null, null, binaryFlags);
+    }
+
+    /**
+     * Reads the {@code variant_table} export of an instance that has just been updated: one entry
+     * per flag index. Returns null when binary results are not in use.
+     */
+    private static Map<String, BinaryResult.Flag> readVariantTable(WasmInstance inst) throws EvaluatorException {
+        if (inst.variantTableFunction == null || inst.evaluateByIndexBinFunction == null) {
+            return null;
+        }
+        try {
+            long packed = inst.variantTableFunction.apply()[0];
+            int ptr = (int) (packed >>> 32);
+            int len = (int) (packed & 0xFFFFFFFFL);
+            byte[] bytes = inst.memory.readBytes(ptr, len);
+            inst.deallocFunction.apply(ptr, len);
+            JsonNode table = OBJECT_MAPPER.readTree(bytes);
+            Map<String, BinaryResult.Flag> flags = new HashMap<>(table.size() * 2);
+            for (JsonNode entry : table) {
+                flags.put(entry.get("key").asText(), BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, entry));
+            }
+            return flags;
+        } catch (Exception e) {
+            throw new EvaluatorException("Failed to read the variant table", e);
+        }
     }
 
     /**
@@ -699,11 +800,40 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throws EvaluatorException {
         int contextLen = writeContext(inst, plan, ctx);
         try {
+            if (plan.binary != null && inst.evaluateByIndexBinFunction != null) {
+                int code = (int) inst.evaluateByIndexBinFunction.apply(plan.index, inst.contextBufferPtr, contextLen)[0];
+                EvaluationResult<T> result = binaryResult(inst, code, plan.binary);
+                if (result != null) {
+                    return result;
+                }
+                // A code that does not fit the table: evaluate again on the JSON path (the
+                // context is still in the buffer).
+            }
             long packedResult = inst.evaluateByIndexFunction.apply(plan.index, inst.contextBufferPtr, contextLen)[0];
             return readResult(type, inst, packedResult, plan.strings);
         } catch (Exception e) {
             throw new EvaluatorException("Failed to evaluate flag by index: " + plan.index, e);
         }
+    }
+
+    /**
+     * Rebuilds the result of a binary evaluation code; null when the code does not fit the layout
+     * or the table. Reads the error message from the module when the code has one.
+     */
+    private static <T> EvaluationResult<T> binaryResult(WasmInstance inst, int code, BinaryResult.Flag flag) {
+        EvaluationResult<T> result = BinaryResult.decode(code, flag);
+        if (result != null && BinaryResult.hasMessage(code)) {
+            result.setErrorMessage(readBinaryMessage(inst));
+        }
+        return result;
+    }
+
+    /** The message of the last binary result: a module-owned buffer, not freed. */
+    private static String readBinaryMessage(WasmInstance inst) {
+        long packed = inst.binaryMessageFunction.apply()[0];
+        int ptr = (int) (packed >>> 32);
+        int len = (int) (packed & 0xFFFFFFFFL);
+        return new String(readInto(inst, ptr, len), 0, len, StandardCharsets.UTF_8);
     }
 
     /**
@@ -924,11 +1054,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Collections.sort(changed);
 
         Map<String, CompiledFlagEntry> cacheFlags = new HashMap<>();
+        Map<String, BinaryResult.Flag> binaryFlags = inst.evalCachedBinFunction != null ? new HashMap<>() : null;
         if (prepared.getCacheFlags() != null) {
             for (Map.Entry<String, PrepareResult.PreparedFlag> e : prepared.getCacheFlags().entrySet()) {
                 PrepareResult.PreparedFlag f = e.getValue();
+                BinaryResult.Flag binary = null;
+                if (inst.evalCachedBinFunction != null) {
+                    try {
+                        binary = BinaryResult.Flag.fromPayload(OBJECT_MAPPER, OBJECT_MAPPER.readTree(f.getPayload()));
+                    } catch (Exception ex) {
+                        throw new EvaluatorException("Failed to read the payload of flag " + e.getKey(), ex);
+                    }
+                    binaryFlags.put(e.getKey(), binary);
+                }
                 cacheFlags.put(e.getKey(), new CompiledFlagEntry(
-                        f.getHash().longValue(), f.getPayload().getBytes(StandardCharsets.UTF_8)));
+                        f.getHash().longValue(), f.getPayload().getBytes(StandardCharsets.UTF_8), binary));
             }
         }
 
@@ -957,10 +1097,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         result.setFlagSetMetadata(prepared.getFlagSetMetadata());
 
         long gen = generation.incrementAndGet();
-        CacheSnapshot base = buildCacheSnapshot(gen, result);
+        CacheSnapshot base = buildCacheSnapshot(gen, result, null);
         this.cache = new CacheSnapshot(gen, base.preEvaluated, base.requiredContextKeys, base.flagIndices,
                 base.flagSetMetadata, Collections.unmodifiableMap(cacheFlags),
-                Collections.unmodifiableMap(new HashMap<>(hashes)), notFoundMetadata);
+                Collections.unmodifiableMap(new HashMap<>(hashes)), notFoundMetadata, binaryFlags);
         return result;
     }
 
@@ -1035,6 +1175,26 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
+
+        if (entry.binary != null && inst.evalCachedBinFunction != null) {
+            int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen)[0];
+            if (code == BinaryResult.CACHE_MISS) {
+                long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
+                try {
+                    inst.memory.write((int) flagPtr, entry.payload);
+                    code = (int) inst.evalCompileBinFunction.apply(
+                            entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen)[0];
+                    inst.cacheCount++;
+                } finally {
+                    inst.deallocFunction.apply(flagPtr, entry.payload.length);
+                }
+            }
+            EvaluationResult<T> result = binaryResult(inst, code, entry.binary);
+            if (result != null) {
+                return result;
+            }
+            // A code that does not fit the table: evaluate again on the JSON path below.
+        }
 
         long packed = inst.evalCachedFunction.apply(entry.hash, contextPtr, contextLen)[0];
         if (packed != 0) {
@@ -1119,6 +1279,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         } finally {
             pool.addAll(instances);
         }
+    }
+
+    /** Whether the current configuration is evaluated with binary results (tests). */
+    boolean binaryResultInUse() {
+        return cache.binaryFlags != null;
     }
 
     /**
