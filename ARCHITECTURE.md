@@ -34,7 +34,7 @@ src/
 
 ## WASM Exports
 
-All WASM export functions return a **packed u64**: upper 32 bits = pointer, lower 32 bits = length.
+Unless noted otherwise, WASM export functions return a **packed u64**: upper 32 bits = pointer, lower 32 bits = length. The binary result exports return an `i32` code instead (see [Binary Evaluation Result](#binary-evaluation-result)).
 
 | Export | Signature | Description |
 |--------|-----------|-------------|
@@ -44,6 +44,122 @@ All WASM export functions return a **packed u64**: upper 32 bits = pointer, lowe
 | `alloc` | `(len) -> *mut u8` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `set_validation_mode` | `(mode) -> u64` | Set strict (0) or permissive (1) validation |
+| `evaluate_by_index` | `(flag_index, ctx_ptr, ctx_len) -> u64` | Evaluate by the index from `flagIndices`, JSON result |
+| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len) -> i32` | Same evaluation, binary result code (no result memory) |
+| `variant_table` | `() -> u64` | Variant table of the current state, for binary results (caller `dealloc`s) |
+| `binary_result_message` | `() -> u64` | Error message of the last binary result (module-owned buffer, no `dealloc`) |
+| `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len) -> i32` | Compile cache: binary `eval_cached`, `CACHE_MISS` on a miss |
+| `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len) -> i32` | Compile cache: binary `eval_compile` |
+
+## Binary Evaluation Result
+
+`evaluate_by_index_bin` runs exactly the evaluation of `evaluate_by_index` (same arguments,
+same context contract: the host filters the context and adds `$flagd` and `targetingKey`), but
+returns the outcome as one non-negative `i32` instead of a JSON result. Nothing is allocated for
+the result and nothing has to be freed: one boundary crossing per evaluation. The host rebuilds
+the result from the code and a **variant table** it fetches once per configuration. The code is
+implemented in `src/binary_result.rs`; `tests/binary_result_tests.rs` checks parity with the JSON
+result.
+
+### Bit layout
+
+```
+ 31  30  29   27 26   24 23                           0
++---+---+-------+-------+------------------------------+
+| 0 | M | error | reason|        variant index         |
++---+---+-------+-------+------------------------------+
+```
+
+| Bits | Field | Values |
+|------|-------|--------|
+| 0–23 | variant index | index into the flag's `variants` in the variant table; `0xFFFFFF` = no variant (and no value) |
+| 24–26 | reason | 0 `STATIC`, 1 `DEFAULT`, 2 `TARGETING_MATCH`, 3 `DISABLED`, 4 `ERROR`, 5 `FLAG_NOT_FOUND`, 6 `FALLBACK`; 7 is not a reason (`CACHE_MISS`) |
+| 27–29 | error code | 0 none, 1 `FLAG_NOT_FOUND`, 2 `PARSE_ERROR`, 3 `TYPE_MISMATCH`, 4 `GENERAL` |
+| 30 | `M` (has message) | 1: the result has an `errorMessage`; read it with `binary_result_message` |
+| 31 | – | always 0 |
+
+`CACHE_MISS` = `0x07FFFFFF` (reason field 7, no variant), returned only by `eval_cached_bin`.
+24 bits of variant index cover every flag a WASM host can load: 2^24 distinct variant names
+take more than the 100 MB configuration limit. (Should a flag still exceed it, the result is a
+`GENERAL` error with a message.) The core never returns `SPLIT`: a `fractional` rule resolves
+with `TARGETING_MATCH`, as in flagd.
+
+### Variant table
+
+After every successful `update_state`, call `variant_table()` once. It returns (packed
+pointer/length, free it with `dealloc`) a JSON array with one entry per flag index, in index
+order (the `flagIndices` of the `update_state` response):
+
+```json
+[
+  {"key": "my-flag", "variants": [["off", false], ["on", true]], "flagMetadata": {"team": "a"}},
+  {"key": "other", "variants": [["a", {"x": 1}], ["b", null]]}
+]
+```
+
+- `variants`: `[name, value]` pairs **sorted by name, byte-wise over UTF-8**. Variant index
+  `i` in a code is `variants[i]`. Use the array order as given; don't re-sort (Java's and
+  .NET's string order is UTF-16, which differs for characters outside the BMP).
+- `flagMetadata`: the flag-set metadata (without `$`-prefixed keys) merged with the flag's
+  metadata, flag keys winning. Absent when empty.
+- Before the first successful `update_state` the table is `[]`.
+
+The table is a separate export rather than a field of the `update_state` response: hosts that
+don't use binary results pay nothing, and wrappers that parse the response strictly (Java's
+default `ObjectMapper` fails on unknown properties) keep working.
+
+### Rebuilding the result
+
+Given `code` and the flag's table entry `t`:
+
+1. `reason` = bits 24–26, `errorCode` = bits 27–29 (omitted when 0), `index` = bits 0–23.
+2. `index == 0xFFFFFF`: `value` = `null`, no `variant`. Otherwise `variant` =
+   `t.variants[index][0]`, `value` = `t.variants[index][1]`.
+3. Bit 30 set: `errorMessage` = the UTF-8 string `binary_result_message()` points to (packed
+   pointer/length into a module-owned buffer: **don't `dealloc`**; valid until the next binary
+   evaluation call on the instance). Otherwise no `errorMessage`.
+4. `flagMetadata` = `t.flagMetadata` when the reason is `STATIC`, `DEFAULT`,
+   `TARGETING_MATCH` or `DISABLED`; none otherwise.
+
+The result equals the JSON result of the same evaluation field for field. Hosts must hand out
+values the way their JSON path did: if a caller could mutate an object value or the metadata,
+copy them (or make the table immutable) so callers can't corrupt the table.
+
+**Which outcomes need what:**
+
+| Outcome | Code | Extra call |
+|---------|------|------------|
+| `STATIC` / `DEFAULT` / `TARGETING_MATCH` with a variant | reason + index | none |
+| No default variant and none selected (`DEFAULT`, `value: null`) | reason + `0xFFFFFF` | none |
+| `DISABLED` (error `FLAG_NOT_FOUND`, message, metadata) | reason + error + M | `binary_result_message` |
+| `ERROR`: `PARSE_ERROR` (bad context, rule error), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
+| `TYPE_MISMATCH` | never returned: type checks happen in the host | – |
+
+No outcome needs a JSON evaluation export: only error results need one extra call, for the
+message. Static and disabled flags are normally answered from `preEvaluated` on the host anyway.
+
+### Compile-cache path
+
+`eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` are the binary forms of
+`eval_cached` and `eval_compile`, with the same code layout and message export.
+`eval_cached_bin` returns `CACHE_MISS` when `hash` isn't cached; the host then calls
+`eval_compile_bin`. The table entry of a cached flag comes from its `prepare_flags` payload, which
+the host already holds: `variants` in the order of the payload's `variants` object (the core
+writes it sorted byte-wise over UTF-8; Go can also sort with `sort.Strings`, which compares bytes),
+and `flagMetadata` = the payload's `metadata` (absent when `{}`). Parse the payload with an
+order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wise.
+
+### Parity test, per wrapper
+
+Every wrapper adopting the binary result should run the same check: load each file of
+`testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
+`tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
+unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
+evaluate every flag against every context in `tests/fixtures/binary-result-contexts.json` (plus
+no context and, at the core level, malformed context JSON) through both the binary path and the
+JSON path, and compare the results field for field. Compare metadata (and `flagIndices`) as maps,
+not as text: the core serializes them from hash maps in no fixed order. Also check that every
+outcome of the table above occurred, so the test can't pass vacuously. See `tests/binary_result_tests.rs` (Rust) and `js/tests/binary-result.test.ts` (JS).
 
 ## Memory Model
 

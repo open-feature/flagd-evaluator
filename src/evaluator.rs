@@ -4,6 +4,7 @@
 //! and validation mode per-instance, allowing multiple independent evaluators
 //! in the same process without global state issues.
 
+use crate::binary_result::{self, BinaryResult, VariantTableEntry};
 use crate::limits::check_json_depth;
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 use crate::operators::{create_evaluator, FlagdLogic};
@@ -12,6 +13,7 @@ use crate::validation::validate_flags_config;
 use datalogic_rs::bumpalo::Bump;
 use datalogic_rs::{ArenaExt, DataValue, Engine, Logic};
 use serde_json::{Map, Value as JsonValue, Value};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -66,6 +68,25 @@ enum Selected {
     Variant(String),
 }
 
+/// What a flag evaluation resolved to, before the result is built: shared by
+/// the JSON result ([`EvaluationResult`]) and the binary result
+/// ([`crate::binary_result`]), so both make the same decisions.
+enum Resolution<'f> {
+    /// The flag is disabled.
+    Disabled,
+    /// No variant: the flag has no default variant and none was selected
+    /// (reason DEFAULT, no value).
+    NoVariant,
+    /// A variant of the flag, with reason STATIC, DEFAULT or TARGETING_MATCH.
+    Variant {
+        reason: ResolutionReason,
+        name: Cow<'f, str>,
+        value: &'f JsonValue,
+    },
+    /// An error (no metadata).
+    Error(ErrorCode, String),
+}
+
 /// Validation mode determines how validation errors are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationMode {
@@ -113,6 +134,9 @@ pub struct FlagEvaluator {
     /// Top-level context keys each targeting flag reads (always including
     /// `targetingKey`). Flags missing from the map need the full context.
     required_context_keys: HashMap<String, Box<[String]>>,
+    /// Variant names per flag index, sorted: the variant index of a binary
+    /// result is the position in this list (see [`Self::variant_table`]).
+    variant_names: Vec<Box<[String]>>,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -140,6 +164,7 @@ impl FlagEvaluator {
             logic: create_evaluator(),
             flag_index_map: Vec::new(),
             required_context_keys: HashMap::new(),
+            variant_names: Vec::new(),
         }
     }
 
@@ -236,6 +261,12 @@ impl FlagEvaluator {
             Some(new_parsing_result.flag_set_metadata.clone())
         };
 
+        // Sorted variant names per flag index, for binary results
+        self.variant_names = index_to_key
+            .iter()
+            .map(|key| sorted_variant_names(&new_parsing_result.flags[key]))
+            .collect();
+
         // Store the index-to-key mapping for evaluate_by_index lookups
         self.flag_index_map = index_to_key;
 
@@ -309,6 +340,7 @@ impl FlagEvaluator {
         self.state = None;
         self.flag_index_map.clear();
         self.required_context_keys.clear();
+        self.variant_names.clear();
     }
 
     // =========================================================================
@@ -552,17 +584,98 @@ impl FlagEvaluator {
         needs_enrichment: bool,
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> EvaluationResult {
-        // Check if flag is disabled - still return metadata per spec
-        if flag.state == "DISABLED" {
-            let merged_metadata = Self::merge_metadata(flag_set_metadata, &flag.metadata);
-            return EvaluationResult {
+        let resolution = self.resolve_flag(flag, flag_key, context, needs_enrichment);
+        Self::build_result(resolution, flag, flag_key, flag_set_metadata)
+    }
+
+    /// Builds the [`EvaluationResult`] of a [`Resolution`].
+    fn build_result(
+        resolution: Resolution<'_>,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        flag_set_metadata: &HashMap<String, JsonValue>,
+    ) -> EvaluationResult {
+        match resolution {
+            // A disabled flag still returns its metadata, per spec
+            Resolution::Disabled => EvaluationResult {
                 value: JsonValue::Null,
                 variant: None,
                 reason: ResolutionReason::Disabled,
                 error_code: Some(ErrorCode::FlagNotFound),
                 error_message: Some(format!("flag: {} is disabled", flag_key)),
-                flag_metadata: merged_metadata,
-            };
+                flag_metadata: Self::merge_metadata(flag_set_metadata, &flag.metadata),
+            },
+            Resolution::NoVariant => Self::no_variant(flag_set_metadata, flag),
+            Resolution::Variant {
+                reason,
+                name,
+                value,
+            } => {
+                let result = EvaluationResult {
+                    value: value.clone(),
+                    variant: Some(name.into_owned()),
+                    reason,
+                    error_code: None,
+                    error_message: None,
+                    flag_metadata: None,
+                };
+                // Lazy metadata: only merge if there's actually metadata
+                Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
+            }
+            Resolution::Error(code, message) => EvaluationResult::error(code, message),
+        }
+    }
+
+    /// Packs a [`Resolution`] into a binary result (see [`crate::binary_result`]),
+    /// given the flag's sorted variant names.
+    fn encode_resolution(
+        resolution: Resolution<'_>,
+        flag_key: &str,
+        variant_names: &[String],
+    ) -> BinaryResult {
+        match resolution {
+            Resolution::Disabled => BinaryResult::error(
+                &ResolutionReason::Disabled,
+                &ErrorCode::FlagNotFound,
+                format!("flag: {} is disabled", flag_key),
+            ),
+            Resolution::NoVariant => BinaryResult::variant(&ResolutionReason::Default, None),
+            Resolution::Variant { reason, name, .. } => {
+                // The name comes from the flag's variants, so it is in the
+                // list, and 24 bits cover every list a WASM host can load
+                // (2^24 names exceed the configuration size limit).
+                match binary_result::variant_index(variant_names, &name) {
+                    Some(i) if (i as u32) < binary_result::NO_VARIANT => {
+                        BinaryResult::variant(&reason, Some(i as u32))
+                    }
+                    _ => BinaryResult::error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::General,
+                        format!(
+                            "Variant '{}' of flag '{}' has no binary result index",
+                            name, flag_key
+                        ),
+                    ),
+                }
+            }
+            Resolution::Error(code, message) => {
+                BinaryResult::error(&ResolutionReason::Error, &code, message)
+            }
+        }
+    }
+
+    /// Decides what a flag evaluation resolves to, without building the
+    /// result (no value or metadata clones): the logic shared by the JSON
+    /// result and the binary result.
+    fn resolve_flag<'f>(
+        &self,
+        flag: &'f FeatureFlag,
+        flag_key: &str,
+        context: Ctx<'_>,
+        needs_enrichment: bool,
+    ) -> Resolution<'f> {
+        if flag.state == "DISABLED" {
+            return Resolution::Disabled;
         }
 
         // Check if there's no targeting rule or if it's an empty object "{}"
@@ -573,72 +686,27 @@ impl FlagEvaluator {
         };
 
         if is_empty_targeting {
-            return match flag.default_variant.as_ref() {
-                None => Self::no_variant(flag_set_metadata, flag),
-                Some(value) if value.is_empty() => Self::no_variant(flag_set_metadata, flag),
-                Some(default_variant) => match flag.variants.get(default_variant) {
-                    Some(value) => {
-                        let result =
-                            EvaluationResult::static_result(value.clone(), default_variant.clone());
-                        // Lazy metadata: only merge if there's actually metadata
-                        Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
-                    }
-                    None => EvaluationResult::error(
-                        ErrorCode::General,
-                        format!(
-                            "Default variant '{}' not found in flag variants",
-                            default_variant
-                        ),
-                    ),
-                },
-            };
+            return Self::resolve_default(flag, ResolutionReason::Static);
         }
 
         let selected = match self.run_targeting(flag, flag_key, context, needs_enrichment) {
             Ok(selected) => selected,
             Err(e) => {
-                return EvaluationResult::error(
-                    ErrorCode::ParseError,
-                    format!("Evaluation error: {}", e),
-                )
+                return Resolution::Error(ErrorCode::ParseError, format!("Evaluation error: {}", e))
             }
         };
 
-        // Check if targeting returned null - this means use default variant
+        // Targeting returned null: use the default variant
         let variant_name = match selected {
-            Selected::Null => {
-                return match flag.default_variant.as_ref() {
-                    None => Self::no_variant(flag_set_metadata, flag),
-                    Some(value) if value.is_empty() => Self::no_variant(flag_set_metadata, flag),
-                    Some(default_variant) => match flag.variants.get(default_variant) {
-                        Some(value) => {
-                            let result = EvaluationResult::default_result(
-                                value.clone(),
-                                default_variant.clone(),
-                            );
-                            Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
-                        }
-                        None => EvaluationResult::error(
-                            ErrorCode::General,
-                            format!(
-                                "Default variant '{}' not found in flag variants",
-                                default_variant
-                            ),
-                        ),
-                    },
-                };
-            }
+            Selected::Null => return Self::resolve_default(flag, ResolutionReason::Default),
             Selected::Variant(name) => name,
         };
 
         // Check for empty variant name
         if variant_name.is_empty() {
-            return match flag.default_variant.as_ref() {
-                None => Self::no_variant(flag_set_metadata, flag),
-                Some(default_variant) if default_variant.is_empty() => {
-                    Self::no_variant(flag_set_metadata, flag)
-                }
-                Some(_) => EvaluationResult::error(
+            return match flag.default_variant.as_deref() {
+                None | Some("") => Resolution::NoVariant,
+                Some(_) => Resolution::Error(
                     ErrorCode::General,
                     format!(
                         "Targeting rule returned empty variant name for flag '{}'",
@@ -650,17 +718,40 @@ impl FlagEvaluator {
 
         // Look up the variant value
         match flag.variants.get(&variant_name) {
-            Some(value) => {
-                let result = EvaluationResult::targeting_match(value.clone(), variant_name);
-                Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
-            }
-            None => EvaluationResult::error(
+            Some(value) => Resolution::Variant {
+                reason: ResolutionReason::TargetingMatch,
+                name: Cow::Owned(variant_name),
+                value,
+            },
+            None => Resolution::Error(
                 ErrorCode::General,
                 format!(
                     "Targeting rule returned variant '{}' which is not defined in flag variants",
                     variant_name
                 ),
             ),
+        }
+    }
+
+    /// The flag's default variant with `reason` (STATIC or DEFAULT), or no
+    /// variant when the flag has none.
+    fn resolve_default(flag: &FeatureFlag, reason: ResolutionReason) -> Resolution<'_> {
+        match flag.default_variant.as_deref() {
+            None | Some("") => Resolution::NoVariant,
+            Some(default_variant) => match flag.variants.get_key_value(default_variant) {
+                Some((name, value)) => Resolution::Variant {
+                    reason,
+                    name: Cow::Borrowed(name),
+                    value,
+                },
+                None => Resolution::Error(
+                    ErrorCode::General,
+                    format!(
+                        "Default variant '{}' not found in flag variants",
+                        default_variant
+                    ),
+                ),
+            },
         }
     }
 
@@ -1135,25 +1226,98 @@ impl FlagEvaluator {
         always_enrich: bool,
     ) -> EvaluationResult {
         with_arena(|arena| {
-            let data: &DataValue<'_> = if context.is_empty() {
-                arena.null()
-            } else {
-                match DataValue::from_str(context, arena) {
-                    Ok(v) => arena.alloc(v),
-                    Err(e) => {
-                        return EvaluationResult::error(
-                            ErrorCode::ParseError,
-                            format!("Failed to parse context JSON: {}", e),
-                        )
-                    }
-                }
+            let (data, needs_enrichment) = match parse_context(context, always_enrich, arena) {
+                Ok(parsed) => parsed,
+                Err(e) => return e,
             };
-            let needs_enrichment = always_enrich
-                || !data
-                    .as_object()
-                    .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
             self.evaluate_ctx(flag_key, Ctx::Data(data, arena), None, needs_enrichment)
         })
+    }
+
+    /// [`Self::evaluate_flag_by_index_str`] as a binary result (see
+    /// [`crate::binary_result`]): the same evaluation, packed into a `u32`
+    /// (plus the error message, if any) instead of an [`EvaluationResult`].
+    /// No value or metadata is cloned.
+    ///
+    /// A host rebuilds the result from the code and [`Self::variant_table`].
+    pub fn evaluate_flag_by_index_bin(&self, index: u32, context: &str) -> BinaryResult {
+        // The same checks in the same order as `evaluate_flag_by_index_str`.
+        let Some(flag_key) = self.flag_index_map.get(index as usize) else {
+            return BinaryResult::error(
+                &ResolutionReason::Error,
+                &ErrorCode::FlagNotFound,
+                format!("No flag at index {}", index),
+            );
+        };
+        with_arena(|arena| {
+            let (data, needs_enrichment) = match parse_context(context, false, arena) {
+                Ok(parsed) => parsed,
+                Err(e) => return BinaryResult::from_variantless(e),
+            };
+            let Some(state) = &self.state else {
+                return BinaryResult::error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::General,
+                    "No flag configuration loaded".to_string(),
+                );
+            };
+            let Some(flag) = state.flags.get(flag_key.as_str()) else {
+                // Unreachable: every index names a flag of the state.
+                return BinaryResult::error(
+                    &ResolutionReason::FlagNotFound,
+                    &ErrorCode::FlagNotFound,
+                    format!("Flag '{}' not found in configuration", flag_key),
+                );
+            };
+            let resolution =
+                self.resolve_flag(flag, flag_key, Ctx::Data(data, arena), needs_enrichment);
+            Self::encode_resolution(resolution, flag_key, &self.variant_names[index as usize])
+        })
+    }
+
+    /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
+    /// sorted variant names (the compile cache keeps them per flag).
+    pub fn evaluate_detached_bin(
+        &self,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        variant_names: &[String],
+        context: &str,
+    ) -> BinaryResult {
+        with_arena(|arena| {
+            let (data, needs_enrichment) = match parse_context(context, false, arena) {
+                Ok(parsed) => parsed,
+                Err(e) => return BinaryResult::from_variantless(e),
+            };
+            let resolution =
+                self.resolve_flag(flag, flag_key, Ctx::Data(data, arena), needs_enrichment);
+            Self::encode_resolution(resolution, flag_key, variant_names)
+        })
+    }
+
+    /// The variant table of the current configuration: one entry per flag
+    /// index, with the flag's variants sorted by name (the variant index of a
+    /// binary result) and the metadata of its results without an error.
+    /// Empty without a configuration.
+    pub fn variant_table(&self) -> Vec<VariantTableEntry<'_>> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        self.flag_index_map
+            .iter()
+            .zip(&self.variant_names)
+            .map(|(key, names)| {
+                let flag = &state.flags[key];
+                VariantTableEntry {
+                    key,
+                    variants: names
+                        .iter()
+                        .map(|name| (name.as_str(), &flag.variants[name]))
+                        .collect(),
+                    flag_metadata: Self::merge_metadata(&state.flag_set_metadata, &flag.metadata),
+                }
+            })
+            .collect()
     }
 
     /// Evaluates a standalone flag (not part of this evaluator's state) against
@@ -1169,22 +1333,10 @@ impl FlagEvaluator {
     ) -> EvaluationResult {
         let no_flag_set_metadata = HashMap::new();
         with_arena(|arena| {
-            let data: &DataValue<'_> = if context.is_empty() {
-                arena.null()
-            } else {
-                match DataValue::from_str(context, arena) {
-                    Ok(v) => arena.alloc(v),
-                    Err(e) => {
-                        return EvaluationResult::error(
-                            ErrorCode::ParseError,
-                            format!("Failed to parse context JSON: {}", e),
-                        )
-                    }
-                }
+            let (data, needs_enrichment) = match parse_context(context, false, arena) {
+                Ok(parsed) => parsed,
+                Err(e) => return e,
             };
-            let needs_enrichment = !data
-                .as_object()
-                .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
             self.evaluate_flag_core(
                 flag,
                 flag_key,
@@ -1268,6 +1420,42 @@ enum ExpectedType {
     Integer,
     Float,
     Object,
+}
+
+/// The flag's variant names, sorted (byte-wise over UTF-8).
+pub(crate) fn sorted_variant_names(flag: &FeatureFlag) -> Box<[String]> {
+    let mut names: Vec<String> = flag.variants.keys().cloned().collect();
+    names.sort_unstable();
+    names.into_boxed_slice()
+}
+
+/// Parses an evaluation context given as JSON text (empty text is no context)
+/// into the arena, and tells whether it needs enrichment: always with
+/// `always_enrich`, otherwise only when it has no `$flagd`.
+#[allow(clippy::result_large_err)]
+fn parse_context<'a>(
+    context: &'a str,
+    always_enrich: bool,
+    arena: &'a Bump,
+) -> Result<(&'a DataValue<'a>, bool), EvaluationResult> {
+    let data: &DataValue<'_> = if context.is_empty() {
+        arena.null()
+    } else {
+        match DataValue::from_str(context, arena) {
+            Ok(v) => arena.alloc(v),
+            Err(e) => {
+                return Err(EvaluationResult::error(
+                    ErrorCode::ParseError,
+                    format!("Failed to parse context JSON: {}", e),
+                ))
+            }
+        }
+    };
+    let needs_enrichment = always_enrich
+        || !data
+            .as_object()
+            .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
+    Ok((data, needs_enrichment))
 }
 
 /// Reads a targeting result as a variant selection.

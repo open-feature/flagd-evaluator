@@ -1,0 +1,29 @@
+[
+  {},
+  {"targetingKey": "user-1"},
+  {"targetingKey": "5c3d8535-f81a-4478-a6d3-afaa4d51199e"},
+  {
+    "targetingKey": "user-2",
+    "email": "jobs@orange.com",
+    "tier": "premium",
+    "color": "yellow",
+    "version": "2.0.0",
+    "id": "abc123xyz",
+    "num": "abc-xyz",
+    "user": {"name": "alice"},
+    "time": 1
+  },
+  {
+    "targetingKey": "user-3",
+    "email": "ballmer@macrosoft.com",
+    "tier": "basic",
+    "color": "red",
+    "version": "1.0.0",
+    "id": "zzz",
+    "num": 1,
+    "time": 9999999999
+  },
+  {"version": "3.1.0", "color": "blue", "user": {"name": "bob"}},
+  {"version": "not-a-version", "num": 5, "color": null, "tier": ["premium"]},
+  {"targetingKey": "abc", "hashing_input": "x", "missing_key": "y", "version": "v1.0.0"}
+]

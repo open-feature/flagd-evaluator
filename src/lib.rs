@@ -157,6 +157,7 @@ fn init_panic_hook() {
     });
 }
 
+pub mod binary_result;
 pub mod compile_cache;
 pub mod error;
 pub mod evaluator;
@@ -525,6 +526,121 @@ pub extern "C" fn evaluate_by_index(
     string_to_memory(&result.to_json_string())
 }
 
+thread_local! {
+    /// The error message of the last binary result, read with
+    /// [`binary_result_message`]. Kept until the next binary evaluation.
+    static BINARY_MESSAGE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Returns a binary result's code and keeps its message for
+/// [`binary_result_message`].
+fn finish_binary(result: binary_result::BinaryResult) -> u32 {
+    BINARY_MESSAGE.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        if let Some(message) = &result.message {
+            m.push_str(message);
+        }
+    });
+    result.code
+}
+
+/// Runs a binary evaluation, turning a panic into a GENERAL error.
+fn run_binary(f: impl FnOnce() -> binary_result::BinaryResult + std::panic::UnwindSafe) -> u32 {
+    init_panic_hook();
+    let result = std::panic::catch_unwind(f).unwrap_or_else(|_| {
+        binary_result::BinaryResult::error(
+            &ResolutionReason::Error,
+            &ErrorCode::General,
+            "Evaluation panic".to_string(),
+        )
+    });
+    finish_binary(result)
+}
+
+/// Evaluates a feature flag by numeric index and returns a binary result.
+///
+/// The same evaluation as [`evaluate_by_index`] (same arguments, same
+/// context contract), packed into one `i32` instead of a JSON result: no
+/// result memory is allocated and nothing has to be freed. The bit layout is
+/// documented in [`binary_result`] and ARCHITECTURE.md.
+///
+/// The host rebuilds the result from the code and the table it fetched with
+/// [`variant_table`] after each `update_state`. When the code has bit 30
+/// (`HAS_MESSAGE`) set, the host reads the error message with
+/// [`binary_result_message`] before its next evaluation call.
+///
+/// # Safety
+/// The caller must ensure `context_ptr` points to `context_len` readable bytes
+/// (or is null with `context_len` = 0). Input buffers are not freed.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn evaluate_by_index_bin(
+    flag_index: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+) -> u32 {
+    run_binary(|| {
+        wasm_evaluator::with_evaluator(|eval| {
+            // The same checks in the same order as `evaluate_by_index_internal`.
+            if eval.get_state().is_none() {
+                return binary_result::BinaryResult::error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::FlagNotFound,
+                    "Flag state not initialized. Call update_state first.".to_string(),
+                );
+            }
+            // SAFETY: The caller guarantees valid memory regions
+            let context = match unsafe { context_from_memory(context_ptr, context_len) } {
+                Ok(v) => v,
+                Err(e) => return binary_result::BinaryResult::from_variantless(e),
+            };
+            eval.evaluate_flag_by_index_bin(flag_index, context)
+        })
+    })
+}
+
+/// The error message of the last binary result (`evaluate_by_index_bin`,
+/// `eval_cached_bin`, `eval_compile_bin`) whose code has bit 30
+/// (`HAS_MESSAGE`) set.
+///
+/// # Returns
+/// A packed u64 (pointer in the upper 32 bits, length in the lower 32 bits) of
+/// the UTF-8 message, in a buffer the module owns: do **not** `dealloc` it.
+/// It stays valid until the next binary evaluation call. Length 0 when the
+/// last binary result had no message.
+#[no_mangle]
+pub extern "C" fn binary_result_message() -> u64 {
+    BINARY_MESSAGE.with(|m| {
+        let m = m.borrow();
+        pack_ptr_len(m.as_ptr(), m.len() as u32)
+    })
+}
+
+/// Returns the variant table of the current configuration, for hosts using
+/// [`evaluate_by_index_bin`]: a JSON array with one entry per flag index,
+///
+/// ```json
+/// [{"key": "my-flag", "variants": [["off", false], ["on", true]], "flagMetadata": {"team": "a"}}]
+/// ```
+///
+/// with each flag's `[name, value]` pairs sorted by name (byte-wise over
+/// UTF-8; variant index `i` is `variants[i]`) and the metadata of its results
+/// without an error (absent when there is none). `[]` before the first
+/// successful `update_state`. Call it once after every successful
+/// `update_state`.
+///
+/// # Returns
+/// A packed u64 (pointer in the upper 32 bits, length in the lower 32 bits) of
+/// the JSON text. The caller must free it with `dealloc`.
+#[no_mangle]
+pub extern "C" fn variant_table() -> u64 {
+    let json = wasm_evaluator::with_evaluator(|eval| {
+        serde_json::to_string(&eval.variant_table()).unwrap_or_else(|_| "[]".to_string())
+    });
+    string_to_memory(&json)
+}
+
 // ============================================================================
 // Spike: per-instance compile cache (see `compile_cache`)
 // ============================================================================
@@ -617,6 +733,63 @@ pub extern "C" fn eval_compile(
     })
     .unwrap_or_else(|_| EvaluationResult::error(ErrorCode::General, "Evaluation panic"));
     string_to_memory(&result.to_json_string())
+}
+
+/// [`eval_cached`] as a binary result (see [`evaluate_by_index_bin`]):
+/// returns `CACHE_MISS` (`0x07FFFFFF`) when `hash` is not cached, else the
+/// code. The variant table entry of a cached flag comes from its payload
+/// (see ARCHITECTURE.md).
+///
+/// # Safety
+/// `context_ptr` must point to `context_len` readable bytes (or be null).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len: u32) -> u32 {
+    run_binary(|| {
+        // SAFETY: The caller guarantees valid memory regions
+        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
+            Ok(v) => v,
+            Err(e) => return binary_result::BinaryResult::from_variantless(e),
+        };
+        compile_cache::eval_cached_bin(hash, context).unwrap_or(binary_result::BinaryResult {
+            code: binary_result::CACHE_MISS,
+            message: None,
+        })
+    })
+}
+
+/// [`eval_compile`] as a binary result (see [`evaluate_by_index_bin`]).
+///
+/// # Safety
+/// `flag_ptr` / `context_ptr` must point to readable bytes of the given lengths.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_compile_bin(
+    hash: u64,
+    flag_ptr: *const u8,
+    flag_len: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+) -> u32 {
+    run_binary(|| {
+        // SAFETY: The caller guarantees valid memory regions
+        let payload = match unsafe { memory::str_from_memory(flag_ptr, flag_len) } {
+            Ok(s) => s,
+            Err(e) => {
+                return binary_result::BinaryResult::error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::ParseError,
+                    format!("Failed to read flag payload: {}", e),
+                )
+            }
+        };
+        // SAFETY: The caller guarantees valid memory regions
+        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
+            Ok(v) => v,
+            Err(e) => return binary_result::BinaryResult::from_variantless(e),
+        };
+        compile_cache::eval_compile_bin(hash, payload, context)
+    })
 }
 
 /// Drops every cached flag in this instance; returns how many there were.
@@ -1637,6 +1810,68 @@ mod wasm_tests {
             context2_bytes.len() as u32,
         );
         assert_eq!(result2.value, json!(false));
+    }
+
+    #[test]
+    fn test_wasm_evaluate_by_index_bin_exports() {
+        use crate::binary_result::{HAS_MESSAGE, NO_VARIANT, REASON_SHIFT, VARIANT_MASK};
+        let _guard = reset_wasm_evaluator();
+
+        // Packed pointers are 32-bit (WASM); natively, read the buffers the
+        // exports return directly.
+        let message = || BINARY_MESSAGE.with(|m| m.borrow().clone());
+        let table_json = || {
+            wasm_evaluator::with_evaluator(|eval| {
+                serde_json::to_string(&eval.variant_table()).unwrap()
+            })
+        };
+
+        // Before update_state: an error with a message, and an empty table.
+        let code = evaluate_by_index_bin(0, std::ptr::null(), 0);
+        assert_ne!(code & HAS_MESSAGE, 0);
+        assert_eq!(
+            message(),
+            evaluate_by_index_internal(0, std::ptr::null(), 0)
+                .error_message
+                .unwrap()
+        );
+        assert_eq!(table_json(), "[]");
+
+        let config = r#"{"flags": {"f": {
+            "state": "ENABLED",
+            "variants": {"on": true, "off": false},
+            "defaultVariant": "off",
+            "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", null]}
+        }}}"#;
+        let response: Value = serde_json::from_str(&update_state_wasm(config)).unwrap();
+        let index = response["flagIndices"]["f"].as_u64().unwrap() as u32;
+
+        let table: Value = serde_json::from_str(&table_json()).unwrap();
+        assert_eq!(
+            table,
+            json!([{"key": "f", "variants": [["off", false], ["on", true]]}])
+        );
+
+        let ctx =
+            r#"{"role": "admin", "targetingKey": "", "$flagd": {"flagKey": "f", "timestamp": 1}}"#;
+        let code = evaluate_by_index_bin(index, ctx.as_ptr(), ctx.len() as u32);
+        assert_eq!(
+            code,
+            1 | (2 << REASON_SHIFT),
+            "TARGETING_MATCH, variant 'on'"
+        );
+        assert_eq!(message(), "", "no message after a success");
+
+        let ctx = r#"{"role": "user"}"#;
+        let code = evaluate_by_index_bin(index, ctx.as_ptr(), ctx.len() as u32);
+        assert_eq!(code, (1 << REASON_SHIFT), "DEFAULT, variant 'off'");
+
+        let bad = "{nope";
+        let code = evaluate_by_index_bin(index, bad.as_ptr(), bad.len() as u32);
+        assert_eq!(code & VARIANT_MASK, NO_VARIANT);
+        assert_ne!(code & HAS_MESSAGE, 0);
+        let json_result = evaluate_by_index_internal(index, bad.as_ptr(), bad.len() as u32);
+        assert_eq!(message(), json_result.error_message.unwrap());
     }
 
     #[test]

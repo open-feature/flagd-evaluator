@@ -40,6 +40,7 @@ jobs:
           cargo test --lib --verbose -- --test-threads=1
           cargo test --test integration_tests --verbose -- --test-threads=1
           cargo test --test gherkin_tests --verbose
+          cargo test --test binary_result_tests --verbose
 
   clippy:
     name: Clippy
@@ -158,6 +159,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The binary result parity test runs over the flagd-testbed flags.
+          submodules: true
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
