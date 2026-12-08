@@ -1,7 +1,7 @@
 import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
-import { buildBinaryTable, decodeBinaryResult } from "./binary-result.js";
+import { buildBinaryTable, cloneJson, decodeBinaryResult } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
 import type {
   EvaluationResult,
@@ -121,9 +121,12 @@ export class FlagEvaluator {
     return result;
   }
 
-  /** Returns the flag-set level metadata from the most recent updateState() call. */
+  /**
+   * Returns the flag-set level metadata from the most recent updateState()
+   * call, as a copy the caller may modify.
+   */
   getFlagSetMetadata(): Record<string, unknown> {
-    return this.cache.flagSetMetadata;
+    return cloneJson(this.cache.flagSetMetadata) as Record<string, unknown>;
   }
 
   /** Evaluate a flag against the provided context. */
@@ -131,9 +134,10 @@ export class FlagEvaluator {
     flagKey: string,
     context?: Record<string, unknown>,
   ): EvaluationResult {
-    // Fast path: pre-evaluated cache hit (static/disabled flags)
+    // Fast path: pre-evaluated cache hit (static/disabled flags). The cached
+    // result is shared: hand out a copy, like the other paths' fresh results.
     const cached = this.cache.preEvaluated.get(flagKey);
-    if (cached) return cached;
+    if (cached) return copyResult(cached);
 
     // Determine context serialization strategy. The filtered serializer
     // handles an empty or undefined context itself (it yields the same JSON as
@@ -246,12 +250,47 @@ export class FlagEvaluator {
   }
 }
 
-/** Build a CacheSnapshot from the WASM update_state response. */
+/**
+ * A copy of a cached result the caller may modify: a new result object (with
+ * the JSON result's property order), an object or array value deep-copied,
+ * and a copy of the metadata. Primitive values (the common case) need no copy.
+ */
+function copyResult(cached: EvaluationResult): EvaluationResult {
+  let value = cached.value;
+  if (value !== null && typeof value === "object") value = cloneJson(value);
+  const result: EvaluationResult =
+    cached.variant === undefined
+      ? { value, reason: cached.reason }
+      : { value, variant: cached.variant, reason: cached.reason };
+  if (cached.errorCode !== undefined) result.errorCode = cached.errorCode;
+  if (cached.errorMessage !== undefined) result.errorMessage = cached.errorMessage;
+  if (cached.flagMetadata !== undefined) result.flagMetadata = copyMetadata(cached.flagMetadata);
+  return result;
+}
+
+/**
+ * A copy of flag metadata. Its values are primitives in a valid config; a
+ * nested value (permissive validation) is deep-copied.
+ */
+function copyMetadata(md: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...md };
+  for (const key in out) {
+    const v = out[key];
+    if (v !== null && typeof v === "object") out[key] = cloneJson(v);
+  }
+  return out;
+}
+
+/**
+ * Build a CacheSnapshot from the WASM update_state response. Cached results
+ * and metadata are copies: the response is returned to the caller, who may
+ * modify it.
+ */
 function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
   const preEvaluated = new Map<string, EvaluationResult>();
   if (result.preEvaluated) {
     for (const [key, val] of Object.entries(result.preEvaluated)) {
-      preEvaluated.set(key, val);
+      preEvaluated.set(key, cloneJson(val) as EvaluationResult);
     }
   }
 
@@ -269,5 +308,6 @@ function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
     }
   }
 
-  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata: result.flagSetMetadata ?? {} };
+  const flagSetMetadata = cloneJson(result.flagSetMetadata ?? {}) as Record<string, unknown>;
+  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata };
 }
