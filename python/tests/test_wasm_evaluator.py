@@ -5,9 +5,11 @@ between the PyO3 (FlagEvaluator) and WASM (WasmFlagEvaluator) implementations.
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
+import wasmtime
 
 import flagd_evaluator_wasm
 from flagd_evaluator_wasm import WasmFlagEvaluator
@@ -535,6 +537,155 @@ class TestBufferBounds:
 
 
 # ---------------------------------------------------------------------------
+# Host functions (see HOST_FUNCTIONS.md)
+#
+# The core calls host::get_current_time_unix_seconds when it adds $flagd to
+# the context itself: for an empty context, and on the evaluate_reusable path.
+# ---------------------------------------------------------------------------
+
+_HOUR = 3600
+
+
+def _host_config(now: int) -> dict:
+    window = {
+        "and": [
+            {">": [{"var": "$flagd.timestamp"}, now - _HOUR]},
+            {"<": [{"var": "$flagd.timestamp"}, now + _HOUR]},
+        ]
+    }
+    # A var path computed at evaluation time: no requiredContextKeys, so the
+    # wrapper takes evaluate_reusable.
+    dynamic_role = {"==": [{"var": {"cat": ["ro", "le"]}}, "admin"]}
+    return {
+        "flags": {
+            "targeted": _BOUNDS_CONFIG["flags"]["targeted"],
+            "timestamp-window": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "defaultVariant": "off",
+                "targeting": {"if": [window, "on", "off"]},
+            },
+            "timestamp-past": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "defaultVariant": "off",
+                "targeting": {
+                    "if": [{"<": [{"var": "$flagd.timestamp"}, now - _HOUR]}, "on", "off"]
+                },
+            },
+            "dynamic": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "defaultVariant": "off",
+                "targeting": {"if": [dynamic_role, "on", "off"]},
+            },
+            "dynamic-timestamp": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "defaultVariant": "off",
+                "targeting": {"if": [{"and": [dynamic_role, window]}, "on", "off"]},
+            },
+        }
+    }
+
+
+@pytest.fixture(params=[True, False], ids=["binary", "json"])
+def host_evaluator(request):
+    evaluator = WasmFlagEvaluator(binary_result=request.param)
+    assert evaluator.update_state(_host_config(int(time.time())))["success"] is True
+    yield evaluator
+    evaluator.close()
+
+
+def _assert_host_evaluator_usable(evaluator):
+    """The instance still evaluates and accepts new state."""
+    _assert_still_usable(evaluator)
+    assert evaluator.update_state(_host_config(int(time.time())))["success"] is True
+    _assert_still_usable(evaluator)
+    assert evaluator.evaluate_bool("timestamp-window", {}, False) is True
+
+
+class TestHostFunctions:
+    def test_empty_context_on_a_targeting_flag(self, host_evaluator):
+        """An empty context leaves $flagd enrichment to the core."""
+        assert "targeted" in host_evaluator._flag_indices
+        result = host_evaluator.evaluate("targeted", {})
+        assert result["reason"] == "TARGETING_MATCH", result
+        assert result["variant"] == "off"
+        _assert_host_evaluator_usable(host_evaluator)
+
+    def test_evaluate_reusable_path(self, host_evaluator):
+        """A flag without requiredContextKeys goes through evaluate_reusable."""
+        assert "dynamic" not in host_evaluator._required_context_keys
+        assert host_evaluator.evaluate_bool("dynamic", {"role": "admin"}, False) is True
+        assert host_evaluator.evaluate_bool("dynamic", {"role": "user"}, True) is False
+        assert host_evaluator.evaluate_bool("dynamic", {}, True) is False
+        _assert_host_evaluator_usable(host_evaluator)
+
+    def test_timestamp_from_the_host_on_the_index_path(self, host_evaluator):
+        """$flagd.timestamp is the current time in seconds: not 0, not millis."""
+        result = host_evaluator.evaluate("timestamp-window", {})
+        assert result["reason"] == "TARGETING_MATCH", result
+        assert result["value"] is True
+        assert host_evaluator.evaluate_bool("timestamp-past", {}, True) is False
+        _assert_host_evaluator_usable(host_evaluator)
+
+    def test_timestamp_from_the_host_on_the_reusable_path(self, host_evaluator):
+        assert "dynamic-timestamp" not in host_evaluator._required_context_keys
+        assert host_evaluator.evaluate_bool("dynamic-timestamp", {"role": "admin"}, False) is True
+        assert host_evaluator.evaluate_bool("dynamic-timestamp", {}, True) is False
+        _assert_host_evaluator_usable(host_evaluator)
+
+    def test_every_import_of_the_module_has_a_host_function(self):
+        engine = wasmtime.Engine()
+        module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
+        store = wasmtime.Store(engine)
+        imports = [(imp.module, imp.name) for imp in module.imports]
+        assert ("host", "get_current_time_unix_seconds") in imports
+        for module_name, name in imports:
+            assert flagd_evaluator_wasm._host_function(store, module_name, name) is not None, name
+
+    @pytest.mark.parametrize(
+        "module_name, name",
+        [
+            # Prefix entries get a made-up wasm-bindgen hash suffix.
+            (module_name, pattern + "0123456789abcdef" if pattern.endswith("_") else pattern)
+            for module_name, pattern, *_, access_caller in flagd_evaluator_wasm._HOST_FUNCTIONS
+            # Those return nothing and need the caller's memory.
+            if not access_caller
+        ],
+    )
+    def test_host_function_returns_what_its_type_declares(self, module_name, name):
+        """Calling through wasmtime converts the return value by the FuncType:
+        a list for a single result raises TypeError (the original bug)."""
+        store = wasmtime.Store()
+        func = flagd_evaluator_wasm._host_function(store, module_name, name)
+        func_type = func.type(store)
+        result = func(store, *[0] * len(func_type.params))
+        if not func_type.results:
+            assert result is None
+            return
+        assert len(func_type.results) == 1
+        kind = str(func_type.results[0])
+        assert isinstance(result, float if kind == "f64" else int), (kind, result)
+        now = time.time()
+        if name == "get_current_time_unix_seconds":
+            assert abs(result - now) < 5
+        if name.startswith("__wbg_getTime_"):
+            assert abs(result / 1000 - now) < 5
+
+    def test_unknown_import_is_rejected(self):
+        store = wasmtime.Store()
+        assert flagd_evaluator_wasm._host_function(store, "host", "something_else") is None
+        assert flagd_evaluator_wasm._host_function(store, "env", "get_current_time_unix_seconds") is None
+
+    def test_unknown_flag_with_and_without_context(self, host_evaluator):
+        for context in ({}, {"email": "x"}):
+            assert host_evaluator.evaluate("no-such-flag", context)["errorCode"] == "FLAG_NOT_FOUND"
+        _assert_host_evaluator_usable(host_evaluator)
+
+
+# ---------------------------------------------------------------------------
 # Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md)
 # ---------------------------------------------------------------------------
 
@@ -571,24 +722,6 @@ def _canonical(result: dict) -> tuple:
     return list(result), json.dumps(result, sort_keys=True)
 
 
-def _reaches_core_enrichment(evaluator: WasmFlagEvaluator, key: str, context: dict) -> bool:
-    """True when the wrapper leaves context enrichment to the core: an empty
-    context, or a flag off the index path (evaluate_reusable).
-
-    The core then calls the host's get_current_time_unix_seconds, whose Python
-    implementation returns a list instead of an int; wasmtime-py raises a
-    TypeError and the trap leaves the instance unusable. That is a separate,
-    pre-existing bug on both paths; the parity test skips these evaluations.
-    """
-    if key in evaluator._pre_evaluated:
-        return False
-    return (
-        not context
-        or key not in evaluator._flag_indices
-        or key not in evaluator._required_context_keys
-    )
-
-
 def _outcome(result: dict) -> str:
     return f"{result['reason']}/{result.get('errorCode')}/{'variant' in result}"
 
@@ -618,8 +751,6 @@ def _binary_parity(binary: WasmFlagEvaluator, reference: WasmFlagEvaluator):
             assert a["flagIndices"] == b["flagIndices"], name
             for key in [*config["flags"], "no-such-flag"]:
                 for context in _BINARY_CONTEXTS:
-                    if _reaches_core_enrichment(reference, key, context):
-                        continue
                     got = binary.evaluate(key, context)
                     want = reference.evaluate(key, context)
                     if _canonical(got) != _canonical(want):
@@ -648,6 +779,10 @@ class TestBinaryResult:
     def test_matches_the_json_result(self, binary_pair):
         mismatches, checked, decoded = _binary_parity(*binary_pair)
         assert not mismatches, mismatches[:5]
+        # Every flag (and an unknown key) against every context: nothing skipped.
+        assert checked == sum(
+            (len(config["flags"]) + 1) * len(_BINARY_CONTEXTS) for _, config in _binary_configs()
+        )
         assert checked > (1000 if _testbed_present() else 50)
         # Static and disabled flags are answered from preEvaluated on the host,
         # so the binary path sees the outcomes of flags with targeting.
