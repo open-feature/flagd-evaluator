@@ -57,6 +57,25 @@ pub struct FlagEvaluator {
     logic: DataLogic,
     /// Index-to-flag-key mapping for O(1) evaluate_by_index lookups
     flag_index_map: Vec<String>,
+    /// Top-level context keys each targeting flag reads (always including
+    /// `targetingKey`). Flags missing from the map need the full context.
+    required_context_keys: HashMap<String, Box<[String]>>,
+}
+
+/// Evaluation context as passed by the caller: owned (values can be moved out)
+/// or borrowed (only the values that are needed get cloned).
+enum ContextArg<'a> {
+    Owned(Value),
+    Borrowed(&'a Value),
+}
+
+impl ContextArg<'_> {
+    fn into_owned(self) -> Value {
+        match self {
+            ContextArg::Owned(value) => value,
+            ContextArg::Borrowed(value) => value.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -66,6 +85,7 @@ impl std::fmt::Debug for FlagEvaluator {
             .field("validation_mode", &self.validation_mode)
             .field("logic", &"<DataLogic>")
             .field("flag_index_map", &self.flag_index_map)
+            .field("required_context_keys", &self.required_context_keys)
             .finish()
     }
 }
@@ -82,6 +102,7 @@ impl FlagEvaluator {
             validation_mode,
             logic: create_evaluator(),
             flag_index_map: Vec::new(),
+            required_context_keys: HashMap::new(),
         }
     }
 
@@ -181,6 +202,12 @@ impl FlagEvaluator {
         // Store the index-to-key mapping for evaluate_by_index lookups
         self.flag_index_map = index_to_key;
 
+        // Keep the required keys to filter contexts passed to the native API
+        self.required_context_keys = required_context_keys
+            .iter()
+            .map(|(key, keys)| (key.clone(), keys.clone().into_boxed_slice()))
+            .collect();
+
         // Store the new state
         self.state = Some(new_parsing_result);
 
@@ -244,6 +271,7 @@ impl FlagEvaluator {
     pub fn clear_state(&mut self) {
         self.state = None;
         self.flag_index_map.clear();
+        self.required_context_keys.clear();
     }
 
     // =========================================================================
@@ -254,6 +282,11 @@ impl FlagEvaluator {
     ///
     /// This is the main evaluation method that handles all flag types.
     ///
+    /// Only the context keys the flag's targeting rule reads (plus `targetingKey`)
+    /// are kept; the rest of `context` is dropped.
+    /// When the keys cannot be determined statically the full context is used.
+    /// To avoid cloning a large context, use [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    ///
     /// # Arguments
     /// * `flag_key` - The key of the flag to evaluate
     /// * `context` - The evaluation context (JSON object)
@@ -261,32 +294,146 @@ impl FlagEvaluator {
     /// # Returns
     /// An EvaluationResult containing the resolved value, variant, reason, and metadata
     pub fn evaluate_flag(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, None, true)
+        self.evaluate_with_type_check(flag_key, ContextArg::Owned(context), None, true)
     }
 
     /// Evaluates a boolean flag with type checking.
     pub fn evaluate_bool(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Boolean), true)
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Owned(context),
+            Some(ExpectedType::Boolean),
+            true,
+        )
     }
 
     /// Evaluates a string flag with type checking.
     pub fn evaluate_string(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::String), true)
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Owned(context),
+            Some(ExpectedType::String),
+            true,
+        )
     }
 
     /// Evaluates an integer flag with type checking.
     pub fn evaluate_int(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Integer), true)
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Owned(context),
+            Some(ExpectedType::Integer),
+            true,
+        )
     }
 
     /// Evaluates a float flag with type checking.
     pub fn evaluate_float(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Float), true)
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Owned(context),
+            Some(ExpectedType::Float),
+            true,
+        )
     }
 
     /// Evaluates an object flag with type checking.
     pub fn evaluate_object(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Object), true)
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Owned(context),
+            Some(ExpectedType::Object),
+            true,
+        )
+    }
+
+    /// Evaluates a feature flag against a borrowed context.
+    ///
+    /// Same result as [`evaluate_flag`](Self::evaluate_flag), but only the values of
+    /// the context keys the flag's targeting rule reads (plus `targetingKey`) are
+    /// cloned, so the cost does not grow with the size of the context. Static and
+    /// disabled flags do not touch the context at all. When the keys cannot be
+    /// determined statically, the full context is cloned.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use flagd_evaluator::{FlagEvaluator, ValidationMode};
+    /// use serde_json::json;
+    ///
+    /// let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+    /// evaluator.update_state(r#"{"flags": {"premium": {
+    ///     "state": "ENABLED", "defaultVariant": "off",
+    ///     "variants": {"on": true, "off": false},
+    ///     "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", "off"]}
+    /// }}}"#).unwrap();
+    ///
+    /// let context = json!({"tier": "gold", "attributes": {"many": "values"}});
+    /// let result = evaluator.evaluate_flag_ref("premium", &context);
+    /// assert_eq!(result.value, json!(true));
+    /// ```
+    pub fn evaluate_flag_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, ContextArg::Borrowed(context), None, true)
+    }
+
+    /// Evaluates a boolean flag with type checking against a borrowed context.
+    ///
+    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    pub fn evaluate_bool_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Borrowed(context),
+            Some(ExpectedType::Boolean),
+            true,
+        )
+    }
+
+    /// Evaluates a string flag with type checking against a borrowed context.
+    ///
+    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    pub fn evaluate_string_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Borrowed(context),
+            Some(ExpectedType::String),
+            true,
+        )
+    }
+
+    /// Evaluates an integer flag with type checking against a borrowed context.
+    ///
+    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    pub fn evaluate_int_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Borrowed(context),
+            Some(ExpectedType::Integer),
+            true,
+        )
+    }
+
+    /// Evaluates a float flag with type checking against a borrowed context.
+    ///
+    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    pub fn evaluate_float_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Borrowed(context),
+            Some(ExpectedType::Float),
+            true,
+        )
+    }
+
+    /// Evaluates an object flag with type checking against a borrowed context.
+    ///
+    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    pub fn evaluate_object_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(
+            flag_key,
+            ContextArg::Borrowed(context),
+            Some(ExpectedType::Object),
+            true,
+        )
     }
 
     // =========================================================================
@@ -297,7 +444,7 @@ impl FlagEvaluator {
     fn evaluate_with_type_check(
         &self,
         flag_key: &str,
-        context: Value,
+        context: ContextArg<'_>,
         expected_type: Option<ExpectedType>,
         needs_enrichment: bool,
     ) -> EvaluationResult {
@@ -348,7 +495,7 @@ impl FlagEvaluator {
         &self,
         flag: &FeatureFlag,
         flag_key: &str,
-        context: Value,
+        context: ContextArg<'_>,
         needs_enrichment: bool,
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> EvaluationResult {
@@ -394,11 +541,12 @@ impl FlagEvaluator {
             };
         }
 
-        // Conditionally enrich the context
+        // Conditionally filter and enrich the context
         let eval_context = if needs_enrichment {
-            Self::enrich_context(flag_key, context)
+            let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
+            Self::build_eval_context(flag_key, context, required_keys)
         } else {
-            context
+            context.into_owned()
         };
 
         // Evaluate targeting using the instance's DataLogic engine
@@ -611,7 +759,7 @@ impl FlagEvaluator {
                 let result = self.evaluate_flag_core(
                     flag,
                     flag_key,
-                    Value::Object(Map::new()),
+                    ContextArg::Owned(Value::Object(Map::new())),
                     false,
                     &parsing_result.flag_set_metadata,
                 );
@@ -630,7 +778,7 @@ impl FlagEvaluator {
                 let result = self.evaluate_flag_core(
                     flag,
                     flag_key,
-                    Value::Object(Map::new()),
+                    ContextArg::Owned(Value::Object(Map::new())),
                     false,
                     &parsing_result.flag_set_metadata,
                 );
@@ -681,10 +829,37 @@ impl FlagEvaluator {
         result
     }
 
-    /// Enriches the evaluation context with standard flagd fields.
-    fn enrich_context(flag_key: &str, context: Value) -> Value {
-        let mut enriched = match context {
-            Value::Object(obj) => obj,
+    /// Builds the context a targeting rule is evaluated against.
+    ///
+    /// With `required_keys`, only those keys are taken from the caller's context
+    /// (retained in an owned one, cloned from a borrowed one); without, the whole
+    /// context is used. A non-object context counts as empty. The standard flagd
+    /// fields are then added: `$flagd.flagKey`, `$flagd.timestamp`, and
+    /// `targetingKey` (empty string unless provided).
+    ///
+    /// This mirrors the filtering the WASM wrappers do on the host side.
+    fn build_eval_context(
+        flag_key: &str,
+        context: ContextArg<'_>,
+        required_keys: Option<&[String]>,
+    ) -> Value {
+        let mut enriched = match (context, required_keys) {
+            (ContextArg::Owned(Value::Object(obj)), None) => obj,
+            (ContextArg::Borrowed(Value::Object(obj)), None) => obj.clone(),
+            (ContextArg::Owned(Value::Object(mut obj)), Some(keys)) => {
+                // Filter in place: no new map or key allocations.
+                obj.retain(|key, _| keys.iter().any(|required| required == key));
+                obj
+            }
+            (ContextArg::Borrowed(Value::Object(obj)), Some(keys)) => {
+                let mut filtered = Map::new();
+                for key in keys {
+                    if let Some(value) = obj.get(key.as_str()) {
+                        filtered.insert(key.clone(), value.clone());
+                    }
+                }
+                filtered
+            }
             _ => Map::new(),
         };
 
@@ -696,7 +871,7 @@ impl FlagEvaluator {
         flagd_props.insert("flagKey".to_string(), Value::String(flag_key.to_string()));
         flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
 
-        // Add $flagd object to context
+        // Add $flagd object to context (replaces any user-supplied $flagd)
         enriched.insert("$flagd".to_string(), Value::Object(flagd_props));
 
         // Ensure targetingKey exists (use existing or empty string)
@@ -789,9 +964,11 @@ impl FlagEvaluator {
         self.evaluate_flag_pre_enriched(&flag_key, context)
     }
 
-    /// Evaluates a flag with a pre-enriched context (skips `enrich_context` if `$flagd` is present).
+    /// Evaluates a flag with a pre-enriched context (skips enrichment if `$flagd` is present).
     ///
-    /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey`.
+    /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey`,
+    /// and to have filtered the context to the flag's required keys. A context without `$flagd`
+    /// is filtered and enriched like in [`evaluate_flag`](Self::evaluate_flag).
     pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: Value) -> EvaluationResult {
         // If context already has $flagd, skip enrichment
         let is_pre_enriched = context
@@ -800,7 +977,7 @@ impl FlagEvaluator {
             .unwrap_or(false);
 
         let needs_enrichment = !is_pre_enriched;
-        self.evaluate_with_type_check(flag_key, context, None, needs_enrichment)
+        self.evaluate_with_type_check(flag_key, ContextArg::Owned(context), None, needs_enrichment)
     }
 
     /// Builds required_context_keys and flag_indices maps from parsed flag config.
@@ -880,12 +1057,15 @@ enum ExpectedType {
 
 /// Extracts the set of user-context keys that a compiled targeting rule references.
 ///
-/// Returns `None` if the rule uses `{"var": ""}` (entire context access),
-/// meaning the host must send the full context. Returns `Some(keys)` otherwise.
+/// Returns `None` if the keys the rule reads cannot be determined statically,
+/// meaning the host must send the full context: whole-context reads
+/// (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`),
+/// non-literal `missing` / `missing_some` key lists, and unknown custom
+/// operators. Returns `Some(keys)` otherwise.
 ///
 /// The returned keys are top-level context field names (first path segment),
-/// excluding `$flagd.*` paths (injected by enrichment) and internal prefixes.
-/// `targetingKey` is always included since the fractional operator uses it.
+/// excluding `$flagd` (injected by enrichment). `targetingKey` is always
+/// included since the fractional operator uses it.
 pub fn extract_required_context_keys(compiled: &CompiledLogic) -> Option<HashSet<String>> {
     let mut keys = HashSet::new();
     // Always include targetingKey (used by fractional operator)
@@ -901,7 +1081,8 @@ pub fn extract_required_context_keys(compiled: &CompiledLogic) -> Option<HashSet
 
 /// Recursively walks a CompiledNode tree to collect referenced variable paths.
 ///
-/// Returns `false` if we encounter an empty-path var (meaning "send all context").
+/// Returns `false` if the rule may read keys that cannot be determined statically
+/// (meaning "send all context").
 #[allow(unreachable_patterns)] // forward-compatibility: new CompiledNode variants in future datalogic-rs versions
 fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
     match node {
@@ -917,24 +1098,32 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
         }
 
         CompiledNode::BuiltinOperator { opcode, args } => {
-            // For Var and Exists opcodes, extract the variable path from the first arg
-            if *opcode == OpCode::Var || *opcode == OpCode::Exists {
-                if let Some(first_arg) = args.first() {
-                    if let Some(var_path) = extract_var_path(first_arg) {
-                        if var_path.is_empty() {
-                            // {"var": ""} — entire context access
-                            return false;
-                        }
-                        // Extract top-level key (everything before first '.')
-                        let first_key = var_path.split('.').next().unwrap_or(&var_path).to_string();
-                        // Skip $flagd paths (injected by enrichment, not from user context)
-                        if !first_key.starts_with("$flagd") {
-                            keys.insert(first_key);
-                        }
-                    }
-                }
+            // datalogic-rs compiles every var/val/exists with a literal path into a
+            // CompiledVar / CompiledExists node (handled below). One that is still a
+            // BuiltinOperator has a path computed at runtime, e.g.
+            // {"var": {"var": "which"}} or {"var": {"cat": [...]}}, or a form such as
+            // {"val": ""} / {"var": null} that reads the whole context. Any key may be
+            // read, so the host must send everything.
+            if matches!(opcode, OpCode::Var | OpCode::Val | OpCode::Exists) {
+                return false;
             }
-            // Walk all args (including default values in var args[1])
+            // missing / missing_some take key names as plain strings, not var nodes.
+            // {"missing": ["a", "b"]} or {"missing": [["a", "b"]]}: every arg is a
+            // key name or a list of key names.
+            if *opcode == OpCode::Missing {
+                return args.iter().all(|arg| collect_literal_key_names(arg, keys));
+            }
+            // {"missing_some": [min, ["a", "b"]]}: only the second arg holds key names.
+            if *opcode == OpCode::MissingSome {
+                return match &args[..] {
+                    [min, names, ..] => {
+                        walk_node_for_vars(min, keys) && collect_literal_key_names(names, keys)
+                    }
+                    // Fewer than two args: evaluates to [] without reading the context.
+                    _ => args.iter().all(|arg| walk_node_for_vars(arg, keys)),
+                };
+            }
+            // Walk all args
             for arg in args.iter() {
                 if !walk_node_for_vars(arg, keys) {
                     return false;
@@ -944,6 +1133,12 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
         }
 
         CompiledNode::CustomOperator(data) => {
+            // Only operators known to read the context through their arguments (plus
+            // fractional's implicit targetingKey / $flagd.flagKey, which are always
+            // provided) can be analysed. Anything else may read any key.
+            if !CONTEXT_SAFE_CUSTOM_OPERATORS.contains(&data.name.as_str()) {
+                return false;
+            }
             for arg in data.args.iter() {
                 if !walk_node_for_vars(arg, keys) {
                     return false;
@@ -967,14 +1162,13 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
             default_value,
             ..
         } => {
-            let path = segments_to_path(segments);
-            if path.is_empty() {
+            // Segments are pre-split: var splits "a.b" into ["a", "b"], while val and
+            // exists keep "a.b" as one literal key. The first segment is the
+            // top-level context key either way.
+            let Some(first) = segments.first() else {
                 return false; // {"var": ""} — entire context access
-            }
-            let first_key = path.split('.').next().unwrap_or(&path).to_string();
-            if !first_key.starts_with("$flagd") {
-                keys.insert(first_key);
-            }
+            };
+            insert_context_key(keys, &segment_key(first));
             if let Some(default) = default_value {
                 if !walk_node_for_vars(default, keys) {
                     return false;
@@ -985,14 +1179,10 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
 
         // datalogic-rs 4.0.18: dedicated compiled exists node
         CompiledNode::CompiledExists(data) => {
-            let path = segments_to_path(&data.segments);
-            if path.is_empty() {
+            let Some(first) = data.segments.first() else {
                 return false;
-            }
-            let first_key = path.split('.').next().unwrap_or(&path).to_string();
-            if !first_key.starts_with("$flagd") {
-                keys.insert(first_key);
-            }
+            };
+            insert_context_key(keys, &segment_key(first));
             true
         }
 
@@ -1014,46 +1204,287 @@ fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
     }
 }
 
-/// Reconstructs a dotted path string from a slice of `PathSegment`s.
-fn segments_to_path(segments: &[PathSegment]) -> String {
-    segments
-        .iter()
-        .map(|s| match s {
-            PathSegment::Field(f) => f.as_ref().to_string(),
-            PathSegment::FieldOrIndex(f, _) => f.as_ref().to_string(),
-            PathSegment::Index(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+/// Custom operators whose context reads are covered by walking their arguments.
+///
+/// `fractional` also reads `targetingKey` and `$flagd.flagKey` from the root
+/// context when no bucketing key is given; both are always part of the
+/// filtered context. `sem_ver` resolves `{"var": ...}` arguments, which are
+/// walked like any other var node.
+const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] = &["fractional", "sem_ver"];
+
+/// Returns the context key a path segment refers to.
+fn segment_key(segment: &PathSegment) -> String {
+    match segment {
+        PathSegment::Field(f) | PathSegment::FieldOrIndex(f, _) => f.as_ref().to_string(),
+        PathSegment::Index(i) => i.to_string(),
+    }
 }
 
-/// Extracts the variable path string from a CompiledNode that represents a var argument.
+/// Records a top-level context key as required.
 ///
-/// In datalogic-rs 4.0, `{"var": "email"}` compiles to
-/// `BuiltinOperator { opcode: Var, args: [Value { value: "email" }] }`.
-/// This function extracts "email" from the first argument.
-fn extract_var_path(node: &CompiledNode) -> Option<String> {
-    match node {
-        CompiledNode::Value { value } => {
-            // String path: {"var": "email"} or {"var": "user.name"}
-            if let Some(s) = value.as_str() {
-                Some(s.to_string())
-            } else if value.is_null() {
-                // {"var": null} is equivalent to {"var": ""}
-                Some(String::new())
-            } else {
-                // Numeric or array path — treat as needing full context for safety
-                None
-            }
+/// `$flagd` is skipped: the evaluator injects it during enrichment, replacing
+/// any user-supplied value. Keys that merely start with `$flagd` are user keys.
+fn insert_context_key(keys: &mut HashSet<String>, key: &str) {
+    if key != "$flagd" {
+        keys.insert(key.to_string());
+    }
+}
+
+/// Collects the key names passed to `missing` / `missing_some`.
+///
+/// The operators read dotted paths (`"user.tier"`) from the context, so the
+/// top-level key is the first segment. Returns `false` if the names are not a
+/// literal (string or array of strings) and are only known at runtime.
+fn collect_literal_key_names(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
+    let CompiledNode::Value { value } = node else {
+        return false;
+    };
+    let mut insert = |path: &str| {
+        // An empty path resolves to the whole context, which always exists.
+        if path.is_empty() {
+            return;
         }
-        CompiledNode::Array { nodes } => {
-            // {"var": ["path"]} — extract from first element
-            if let Some(first) = nodes.first() {
-                extract_var_path(first)
-            } else {
-                Some(String::new())
-            }
+        insert_context_key(keys, path.split('.').next().unwrap_or(path));
+    };
+    match value {
+        JsonValue::String(path) => insert(path.as_str()),
+        JsonValue::Array(items) => items.iter().filter_map(|v| v.as_str()).for_each(insert),
+        // Other literals are ignored by the operators.
+        _ => {}
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn required_keys(rule: serde_json::Value) -> Option<Vec<String>> {
+        let compiled = create_evaluator().compile(&rule).unwrap();
+        extract_required_context_keys(&compiled).map(|keys| {
+            let mut keys: Vec<String> = keys.into_iter().collect();
+            keys.sort();
+            keys
+        })
+    }
+
+    fn keys(list: &[&str]) -> Option<Vec<String>> {
+        let mut keys: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        keys.sort();
+        Some(keys)
+    }
+
+    #[test]
+    fn literal_var_paths_are_required() {
+        assert_eq!(
+            required_keys(json!({"==": [{"var": "user.tier"}, {"var": ["country", "US"]}]})),
+            keys(&["country", "targetingKey", "user"])
+        );
+    }
+
+    #[test]
+    fn dynamic_var_path_needs_full_context() {
+        // Regression: the inner {"var": "which"} was collected, the outer lookup
+        // (whose key is only known at runtime) was skipped silently.
+        assert_eq!(
+            required_keys(json!({"==": [{"var": {"var": "which"}}, 1]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"var": {"cat": ["user.", {"var": "field"}]}})),
+            None
+        );
+        // A path built from literals only is constant-folded into a static path.
+        assert_eq!(
+            required_keys(json!({"var": {"cat": ["user", ".", "tier"]}})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"var": [{"var": "which"}, "fallback"]})),
+            None
+        );
+    }
+
+    #[test]
+    fn dynamic_val_and_exists_paths_need_full_context() {
+        assert_eq!(required_keys(json!({"val": {"var": "which"}})), None);
+        assert_eq!(required_keys(json!({"exists": {"var": "which"}})), None);
+    }
+
+    #[test]
+    fn missing_key_names_are_required() {
+        // Regression: missing/missing_some take key names as strings, which were
+        // never counted as required keys.
+        assert_eq!(
+            required_keys(json!({"if": [{"missing": ["x", "y.z"]}, "a", "b"]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": [["x", "y"]]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": "x"})),
+            keys(&["targetingKey", "x"])
+        );
+        assert_eq!(
+            required_keys(json!({"if": [{"missing_some": [1, ["x", "y"]]}, "a", "b"]})),
+            keys(&["targetingKey", "x", "y"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [{"var": "min"}, ["x"]]})),
+            keys(&["min", "targetingKey", "x"])
+        );
+    }
+
+    #[test]
+    fn non_literal_missing_key_names_need_full_context() {
+        assert_eq!(required_keys(json!({"missing": {"var": "names"}})), None);
+        assert_eq!(
+            required_keys(json!({"missing": ["x", {"var": "which"}]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [1, {"var": "names"}]})),
+            None
+        );
+        assert_eq!(
+            required_keys(json!({"missing_some": [1, {"merge": [["x"], [{"var": "y"}]]}]})),
+            None
+        );
+    }
+
+    #[test]
+    fn val_and_exists_keep_dotted_keys_literal() {
+        // var splits on dots, val and exists treat the string as one literal key.
+        assert_eq!(
+            required_keys(json!({"var": "user.tier"})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"val": "user.tier"})),
+            keys(&["targetingKey", "user.tier"])
+        );
+        assert_eq!(
+            required_keys(json!({"exists": "user.tier"})),
+            keys(&["targetingKey", "user.tier"])
+        );
+        assert_eq!(
+            required_keys(json!({"val": ["user", "tier"]})),
+            keys(&["targetingKey", "user"])
+        );
+        assert_eq!(
+            required_keys(json!({"exists": ["user", "tier"]})),
+            keys(&["targetingKey", "user"])
+        );
+    }
+
+    #[test]
+    fn only_the_flagd_key_itself_is_skipped() {
+        assert_eq!(
+            required_keys(json!({"==": [{"var": "$flagd.flagKey"}, {"var": "$flagdUser"}]})),
+            keys(&["$flagdUser", "targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"missing": ["$flagd.timestamp", "$flagd_x"]})),
+            keys(&["$flagd_x", "targetingKey"])
+        );
+    }
+
+    #[test]
+    fn known_custom_operators_are_analysed() {
+        assert_eq!(
+            required_keys(json!({"fractional": [["a", 50], ["b", 50]]})),
+            keys(&["targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"fractional": [
+                {"cat": [{"var": "$flagd.flagKey"}, {"var": "email"}]},
+                ["a", 50],
+                ["b", 50]
+            ]})),
+            keys(&["email", "targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"sem_ver": [{"var": "app.version"}, ">=", "1.0.0"]})),
+            keys(&["app", "targetingKey"])
+        );
+    }
+
+    #[test]
+    fn unknown_custom_operators_need_full_context() {
+        assert_eq!(
+            required_keys(json!({"if": [{"no_such_op": ["x"]}, "a", "b"]})),
+            None
+        );
+    }
+
+    fn context_keys(context: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = context
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn eval_context_keeps_only_required_keys() {
+        let context = json!({"tier": "gold", "targetingKey": "u1", "other": [1, 2], "$flagd": 1});
+        let required: Vec<String> = vec!["targetingKey".into(), "tier".into(), "absent".into()];
+
+        let borrowed = FlagEvaluator::build_eval_context(
+            "f",
+            ContextArg::Borrowed(&context),
+            Some(required.as_slice()),
+        );
+        let owned = FlagEvaluator::build_eval_context(
+            "f",
+            ContextArg::Owned(context.clone()),
+            Some(required.as_slice()),
+        );
+        for built in [&borrowed, &owned] {
+            assert_eq!(context_keys(built), vec!["$flagd", "targetingKey", "tier"]);
+            assert_eq!(built["tier"], json!("gold"));
+            assert_eq!(built["targetingKey"], json!("u1"));
+            assert_eq!(built["$flagd"]["flagKey"], json!("f"));
         }
-        _ => None, // Dynamic var path — can't determine statically
+    }
+
+    #[test]
+    fn eval_context_without_required_keys_is_the_full_context() {
+        let context = json!({"tier": "gold", "other": [1, 2]});
+        let built = FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None);
+        assert_eq!(
+            context_keys(&built),
+            vec!["$flagd", "other", "targetingKey", "tier"]
+        );
+        assert_eq!(built["targetingKey"], json!(""));
+    }
+
+    #[test]
+    fn eval_context_from_non_object_is_empty() {
+        let required: Vec<String> = vec!["targetingKey".into()];
+        for context in [Value::Null, json!([1, 2]), json!("tier")] {
+            let built = FlagEvaluator::build_eval_context(
+                "f",
+                ContextArg::Borrowed(&context),
+                Some(required.as_slice()),
+            );
+            assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
+            let built = FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None);
+            assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
+        }
+    }
+
+    #[test]
+    fn whole_context_reads_need_full_context() {
+        assert_eq!(required_keys(json!({"var": ""})), None);
+        assert_eq!(required_keys(json!({"var": null})), None);
+        assert_eq!(required_keys(json!({"val": ""})), None);
+        assert_eq!(required_keys(json!({"val": []})), None);
     }
 }

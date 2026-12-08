@@ -107,6 +107,17 @@ The evaluator automatically injects standard `$flagd` properties into the evalua
 | `$flagd.timestamp` | Unix timestamp (seconds) at evaluation time |
 | `targetingKey` | Defaults to empty string if not provided |
 
+### Context Filtering
+
+On `update_state`, the evaluator derives each targeting flag's required context keys from
+its compiled rule (`extract_required_context_keys` in `src/evaluator.rs`) and returns them as
+`requiredContextKeys`. WASM hosts serialize only those keys; the native Rust API
+(`evaluate_flag`, `evaluate_flag_ref`, typed variants) applies the same filter before
+enrichment. A flag gets no key list, and is evaluated against the full context, when its keys
+cannot be determined statically: whole-context reads (`{"var": ""}`), paths computed at runtime
+(`{"var": {"var": "which"}}`), non-literal `missing`/`missing_some` key lists, or unknown custom
+operators.
+
 ## Custom Operators
 
 Two custom operators are implemented in `src/operators/` and registered via `datalogic_rs::Operator` in `src/operators/mod.rs`. See the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/) for full details.
@@ -157,7 +168,7 @@ Resolution reasons: `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`,
 ### Modifying Flag Evaluation Logic
 
 1. Primary logic is in `src/evaluation.rs`
-2. Context enrichment happens in `evaluate_flag()` function
+2. Context filtering (to the flag's required keys) and enrichment happen in `build_eval_context()` in `src/evaluator.rs`
 3. State retrieval uses thread-local storage via `get_flag_state()`
 4. Always maintain backward compatibility with the flagd provider specification
 5. Test with targeting rules, disabled flags, and missing flags

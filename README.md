@@ -78,7 +78,9 @@ use flagd_evaluator::{FlagEvaluator, ValidationMode};
 let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
 evaluator.update_state(&config).unwrap();
 
-let result = evaluator.evaluate_bool("my-flag", &context);
+// Borrows the context and copies only the keys the flag's targeting reads.
+// `evaluate_bool("my-flag", context)` takes an owned `serde_json::Value` instead.
+let result = evaluator.evaluate_bool_ref("my-flag", &context);
 ```
 
 All wrappers accept a [flagd flag definition](https://flagd.dev/reference/flag-definitions/) config:
