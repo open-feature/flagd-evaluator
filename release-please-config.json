@@ -1,4 +1,5 @@
 {
+  "bootstrap-sha": "182fdad52ea3d3d23b11d0d37d76ce70bf804562",
   "packages": {
     ".": {
       "release-type": "rust",
