@@ -66,6 +66,7 @@ public final class RetainedMemory {
 
         Evaluator evaluator = UnifiedFixtures.create(worst ? UnifiedFixtures.IMPL_EVALUATOR_CACHE : impl);
         long heap1 = settledHeapUsed();
+        long rss1 = rssBytes();
 
         evaluator.setFlagsAndGetChangedKeys(config);
         if (worst) {
@@ -85,9 +86,10 @@ public final class RetainedMemory {
 
         System.out.printf(java.util.Locale.ROOT,
                 "{\"impl\":\"%s\",\"flags\":%d,\"heap_mb_total\":%.3f,\"heap_mb_construct\":%.3f,"
-                        + "\"heap_mb_flags\":%.3f,\"rss_mb_total\":%s}%n",
+                        + "\"heap_mb_flags\":%.3f,\"rss_mb_total\":%s,\"rss_mb_construct\":%s}%n",
                 impl, FLAG_COUNT, (heap2 - heap0) / MIB, (heap1 - heap0) / MIB, (heap2 - heap1) / MIB,
-                rss0 < 0 || rss2 < 0 ? "null" : String.format(java.util.Locale.ROOT, "%.3f", (rss2 - rss0) / MIB));
+                rss0 < 0 || rss2 < 0 ? "null" : String.format(java.util.Locale.ROOT, "%.3f", (rss2 - rss0) / MIB),
+                rss0 < 0 || rss1 < 0 ? "null" : String.format(java.util.Locale.ROOT, "%.3f", (rss1 - rss0) / MIB));
         UnifiedFixtures.close(evaluator);
     }
 
