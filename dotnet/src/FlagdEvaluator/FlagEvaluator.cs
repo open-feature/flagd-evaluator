@@ -9,13 +9,19 @@ namespace FlagdEvaluator;
 /// Thread-safe for concurrent use. Pre-evaluated (static/disabled) flags are
 /// served lock-free via volatile cache. Targeting flags evaluate in parallel
 /// up to the pool size.
+/// <para>
+/// With <see cref="FlagEvaluatorOptions.UseCompileCache"/> the host keeps the flag state
+/// ("cold storage") and WASM instances compile flags on first use; see <c>FlagEvaluator.CompileCache.cs</c>.
+/// </para>
 /// </summary>
-public sealed class FlagEvaluator : IDisposable
+public sealed partial class FlagEvaluator : IDisposable
 {
     private readonly WasmRuntime _runtime;
     private readonly BlockingCollection<WasmInstance> _pool;
     private readonly int _poolSize;
     private readonly bool _permissiveValidation;
+    private readonly bool _compileCache;
+    private readonly int _compileCacheLimit;
     private readonly object _updateLock = new();
 
     // Host-side caches — swapped atomically on UpdateState
@@ -37,6 +43,8 @@ public sealed class FlagEvaluator : IDisposable
         var opts = options ?? new FlagEvaluatorOptions();
         _poolSize = Math.Max(1, opts.PoolSize);
         _permissiveValidation = opts.PermissiveValidation;
+        _compileCache = opts.UseCompileCache;
+        _compileCacheLimit = Math.Max(0, opts.CompileCacheLimit);
 
         _runtime = new WasmRuntime();
         _pool = new BlockingCollection<WasmInstance>(_poolSize);
@@ -44,7 +52,7 @@ public sealed class FlagEvaluator : IDisposable
 
         for (int i = 0; i < _poolSize; i++)
         {
-            var instance = new WasmInstance(_runtime, _permissiveValidation);
+            var instance = new WasmInstance(_runtime, _permissiveValidation, _compileCache);
             _pool.Add(instance);
         }
     }
@@ -55,6 +63,9 @@ public sealed class FlagEvaluator : IDisposable
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
+        if (_compileCache)
+            return UpdateStateCached(configJson);
+
         lock (_updateLock)
         {
             // Drain all instances from pool
@@ -128,6 +139,10 @@ public sealed class FlagEvaluator : IDisposable
         if (snap.PreEvaluated.TryGetValue(flagKey, out var cached))
             return cached;
 
+        // Compile-cache mode (after the first successful update): host-held state
+        if (snap.CacheFlags != null)
+            return EvaluateCached(snap, flagKey, context);
+
         // Acquire an instance from the pool
         var inst = _pool.Take();
         try
@@ -142,23 +157,8 @@ public sealed class FlagEvaluator : IDisposable
                     return cached;
             }
 
-            // Determine context serialization strategy
-            byte[] contextBytes;
-            HashSet<string>? requiredKeys = null;
-            snap.RequiredContextKeys.TryGetValue(flagKey, out requiredKeys);
-
-            if (requiredKeys != null && context != null && context.Count > 0)
-            {
-                contextBytes = ContextSerializer.SerializeFiltered(context, requiredKeys, flagKey);
-            }
-            else if (context != null && context.Count > 0)
-            {
-                contextBytes = ContextSerializer.Serialize(context);
-            }
-            else
-            {
-                contextBytes = Array.Empty<byte>();
-            }
+            var contextBytes = SerializeContext(snap, flagKey, context);
+            snap.RequiredContextKeys.TryGetValue(flagKey, out var requiredKeys);
 
             // Pick evaluation path
             string resultJson;
@@ -181,6 +181,18 @@ public sealed class FlagEvaluator : IDisposable
         {
             _pool.Add(inst);
         }
+    }
+
+    /// <summary>
+    /// Serializes the context: filtered to the flag's required keys when known, else in full.
+    /// </summary>
+    private static byte[] SerializeContext(CacheSnapshot snap, string flagKey, Dictionary<string, object?>? context)
+    {
+        if (context == null || context.Count == 0)
+            return Array.Empty<byte>();
+        if (snap.RequiredContextKeys.TryGetValue(flagKey, out var requiredKeys))
+            return ContextSerializer.SerializeFiltered(context, requiredKeys, flagKey);
+        return ContextSerializer.Serialize(context);
     }
 
     /// <summary>Evaluates a boolean flag. Returns defaultValue on error or type mismatch.</summary>

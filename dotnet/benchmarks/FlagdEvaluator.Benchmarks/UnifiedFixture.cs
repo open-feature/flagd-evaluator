@@ -125,10 +125,11 @@ public static class UnifiedFixture
     /// <summary>
     /// The evaluator as a provider would construct it: default options (strict validation,
     /// pool size = ProcessorCount), then UpdateState with the synced config.
+    /// <paramref name="compileCache"/> selects the opt-in compile-cache mode ("evaluator-cache").
     /// </summary>
-    public static Eval.FlagEvaluator NewEvaluator(string? config = null)
+    public static Eval.FlagEvaluator NewEvaluator(string? config = null, bool compileCache = false)
     {
-        var ev = new Eval.FlagEvaluator();
+        var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { UseCompileCache = compileCache });
         if (config != null)
         {
             var r = ev.UpdateState(config);
@@ -218,9 +219,19 @@ public static class UnifiedFixture
     public static int RunVerify()
     {
         using var ev = NewEvaluator(FlagsJson);
+        using var evCache = NewEvaluator(FlagsJson, compileCache: true);
         var core = NewCore(FlagsJson);
         var a = VerifyEvaluator(ev);
+        var c = VerifyEvaluator(evCache);
         var b = VerifyCore(core);
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (!Equals(a[i].Value, c[i].Value))
+            {
+                Console.WriteLine($"{a[i].Scenario}: evaluator {a[i].Value} != evaluator-cache {c[i].Value} MISMATCH");
+                return 1;
+            }
+        }
         int mismatches = 0;
         Console.WriteLine($"{"scenario",-9}{"evaluator",-12}{"flagd-core",-12}");
         for (int i = 0; i < a.Count; i++)
@@ -258,13 +269,23 @@ public static class UnifiedFixture
     /// the RSS delta between "nothing loaded" and "one instance holding 10,000 flags".
     /// Assemblies/JIT are warmed with a throwaway instance first so they are not counted.
     /// Prints one JSON object on stdout.
+    /// <para>
+    /// impl = evaluator | evaluator-cache | evaluator-cache-worst | flagd-core. The worst case loads
+    /// with the compile cache, then evaluates every targeting flag on every pool instance, so each
+    /// instance holds all of them compiled.
+    /// </para>
     /// </summary>
     public static int RunM1(string impl, int n = 10_000)
     {
         var config = GenerateFlags(n);
+        bool cache = impl is "evaluator-cache" or "evaluator-cache-worst";
 
         // Warm-up: load code paths with a tiny config, then drop the instance.
-        if (impl == "evaluator") { using var w = NewEvaluator(FlagsJson); }
+        if (impl == "evaluator" || cache)
+        {
+            using var w = NewEvaluator(FlagsJson, cache);
+            if (impl == "evaluator-cache-worst") w.EvaluateOnEveryInstance(["targeted-access"], EvaluatorContext(Ctx.Small));
+        }
         else if (impl == "flagd-core") { var w = NewCore(FlagsJson); GC.KeepAlive(w); }
         else throw new ArgumentException($"unknown impl {impl}");
 
@@ -272,7 +293,13 @@ public static class UnifiedFixture
         long rss0 = Rss();
 
         object instance;
-        if (impl == "evaluator") instance = NewEvaluator(config);
+        if (impl == "evaluator" || cache)
+        {
+            var ev = NewEvaluator(config, cache);
+            if (impl == "evaluator-cache-worst")
+                ev.EvaluateOnEveryInstance(Enumerable.Range(0, n).Select(i => $"flag-{i}"), EvaluatorContext(Ctx.Small));
+            instance = ev;
+        }
         else instance = NewCore(config);
 
         long heap1 = FullGc();
@@ -291,6 +318,48 @@ public static class UnifiedFixture
         }));
         (instance as IDisposable)?.Dispose();
         return 0;
+    }
+
+    /// <summary>
+    /// Compile-cache miss latency: with 10,000 generated flags loaded (pool size 1), evaluates each
+    /// of the 5,000 targeting flags once (every call a miss: compile + evaluate), then again (every
+    /// call a hit), SMALL context. Repeats a few rounds (re-loading to clear the cache) and reports
+    /// the per-call means of the best round as JSON. Fresh process.
+    /// </summary>
+    public static int RunMiss(int n = 10_000, int rounds = 5)
+    {
+        var config = GenerateFlags(n);
+        var ctx = EvaluatorContext(Ctx.Small);
+        var keys = Enumerable.Range(0, n).Where(i => i % 2 == 1).Select(i => $"flag-{i}").ToArray();
+        using var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolSize = 1, UseCompileCache = true });
+
+        double bestMiss = double.MaxValue, bestHit = double.MaxValue;
+        for (int r = 0; r < rounds; r++)
+        {
+            // A fresh config text bumps the generation (and the content stays the same, so no
+            // flag is reported changed); the instance clears its cache on next use.
+            var u = ev.UpdateState(config);
+            if (!u.Success) throw new InvalidOperationException(u.Error);
+
+            var sw = Stopwatch.StartNew();
+            foreach (var k in keys) Check(ev.EvaluateFlag(k, ctx), k);
+            double miss = sw.Elapsed.TotalNanoseconds / keys.Length;
+            if (ev.CompileCacheCount() != keys.Length) throw new InvalidOperationException("expected every call to miss");
+
+            sw.Restart();
+            foreach (var k in keys) Check(ev.EvaluateFlag(k, ctx), k);
+            double hit = sw.Elapsed.TotalNanoseconds / keys.Length;
+
+            bestMiss = Math.Min(bestMiss, miss);
+            bestHit = Math.Min(bestHit, hit);
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new { flags = keys.Length, rounds, miss_ns = bestMiss, hit_ns = bestHit }));
+        return 0;
+
+        static void Check(Eval.EvaluationResult r, string k)
+        {
+            if (r.IsError || r.Variant != "granted") throw new InvalidOperationException($"{k}: {r.ErrorCode} {r.Variant}");
+        }
     }
 
     public static string RuntimeVersion => RuntimeInformation.FrameworkDescription;

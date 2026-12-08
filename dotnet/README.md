@@ -65,6 +65,22 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 |----------|---------|-------------|
 | `PoolSize` | `Environment.ProcessorCount` | Number of WASM instances for parallel evaluation |
 | `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting |
+| `UseCompileCache` | `false` | Opt-in compile-cache mode: the host holds the flag state, instances compile flags on first use (see below) |
+| `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; the cache is dropped when exceeded (0 = unbounded) |
+
+#### Compile-cache mode
+
+By default every pool instance holds a full parsed copy of the flag state, so memory and update
+time grow with the pool size. With `UseCompileCache = true`, `UpdateState` validates and parses the
+configuration once, on one instance (`prepare_flags`), and the host keeps each targeting flag as a
+self-contained payload plus a content hash. Instances hold no flag state: each compiles a flag on
+its first evaluation (`eval_compile`) and serves later ones from its own cache (`eval_cached`).
+Static, disabled and constant-folded flags are answered by the host without WASM, as are unknown
+flags (`FLAG_NOT_FOUND` with the flag-set metadata); `changedFlags` is computed from per-flag hashes.
+
+```csharp
+using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCache = true });
+```
 
 ### `EvaluationResult`
 
@@ -99,7 +115,8 @@ make bench
 ### Unified comparison benchmark
 
 `ComparisonBenchmarks` / `ComparisonLoadBenchmarks` implement the cross-language suite in
-`benchmarks/shared/SPEC.md` (U1–U7, L1, M1), comparing this evaluator with the published
+`benchmarks/shared/SPEC.md` (U1–U7, L1, M1), comparing this evaluator (`evaluator`, and
+`evaluator-cache` with `UseCompileCache`) with the published
 `OpenFeature.Providers.Flagd.Core` NuGet package. Run from the repo root:
 
 ```bash
@@ -128,3 +145,7 @@ linear memory is native and not visible to the GC.
 - `UpdateState()` serialized via lock; drains all pool instances, updates in parallel, swaps cache atomically
 - `EvaluateFlag()` acquires a pool instance, evaluates, returns it — concurrent up to pool size
 - Pre-evaluated flags bypass the pool entirely (lock-free volatile read)
+- Compile-cache mode: `UpdateState()` borrows a single instance (evaluations continue on the others),
+  then publishes the new host-held state with one volatile write and bumps a generation; each
+  instance clears its compile cache lazily on its next use. Cache entries are keyed by content hash,
+  so an evaluation racing with an update sees the old or the new flag, never a mix
