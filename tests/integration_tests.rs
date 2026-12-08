@@ -1703,3 +1703,40 @@ fn test_no_default_variant_resolves_default_without_value() {
     assert_eq!(result.reason, ResolutionReason::TargetingMatch);
     assert_eq!(result.value, json!(true));
 }
+
+/// Strict mode accepts the fractional forms the flagd schema allows:
+/// JSON Logic and non-string bucket names, single-entry buckets and
+/// computed weights; literal weights must be non-negative integers.
+#[test]
+fn test_strict_mode_accepts_spec_fractional_forms() {
+    use flagd_evaluator::{FlagEvaluator, ValidationMode};
+    use serde_json::json;
+
+    let flag = |targeting: serde_json::Value| {
+        json!({"flags": {"f": {
+            "state": "ENABLED",
+            "variants": {"a": "a", "b": "b", "true": "t", "false": "f"},
+            "defaultVariant": "a",
+            "targeting": targeting
+        }}})
+        .to_string()
+    };
+    let valid = [
+        json!({"fractional": [[true, 50], [false, 50]]}),
+        json!({"fractional": [[null, 50], ["a", 50]]}),
+        json!({"fractional": [[{"if": [{"var": "x"}, "a", "b"]}, 50], ["b", 50]]}),
+        json!({"fractional": [{"var": "email"}, ["a"]]}),
+        json!({"fractional": [["a", {"if": [{"var": "x"}, 100, 0]}], ["b", 10]]}),
+    ];
+    for targeting in valid {
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        let response = evaluator.update_state(&flag(targeting.clone())).unwrap();
+        assert!(response.success, "{targeting}: {:?}", response.error);
+    }
+
+    let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+    let response = evaluator
+        .update_state(&flag(json!({"fractional": [["a", -50], ["b", 100]]})))
+        .unwrap();
+    assert!(!response.success, "a negative literal weight is invalid");
+}
