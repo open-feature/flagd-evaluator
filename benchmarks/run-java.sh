@@ -122,7 +122,8 @@ for b in jmh:
 for impl in ("evaluator", "evaluator-cache", "evaluator-cache-worst", "flagd-core"):
     m = json.load(open(f"{work}/m1-{impl}.json"))
     notes = (impl_notes[impl] + f"; settled-heap delta (MiB) after System.gc(), fresh JVM; "
-             f"construct={m['heap_mb_construct']:.2f} flags={m['heap_mb_flags']:.2f}; rss_delta={m['rss_mb_total']}")
+             f"construct={m['heap_mb_construct']:.2f} flags={m['heap_mb_flags']:.2f}; rss_delta={m['rss_mb_total']} "
+             f"(construct={m.get('rss_mb_construct')})")
     rows.append(row(impl, "M1", 1, mb=m["heap_mb_total"], notes=notes))
 
 miss = json.load(open(f"{work}/miss.json"))
