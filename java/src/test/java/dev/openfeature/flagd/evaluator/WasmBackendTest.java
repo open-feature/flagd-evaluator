@@ -37,7 +37,7 @@ class WasmBackendTest {
     }
 
     @Test
-    void bytecodeFallbackReturnsSameResultsAsDefaultBackend() {
+    void bytecodeFallbackReturnsSameResultsAsDefaultBackend() throws Exception {
         assertThat(evaluateAll(WasmRuntime.createBytecodeInstance()))
                 .isEqualTo(evaluateAll(WasmRuntime.createInstance()));
     }
@@ -48,7 +48,10 @@ class WasmBackendTest {
                 .isEqualTo(evaluateAllCached(WasmRuntime.createInstance()));
     }
 
-    /** prepare_flags, then per targeting flag eval_cached (miss), eval_compile, eval_cached (hit). */
+    /**
+     * prepare_flags, then per targeting flag eval_cached_bin (miss), eval_compile_bin,
+     * eval_cached_bin (hit), with the error message of each code.
+     */
     private static List<String> evaluateAllCached(Instance instance) throws Exception {
         List<String> results = new ArrayList<>();
         String prepared = call(instance, "prepare_flags", UnifiedFixtures.flagsJson());
@@ -57,50 +60,58 @@ class WasmBackendTest {
         for (String flag : new String[] {"targeted-access", "ab-test", "semver-gate"}) {
             JsonNode f = cacheFlags.get(flag);
             long hash = f.get("hash").bigIntegerValue().longValue();
-            results.add(String.valueOf(callWithHash(instance, "eval_cached", hash, SMALL)));
-            results.add(callWithHash(instance, "eval_compile", hash, f.get("payload").asText(), SMALL));
-            results.add(callWithHash(instance, "eval_cached", hash, SMALL));
+            results.add(callCode(instance, "eval_cached_bin", new long[] {hash}, SMALL));
+            results.add(callCode(instance, "eval_compile_bin", new long[] {hash}, f.get("payload").asText(), SMALL));
+            results.add(callCode(instance, "eval_cached_bin", new long[] {hash}, SMALL));
         }
+        results.add(callCode(instance, "eval_compile_bin", new long[] {1}, "{not a flag", SMALL));
         results.add(String.valueOf(instance.export("cache_len").apply()[0]));
         results.add(String.valueOf(instance.export("clear_cache").apply()[0]));
         results.add(String.valueOf(instance.export("cache_len").apply()[0]));
         return results;
     }
 
-    /** Like {@link #call}, with a leading u64 hash argument; returns null for a 0 (miss) result. */
-    private static String callWithHash(Instance instance, String export, long hash, String... args) {
+    /**
+     * Calls a binary-result export with the leading arguments, then a (ptr, len) pair per string
+     * argument; returns the code and, when the code has one, the error message.
+     */
+    private static String callCode(Instance instance, String export, long[] leading, String... args) {
         ExportFunction alloc = instance.export("alloc");
         ExportFunction dealloc = instance.export("dealloc");
         Memory memory = instance.memory();
-        long[] params = new long[1 + args.length * 2];
-        params[0] = hash;
+        long[] params = new long[leading.length + args.length * 2];
+        System.arraycopy(leading, 0, params, 0, leading.length);
         for (int i = 0; i < args.length; i++) {
             byte[] bytes = args[i].getBytes(StandardCharsets.UTF_8);
             long ptr = alloc.apply(bytes.length)[0];
             memory.write((int) ptr, bytes);
-            params[1 + 2 * i] = ptr;
-            params[2 + 2 * i] = bytes.length;
+            params[leading.length + 2 * i] = ptr;
+            params[leading.length + 2 * i + 1] = bytes.length;
         }
-        long packed = instance.export(export).apply(params)[0];
-        String result = null;
-        if (packed != 0) {
-            int ptr = (int) (packed >>> 32);
-            int len = (int) (packed & 0xFFFFFFFFL);
-            result = memory.readString(ptr, len);
-            dealloc.apply(ptr, len);
+        int code = (int) instance.export(export).apply(params)[0];
+        String result = Integer.toHexString(code);
+        if (BinaryResult.hasMessage(code)) {
+            // A module-owned buffer: not freed.
+            long packed = instance.export("binary_result_message").apply()[0];
+            result += " " + memory.readString((int) (packed >>> 32), (int) (packed & 0xFFFFFFFFL));
         }
         for (int i = 0; i < args.length; i++) {
-            dealloc.apply(params[1 + 2 * i], params[2 + 2 * i]);
+            dealloc.apply(params[leading.length + 2 * i], params[leading.length + 2 * i + 1]);
         }
         return result;
     }
 
-    private static List<String> evaluateAll(Instance instance) {
+    /** update_state, variant_table, then evaluate_by_index_bin for every index and one past them. */
+    private static List<String> evaluateAll(Instance instance) throws Exception {
         List<String> results = new ArrayList<>();
-        results.add(call(instance, "update_state", UnifiedFixtures.flagsJson()));
-        for (String flag : new String[] {"simple-bool", "targeted-access", "ab-test", "semver-gate", "missing"}) {
-            results.add(call(instance, "evaluate_reusable", flag, SMALL));
+        String update = call(instance, "update_state", UnifiedFixtures.flagsJson());
+        results.add(update);
+        results.add(call(instance, "variant_table"));
+        int flags = new ObjectMapper().readTree(update).get("flagIndices").size();
+        for (int index = 0; index <= flags; index++) {
+            results.add(callCode(instance, "evaluate_by_index_bin", new long[] {index}, SMALL));
         }
+        results.add(callCode(instance, "evaluate_by_index_bin", new long[] {0}, "{not json"));
         return results;
     }
 

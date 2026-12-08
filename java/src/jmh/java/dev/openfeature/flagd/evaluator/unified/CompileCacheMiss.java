@@ -9,7 +9,7 @@ import java.util.Locale;
 
 /**
  * Compile-cache miss latency: with 10,000 generated flags loaded (pool size 1), evaluates each of
- * the 5,000 targeting flags once (every call a miss: eval_cached miss + eval_compile of the payload
+ * the 5,000 targeting flags once (every call a miss: eval_cached_bin miss + eval_compile_bin of the payload
  * + evaluate), then again (every call a hit), SMALL context. Repeats several rounds (re-loading to
  * bump the generation, which clears the instance cache on next use) and reports the per-call means
  * of the best round. The early rounds warm up the JIT. Fresh JVM; one JSON object on stdout.

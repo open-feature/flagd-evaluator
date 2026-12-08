@@ -1,6 +1,7 @@
 package dev.openfeature.flagd.evaluator;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.ImmutableMetadata;
@@ -19,6 +20,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,95 +31,66 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Parity of the binary evaluation result with the JSON result (see "Binary Evaluation Result" in
- * ARCHITECTURE.md).
+ * Evaluation results against the golden results of the Rust core (see "Golden results, per
+ * wrapper" in ARCHITECTURE.md), and the binary result decoder.
  *
- * <p>Every flag of every testbed flag file, the evaluator testkit flags and
- * {@code tests/fixtures/binary-result-edge-flags.json} (plus an unknown key) is evaluated against
- * no context and every context in {@code tests/fixtures/binary-result-contexts.json}, by an
- * evaluator on the binary path and one forced onto the JSON path, in both evaluation modes (index
- * and compile cache) and on both backends (Redline native code and the bytecode fallback). The
- * results must be equal field for field; metadata is compared as a map. The testbed flags need
- * the flagd-testbed submodule ({@code git submodule update --init testbed}); without it, the
- * test runs over the edge-case fixture alone.
+ * <p>Every flag of every configuration in {@code tests/fixtures/evaluation-golden.json} (testbed
+ * flag files, the evaluator testkit flags, {@code tests/fixtures/binary-result-edge-flags.json},
+ * plus an unknown key) is evaluated against no context and every context of the golden file, in
+ * both evaluation modes (index and compile cache) and on both backends (Redline native code and
+ * the bytecode fallback), through the {@link EvaluationContext} and the raw-JSON entry points. The
+ * results must equal the core's field for field; metadata is compared as a map. The testbed
+ * configurations need the flagd-testbed submodule ({@code git submodule update --init testbed});
+ * without it, the test runs over the edge-case fixture alone.
  */
-class BinaryResultParityTest {
+class GoldenResultsTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path ROOT = Paths.get("..").toAbsolutePath().normalize();
 
-    /** The flagd-testbed submodule's flags, when it is checked out. */
-    private static boolean hasTestbed() {
-        return Files.isDirectory(ROOT.resolve("testbed/flags"));
-    }
-
-    private static List<Path> configs() throws IOException {
-        List<Path> files = new ArrayList<>();
-        if (hasTestbed()) {
-            try (Stream<Path> s = Files.list(ROOT.resolve("testbed/flags"))) {
-                s.filter(p -> p.toString().endsWith(".json")).sorted().forEach(files::add);
-            }
-            files.add(ROOT.resolve("testbed/evaluator/flags/testkit-flags.json"));
-        } else {
-            System.err.println("BinaryResultParityTest: testbed submodule not checked out, "
-                    + "running over tests/fixtures only (git submodule update --init testbed)");
-        }
-        files.add(ROOT.resolve("tests/fixtures/binary-result-edge-flags.json"));
-        return files;
-    }
-
-    private static List<Map<String, Object>> contexts() throws IOException {
-        List<Map<String, Object>> contexts = new ArrayList<>();
-        contexts.add(null);
-        contexts.addAll(MAPPER.readValue(ROOT.resolve("tests/fixtures/binary-result-contexts.json").toFile(),
-                new TypeReference<List<Map<String, Object>>>() { }));
-        return contexts;
-    }
-
     @ParameterizedTest(name = "compileCache={0}, bytecode={1}")
     @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void matchesTheJsonResultForEveryTestbedFlagAndContext(boolean compileCache, boolean bytecode)
+    void matchesTheGoldenResultForEveryFlagAndContext(boolean compileCache, boolean bytecode)
             throws Exception {
-        List<Map<String, Object>> contexts = contexts();
+        JsonNode golden = MAPPER.readTree(ROOT.resolve("tests/fixtures/evaluation-golden.json").toFile());
+        List<Map<String, Object>> contexts = MAPPER.convertValue(golden.get("contexts"),
+                new TypeReference<List<Map<String, Object>>>() { });
         Set<String> outcomes = new TreeSet<>();
         int checked = 0;
-        try (FlagEvaluator binary = evaluator(compileCache, bytecode, true);
-             FlagEvaluator json = evaluator(compileCache, bytecode, false)) {
-            for (Path config : configs()) {
-                String text = new String(Files.readAllBytes(config), StandardCharsets.UTF_8);
-                UpdateStateResult a = binary.updateState(text);
-                UpdateStateResult b = json.updateState(text);
-                assertThat(a.getFlagIndices()).isEqualTo(b.getFlagIndices());
-                assertThat(binary.binaryResultInUse()).as(config.toString()).isTrue();
-                assertThat(json.binaryResultInUse()).isFalse();
-
-                List<String> keys = new ArrayList<>();
-                MAPPER.readTree(text).get("flags").fieldNames().forEachRemaining(keys::add);
-                keys.add("no-such-flag");
-                for (String key : keys) {
-                    for (Map<String, Object> context : contexts) {
+        boolean skipped = false;
+        try (FlagEvaluator evaluator = evaluator(compileCache, bytecode)) {
+            for (JsonNode config : golden.get("configs")) {
+                Path path = ROOT.resolve(config.get("path").asText());
+                if (!Files.exists(path)) {
+                    skipped = true;
+                    continue;
+                }
+                evaluator.updateState(new String(Files.readAllBytes(path), StandardCharsets.UTF_8));
+                Iterator<Map.Entry<String, JsonNode>> flags = config.get("results").fields();
+                while (flags.hasNext()) {
+                    Map.Entry<String, JsonNode> flag = flags.next();
+                    String key = flag.getKey();
+                    for (int i = 0; i < contexts.size(); i++) {
+                        Map<String, Object> context = contexts.get(i);
+                        Map<String, Object> want = normalized(MAPPER.convertValue(flag.getValue().get(i),
+                                new TypeReference<Map<String, Object>>() { }));
                         EvaluationContext ctx = context == null ? null : toContext(context);
-                        Map<String, Object> fromJson = canonical(json.evaluateFlag(Object.class, key, ctx));
-                        Map<String, Object> fromBinary = canonical(binary.evaluateFlag(Object.class, key, ctx));
-                        assertThat(fromBinary).as("%s %s %s", config.getFileName(), key, context)
-                                .isEqualTo(fromJson);
-                        if (compileCache) {
-                            // The raw-JSON entry point shares the compile-cache path.
-                            String raw = context == null ? null : MAPPER.writeValueAsString(context);
-                            assertThat(canonical(binary.evaluateFlag(Object.class, key, raw)))
-                                    .as("raw %s %s %s", config.getFileName(), key, context)
-                                    .isEqualTo(canonical(json.evaluateFlag(Object.class, key, raw)));
-                        }
-                        outcomes.add(fromJson.get("reason") + "/" + fromJson.get("errorCode") + "/"
-                                + (fromJson.get("variant") != null));
+                        assertThat(canonical(evaluator.evaluateFlag(Object.class, key, ctx)))
+                                .as("%s %s %s", path.getFileName(), key, context).isEqualTo(want);
+                        String raw = context == null ? null : MAPPER.writeValueAsString(context);
+                        assertThat(canonical(evaluator.evaluateFlag(Object.class, key, raw)))
+                                .as("raw %s %s %s", path.getFileName(), key, context).isEqualTo(want);
+                        outcomes.add(want.get("reason") + "/" + want.get("errorCode") + "/"
+                                + (want.get("variant") != null));
                         checked++;
                     }
                 }
             }
         }
-        // The core answers static and disabled flags in preEvaluated, so DISABLED and STATIC come
-        // from the host cache on both paths; every outcome the WASM boundary returns must occur.
-        if (hasTestbed()) {
+        if (skipped) {
+            System.err.println("GoldenResultsTest: testbed submodule not checked out, "
+                    + "running over tests/fixtures only (git submodule update --init testbed)");
+        } else {
             assertThat(outcomes).contains("STATIC/null/true"); // no static flag in the edge fixture
         }
         assertThat(outcomes).contains(
@@ -128,13 +101,48 @@ class BinaryResultParityTest {
                 "ERROR/PARSE_ERROR/false",
                 "ERROR/GENERAL/false",
                 "FLAG_NOT_FOUND/FLAG_NOT_FOUND/false");
-        assertThat(checked).isGreaterThan(hasTestbed() ? 1000 : 100);
+        assertThat(checked).isGreaterThan(skipped ? 100 : 1000);
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void answersEveryFlagBeforeTheFirstUpdateWithAnError(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
+            for (EvaluationResult<Object> r : List.of(
+                    evaluator.evaluateFlag(Object.class, "any", toContext(Map.of("targetingKey", "u"))),
+                    evaluator.evaluateFlag(Object.class, "any", "{}"))) {
+                assertThat(r.getReason()).isEqualTo("ERROR");
+                assertThat(r.getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
+                assertThat(r.getErrorMessage()).isEqualTo("Flag state not initialized. Call update_state first.");
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void replacesACallersFlagdForFlagsWithUnknownContextKeys(boolean compileCache) throws Exception {
+        String config = "{\"flags\": {\"whole\": {\"state\": \"ENABLED\", \"defaultVariant\": \"no\","
+                + " \"variants\": {\"yes\": true, \"no\": false},"
+                + " \"targeting\": {\"if\": [{\"and\": ["
+                + " {\"==\": [{\"var\": \"$flagd.flagKey\"}, \"whole\"]},"
+                + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
+                + " {\"==\": [{\"var\": {\"cat\": [\"x\"]}}, \"\\\"q\\\"\"]}]}, \"yes\", \"no\"]}}}}";
+        try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
+            UpdateStateResult update = evaluator.updateState(config);
+            assertThat(update.getRequiredContextKeys() == null
+                    || !update.getRequiredContextKeys().containsKey("whole")).isTrue();
+            Map<String, Object> spoofed = Map.of("$flagd", Map.of("flagKey", "spoofed"), "x", "\"q\"");
+            assertThat(evaluator.evaluateFlag(Boolean.class, "whole", toContext(spoofed)).getVariant())
+                    .isEqualTo("yes");
+            assertThat(evaluator.evaluateFlag(Boolean.class, "whole", MAPPER.writeValueAsString(spoofed))
+                    .getVariant()).isEqualTo("yes");
+        }
     }
 
     @ParameterizedTest(name = "compileCache={0}")
     @CsvSource({"false", "true"})
     void handsOutFreshObjectValues(boolean compileCache) throws Exception {
-        try (FlagEvaluator binary = evaluator(compileCache, false, true)) {
+        try (FlagEvaluator binary = evaluator(compileCache, false)) {
             binary.updateState(new String(Files.readAllBytes(
                     ROOT.resolve("tests/fixtures/binary-result-edge-flags.json")), StandardCharsets.UTF_8));
             EvaluationContext premium = toContext(Map.of("tier", "premium"));
@@ -189,17 +197,16 @@ class BinaryResultParityTest {
         assertThat(flag.flagMetadata).isNull();
     }
 
-    private static FlagEvaluator evaluator(boolean compileCache, boolean bytecode, boolean binaryResult) {
+    private static FlagEvaluator evaluator(boolean compileCache, boolean bytecode) {
         return FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
                 .poolSize(1)
                 .compileCache(compileCache)
-                .binaryResult(binaryResult)
                 .bytecode(bytecode)
                 .build();
     }
 
-    /** The result's fields, metadata as a plain map. */
+    /** The result's fields, metadata as a plain map, numbers as JSON reads them. */
     private static Map<String, Object> canonical(EvaluationResult<?> r) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("value", r.getValue());
@@ -208,8 +215,21 @@ class BinaryResultParityTest {
         m.put("errorCode", r.getErrorCode());
         m.put("errorMessage", r.getErrorMessage());
         ImmutableMetadata md = r.getFlagMetadata();
-        m.put("flagMetadata", md == null ? null : new HashMap<>(md.asUnmodifiableMap()));
-        return m;
+        m.put("flagMetadata", md == null || md.asUnmodifiableMap().isEmpty() ? null : new HashMap<>(md.asUnmodifiableMap()));
+        return normalized(m);
+    }
+
+    /** All fields present (absent: null), and every number as JSON text reads back. */
+    private static Map<String, Object> normalized(Map<String, Object> result) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (String field : List.of("value", "variant", "reason", "errorCode", "errorMessage", "flagMetadata")) {
+            m.put(field, result.get(field));
+        }
+        try {
+            return MAPPER.readValue(MAPPER.writeValueAsString(m), new TypeReference<LinkedHashMap<String, Object>>() { });
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static EvaluationContext toContext(Map<String, Object> json) {

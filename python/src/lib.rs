@@ -39,7 +39,7 @@ struct FlagEvaluator {
     /// instead of the full context dict.
     required_context_keys: HashMap<String, HashSet<String>>,
 
-    /// Flag key to numeric index mapping for evaluate_by_index.
+    /// Flag key to numeric index mapping for evaluate_by_index_bin.
     /// Allows using O(1) Vec lookup on the Rust side instead of HashMap lookup.
     flag_indices: HashMap<String, u32>,
 

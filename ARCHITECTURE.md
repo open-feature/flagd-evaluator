@@ -38,28 +38,45 @@ Unless noted otherwise, WASM export functions return a **packed u64**: upper 32 
 
 | Export | Signature | Description |
 |--------|-----------|-------------|
-| `evaluate_logic` | `(rule_ptr, rule_len, data_ptr, data_len) -> u64` | Direct JSON Logic evaluation |
 | `update_state` | `(config_ptr, config_len) -> u64` | Store flag configuration, returns changed flags |
-| `evaluate` | `(flag_key_ptr, flag_key_len, context_ptr, context_len) -> u64` | Evaluate a stored flag |
 | `alloc` | `(len) -> *mut u8` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `set_validation_mode` | `(mode) -> u64` | Set strict (0) or permissive (1) validation |
-| `evaluate_by_index` | `(flag_index, ctx_ptr, ctx_len) -> u64` | Evaluate by the index from `flagIndices`, JSON result |
-| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len) -> i32` | Same evaluation, binary result code (no result memory) |
+| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len) -> i32` | Evaluate by the index from `flagIndices`, binary result code (no result memory) |
 | `variant_table` | `() -> u64` | Variant table of the current state, for binary results (caller `dealloc`s) |
 | `binary_result_message` | `() -> u64` | Error message of the last binary result (module-owned buffer, no `dealloc`) |
-| `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len) -> i32` | Compile cache: binary `eval_cached`, `CACHE_MISS` on a miss |
-| `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len) -> i32` | Compile cache: binary `eval_compile` |
+| `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse once, return per-flag payloads and hashes |
+| `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
+| `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len) -> i32` | Compile cache: compile a payload, cache it and evaluate |
+| `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag |
+| `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
+
+The JSON evaluation exports (`evaluate`, `evaluate_reusable`, `evaluate_by_index`, `eval_cached`,
+`eval_compile`) were removed in favour of the binary result (#136): every wrapper evaluates through
+the exports above. The Rust API (`FlagEvaluator::evaluate_flag`, used by the Python native bindings)
+still returns the JSON result and is the oracle for the golden results below.
+
+**Unknown flags.** Every flag of the configuration has an index in `flagIndices`, so a key without
+one isn't in the configuration. Wrappers answer it on the host, without WASM, with the core's
+result: reason and error code `FLAG_NOT_FOUND`, message `Flag '<key>' not found in configuration`
+and the flag-set metadata without `$`-prefixed keys (absent when empty). Before the first
+successful `update_state`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
+message `Flag state not initialized. Call update_state first.`
+
+**Context.** When the host sends a context, it enriches it itself: `targetingKey` (`""` when the
+caller has none) and `$flagd` (`flagKey`, `timestamp`), replacing a `$flagd` of the caller. The
+context is filtered to the flag's `requiredContextKeys` when the flag has them, and sent in full
+otherwise. An empty context may be sent as none (pointer and length 0); the module then enriches
+it, with the timestamp of `host::get_current_time_unix_seconds`.
 
 ## Binary Evaluation Result
 
-`evaluate_by_index_bin` runs exactly the evaluation of `evaluate_by_index` (same arguments,
-same context contract: the host filters the context and adds `$flagd` and `targetingKey`), but
-returns the outcome as one non-negative `i32` instead of a JSON result. Nothing is allocated for
-the result and nothing has to be freed: one boundary crossing per evaluation. The host rebuilds
-the result from the code and a **variant table** it fetches once per configuration. The code is
-implemented in `src/binary_result.rs`; `tests/binary_result_tests.rs` checks parity with the JSON
-result.
+`evaluate_by_index_bin` evaluates the flag with the given index (the context contract is above:
+the host filters the context and adds `$flagd` and `targetingKey`) and returns the outcome as one
+non-negative `i32`. Nothing is allocated for the result and nothing has to be freed: one boundary
+crossing per evaluation. The host rebuilds the result from the code and a **variant table** it
+fetches once per configuration. The code is implemented in `src/binary_result.rs`;
+`tests/binary_result_tests.rs` checks that it rebuilds the core's JSON result.
 
 ### Bit layout
 
@@ -121,8 +138,8 @@ Given `code` and the flag's table entry `t`:
 4. `flagMetadata` = `t.flagMetadata` when the reason is `STATIC`, `DEFAULT`,
    `TARGETING_MATCH` or `DISABLED`; none otherwise.
 
-The result equals the JSON result of the same evaluation field for field. Hosts must hand out
-values the way their JSON path did: if a caller could mutate an object value or the metadata,
+The result equals the core's JSON result of the same evaluation field for field. Hosts must hand
+out fresh values: if a caller could mutate an object value or the metadata,
 copy them (or make the table immutable) so callers can't corrupt the table.
 
 **Which outcomes need what:**
@@ -135,31 +152,36 @@ copy them (or make the table immutable) so callers can't corrupt the table.
 | `ERROR`: `PARSE_ERROR` (bad context, rule error), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
 | `TYPE_MISMATCH` | never returned: type checks happen in the host | – |
 
-No outcome needs a JSON evaluation export: only error results need one extra call, for the
-message. Static and disabled flags are normally answered from `preEvaluated` on the host anyway.
+No outcome needs a JSON result: only error results need one extra call, for the message. Static and disabled flags are normally answered from `preEvaluated` on the host anyway.
 
 ### Compile-cache path
 
-`eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` are the binary forms of
-`eval_cached` and `eval_compile`, with the same code layout and message export.
-`eval_cached_bin` returns `CACHE_MISS` when `hash` isn't cached; the host then calls
+`eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` return the same code
+layout and use the same message export. `eval_cached_bin` returns `CACHE_MISS` when `hash` isn't cached; the host then calls
 `eval_compile_bin`. The table entry of a cached flag comes from its `prepare_flags` payload, which
 the host already holds: `variants` in the order of the payload's `variants` object (the core
 writes it sorted byte-wise over UTF-8; Go can also sort with `sort.Strings`, which compares bytes),
 and `flagMetadata` = the payload's `metadata` (absent when `{}`). Parse the payload with an
 order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wise.
 
-### Parity test, per wrapper
+### Golden results, per wrapper
 
-Every wrapper adopting the binary result should run the same check: load each file of
-`testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
+`tests/fixtures/evaluation-golden.json` holds the core's results (`FlagEvaluator::evaluate_flag`)
+for every flag of `testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
 `tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
 unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
-evaluate every flag against every context in `tests/fixtures/binary-result-contexts.json` (plus
-no context and, at the core level, malformed context JSON) through both the binary path and the
-JSON path, and compare the results field for field. Compare metadata (and `flagIndices`) as maps,
-not as text: the core serializes them from hash maps in no fixed order. Also check that every
-outcome of the table above occurred, so the test can't pass vacuously. See `tests/binary_result_tests.rs` (Rust) and `js/tests/binary-result.test.ts` (JS).
+against no context and every context in `tests/fixtures/binary-result-contexts.json`, plus one flag
+key that isn't in the configuration. `tests/golden_results_tests.rs` fails when the file is out
+of date; regenerate it with `UPDATE_GOLDEN=1 cargo test --test golden_results_tests` (also after
+a testbed bump).
+
+Every wrapper loads each configuration, evaluates every flag against every context through its
+public API and compares the results with the golden ones field for field. Compare metadata as
+maps, not as text: the core serializes it from a hash map in no fixed order. Also check that the
+outcomes of the table above occurred on the binary path, so the test can't pass vacuously. See
+`go/golden_results_test.go`, `java/.../GoldenResultsTest.java`, `dotnet/tests/.../GoldenResultsTests.cs`,
+`js/tests/binary-result.test.ts` and `python/tests/test_wasm_evaluator.py`; at the core level,
+`tests/binary_result_tests.rs` also covers malformed context JSON.
 
 ## Memory Model
 
@@ -186,7 +208,7 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 ### Where limits are enforced
 
 - **Config size** (`MAX_CONFIG_BYTES`): Checked in `update_state_internal` (WASM boundary) before reading memory. A host passing an oversized `config_len` gets a JSON error without any memory access.
-- **Context size** (`MAX_CONTEXT_BYTES`): Checked in `evaluate_internal` and `evaluate_by_index_internal` before reading context bytes.
+- **Context size** (`MAX_CONTEXT_BYTES`): Checked in `context_from_memory` (every evaluation export) before reading context bytes.
 - **JSON depth** (`MAX_JSON_DEPTH`): Pre-parse byte scan in `FlagEvaluator::update_state` (see `limits::check_json_depth`). Fires before `serde_json` recursion, preventing stack overflows from adversarial nesting. Also covers YAML configs, since `update_state_from_yaml` converts to JSON first.
 - **`$ref` depth** (`MAX_REF_DEPTH`): Depth counter in `resolve_refs` (see `feature_flag.rs`). Counts only `$ref` hops — JSON structural traversal does not consume the budget.
 
@@ -196,7 +218,7 @@ All limit violations return deterministic errors — no panics, no crashes:
 - Config/context size violations → `{"success": false, "error": "... exceeds maximum ..."}`
 - JSON depth violation → `{"success": false, "error": "JSON nesting depth exceeds ..."}`
 - `$ref` depth violation → `{"success": false, "error": "$ref resolution depth limit of 64 exceeded ..."}`
-- Evaluation with oversized context → `{"reason": "ERROR", "errorCode": "PARSE_ERROR", ...}`
+- Evaluation with oversized context → reason `ERROR`, error code `PARSE_ERROR`, with a message
 
 ### WASM Build Flags
 
@@ -302,8 +324,8 @@ Resolution reasons: `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`,
 This WASM module is embedded in multiple language providers. The general integration pattern:
 
 1. Load WASM module
-2. Get function exports (`alloc`, `dealloc`, `evaluate_logic`, `update_state`, `evaluate`)
-3. For each call:
+2. Get function exports (`alloc`, `dealloc`, `update_state`, `evaluate_by_index_bin`, `variant_table`, `binary_result_message`)
+3. For each call that passes JSON (`update_state`, `variant_table`, the context):
    - Allocate memory for inputs using `alloc()`
    - Write UTF-8 encoded JSON strings to WASM memory
    - Call evaluation function with pointers and lengths

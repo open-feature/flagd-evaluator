@@ -19,7 +19,7 @@ const config = JSON.stringify({
       state: "ENABLED", variants, defaultVariant: "other", metadata,
       targeting: { if: [{ "==": [{ var: "tier" }, "gold"] }, "obj", "other"] },
     },
-    // Computed var: no required context keys, so evaluate_reusable.
+    // Computed var: no required context keys, so the whole context.
     fullContext: {
       state: "ENABLED", variants, defaultVariant: "other", metadata,
       targeting: { if: [{ "==": [{ var: { cat: ["ti", "er"] } }, "gold"] }, "obj", "other"] },
@@ -42,11 +42,11 @@ function scribble(result: EvaluationResult): void {
   result.reason = "SCRIBBLED";
 }
 
-describe.each([true, false])("result isolation (binaryResult: %s)", (binaryResult) => {
+describe("result isolation", () => {
   let evaluator: FlagEvaluator;
 
   beforeAll(async () => {
-    evaluator = await FlagEvaluator.create(WASM_PATH, { binaryResult });
+    evaluator = await FlagEvaluator.create(WASM_PATH);
   });
 
   afterAll(() => evaluator.dispose());

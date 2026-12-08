@@ -15,15 +15,13 @@ import (
 // answered on the host in both modes, and keys longer than the 256-byte flag
 // key buffer.
 
-// keyModes: both wrapper modes, with binary and with JSON results.
+// keyModes: both wrapper modes.
 var keyModes = []struct {
 	name string
 	opts []Option
 }{
 	{"stateful", []Option{WithPermissiveValidation(), WithPoolSize(2)}},
-	{"stateful-json", []Option{WithPermissiveValidation(), WithPoolSize(2), withJSONResultsOnly()}},
 	{"compile-cache", []Option{WithPermissiveValidation(), WithPoolSize(2), WithCompileCache()}},
-	{"compile-cache-json", []Option{WithPermissiveValidation(), WithPoolSize(2), WithCompileCache(), withJSONResultsOnly()}},
 }
 
 func newKeyEvaluator(t testing.TB, opts []Option, config string) *FlagEvaluator {
@@ -121,29 +119,14 @@ const notFoundConfig = `{
   }
 }`
 
-// coreResult evaluates flagKey in WASM (evaluate_reusable, the key-string
-// path, no length limit) on a fresh stateful evaluator: the core's own answer.
+// coreResult is the core's result for a flag key the configuration doesn't
+// have (see the FLAG_NOT_FOUND results in tests/fixtures/evaluation-golden.json):
+// the flag-set metadata without $ keys and the core's message.
 func coreResult(t *testing.T, config, flagKey string) *EvaluationResult {
 	t.Helper()
-	e := newKeyEvaluator(t, []Option{WithPermissiveValidation(), WithPoolSize(1)}, config)
-	inst := <-e.pool
-	defer func() { e.pool <- inst }()
-	var out EvaluationResult
-	ptr, n, err := writeToWasm(e.ctx, inst.module, inst.allocFn, []byte(flagKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer inst.deallocFn.Call(e.ctx, uint64(ptr), uint64(n))
-	packed, err := inst.call(e.ctx, inst.evalReusableFn, uint64(ptr), uint64(n), 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := readEvalResult(e.ctx, inst, packed, &out); err != nil {
-		t.Fatal(err)
-	}
-	// The JSON result parser keeps escapes (known quirk); the host answer
-	// holds the decoded message, like the binary path and encoding/json.
-	return unescapeJSONPath(t, &out)
+	return &EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
+		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
+		FlagMetadata: map[string]interface{}{"flagSetId": "set", "version": "1"}}
 }
 
 // withoutPool runs f while every pool instance is checked out: f must not
@@ -207,7 +190,8 @@ func TestUnknownFlagKeyAnsweredOnHost(t *testing.T) {
 	}
 }
 
-// Before the first configuration the core answers (no host state yet).
+// Before the first configuration every flag is the core's error for an
+// evaluation without state, answered on the host.
 func TestUnknownFlagKeyBeforeConfiguration(t *testing.T) {
 	for _, m := range keyModes {
 		t.Run(m.name, func(t *testing.T) {
@@ -217,8 +201,10 @@ func TestUnknownFlagKeyBeforeConfiguration(t *testing.T) {
 			}
 			defer e.Close()
 			for _, key := range []string{"missing", strings.Repeat("k", 300)} {
-				res, err := e.EvaluateFlag(key, nil)
-				if err != nil || res.ErrorCode == "" {
+				var res *EvaluationResult
+				withoutPool(t, e, func() { res, err = e.EvaluateFlag(key, nil) })
+				if err != nil || res.ErrorCode != ErrorFlagNotFound || res.Reason != ReasonError ||
+					res.ErrorMessage != "Flag state not initialized. Call update_state first." {
 					t.Errorf("key %.20q: got %+v / %v, want an error result", key, res, err)
 				}
 			}
@@ -232,10 +218,10 @@ func TestLongFlagKeyEvaluates(t *testing.T) {
 	long := strings.Repeat("l", 300)
 	flags := map[string]any{
 		long + "-static": map[string]any{"state": "ENABLED", "defaultVariant": "on", "variants": map[string]any{"on": "on"}},
-		// filtered context: evaluate_by_index
+		// filtered context
 		long + "-filtered": map[string]any{"state": "ENABLED", "defaultVariant": "off", "variants": map[string]any{"on": "on", "off": "off"},
 			"targeting": map[string]any{"if": []any{map[string]any{"==": []any{map[string]any{"var": "role"}, "admin"}}, "on", "off"}}},
-		// computed var path: no required keys, the whole context (evaluate_reusable)
+		// computed var path: no required keys, the whole context
 		long + "-computed": map[string]any{"state": "ENABLED", "defaultVariant": "off", "variants": map[string]any{"on": "on", "off": "off"},
 			"targeting": map[string]any{"if": []any{map[string]any{"==": []any{map[string]any{"var": map[string]any{"cat": []any{"ro", "le"}}}, "admin"}}, "on", "off"}}},
 		// $flagd.flagKey written by the host

@@ -9,7 +9,6 @@ namespace FlagdEvaluator;
 /// </summary>
 internal sealed class WasmInstance : IDisposable
 {
-    internal const int MaxFlagKeySize = 256;
     internal const int MaxContextSize = 1024 * 1024;       // 1MB
     internal const int MaxConfigSize  = 100 * 1024 * 1024; // 100MB
 
@@ -21,25 +20,20 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int> _alloc;
     private readonly Action<int, int> _dealloc;
     private readonly Func<int, int, long> _updateState;
-    private readonly Func<int, int, int, int, long> _evaluateReusable;
-    private readonly Func<int, int, int, long>? _evaluateByIndex;
+
+    // Binary result exports (see "Binary Evaluation Result" in ARCHITECTURE.md)
+    private readonly Func<int, int, int, int> _evaluateByIndexBin;
+    private readonly Func<long> _variantTable;
+    private readonly Func<long> _binaryResultMessage;
 
     // Compile-cache exports; null unless compile-cache mode is enabled
     private readonly Func<int, int, long>? _prepareFlags;
-    private readonly Func<long, int, int, long>? _evalCached;
-    private readonly Func<long, int, int, int, int, long>? _evalCompile;
+    private readonly Func<long, int, int, int>? _evalCachedBin;
+    private readonly Func<long, int, int, int, int, int>? _evalCompileBin;
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
 
-    // Binary result exports (issue #136); null with an older module, which then uses the JSON path
-    private readonly Func<int, int, int, int>? _evaluateByIndexBin;
-    private readonly Func<long>? _variantTable;
-    private readonly Func<long>? _binaryResultMessage;
-    private readonly Func<long, int, int, int>? _evalCachedBin;
-    private readonly Func<long, int, int, int, int, int>? _evalCompileBin;
-
-    // Pre-allocated buffers in WASM linear memory
-    internal int FlagKeyBufferPtr { get; }
+    // Pre-allocated context buffer in WASM linear memory
     internal int ContextBufferPtr { get; }
 
     // Generation stamp — set during UpdateState, checked during evaluation
@@ -65,36 +59,29 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'dealloc' export");
         _updateState = instance.GetFunction<int, int, long>("update_state")
             ?? throw new EvaluatorException("WASM module missing 'update_state' export");
-        _evaluateReusable = instance.GetFunction<int, int, int, int, long>("evaluate_reusable")
-            ?? throw new EvaluatorException("WASM module missing 'evaluate_reusable' export");
-        _evaluateByIndex = instance.GetFunction<int, int, int, long>("evaluate_by_index");
+        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin")
+            ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_bin' export");
+        _variantTable = instance.GetFunction<long>("variant_table")
+            ?? throw new EvaluatorException("WASM module missing 'variant_table' export");
+        _binaryResultMessage = instance.GetFunction<long>("binary_result_message")
+            ?? throw new EvaluatorException("WASM module missing 'binary_result_message' export");
 
         if (compileCache)
         {
             const string missing = "WASM module missing compile-cache export ";
             _prepareFlags = instance.GetFunction<int, int, long>("prepare_flags")
                 ?? throw new EvaluatorException(missing + "'prepare_flags'");
-            _evalCached = instance.GetFunction<long, int, int, long>("eval_cached")
-                ?? throw new EvaluatorException(missing + "'eval_cached'");
-            _evalCompile = instance.GetFunction<long, int, int, int, int, long>("eval_compile")
-                ?? throw new EvaluatorException(missing + "'eval_compile'");
+            _evalCachedBin = instance.GetFunction<long, int, int, int>("eval_cached_bin")
+                ?? throw new EvaluatorException(missing + "'eval_cached_bin'");
+            _evalCompileBin = instance.GetFunction<long, int, int, int, int, int>("eval_compile_bin")
+                ?? throw new EvaluatorException(missing + "'eval_compile_bin'");
             _clearCache = instance.GetFunction<int>("clear_cache")
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
         }
 
-        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin");
-        _variantTable = instance.GetFunction<long>("variant_table");
-        _binaryResultMessage = instance.GetFunction<long>("binary_result_message");
-        if (compileCache)
-        {
-            _evalCachedBin = instance.GetFunction<long, int, int, int>("eval_cached_bin");
-            _evalCompileBin = instance.GetFunction<long, int, int, int, int, int>("eval_compile_bin");
-        }
-
-        // Pre-allocate buffers
-        FlagKeyBufferPtr = _alloc(MaxFlagKeySize);
+        // Pre-allocate the context buffer
         ContextBufferPtr = _alloc(MaxContextSize);
 
         // Set validation mode
@@ -106,22 +93,12 @@ internal sealed class WasmInstance : IDisposable
         }
     }
 
-    internal bool HasEvaluateByIndex => _evaluateByIndex != null;
-
-    /// <summary>The module has the binary result exports of the stateful path.</summary>
-    internal bool HasBinaryResult => _evaluateByIndexBin != null && _variantTable != null && _binaryResultMessage != null;
-
-    /// <summary>The module has the binary result exports of the compile-cache path.</summary>
-    internal bool HasBinaryCacheResult => _evalCachedBin != null && _evalCompileBin != null && _binaryResultMessage != null;
-
     /// <summary>
     /// The variant table of this instance's current state (variant_table), parsed straight from
     /// WASM memory, then freed. Call after a successful update_state.
     /// </summary>
     internal FlagTableEntry[] CallVariantTable()
     {
-        if (_variantTable == null)
-            throw new EvaluatorException("variant_table export not available");
         long packed = _variantTable();
         int ptr = (int)((ulong)packed >> 32);
         int len = (int)((ulong)packed & 0xFFFFFFFFL);
@@ -142,7 +119,7 @@ internal sealed class WasmInstance : IDisposable
     internal EvaluationResult CallEvaluateByIndexBinary(uint flagIndex, ReadOnlySpan<byte> context, FlagTableEntry entry)
     {
         var (contextPtr, contextLen) = WriteContext(context);
-        int code = _evaluateByIndexBin!((int)flagIndex, contextPtr, contextLen);
+        int code = _evaluateByIndexBin((int)flagIndex, contextPtr, contextLen);
         return BinaryResult.Decode(code, entry, _readMessage ??= ReadBinaryMessage);
     }
 
@@ -154,7 +131,7 @@ internal sealed class WasmInstance : IDisposable
     /// </summary>
     private string ReadBinaryMessage()
     {
-        long packed = _binaryResultMessage!();
+        long packed = _binaryResultMessage();
         int ptr = (int)((ulong)packed >> 32);
         int len = (int)((ulong)packed & 0xFFFFFFFFL);
         return len == 0 ? "" : Encoding.UTF8.GetString(_memory.GetSpan(ptr, len));
@@ -184,32 +161,6 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Evaluates a flag by key (evaluate_reusable). The key is encoded straight into the
-    /// pre-allocated key buffer in WASM memory, the context copied into the context buffer, and the
-    /// result parsed from WASM memory: one export call plus the result <c>dealloc</c>.
-    /// </summary>
-    internal EvaluationResult CallEvaluateReusable(string flagKey, ReadOnlySpan<byte> context)
-    {
-        int keyLen = WriteFlagKey(flagKey);
-        var (contextPtr, contextLen) = WriteContext(context);
-        long packed = _evaluateReusable(FlagKeyBufferPtr, keyLen, contextPtr, contextLen);
-        return ReadResult(packed);
-    }
-
-    /// <summary>
-    /// Evaluates a flag by index (evaluate_by_index) using the pre-allocated context buffer.
-    /// </summary>
-    internal EvaluationResult CallEvaluateByIndex(uint flagIndex, ReadOnlySpan<byte> context)
-    {
-        if (_evaluateByIndex == null)
-            throw new EvaluatorException("evaluate_by_index export not available");
-
-        var (contextPtr, contextLen) = WriteContext(context);
-        long packed = _evaluateByIndex((int)flagIndex, contextPtr, contextLen);
-        return ReadResult(packed);
-    }
-
-    /// <summary>
     /// Calls prepare_flags (compile-cache mode): validates, parses and compiles the configuration
     /// once and returns the per-flag payloads. Leaves this instance's own flag state untouched.
     /// </summary>
@@ -235,51 +186,22 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Evaluates a flag through this instance's compile cache (eval_cached); on a miss compiles the
-    /// payload, caches it and evaluates (eval_compile). The cache is cleared first when it belongs
-    /// to an older snapshot generation, or when <paramref name="limit"/> (&gt; 0) is reached.
-    /// </summary>
-    internal EvaluationResult CallEvaluateCached(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ulong generation, int limit)
-    {
-        if (_evalCached == null || _evalCompile == null || _clearCache == null)
-            throw new EvaluatorException("compile-cache exports not available");
-
-        ClearCacheIfStale(generation, limit);
-
-        var (contextPtr, contextLen) = WriteContext(context);
-        long packed = _evalCached((long)entry.Hash, contextPtr, contextLen);
-        if (packed != 0)
-            return ReadResult(packed);
-
-        int flagPtr = _alloc(entry.Payload.Length);
-        WriteBytes(flagPtr, entry.Payload);
-        try
-        {
-            packed = _evalCompile((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen);
-            _cacheCount++;
-            return ReadResult(packed);
-        }
-        finally
-        {
-            _dealloc(flagPtr, entry.Payload.Length);
-        }
-    }
-
-    /// <summary>
-    /// <see cref="CallEvaluateCached"/> with binary results (eval_cached_bin, and eval_compile_bin
-    /// on a miss), rebuilt from the flag's table entry.
+    /// Evaluates a flag through this instance's compile cache (eval_cached_bin); on a miss compiles
+    /// the payload, caches it and evaluates (eval_compile_bin). The result is rebuilt from the
+    /// flag's table entry. The cache is cleared first when it belongs to an older snapshot
+    /// generation, or when <paramref name="limit"/> (&gt; 0) is reached.
     /// </summary>
     internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ulong generation, int limit)
     {
         if (_evalCachedBin == null || _evalCompileBin == null || _clearCache == null)
-            throw new EvaluatorException("binary compile-cache exports not available");
+            throw new EvaluatorException("compile-cache exports not available");
 
         ClearCacheIfStale(generation, limit);
 
         var (contextPtr, contextLen) = WriteContext(context);
         int code = _evalCachedBin((long)entry.Hash, contextPtr, contextLen);
         if (code != BinaryResult.CacheMiss)
-            return BinaryResult.Decode(code, entry.Table!, _readMessage ??= ReadBinaryMessage);
+            return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
         int flagPtr = _alloc(entry.Payload.Length);
         WriteBytes(flagPtr, entry.Payload);
@@ -292,7 +214,7 @@ internal sealed class WasmInstance : IDisposable
         {
             _dealloc(flagPtr, entry.Payload.Length);
         }
-        return BinaryResult.Decode(code, entry.Table!, _readMessage ??= ReadBinaryMessage);
+        return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
     }
 
     // Content-addressed entries stay correct across generations; clearing only drops flags the
@@ -325,45 +247,10 @@ internal sealed class WasmInstance : IDisposable
         return (ContextBufferPtr, context.Length);
     }
 
-    /// <summary>
-    /// Encodes the flag key as UTF-8 straight into the pre-allocated key buffer. Throws, before
-    /// writing anything, when the encoded key does not fit the buffer.
-    /// </summary>
-    private int WriteFlagKey(string flagKey)
-    {
-        // Up to 3 UTF-8 bytes per UTF-16 char: short keys skip the exact count.
-        if (flagKey.Length * 3 > MaxFlagKeySize)
-        {
-            int byteCount = Encoding.UTF8.GetByteCount(flagKey);
-            if (byteCount > MaxFlagKeySize)
-                throw new EvaluatorException($"Flag key size {byteCount} bytes exceeds the maximum of {MaxFlagKeySize} bytes");
-        }
-        return Encoding.UTF8.GetBytes(flagKey, _memory.GetSpan(FlagKeyBufferPtr, MaxFlagKeySize));
-    }
-
     private void WriteBytes(int ptr, byte[] data)
     {
         var span = _memory.GetSpan(ptr, data.Length);
         data.AsSpan().CopyTo(span);
-    }
-
-    /// <summary>
-    /// Unpacks a result pointer+length, parses the evaluation result straight from WASM memory (no
-    /// managed string copy), then deallocates. Nothing calls into WASM between the two, so the
-    /// memory cannot grow and the span stays valid while it is parsed.
-    /// </summary>
-    private EvaluationResult ReadResult(long packed)
-    {
-        int resultPtr = (int)((ulong)packed >> 32);
-        int resultLen = (int)((ulong)packed & 0xFFFFFFFFL);
-        try
-        {
-            return EvaluationResultReader.Read(_memory.GetSpan(resultPtr, resultLen));
-        }
-        finally
-        {
-            _dealloc(resultPtr, resultLen);
-        }
     }
 
     /// <summary>
@@ -383,7 +270,6 @@ internal sealed class WasmInstance : IDisposable
 
     public void Dispose()
     {
-        _dealloc(FlagKeyBufferPtr, MaxFlagKeySize);
         _dealloc(ContextBufferPtr, MaxContextSize);
         _store.Dispose();
     }

@@ -44,9 +44,9 @@ pub struct UpdateStateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_context_keys: Option<HashMap<String, Vec<String>>>,
 
-    /// Flag key to numeric index mapping for `evaluate_by_index`.
+    /// Flag key to numeric index mapping for `evaluate_by_index_bin`.
     ///
-    /// Allows the host to call `evaluate_by_index(index, ...)` instead of
+    /// Allows the host to call `evaluate_by_index_bin(index, ...)` instead of
     /// passing flag key strings, avoiding string serialization overhead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag_indices: Option<HashMap<String, u32>>,

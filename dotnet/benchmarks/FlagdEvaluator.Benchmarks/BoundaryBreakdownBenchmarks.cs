@@ -9,8 +9,8 @@ namespace FlagdEvaluator.Benchmarks;
 
 /// <summary>
 /// Per-step cost of one targeted evaluation (U2: targeted-access, SMALL context) at the host↔WASM
-/// boundary, following the model in issue #135: context serialization, copy in, the WASM call, the
-/// copy out and <c>dealloc</c>, result parsing, and the pool handoff. Each step is measured on its
+/// boundary, following the model in issue #135: context serialization, copy in, the WASM call
+/// (evaluate_by_index_bin), rebuilding the result from the binary code, and the pool handoff. Each step is measured on its
 /// own so the end-to-end number can be broken down; the steps do not add up exactly (JIT, caches).
 /// </summary>
 [MemoryDiagnoser]
@@ -24,14 +24,15 @@ public class BoundaryBreakdownBenchmarks
     private Eval.WasmRuntime _runtime = null!;
     private Store _store = null!;
     private Memory _memory = null!;
-    private Func<int, int, int, long> _evaluateByIndex = null!;
+    private Func<int, int, int, int> _evaluateByIndexBin = null!;
     private Action<int, int> _dealloc = null!;
     private Func<int> _cacheLen = null!;
     private int _ctxPtr;
     private byte[] _ctxBytes = null!;
     private int _flagIndex;
-    private string _resultJson = null!;
-    private byte[] _resultBytes = null!;
+    private int _code;
+    private Eval.FlagTableEntry _entry = null!;
+    private readonly Func<string> _noMessage = () => "";
     private BlockingCollection<object> _pool = null!;
     private Eval.InstancePool _instancePool = null!;
     private Eval.WasmInstance _poolInstance = null!;
@@ -49,7 +50,8 @@ public class BoundaryBreakdownBenchmarks
         _memory = instance.GetMemory("memory")!;
         var alloc = instance.GetFunction<int, int>("alloc")!;
         _dealloc = instance.GetAction<int, int>("dealloc")!;
-        _evaluateByIndex = instance.GetFunction<int, int, int, long>("evaluate_by_index")!;
+        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin")!;
+        var variantTable = instance.GetFunction<long>("variant_table")!;
         _cacheLen = instance.GetFunction<int>("cache_len")!;
         var updateState = instance.GetFunction<int, int, long>("update_state")!;
 
@@ -64,8 +66,12 @@ public class BoundaryBreakdownBenchmarks
         _ctxPtr = alloc(1024 * 1024);
         _ctxBytes = SerializeFilteredToArray(_small, required);
         _ctxBytes.CopyTo(_memory.GetSpan(_ctxPtr, _ctxBytes.Length));
-        _resultJson = Read(_evaluateByIndex(_flagIndex, _ctxPtr, _ctxBytes.Length));
-        _resultBytes = System.Text.Encoding.UTF8.GetBytes(_resultJson);
+        _code = _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length);
+        long table = variantTable();
+        int tablePtr = (int)((ulong)table >> 32);
+        int tableLen = (int)((ulong)table & 0xFFFFFFFFL);
+        _entry = Eval.BinaryResult.ParseVariantTable(_memory.GetSpan(tablePtr, tableLen))[_flagIndex];
+        _dealloc(tablePtr, tableLen);
         _required = required;
 
         _instancePool = new Eval.InstancePool();
@@ -141,42 +147,18 @@ public class BoundaryBreakdownBenchmarks
     [Benchmark]
     public int Crossing_Trivial() => _cacheLen();
 
-    /// <summary>Step 3+4a: evaluate_by_index plus dealloc of the result (2 crossings), no read.</summary>
+    /// <summary>Step 3: evaluate_by_index_bin (1 crossing, no result memory).</summary>
     [Benchmark]
-    public long Step3_WasmCall_Dealloc()
-    {
-        long packed = _evaluateByIndex(_flagIndex, _ctxPtr, _ctxBytes.Length);
-        _dealloc((int)((ulong)packed >> 32), (int)((ulong)packed & 0xFFFFFFFFL));
-        return packed;
-    }
+    public int Step3_WasmCall() => _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length);
 
-    /// <summary>Step 3+4: evaluate_by_index, ReadString (managed copy) and dealloc.</summary>
+    /// <summary>Step 3+4 as the wrapper does it: evaluate_by_index_bin, then the result rebuilt from the code.</summary>
     [Benchmark]
-    public string Step4_WasmCall_ReadString_Dealloc() => Read(_evaluateByIndex(_flagIndex, _ctxPtr, _ctxBytes.Length));
+    public Eval.EvaluationResult Step4_WasmCall_Decode() =>
+        Eval.BinaryResult.Decode(_evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length), _entry, _noMessage);
 
-    /// <summary>Step 4 as the wrapper does it: evaluate_by_index, parse straight from WASM memory, dealloc.</summary>
+    /// <summary>Step 4: the result rebuilt from the code and the flag's variant table entry.</summary>
     [Benchmark]
-    public Eval.EvaluationResult Step4_WasmCall_ParseFromWasm_Dealloc()
-    {
-        long packed = _evaluateByIndex(_flagIndex, _ctxPtr, _ctxBytes.Length);
-        int ptr = (int)((ulong)packed >> 32);
-        int len = (int)((ulong)packed & 0xFFFFFFFFL);
-        var r = Eval.EvaluationResultReader.Read(_memory.GetSpan(ptr, len));
-        _dealloc(ptr, len);
-        return r;
-    }
-
-    /// <summary>Step 5 before: parse the result JSON from a string (JsonSerializer).</summary>
-    [Benchmark]
-    public Eval.EvaluationResult Step5_ParseFromString() => JsonSerializer.Deserialize<Eval.EvaluationResult>(_resultJson)!;
-
-    /// <summary>Step 5 alternative: JsonSerializer from UTF-8 bytes (a span over WASM memory).</summary>
-    [Benchmark]
-    public Eval.EvaluationResult Step5_ParseFromUtf8_JsonSerializer() => JsonSerializer.Deserialize<Eval.EvaluationResult>(_resultBytes.AsSpan())!;
-
-    /// <summary>Step 5 after: EvaluationResultReader from UTF-8 bytes.</summary>
-    [Benchmark]
-    public Eval.EvaluationResult Step5_ParseFromUtf8_Reader() => Eval.EvaluationResultReader.Read(_resultBytes);
+    public Eval.EvaluationResult Step4_Decode() => Eval.BinaryResult.Decode(_code, _entry, _noMessage);
 
     /// <summary>Step 6 before: BlockingCollection Take + Add, uncontended.</summary>
     [Benchmark]

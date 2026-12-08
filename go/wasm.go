@@ -13,7 +13,6 @@ var wasmBytes []byte
 
 // Pre-allocated buffer sizes matching Java implementation
 const (
-	maxFlagKeySize = 256
 	maxContextSize = 1024 * 1024        // 1MB
 	maxConfigSize  = 100 * 1024 * 1024  // 100MB
 )
@@ -65,20 +64,8 @@ func writeToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, data []byte) 
 	return nil
 }
 
-// writeStringToPreallocBuffer is writeToPreallocBuffer for a string, without
-// converting it to a []byte first.
-func writeStringToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, s string) error {
-	if uint64(len(s)) > uint64(bufSize) {
-		return fmt.Errorf("data size %d exceeds buffer size %d", len(s), bufSize)
-	}
-	if !mod.Memory().WriteString(bufPtr, s) {
-		return fmt.Errorf("memory write failed at ptr=%d len=%d", bufPtr, len(s))
-	}
-	return nil
-}
-
 // callStackSize covers the largest param/result count of the exports called
-// through wasmInstance.call (eval_compile: 5 params).
+// through wasmInstance.call (eval_compile_bin: 5 params).
 const callStackSize = 8
 
 // call invokes fn with the instance's reusable stack and returns the first

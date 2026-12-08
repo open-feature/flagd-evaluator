@@ -238,44 +238,6 @@ class WasmBoundaryTest {
         evaluator.close(); // idempotent
     }
 
-    // ── result decoder string cache ───────────────────────────────
-
-    @Test
-    void decoderReusesCachedStringsAndReasonConstants() {
-        MinimalResultDecoder.StringCache cache = new MinimalResultDecoder.StringCache();
-        byte[] json = "{\"value\":\"blue\",\"variant\":\"b\",\"reason\":\"TARGETING_MATCH\"}"
-                .getBytes(StandardCharsets.UTF_8);
-        EvaluationResult<String> first = MinimalResultDecoder.decode(String.class, json, json.length, cache);
-        EvaluationResult<String> second = MinimalResultDecoder.decode(String.class, json, json.length, cache);
-        assertThat(first.getValue()).isEqualTo("blue");
-        assertThat(second.getValue()).isSameAs(first.getValue());
-        assertThat(second.getVariant()).isSameAs(first.getVariant());
-        assertThat(first.getReason()).isSameAs("TARGETING_MATCH");
-    }
-
-    @Test
-    void decoderCacheIsBounded() {
-        MinimalResultDecoder.StringCache cache = new MinimalResultDecoder.StringCache();
-        for (int i = 0; i < 100; i++) {
-            byte[] json = ("{\"value\":\"v" + i + "\",\"variant\":\"x" + i + "\",\"reason\":\"SOMETHING_NEW\"}")
-                    .getBytes(StandardCharsets.UTF_8);
-            EvaluationResult<String> r = MinimalResultDecoder.decode(String.class, json, json.length, cache);
-            assertThat(r.getValue()).isEqualTo("v" + i);
-            assertThat(r.getVariant()).isEqualTo("x" + i);
-            assertThat(r.getReason()).isEqualTo("SOMETHING_NEW");
-        }
-        byte[] json = "{\"value\":\"v99\",\"variant\":\"x99\",\"reason\":\"STATIC\"}".getBytes(StandardCharsets.UTF_8);
-        assertThat(MinimalResultDecoder.decode(String.class, json, json.length, cache).getValue()).isEqualTo("v99");
-    }
-
-    @Test
-    void decoderUsesOnlyTheGivenLength() {
-        byte[] json = "{\"value\":true,\"variant\":\"on\",\"reason\":\"STATIC\"}GARBAGE".getBytes(StandardCharsets.UTF_8);
-        EvaluationResult<Boolean> r = MinimalResultDecoder.decode(Boolean.class, json, json.length - 7, null);
-        assertThat(r.getValue()).isTrue();
-        assertThat(r.getVariant()).isEqualTo("on");
-    }
-
     // ── instance pool ──────────────────────────────────────────────
 
     @Test

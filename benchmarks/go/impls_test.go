@@ -55,7 +55,7 @@ func newEvaluatorCacheImpl() (impl, error) {
 // permissive validation (matches flagd-core, which only warns on schema
 // errors), then UpdateState + EvaluateFlag. EvaluateFlag is the full-detail
 // path a provider uses (value + variant + reason), and it internally applies
-// the pre-evaluated cache, context-key filtering and evaluate_by_index.
+// the pre-evaluated cache, context-key filtering and evaluate_by_index_bin.
 // ---------------------------------------------------------------------------
 
 type evaluatorImpl struct {

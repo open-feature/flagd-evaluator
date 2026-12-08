@@ -8,7 +8,7 @@ namespace FlagdEvaluator.Tests;
 
 /// <summary>
 /// The host↔WASM boundary (issue #135): oversized inputs fail with a clear error before anything is
-/// written to WASM memory, the result parser matches JsonSerializer, and the instance pool stays
+/// written to WASM memory, unknown flags are answered on the host, and the instance pool stays
 /// correct under contention. Each test runs in both modes (stateful and compile cache).
 /// </summary>
 public class BoundaryTests
@@ -27,7 +27,6 @@ public class BoundaryTests
     }
     """;
 
-    private const int MaxFlagKeySize = 256;
     private const int MaxContextSize = 1024 * 1024;
 
     private static FlagEvaluator New(bool cache, int poolSize = 2)
@@ -64,34 +63,22 @@ public class BoundaryTests
         ev.EvaluateFlag("targeted", ctx).Variant.Should().Be("denied");
     }
 
-    [Fact]
-    public void OversizedFlagKey_ThrowsClearError_AndEvaluatorStaysUsable()
-    {
-        // Stateful mode sends unknown keys to WASM through the fixed-size key buffer.
-        using var ev = New(cache: false, poolSize: 1);
-
-        var act = () => ev.EvaluateFlag(new string('k', MaxFlagKeySize + 1));
-        act.Should().Throw<EvaluatorException>().WithMessage("Flag key size 257 bytes exceeds the maximum of 256 bytes");
-
-        // Multi-byte characters count as UTF-8 bytes: 86 x '€' (3 bytes each) = 258 bytes.
-        var multiByte = () => ev.EvaluateFlag(new string('€', 86));
-        multiByte.Should().Throw<EvaluatorException>().WithMessage("Flag key size 258 bytes exceeds the maximum of 256 bytes");
-
-        ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void FlagKeyAtTheLimit_IsNotFound(bool cache)
+    public void LongUnknownFlagKeys_AreNotFound(bool cache)
     {
+        // Unknown keys are answered on the host: no key is sent to WASM, so there is no key limit.
         using var ev = New(cache, poolSize: 1);
-        foreach (var key in new[] { new string('k', MaxFlagKeySize), new string('€', 85) + "k" })
+        foreach (var key in new[] { new string('k', 256), new string('€', 86), new string('k', 10_000) })
         {
-            Encoding.UTF8.GetByteCount(key).Should().Be(MaxFlagKeySize);
             var r = ev.EvaluateFlag(key);
+            r.Reason.Should().Be("FLAG_NOT_FOUND");
             r.ErrorCode.Should().Be("FLAG_NOT_FOUND");
+            r.ErrorMessage.Should().Be($"Flag '{key}' not found in configuration");
+            r.FlagMetadata!["flagSetId"].GetString().Should().Be("set-1");
         }
+        ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
     }
 
     [Theory]
@@ -143,39 +130,5 @@ public class BoundaryTests
             th.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero).Should().BeTrue("the pool must not deadlock");
         }
         failure.Should().BeNull();
-    }
-
-    public static TheoryData<string> ResultJson() => new()
-    {
-        """{"value":true,"variant":"on","reason":"TARGETING_MATCH"}""",
-        """{"value":false,"variant":"off","reason":"DEFAULT","flagMetadata":{"owner":"team-a","weight":3,"beta":true,"nested":{"a":[1,2]}}}""",
-        """{"value":null,"reason":"ERROR","errorCode":"PARSE_ERROR","errorMessage":"bad \"input\" ü"}""",
-        """{"value":"str","variant":"vé","reason":"STATIC","errorCode":null,"errorMessage":null,"flagMetadata":null}""",
-        """{"value":{"obj":[1,{"x":null}],"n":1.5e3},"variant":"o","reason":"SPLIT","extra":{"ignored":[1,2]}}""",
-        """{"value":12345678901234,"variant":"big","reason":"FALLBACK"}""",
-        """{"reason":"FLAG_NOT_FOUND","errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'x' not found","flagMetadata":{}}""",
-        """ { "value" : [ ] , "reason" : "DISABLED" } """,
-        """{"value":"x","variant":"TARGETING_MATCH","reason":"TARGETING_MATCH"}""",
-    };
-
-    [Theory]
-    [MemberData(nameof(ResultJson))]
-    public void ResultReader_MatchesJsonSerializer(string json)
-    {
-        var expected = JsonSerializer.Deserialize<EvaluationResult>(json)!;
-        var actual = EvaluationResultReader.Read(Encoding.UTF8.GetBytes(json));
-        JsonNode.Parse(JsonSerializer.Serialize(actual))!.ToJsonString()
-            .Should().Be(JsonNode.Parse(JsonSerializer.Serialize(expected))!.ToJsonString());
-        actual.IsError.Should().Be(expected.IsError);
-    }
-
-    [Theory]
-    [InlineData("[]")]
-    [InlineData("""{"reason":1}""")]
-    [InlineData("""{"flagMetadata":[1]}""")]
-    public void ResultReader_RejectsMalformedResults(string json)
-    {
-        var act = () => EvaluationResultReader.Read(Encoding.UTF8.GetBytes(json));
-        act.Should().Throw<EvaluatorException>();
     }
 }

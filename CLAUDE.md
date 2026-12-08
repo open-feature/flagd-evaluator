@@ -20,7 +20,7 @@ cd python && uv sync --group dev && maturin develop && pytest tests/ -v  # pytho
 
 ```
 src/
-├── lib.rs          # WASM exports (update_state, evaluate, alloc, dealloc)
+├── lib.rs          # WASM exports (update_state, evaluate_by_index_bin, variant_table, alloc, dealloc)
 ├── evaluation.rs   # Flag evaluation logic, context enrichment ($flagd properties)
 ├── memory.rs       # WASM memory management, pointer packing
 ├── storage/        # Thread-local flag state storage

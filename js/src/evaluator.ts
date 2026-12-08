@@ -11,61 +11,54 @@ import type {
 
 export type { EvaluationResult, UpdateStateResult };
 
-const MAX_FLAG_KEY_SIZE = 256;
 const MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
 const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
 
 export interface FlagEvaluatorOptions {
   permissiveValidation?: boolean;
-  /**
-   * Use the binary evaluation result when the WASM module has it (default
-   * true). `false` forces the JSON result path, e.g. to compare the two.
-   */
-  binaryResult?: boolean;
 }
+
+/** The exports the evaluator calls; a module without one of them is rejected. */
+const REQUIRED_EXPORTS = [
+  "alloc",
+  "dealloc",
+  "update_state",
+  "set_validation_mode",
+  "evaluate_by_index_bin",
+  "variant_table",
+  "binary_result_message",
+] as const;
 
 export class FlagEvaluator {
   private wasm: WasmExports;
   private cache: CacheSnapshot;
-  private flagKeyBuf: WasmBuffer;
+  /** Whether a configuration was loaded: before, no flag has an index. */
+  private loaded = false;
   private contextBuf: WasmBuffer;
-  private hasEvalByIndex: boolean;
-  private hasBinaryResult: boolean;
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
   private readonly readBinaryMessage = (): string => {
-    const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message!());
+    const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message());
     // Module-owned buffer: not freed.
     return readString(this.wasm.memory, ptr, len);
   };
 
-  private constructor(wasm: WasmExports, options?: FlagEvaluatorOptions) {
+  private constructor(wasm: WasmExports) {
     this.wasm = wasm;
     this.cache = {
       preEvaluated: new Map(),
       requiredContextKeys: new Map(),
       flagIndices: new Map(),
       flagSetMetadata: {},
+      notFoundMetadata: undefined,
     };
-    // Pre-allocate reusable buffers
-    this.flagKeyBuf = new WasmBuffer(
-      wasm.memory,
-      wasm.alloc(MAX_FLAG_KEY_SIZE),
-      MAX_FLAG_KEY_SIZE,
-      "Flag key",
-    );
+    // Pre-allocate the reusable context buffer
     this.contextBuf = new WasmBuffer(
       wasm.memory,
       wasm.alloc(MAX_CONTEXT_SIZE),
       MAX_CONTEXT_SIZE,
       "Context",
     );
-    this.hasEvalByIndex = typeof wasm.evaluate_by_index === "function";
-    this.hasBinaryResult =
-      options?.binaryResult !== false &&
-      typeof wasm.evaluate_by_index_bin === "function" &&
-      typeof wasm.variant_table === "function" &&
-      typeof wasm.binary_result_message === "function";
   }
 
   /** Create a new FlagEvaluator by loading and instantiating the WASM module. */
@@ -74,7 +67,16 @@ export class FlagEvaluator {
     options?: FlagEvaluatorOptions,
   ): Promise<FlagEvaluator> {
     const wasm = await loadWasm(wasmPath);
-    const evaluator = new FlagEvaluator(wasm, options);
+    const missing = REQUIRED_EXPORTS.filter(
+      (name) => typeof wasm[name] !== "function",
+    );
+    if (missing.length > 0) {
+      throw new Error(
+        `WASM module ${wasmPath} lacks the exports ${missing.join(", ")}: ` +
+          "use the flagd_evaluator.wasm of this package version",
+      );
+    }
+    const evaluator = new FlagEvaluator(wasm);
 
     if (options?.permissiveValidation) {
       const packed = wasm.set_validation_mode(1);
@@ -112,10 +114,12 @@ export class FlagEvaluator {
 
     const result: UpdateStateResult = JSON.parse(resultJson);
 
-    // Build host-side cache
-    this.cache = buildCacheSnapshot(result);
-    if (this.hasBinaryResult && result.success) {
+    // Build host-side cache. A rejected configuration leaves the module's
+    // flags in place, so the cache stays too.
+    if (result.success) {
+      this.cache = buildCacheSnapshot(result);
       this.binaryTable = this.fetchBinaryTable();
+      this.loaded = true;
     }
 
     return result;
@@ -139,32 +143,50 @@ export class FlagEvaluator {
     const cached = this.cache.preEvaluated.get(flagKey);
     if (cached) return copyResult(cached);
 
-    // Determine context serialization strategy. The filtered serializer
-    // handles an empty or undefined context itself (it yields the same JSON as
-    // serializeContext), so no emptiness check is needed here.
+    // Every flag of the configuration has an index; unknown flags are
+    // answered here, without WASM.
+    const flagIndex = this.cache.flagIndices.get(flagKey);
+    if (flagIndex === undefined) return this.flagNotFound(flagKey);
+
+    // The context, enriched with targetingKey and $flagd on the host: filtered
+    // to the flag's required keys when they are known, else in full. Both
+    // serializers handle an empty or undefined context.
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
     const contextJson = requiredKeys
       ? serializeFilteredContext(context, requiredKeys, flagKey)
       : serializeContext(context, flagKey);
+    return this.evaluateBinary(flagIndex, contextJson);
+  }
 
-    // Pick eval path: evaluate_by_index or evaluate_reusable
-    const flagIndex = this.cache.flagIndices.get(flagKey);
-    if (
-      this.hasEvalByIndex &&
-      flagIndex !== undefined &&
-      requiredKeys !== undefined
-    ) {
-      return this.hasBinaryResult
-        ? this.evaluateBinary(flagIndex, contextJson)
-        : this.evaluateByIndex(flagIndex, contextJson);
+  /**
+   * The core's result for a flag the configuration doesn't have: FLAG_NOT_FOUND
+   * with the flag-set metadata (without `$` keys), or, before the first
+   * configuration, its error for an evaluation without state.
+   */
+  private flagNotFound(flagKey: string): EvaluationResult {
+    if (!this.loaded) {
+      return {
+        value: null,
+        reason: "ERROR",
+        errorCode: "FLAG_NOT_FOUND",
+        errorMessage: "Flag state not initialized. Call update_state first.",
+      };
     }
-    return this.evaluateReusable(flagKey, contextJson);
+    const result: EvaluationResult = {
+      value: null,
+      reason: "FLAG_NOT_FOUND",
+      errorCode: "FLAG_NOT_FOUND",
+      errorMessage: `Flag '${flagKey}' not found in configuration`,
+    };
+    const md = this.cache.notFoundMetadata;
+    if (md !== undefined) result.flagMetadata = copyMetadata(md);
+    return result;
   }
 
   /** The variant table of the current state, from the `variant_table` export. */
   private fetchBinaryTable(): BinaryFlag[] {
     const { wasm } = this;
-    const [ptr, len] = unpackPtrLen(wasm.variant_table!());
+    const [ptr, len] = unpackPtrLen(wasm.variant_table());
     const json = readString(wasm.memory, ptr, len);
     wasm.dealloc(ptr, len);
     return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
@@ -172,8 +194,8 @@ export class FlagEvaluator {
 
   /**
    * Evaluate by index with the binary result: one WASM call, no result
-   * memory. Falls back to the JSON result for a code that doesn't fit the
-   * table (not expected).
+   * memory. A code that doesn't fit the table (fetched with the same state,
+   * so not expected) is a GENERAL error.
    */
   private evaluateBinary(
     flagIndex: number,
@@ -181,71 +203,22 @@ export class FlagEvaluator {
   ): EvaluationResult {
     const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
-    const code = this.wasm.evaluate_by_index_bin!(flagIndex, contextPtr, contextLen);
+    const code = this.wasm.evaluate_by_index_bin(flagIndex, contextPtr, contextLen);
     const flag = this.binaryTable[flagIndex];
     const result =
       flag && decodeBinaryResult(code, flag, this.readBinaryMessage);
-    return result ?? this.evaluateByIndex(flagIndex, contextJson);
-  }
-
-  /** Evaluate using the flag's numeric index (avoids flag key serialization). */
-  private evaluateByIndex(
-    flagIndex: number,
-    contextJson: string,
-  ): EvaluationResult {
-    const { wasm } = this;
-
-    let contextPtr = 0;
-    let contextLen = 0;
-    if (contextJson) {
-      contextLen = this.contextBuf.write(contextJson);
-      contextPtr = this.contextBuf.ptr;
-    }
-
-    const packed = wasm.evaluate_by_index!(flagIndex, contextPtr, contextLen);
-    const [resultPtr, resultLen] = unpackPtrLen(packed);
-
-    // Decode straight from WASM memory; must happen before dealloc
-    const resultJson = readString(wasm.memory, resultPtr, resultLen);
-    wasm.dealloc(resultPtr, resultLen);
-
-    return JSON.parse(resultJson);
-  }
-
-  /** Evaluate using flag key string (fallback path). */
-  private evaluateReusable(
-    flagKey: string,
-    contextJson: string,
-  ): EvaluationResult {
-    const { wasm } = this;
-
-    const flagKeyLen = this.flagKeyBuf.write(flagKey);
-
-    let contextPtr = 0;
-    let contextLen = 0;
-    if (contextJson) {
-      contextLen = this.contextBuf.write(contextJson);
-      contextPtr = this.contextBuf.ptr;
-    }
-
-    const packed = wasm.evaluate_reusable(
-      this.flagKeyBuf.ptr,
-      flagKeyLen,
-      contextPtr,
-      contextLen,
+    return (
+      result ?? {
+        value: null,
+        reason: "ERROR",
+        errorCode: "GENERAL",
+        errorMessage: `Binary result 0x${(code >>> 0).toString(16)} does not fit the variant table`,
+      }
     );
-    const [resultPtr, resultLen] = unpackPtrLen(packed);
-
-    // Decode straight from WASM memory; must happen before dealloc
-    const resultJson = readString(wasm.memory, resultPtr, resultLen);
-    wasm.dealloc(resultPtr, resultLen);
-
-    return JSON.parse(resultJson);
   }
 
   /** Release pre-allocated WASM buffers. */
   dispose(): void {
-    this.wasm.dealloc(this.flagKeyBuf.ptr, MAX_FLAG_KEY_SIZE);
     this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
   }
 }
@@ -309,5 +282,8 @@ function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
   }
 
   const flagSetMetadata = cloneJson(result.flagSetMetadata ?? {}) as Record<string, unknown>;
-  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata };
+  // FLAG_NOT_FOUND carries the flag-set metadata without `$` keys (absent when empty).
+  const visible = Object.entries(flagSetMetadata).filter(([key]) => !key.startsWith("$"));
+  const notFoundMetadata = visible.length > 0 ? Object.fromEntries(visible) : undefined;
+  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, notFoundMetadata };
 }

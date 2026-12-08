@@ -7,8 +7,8 @@ namespace FlagdEvaluator;
 // UpdateState validates and parses the configuration once (prepare_flags on a single instance)
 // and keeps, per targeting flag, a self-contained payload and its 64-bit content hash in an
 // immutable CacheSnapshot ("cold storage"), published with one volatile write. WASM instances
-// hold no flag state: each compiles a flag on first use (eval_compile) and serves later calls
-// from its own cache (eval_cached). Every update bumps the generation; an instance clears its
+// hold no flag state: each compiles a flag on first use (eval_compile_bin) and serves later calls
+// from its own cache (eval_cached_bin). Every update bumps the generation; an instance clears its
 // cache lazily the next time it is used with a newer snapshot.
 //
 // Thread safety: evaluations read the snapshot once (lock-free) and use only that snapshot;
@@ -70,20 +70,7 @@ public sealed partial class FlagEvaluator
                 foreach (var (key, f) in prepared.CacheFlags)
                 {
                     var payload = System.Text.Encoding.UTF8.GetBytes(f.Payload);
-                    cacheFlags[key] = new CompiledFlagEntry(f.Hash, payload,
-                        _binaryResult ? BinaryResult.FromPayload(payload) : null);
-                }
-            }
-
-            Dictionary<string, JsonElement>? notFoundMeta = null;
-            if (prepared.FlagSetMetadata != null)
-            {
-                foreach (var (key, value) in prepared.FlagSetMetadata)
-                {
-                    if (key.StartsWith('$'))
-                        continue;
-                    notFoundMeta ??= new Dictionary<string, JsonElement>();
-                    notFoundMeta[key] = value is JsonElement je ? je.Clone() : JsonSerializer.SerializeToElement(value);
+                    cacheFlags[key] = new CompiledFlagEntry(f.Hash, payload, BinaryResult.FromPayload(payload));
                 }
             }
 
@@ -98,7 +85,7 @@ public sealed partial class FlagEvaluator
                 FlagSetMetadata = baseSnap.FlagSetMetadata,
                 CacheFlags = cacheFlags,
                 Hashes = hashes,
-                NotFoundMetadata = notFoundMeta,
+                NotFoundMetadata = baseSnap.NotFoundMetadata,
             };
             return result;
         }
@@ -108,27 +95,15 @@ public sealed partial class FlagEvaluator
     {
         // Unknown flags are answered by the host, without WASM, with the flag-set metadata.
         if (!snap.CacheFlags!.TryGetValue(flagKey, out var entry))
-        {
-            return new EvaluationResult
-            {
-                Reason = "FLAG_NOT_FOUND",
-                ErrorCode = "FLAG_NOT_FOUND",
-                ErrorMessage = $"Flag '{flagKey}' not found in configuration",
-                FlagMetadata = snap.NotFoundMetadata != null
-                    ? new Dictionary<string, JsonElement>(snap.NotFoundMetadata)
-                    : null,
-            };
-        }
+            return FlagNotFound(snap, flagKey);
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
-        var contextBytes = SerializeContext(filter, context);
+        var contextBytes = SerializeContext(flagKey, filter, context);
 
         var inst = _pool.Take();
         try
         {
-            return entry.Table != null
-                ? Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit))
-                : inst.CallEvaluateCached(entry, contextBytes, snap.Generation, _compileCacheLimit);
+            return Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit));
         }
         finally
         {
@@ -171,9 +146,9 @@ public sealed partial class FlagEvaluator
                 foreach (var key in keys)
                 {
                     if (snap.CacheFlags.TryGetValue(key, out var entry))
-                        {
+                    {
                         snap.ContextFilters.TryGetValue(key, out var filter);
-                        inst.CallEvaluateCached(entry, SerializeContext(filter, context), snap.Generation, _compileCacheLimit);
+                        inst.CallEvaluateCachedBinary(entry, SerializeContext(key, filter, context), snap.Generation, _compileCacheLimit);
                     }
                 }
             }

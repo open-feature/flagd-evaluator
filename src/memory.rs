@@ -7,7 +7,8 @@
 use std::alloc::{alloc, dealloc as std_dealloc, Layout};
 use thiserror::Error;
 
-/// Allocates a block of memory in the WASM linear memory.
+/// Allocates a block of memory in the WASM linear memory. Exported to hosts
+/// as `alloc` (see `lib.rs`).
 ///
 /// # Safety
 /// This function is safe to call from the host. The returned pointer
@@ -25,8 +26,7 @@ use thiserror::Error;
 /// // From Java/Endive:
 /// // long ptr = instance.export("alloc").apply(100)[0];
 /// ```
-#[no_mangle]
-pub extern "C" fn wasm_alloc(len: u32) -> *mut u8 {
+pub fn wasm_alloc(len: u32) -> *mut u8 {
     if len == 0 {
         return std::ptr::null_mut();
     }
@@ -53,11 +53,10 @@ pub extern "C" fn wasm_alloc(len: u32) -> *mut u8 {
 /// * `len` - Size of the allocation in bytes
 ///
 /// # Note
-/// This function is exposed as a safe FFI boundary for WASM runtimes.
-/// The safety requirements are documented and must be upheld by the caller.
+/// Exported to hosts as `dealloc` (see `lib.rs`), a safe FFI boundary for WASM
+/// runtimes. The safety requirements are documented and must be upheld by the caller.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-#[no_mangle]
-pub extern "C" fn wasm_dealloc(ptr: *mut u8, len: u32) {
+pub fn wasm_dealloc(ptr: *mut u8, len: u32) {
     if ptr.is_null() || len == 0 {
         return;
     }

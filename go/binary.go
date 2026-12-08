@@ -28,11 +28,6 @@ const (
 	binCacheMiss   = 0x07FFFFFF // eval_cached_bin: hash not cached
 )
 
-// withJSONResultsOnly disables the binary result path (parity tests).
-func withJSONResultsOnly() Option {
-	return func(c *evaluatorConfig) { c.jsonResultsOnly = true }
-}
-
 // binReasons maps reason codes 0-6; 7 is not a reason (CACHE_MISS).
 var binReasons = [8]string{
 	ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled,
@@ -135,8 +130,7 @@ func binaryFlagFromPayload(payload []byte) (*binaryFlag, error) {
 }
 
 // decodeBinary rebuilds the result a code stands for into out. It returns
-// false for a code that does not fit the layout or the table; the caller then
-// uses the JSON path.
+// false for a code that does not fit the layout or the table.
 func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binaryFlag, out *EvaluationResult) bool {
 	if code&binSignBit != 0 {
 		return false
@@ -175,6 +169,17 @@ func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binar
 		}
 	}
 	return true
+}
+
+// decodeBinaryOrError is decodeBinary for a code that must fit the flag's
+// table (fetched from the same state): a code that doesn't, or a flag without
+// a table entry, is a GENERAL error rather than a guess.
+func decodeBinaryOrError(ctx context.Context, inst *wasmInstance, code uint32, f *binaryFlag, out *EvaluationResult) {
+	if f != nil && decodeBinary(ctx, inst, code, f, out) {
+		return
+	}
+	*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorGeneral,
+		ErrorMessage: fmt.Sprintf("binary result %#x does not fit the variant table", code)}
 }
 
 // readBinaryMessage copies the error message of the instance's last binary

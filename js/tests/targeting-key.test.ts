@@ -9,7 +9,7 @@ const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");
 // The same check twice: `indexed` reads targetingKey through a literal var, so
 // it has required context keys and goes through the index path (host-enriched
 // context); `fullContext` reads it through a computed var, so it has none and
-// goes through evaluate_reusable (enriched in WASM).
+// gets the whole context (also enriched on the host).
 const isEmptyKey = (path: unknown) => ({
   if: [{ "===": [{ var: path }, ""] }, "empty", "other"],
 });
@@ -30,11 +30,11 @@ const config = JSON.stringify({
   },
 });
 
-describe.each([true, false])("targetingKey enrichment (binaryResult: %s)", (binaryResult) => {
+describe("targetingKey enrichment", () => {
   let evaluator: FlagEvaluator;
 
   beforeAll(async () => {
-    evaluator = await FlagEvaluator.create(WASM_PATH, { binaryResult });
+    evaluator = await FlagEvaluator.create(WASM_PATH);
     const state = evaluator.updateState(config);
     expect(state.requiredContextKeys?.indexed).toBeDefined();
     expect(state.requiredContextKeys?.fullContext).toBeUndefined();

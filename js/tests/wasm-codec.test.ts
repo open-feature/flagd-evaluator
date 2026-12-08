@@ -6,6 +6,8 @@ import { FlagEvaluator } from "../src/evaluator.js";
 import type { EvaluationResult } from "../src/evaluator.js";
 import { serializeContext, serializeFilteredContext } from "../src/context.js";
 import { unpackPtrLen } from "../src/wasm-runtime.js";
+import { buildBinaryTable, decodeBinaryResult } from "../src/binary-result.js";
+import type { VariantTableEntry } from "../src/binary-result.js";
 import type { WasmExports } from "../src/wasm-runtime.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -47,65 +49,59 @@ const SCENARIOS: [string, string, Record<string, unknown> | undefined][] = [
   ["unknown flag", "no-such-flag", SMALL],
 ];
 
-/** Private internals the legacy reference implementation needs. */
+/** Private internals the reference implementation needs. */
 interface Internals {
   wasm: WasmExports;
   cache: {
     preEvaluated: Map<string, EvaluationResult>;
     requiredContextKeys: Map<string, Set<string>>;
     flagIndices: Map<string, number>;
+    flagSetMetadata: Record<string, unknown>;
   };
-  flagKeyBuf: { ptr: number };
   contextBuf: { ptr: number };
 }
 
 /**
- * The evaluation path as it was before encoding/decoding moved into WASM
- * memory: TextEncoder.encode + set, slice() + decode, and the
- * Object.keys(context).length filter check.
+ * A reference evaluation the plain way: TextEncoder.encode + set, the whole
+ * context (never filtered), slice() + decode, and a variant table read anew.
  */
 function legacyEvaluate(
   evaluator: FlagEvaluator,
   flagKey: string,
   context?: Record<string, unknown>,
 ): EvaluationResult {
-  const { wasm, cache, flagKeyBuf, contextBuf } =
-    evaluator as unknown as Internals;
+  const { wasm, cache, contextBuf } = evaluator as unknown as Internals;
   const cached = cache.preEvaluated.get(flagKey);
   if (cached) return cached;
 
-  const requiredKeys = cache.requiredContextKeys.get(flagKey);
-  const contextJson =
-    requiredKeys && context && Object.keys(context).length > 0
-      ? serializeFilteredContext(context, requiredKeys, flagKey)
-      : serializeContext(context, flagKey);
-
-  const write = (ptr: number, text: string): number => {
-    const bytes = new TextEncoder().encode(text);
-    new Uint8Array(wasm.memory.buffer).set(bytes, ptr);
-    return bytes.byteLength;
-  };
-  const contextLen = write(contextBuf.ptr, contextJson);
-
   const flagIndex = cache.flagIndices.get(flagKey);
-  let packed: bigint;
-  if (flagIndex !== undefined && requiredKeys !== undefined) {
-    packed = wasm.evaluate_by_index!(flagIndex, contextBuf.ptr, contextLen);
-  } else {
-    const flagKeyLen = write(flagKeyBuf.ptr, flagKey);
-    packed = wasm.evaluate_reusable(
-      flagKeyBuf.ptr,
-      flagKeyLen,
-      contextBuf.ptr,
-      contextLen,
-    );
+  if (flagIndex === undefined) {
+    return {
+      value: null,
+      reason: "FLAG_NOT_FOUND",
+      errorCode: "FLAG_NOT_FOUND",
+      errorMessage: `Flag '${flagKey}' not found in configuration`,
+    };
   }
+
+  const read = (packed: bigint): string => {
+    const [ptr, len] = unpackPtrLen(packed);
+    return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, len).slice());
+  };
+  const bytes = new TextEncoder().encode(serializeContext(context, flagKey));
+  new Uint8Array(wasm.memory.buffer).set(bytes, contextBuf.ptr);
+  const code = wasm.evaluate_by_index_bin(flagIndex, contextBuf.ptr, bytes.byteLength);
+
+  const packed = wasm.variant_table();
+  const tableJson = read(packed);
   const [ptr, len] = unpackPtrLen(packed);
-  const json = new TextDecoder().decode(
-    new Uint8Array(wasm.memory.buffer, ptr, len).slice(),
-  );
   wasm.dealloc(ptr, len);
-  return JSON.parse(json);
+  const table = buildBinaryTable(JSON.parse(tableJson) as VariantTableEntry[]);
+  const result = decodeBinaryResult(code, table[flagIndex], () =>
+    read(wasm.binary_result_message()),
+  );
+  if (!result) throw new Error(`code ${code} does not fit the variant table`);
+  return result;
 }
 
 /** A config with `n` targeting flags, large enough to force memory growth. */
@@ -210,12 +206,11 @@ describe("WASM memory codec", () => {
 
   it("throws when the context does not fit the context buffer", () => {
     const huge = { targetingKey: "u", tier: "x".repeat(MAX_CONTEXT_SIZE) };
-    // Filtered path (targeting flag) and full path (unknown flag).
-    for (const flagKey of ["targeted-access", "no-such-flag"]) {
-      expect(() => evaluator.evaluateFlag(flagKey, huge)).toThrow(
-        `Context exceeds maximum size of ${MAX_CONTEXT_SIZE} bytes`,
-      );
-    }
+    expect(() => evaluator.evaluateFlag("targeted-access", huge)).toThrow(
+      `Context exceeds maximum size of ${MAX_CONTEXT_SIZE} bytes`,
+    );
+    // An unknown flag is answered on the host: its context is never written.
+    expect(evaluator.evaluateFlag("no-such-flag", huge).errorCode).toBe("FLAG_NOT_FOUND");
     // Multi-byte characters: fewer UTF-16 units than the limit, more bytes.
     const wide = { targetingKey: "u", tier: "é".repeat(MAX_CONTEXT_SIZE / 2) };
     expect(() => evaluator.evaluateFlag("targeted-access", wide)).toThrow(
@@ -225,10 +220,9 @@ describe("WASM memory codec", () => {
     expect(evaluator.evaluateFlag("targeted-access", SMALL).value).toBe(true);
   });
 
-  it("throws when an unindexed flag key does not fit the flag key buffer", () => {
-    expect(() => evaluator.evaluateFlag("k".repeat(300), SMALL)).toThrow(
-      "Flag key exceeds maximum size of 256 bytes",
-    );
+  it("answers an unknown flag key of any length on the host", () => {
+    const key = "k".repeat(300);
+    expect(evaluator.evaluateFlag(key, SMALL)).toEqual(legacyEvaluate(evaluator, key, SMALL));
     expect(evaluator.evaluateFlag("targeted-access", SMALL).value).toBe(true);
   });
 

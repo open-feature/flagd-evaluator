@@ -115,6 +115,37 @@ final class ContextWriter {
         return len;
     }
 
+    /**
+     * Replaces the buffer content with the whole context, enriched like {@link #write}: every
+     * attribute except {@code targetingKey} and {@code $flagd} (a caller's {@code $flagd} is
+     * replaced, as the WASM module does), then {@code targetingKey} ("" when absent) and
+     * {@code $flagd}. For flags whose required context keys are unknown.
+     *
+     * @return the document length in bytes
+     */
+    int writeFull(String flagKey, EvaluationContext ctx, long timestampSeconds) {
+        len = 0;
+        put((byte) '{');
+        for (String key : ctx.keySet()) {
+            if ("targetingKey".equals(key) || "$flagd".equals(key)) {
+                continue;
+            }
+            string(key);
+            put((byte) ':');
+            value(ctx.getValue(key));
+            put((byte) ',');
+        }
+        put(TARGETING_KEY_FIELD);
+        targetingKey(ctx);
+        ascii(",\"$flagd\":{\"flagKey\":");
+        string(flagKey);
+        ascii(",\"timestamp\":");
+        ascii(Long.toString(timestampSeconds));
+        put((byte) '}');
+        put((byte) '}');
+        return len;
+    }
+
     /** Replaces the buffer content with the given bytes. */
     int copyOf(byte[] bytes) {
         len = 0;

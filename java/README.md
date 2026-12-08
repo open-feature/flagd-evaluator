@@ -260,7 +260,7 @@ Contains the result of updating flag state.
 - `List<String> getChangedFlags()` - List of changed flag keys
 - `Map<String, EvaluationResult<Object>> getPreEvaluated()` - Pre-evaluated results for static/disabled flags (cached on Java side)
 - `Map<String, List<String>> getRequiredContextKeys()` - Per-flag context keys needed by targeting rules (for context filtering)
-- `Map<String, Integer> getFlagIndices()` - Flag key to numeric index mapping (for `evaluate_by_index`)
+- `Map<String, Integer> getFlagIndices()` - Flag key to numeric index mapping (for `evaluate_by_index_bin`)
 
 ## Building from Source
 
@@ -323,7 +323,7 @@ The evaluator applies three optimizations automatically during `evaluateFlag()`:
 
 2. **Context key filtering**: During `updateState()`, the WASM module walks each flag's compiled targeting tree to extract which context fields the rule references (e.g., `{"var": "email"}` -> `email`). When evaluating with an `EvaluationContext`, only those fields are serialized — a 1000-attribute context where the rule uses 2 fields shrinks from ~50KB JSON to ~200 bytes.
 
-3. **Index-based evaluation**: Each flag is assigned a stable numeric index during `updateState()`. The WASM `evaluate_by_index(u32, ...)` export avoids flag key string serialization and uses O(1) Vec lookup instead of HashMap lookup on the Rust side.
+3. **Index-based evaluation**: Each flag is assigned a stable numeric index during `updateState()`. The WASM `evaluate_by_index_bin(u32, ...)` export avoids flag key string serialization, uses O(1) Vec lookup instead of HashMap lookup on the Rust side, and returns the result as one `i32` that the host rebuilds from the variant table (see "Binary Evaluation Result" in ARCHITECTURE.md).
 
 Context enrichment (`$flagd.flagKey`, `$flagd.timestamp`, `targetingKey`) is also moved to the Java side, eliminating an allocation + clone inside the WASM module.
 
