@@ -1,9 +1,17 @@
+/** True if `obj` has no own enumerable string keys, without allocating a key array. */
+function isEmpty(obj: Record<string, unknown>): boolean {
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key)) return false;
+  }
+  return true;
+}
+
 /** Serialize full context with $flagd enrichment. */
 export function serializeContext(
   context: Record<string, unknown> | undefined,
   flagKey: string,
 ): string {
-  if (!context || Object.keys(context).length === 0) {
+  if (!context || isEmpty(context)) {
     return JSON.stringify({
       targetingKey: "",
       $flagd: { flagKey, timestamp: Math.floor(Date.now() / 1000) },

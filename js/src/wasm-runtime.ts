@@ -31,26 +31,67 @@ export function unpackPtrLen(packed: bigint): [number, number] {
   return [ptr, len];
 }
 
-/** Read bytes from WASM memory, copying before any further WASM calls. */
+/**
+ * Decode a UTF-8 string straight out of WASM memory.
+ *
+ * The view is not copied: `TextDecoder.decode` is synchronous and returns an
+ * independent JS string, so callers only need to read the result before they
+ * `dealloc` the region or make another WASM call.
+ */
 export function readString(
   memory: WebAssembly.Memory,
   ptr: number,
   len: number,
 ): string {
-  // CRITICAL: slice() copies the data — buffer may detach after WASM calls
-  const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
-  return decoder.decode(bytes);
+  return decoder.decode(new Uint8Array(memory.buffer, ptr, len));
 }
 
-/** Write a UTF-8 string into a pre-allocated WASM buffer. Returns byte length. */
-export function writeToBuffer(
-  memory: WebAssembly.Memory,
-  bufferPtr: number,
-  text: string,
-): number {
-  const bytes = encoder.encode(text);
-  new Uint8Array(memory.buffer).set(bytes, bufferPtr);
-  return bytes.byteLength;
+/**
+ * A fixed-size, pre-allocated region of WASM memory that strings are encoded
+ * into in place with `TextEncoder.encodeInto`, avoiding an intermediate
+ * `Uint8Array` per call.
+ *
+ * The view over the region is cached and rebuilt whenever `memory.buffer`
+ * changes: growing WASM memory replaces (and detaches) the old ArrayBuffer.
+ */
+export class WasmBuffer {
+  readonly ptr: number;
+  readonly capacity: number;
+  private readonly memory: WebAssembly.Memory;
+  private readonly label: string;
+  private buffer: ArrayBufferLike | null = null;
+  private view: Uint8Array = new Uint8Array(0);
+
+  constructor(
+    memory: WebAssembly.Memory,
+    ptr: number,
+    capacity: number,
+    label: string,
+  ) {
+    this.memory = memory;
+    this.ptr = ptr;
+    this.capacity = capacity;
+    this.label = label;
+  }
+
+  /**
+   * Encode `text` as UTF-8 at the start of the region and return the byte
+   * length. Throws if the encoded text does not fit; never truncates.
+   */
+  write(text: string): number {
+    const buffer = this.memory.buffer;
+    if (buffer !== this.buffer) {
+      this.buffer = buffer;
+      this.view = new Uint8Array(buffer, this.ptr, this.capacity);
+    }
+    const { read, written } = encoder.encodeInto(text, this.view);
+    if (read !== text.length) {
+      throw new Error(
+        `${this.label} exceeds maximum size of ${this.capacity} bytes`,
+      );
+    }
+    return written;
+  }
 }
 
 /** Build the import object for WASM instantiation using prefix-based matching. */
