@@ -12,7 +12,7 @@
 use super::cbor::{bucketing_hash, bucketing_hash_data, implicit_bucketing_hash};
 use datalogic_rs::bumpalo::Bump;
 use datalogic_rs::operator::EvalContext;
-use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue, Error};
+use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue};
 use serde_json::Value;
 
 /// Custom operator for fractional/percentage-based bucket assignment.
@@ -22,6 +22,10 @@ use serde_json::Value;
 pub struct FractionalOperator;
 
 impl CustomOperator for FractionalOperator {
+    /// Returns the selected bucket's name, or `null` (the flag falls back to
+    /// its default variant) for invalid input, a missing bucketing value or
+    /// weights that sum to zero, as specified by the flagd fractional
+    /// operation spec and implemented by flagd (`core/pkg/evaluator/fractional.go`).
     fn evaluate<'a>(
         &self,
         args: &[&'a DataValue<'a>],
@@ -29,13 +33,11 @@ impl CustomOperator for FractionalOperator {
         arena: &'a Bump,
     ) -> datalogic_rs::Result<&'a DataValue<'a>> {
         let Some(first) = args.first() else {
-            return Err(Error::invalid_arguments(
-                "fractional operator requires at least one bucket definition",
-            ));
+            return Ok(arena.null());
         };
 
         // Bucketing input (flagd ADR "fractional-non-string-rand-units"):
-        // - null: rejected; the operator returns null so the default variant is used
+        // - null: an error; the operator returns null
         // - array: no explicit input; bucket on [flagKey, targetingKey], which
         //   requires a non-empty string targetingKey (otherwise null)
         // - anything else (string, number, boolean, object): explicit input
@@ -57,16 +59,20 @@ impl CustomOperator for FractionalOperator {
             explicit => (bucketing_hash_data(explicit), 1),
         };
 
-        // Flat list of [name, weight, name, weight, ...]
-        let mut bucket_values: Vec<&'a DataValue<'a>> = Vec::with_capacity(8);
+        // (name, weight) per bucket; a missing weight is `None`.
+        let mut buckets: Vec<(&'a DataValue<'a>, Option<&'a DataValue<'a>>)> =
+            Vec::with_capacity(8);
         if start_index == 1 && args.len() == 2 {
             // Single array format: ["key", ["bucket1", 50, "bucket2", 50]]
-            match args[1] {
-                DataValue::Array(items) => bucket_values.extend(items.iter()),
-                _ => {
-                    return Err(Error::invalid_arguments(
-                        "Second argument must be an array of bucket definitions",
-                    ))
+            let DataValue::Array(items) = args[1] else {
+                return Ok(arena.null());
+            };
+            let mut items = items.iter();
+            while let Some(name) = items.next() {
+                match items.next() {
+                    Some(weight) => buckets.push((name, Some(weight))),
+                    // A name without a weight is malformed in this format.
+                    None => return Ok(arena.null()),
                 }
             }
         } else {
@@ -74,30 +80,17 @@ impl CustomOperator for FractionalOperator {
             // or shorthand: [["bucket1"], ["bucket2", weight]]
             for arg in &args[start_index..] {
                 match arg {
-                    DataValue::Array(def) if def.len() >= 2 => {
-                        bucket_values.push(&def[0]);
-                        bucket_values.push(&def[1]);
-                    }
-                    // Shorthand: [name] implies weight of 1
-                    DataValue::Array(def) if def.len() == 1 => {
-                        bucket_values.push(&def[0]);
-                        bucket_values.push(arena.i64(1));
-                    }
-                    DataValue::Array(_) => {}
-                    other => {
-                        return Err(Error::invalid_arguments(format!(
-                            "Bucket definition must be an array, got: {:?}",
-                            other
-                        )))
-                    }
+                    DataValue::Array([name]) => buckets.push((name, None)),
+                    DataValue::Array([name, weight, ..]) => buckets.push((name, Some(weight))),
+                    // Not an array, or an empty one.
+                    _ => return Ok(arena.null()),
                 }
             }
         }
 
-        match distribute(hash, &bucket_values) {
-            Ok(index) => Ok(bucket_values[index]),
-            Err(e) => Err(Error::custom_message(e)),
-        }
+        Ok(distribute(hash, &buckets)
+            .map(|index| buckets[index].0)
+            .unwrap_or_else(|_| arena.null()))
     }
 
     fn info(&self) -> CustomOperatorInfo {
@@ -109,32 +102,39 @@ impl CustomOperator for FractionalOperator {
 
 /// A bucket-definition element, as a JSON value or an arena value.
 trait BucketValue {
-    fn bucket_name(&self) -> Option<&str>;
-    /// `Ok(weight)`, `Err(true)` for a number that is not a non-negative
-    /// integer, `Err(false)` for a non-number.
-    fn bucket_weight(&self) -> Result<u64, bool>;
+    /// Whether the value can name a bucket: a string, boolean, number or
+    /// null (the targeting result then selects a variant like any other
+    /// targeting result does).
+    fn is_bucket_name(&self) -> bool;
+    /// `None` for null; otherwise a number, or `Err` for any other value.
+    fn bucket_weight(&self) -> Result<Option<f64>, ()>;
 }
 
 impl BucketValue for Value {
-    fn bucket_name(&self) -> Option<&str> {
-        self.as_str()
+    fn is_bucket_name(&self) -> bool {
+        !matches!(self, Value::Array(_) | Value::Object(_))
     }
-    fn bucket_weight(&self) -> Result<u64, bool> {
+    fn bucket_weight(&self) -> Result<Option<f64>, ()> {
         match self {
-            Value::Number(n) => n.as_u64().ok_or(true),
-            _ => Err(false),
+            Value::Null => Ok(None),
+            Value::Number(n) => n.as_f64().map(Some).ok_or(()),
+            _ => Err(()),
         }
     }
 }
 
 impl BucketValue for DataValue<'_> {
-    fn bucket_name(&self) -> Option<&str> {
-        self.as_str()
+    fn is_bucket_name(&self) -> bool {
+        matches!(
+            self,
+            DataValue::Null | DataValue::Bool(_) | DataValue::Number(_) | DataValue::String(_)
+        )
     }
-    fn bucket_weight(&self) -> Result<u64, bool> {
+    fn bucket_weight(&self) -> Result<Option<f64>, ()> {
         match self {
-            DataValue::Number(n) => n.as_u64().ok_or(true),
-            _ => Err(false),
+            DataValue::Null => Ok(None),
+            DataValue::Number(n) => Ok(Some(n.as_f64())),
+            _ => Err(()),
         }
     }
 }
@@ -155,8 +155,8 @@ impl BucketValue for DataValue<'_> {
 /// bucket = (u64(hash) * u64(totalWeight)) >> 32
 /// ```
 ///
-/// Weights must be non-negative integers summing to at most `i32::MAX`
-/// (2,147,483,647).
+/// Weights must be integers; negative weights count as zero, and the sum
+/// must not exceed `i32::MAX` (2,147,483,647).
 ///
 /// # Arguments
 /// * `hash_input` - The bucketing input (e.g. a user ID); any JSON value,
@@ -164,7 +164,8 @@ impl BucketValue for DataValue<'_> {
 /// * `buckets` - Array of [name, weight, name, weight, ...] values
 ///
 /// # Returns
-/// The name of the selected bucket, or an error if the input is invalid
+/// The name of the selected bucket, or an error if the input is invalid or
+/// all weights are zero (the operator then returns `null`)
 ///
 /// # Example
 /// ```json
@@ -173,61 +174,62 @@ impl BucketValue for DataValue<'_> {
 /// This will consistently assign "user123" to either "control" or "treatment"
 /// based on its hash value.
 pub fn fractional(hash_input: &Value, buckets: &[Value]) -> Result<String, String> {
-    let refs: Vec<&Value> = buckets.iter().collect();
-    let index = distribute(bucketing_hash(hash_input), &refs)?;
-    Ok(buckets[index].as_str().unwrap_or_default().to_string())
+    if !buckets.len().is_multiple_of(2) {
+        return Err("Every bucket needs a name and a weight".to_string());
+    }
+    let pairs: Vec<(&Value, Option<&Value>)> = buckets
+        .chunks(2)
+        .map(|pair| (&pair[0], Some(&pair[1])))
+        .collect();
+    let index = distribute(bucketing_hash(hash_input), &pairs)?;
+    Ok(match pairs[index].0 {
+        Value::String(name) => name.clone(),
+        other => other.to_string(),
+    })
 }
 
 /// Selects a bucket for a precomputed bucketing hash. Returns the index (into
-/// `buckets`) of the selected bucket's name.
-fn distribute<T: BucketValue + ?Sized>(hash: u32, buckets: &[&T]) -> Result<usize, String> {
+/// `buckets`) of the selected bucket.
+///
+/// A missing or null weight is 1; a negative weight is 0. Errors for a name
+/// that is not a string, boolean, number or null, a weight that is not an
+/// integer, a sum of weights above `i32::MAX`, and a sum of zero.
+fn distribute<T: BucketValue + ?Sized>(
+    hash: u32,
+    buckets: &[(&T, Option<&T>)],
+) -> Result<usize, String> {
     if buckets.is_empty() {
         return Err("Fractional operator requires at least one bucket".to_string());
     }
 
-    // Parse bucket definitions: [name1, weight1, name2, weight2, ...]
-    let mut bucket_defs: Vec<(usize, u64)> = Vec::with_capacity(buckets.len() / 2);
+    let mut weights: Vec<u64> = Vec::with_capacity(buckets.len());
     let mut total_weight: u64 = 0;
-
-    let mut i = 0;
-    while i < buckets.len() {
-        let name_index = i;
-        let name = match buckets[i].bucket_name() {
-            Some(s) => s,
-            None => return Err(format!("Bucket name at index {} must be a string", i)),
-        };
-
-        i += 1;
-
-        if i >= buckets.len() {
-            return Err(format!("Missing weight for bucket '{}'", name));
+    for (i, (name, weight)) in buckets.iter().enumerate() {
+        if !name.is_bucket_name() {
+            return Err(format!(
+                "Bucket name at index {} must be a string, boolean, number or null",
+                i
+            ));
         }
-
-        let weight = match buckets[i].bucket_weight() {
-            Ok(w) => w,
-            Err(true) => {
-                return Err(format!(
-                    "Weight for bucket '{}' must be a positive integer",
-                    name
-                ))
-            }
-            Err(false) => return Err(format!("Weight for bucket '{}' must be a number", name)),
+        let weight = match weight.map(|w| w.bucket_weight()) {
+            None | Some(Ok(None)) => 1.0,
+            Some(Ok(Some(w))) => w,
+            Some(Err(())) => return Err(format!("Weight of bucket {} must be a number", i)),
         };
-
-        total_weight = total_weight
-            .checked_add(weight)
-            .ok_or_else(|| "Total weight overflow".to_string())?;
-
-        bucket_defs.push((name_index, weight));
-        i += 1;
-    }
-
-    if bucket_defs.is_empty() {
-        return Err("No valid bucket definitions found".to_string());
-    }
-
-    if total_weight == 0 {
-        return Err("Total weight must be greater than zero".to_string());
+        if weight.fract() != 0.0 || !weight.is_finite() {
+            return Err(format!("Weight of bucket {} must be an integer", i));
+        }
+        if weight > i32::MAX as f64 {
+            return Err(format!(
+                "Weight of bucket {} exceeds maximum allowed value of {}",
+                i,
+                i32::MAX
+            ));
+        }
+        // Negative weights (e.g. from rollout arithmetic) count as zero.
+        let weight = weight.max(0.0) as u64;
+        total_weight += weight;
+        weights.push(weight);
     }
 
     // Weights must not exceed MaxInt32 to ensure safe integer arithmetic
@@ -238,6 +240,9 @@ fn distribute<T: BucketValue + ?Sized>(hash: u32, buckets: &[&T]) -> Result<usiz
             i32::MAX
         ));
     }
+    if total_weight == 0 {
+        return Err("Total weight must be greater than zero".to_string());
+    }
 
     // `hash` is MurmurHash3 x86_32 (seed 0) over the deterministic CBOR
     // encoding of the bucketing input (see `cbor::bucketing_hash`).
@@ -245,15 +250,15 @@ fn distribute<T: BucketValue + ?Sized>(hash: u32, buckets: &[&T]) -> Result<usiz
     let bucket_value: u64 = (hash as u64 * total_weight) >> 32;
 
     let mut cumulative_weight: u64 = 0;
-    for (name_index, weight) in &bucket_defs {
+    for (index, weight) in weights.iter().enumerate() {
         cumulative_weight += weight;
         if bucket_value < cumulative_weight {
-            return Ok(*name_index);
+            return Ok(index);
         }
     }
 
     // Unreachable for valid inputs: bucket_value < total_weight always holds.
-    Ok(bucket_defs.last().unwrap().0)
+    Ok(weights.len() - 1)
 }
 
 #[cfg(test)]
@@ -389,8 +394,41 @@ mod tests {
 
     #[test]
     fn test_fractional_invalid_name_type() {
-        let buckets = vec![json!(123), json!(50)];
+        let buckets = vec![json!({"a": 1}), json!(50)];
         assert!(fractional("user-123", &buckets).is_err());
+        let buckets = vec![json!(["a"]), json!(50)];
+        assert!(fractional("user-123", &buckets).is_err());
+    }
+
+    #[test]
+    fn test_fractional_non_string_names() {
+        // Booleans, numbers and null name buckets too (flagd spec).
+        assert_eq!(fractional("k", &[json!(true), json!(1)]).unwrap(), "true");
+        assert_eq!(fractional("k", &[json!(7), json!(1)]).unwrap(), "7");
+        assert_eq!(fractional("k", &[json!(null), json!(1)]).unwrap(), "null");
+    }
+
+    #[test]
+    fn test_fractional_negative_weight_is_zero() {
+        let buckets = vec![json!("one"), json!(-50), json!("two"), json!(100)];
+        for i in 0..100 {
+            assert_eq!(fractional(&format!("u-{}", i), &buckets).unwrap(), "two");
+        }
+    }
+
+    #[test]
+    fn test_fractional_zero_total_weight() {
+        let buckets = vec![json!("one"), json!(0), json!("two"), json!(-1)];
+        assert!(fractional("k", &buckets).is_err());
+    }
+
+    #[test]
+    fn test_fractional_weights_must_be_integers() {
+        assert!(fractional("k", &[json!("a"), json!(1.5)]).is_err());
+        // An integral float is an integer weight.
+        assert_eq!(fractional("k", &[json!("a"), json!(2.0)]).unwrap(), "a");
+        // A null weight is the default weight 1.
+        assert_eq!(fractional("k", &[json!("a"), json!(null)]).unwrap(), "a");
     }
 
     #[test]

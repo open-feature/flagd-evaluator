@@ -9,6 +9,7 @@
 //! These tests implement acceptance criteria from:
 //! <https://github.com/open-feature/flagd-evaluator/issues/23>
 
+use flagd_evaluator::types::ErrorCode;
 use flagd_evaluator::{limits, FlagEvaluator, ValidationMode};
 
 /// Verifies that a config with JSON nesting deeper than `MAX_JSON_DEPTH` (128) is rejected
@@ -100,8 +101,8 @@ fn build_ref_chain_config(depth: usize) -> String {
     .to_string()
 }
 
-/// Verifies that a `$ref` chain deeper than `MAX_REF_DEPTH` (64) is rejected
-/// with a deterministic error.
+/// Verifies that a `$ref` chain deeper than `MAX_REF_DEPTH` (64) is not
+/// followed: the flag set loads, and the flag fails with PARSE_ERROR.
 #[test]
 fn test_deep_ref_chain_rejected() {
     let depth = limits::MAX_REF_DEPTH + 2; // 66 hops — well over the limit
@@ -111,16 +112,10 @@ fn test_deep_ref_chain_rejected() {
     let response = evaluator
         .update_state(&config)
         .expect("update_state should not panic");
+    assert!(response.success, "{:?}", response.error);
 
-    assert!(
-        !response.success,
-        "Expected failure for $ref chain of depth {depth}, but got success=true"
-    );
-    let error = response.error.expect("Expected an error message");
-    assert!(
-        error.contains("depth") || error.contains("$ref"),
-        "Error should mention depth/$ref: {error}"
-    );
+    let result = evaluator.evaluate_bool("refFlag", serde_json::json!({}));
+    assert_eq!(result.error_code, Some(ErrorCode::ParseError));
 }
 
 /// Verifies that a `$ref` chain at exactly `MAX_REF_DEPTH` hops is accepted.
@@ -144,7 +139,8 @@ fn test_ref_chain_at_limit_accepted() {
     }
 }
 
-/// Verifies that an existing circular `$ref` is still detected and rejected.
+/// Verifies that a circular `$ref` is detected: the flag set loads, and the
+/// flag fails with PARSE_ERROR.
 #[test]
 fn test_circular_ref_still_rejected() {
     let config = r#"{
@@ -167,8 +163,8 @@ fn test_circular_ref_still_rejected() {
         .update_state(config)
         .expect("update_state should not panic");
 
-    assert!(
-        !response.success,
-        "Expected failure for circular $ref, but got success=true"
-    );
+    assert!(response.success, "{:?}", response.error);
+
+    let result = evaluator.evaluate_bool("circularFlag", serde_json::json!({}));
+    assert_eq!(result.error_code, Some(ErrorCode::ParseError));
 }

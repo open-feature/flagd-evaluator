@@ -5,7 +5,7 @@
 use datalogic_rs::bumpalo::Bump;
 use datalogic_rs::datavalue::NumberValue;
 use datalogic_rs::operator::EvalContext;
-use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue, Error};
+use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -16,43 +16,39 @@ use std::cmp::Ordering;
 /// and any other expression arrive as values.
 pub struct SemVerOperator;
 
-/// String form of an evaluated sem_ver argument: strings as-is, numbers in
-/// decimal, null as empty (which then fails to parse, giving `false`).
-fn version_arg<'a>(value: &'a DataValue<'a>) -> datalogic_rs::Result<Cow<'a, str>> {
+/// String form of an evaluated sem_ver version argument: strings as-is,
+/// numbers in decimal (as flagd formats them); anything else is not a version.
+fn version_arg<'a>(value: &'a DataValue<'a>) -> Option<Cow<'a, str>> {
     match value {
-        DataValue::String(s) => Ok(Cow::Borrowed(s)),
-        DataValue::Number(NumberValue::Integer(i)) => Ok(Cow::Owned(i.to_string())),
-        DataValue::Number(NumberValue::Float(f)) => Ok(Cow::Owned(f.to_string())),
-        DataValue::Null => Ok(Cow::Borrowed("")),
-        _ => Err(Error::invalid_arguments(
-            "Value must be a string, number, null, or var reference",
-        )),
+        DataValue::String(s) => Some(Cow::Borrowed(s)),
+        DataValue::Number(NumberValue::Integer(i)) => Some(Cow::Owned(i.to_string())),
+        DataValue::Number(NumberValue::Float(f)) => Some(Cow::Owned(f.to_string())),
+        _ => None,
     }
 }
 
 impl CustomOperator for SemVerOperator {
+    /// Returns `null` for invalid input (not exactly three arguments, a value
+    /// that is not a semantic version, an unknown operator), so the flag
+    /// falls back to its default variant (flagd sem_ver operation spec).
     fn evaluate<'a>(
         &self,
         args: &[&'a DataValue<'a>],
         _context: &mut EvalContext<'_, 'a>,
         arena: &'a Bump,
     ) -> datalogic_rs::Result<&'a DataValue<'a>> {
-        if args.len() < 3 {
-            return Err(Error::invalid_arguments(
-                "sem_ver operator requires an array with at least 3 elements",
-            ));
-        }
-
-        let version = version_arg(args[0])?;
-        let operator = args[1]
-            .as_str()
-            .ok_or_else(|| Error::invalid_arguments("sem_ver operator must be a string"))?;
-        let target = version_arg(args[2])?;
-
-        // For invalid versions, return false instead of error (matching Java behavior).
-        // This allows if statements to gracefully fall through to the next branch
-        // rather than failing the entire flag evaluation.
-        Ok(arena.bool(sem_ver(&version, operator, &target).unwrap_or(false)))
+        let [version, operator, target] = args else {
+            return Ok(arena.null());
+        };
+        let (Some(version), Some(operator), Some(target)) =
+            (version_arg(version), operator.as_str(), version_arg(target))
+        else {
+            return Ok(arena.null());
+        };
+        Ok(match sem_ver(&version, operator, &target) {
+            Ok(result) => arena.bool(result),
+            Err(_) => arena.null(),
+        })
     }
 
     fn info(&self) -> CustomOperatorInfo {
@@ -493,6 +489,36 @@ mod tests {
         // Missing parts should be treated as 0
         assert!(sem_ver("1.2", "=", "1.2.0").unwrap());
         assert!(sem_ver("1", "=", "1.0.0").unwrap());
+    }
+
+    fn eval(rule: serde_json::Value) -> serde_json::Value {
+        crate::operators::create_evaluator()
+            .evaluate_json(&rule.to_string(), "{}")
+            .unwrap()
+    }
+
+    #[test]
+    fn test_sem_ver_operator_invalid_input_is_null() {
+        use serde_json::{json, Value};
+        assert_eq!(
+            eval(json!({"sem_ver": ["1.0.0", "=", "1.0.0"]})),
+            json!(true)
+        );
+        assert_eq!(eval(json!({"sem_ver": ["1.0.0", "="]})), Value::Null);
+        assert_eq!(
+            eval(json!({"sem_ver": ["1.0.0", "=", "1.0.0", "x"]})),
+            Value::Null
+        );
+        assert_eq!(
+            eval(json!({"sem_ver": ["not-a-version", "=", "1.0.0"]})),
+            Value::Null
+        );
+        assert_eq!(
+            eval(json!({"sem_ver": ["1.0.0", "===", "1.0.0"]})),
+            Value::Null
+        );
+        assert_eq!(eval(json!({"sem_ver": [null, "=", "1.0.0"]})), Value::Null);
+        assert_eq!(eval(json!({"sem_ver": [true, "=", "1.0.0"]})), Value::Null);
     }
 
     #[test]
