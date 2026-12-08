@@ -15,7 +15,8 @@
 //!
 //! The hash covers everything evaluation reads, so a stale hit is impossible.
 
-use crate::evaluator::{FlagEvaluator, ValidationMode};
+use crate::binary_result::BinaryResult;
+use crate::evaluator::{sorted_variant_names, FlagEvaluator, ValidationMode};
 use crate::model::FeatureFlag;
 use crate::operators::engine;
 use crate::types::{ErrorCode, EvaluationResult};
@@ -183,8 +184,14 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     }
 }
 
+/// A compiled flag with its sorted variant names (for binary results).
+struct CachedFlag {
+    flag: FeatureFlag,
+    variant_names: Box<[String]>,
+}
+
 struct Cache {
-    flags: HashMap<u64, Arc<FeatureFlag>>,
+    flags: HashMap<u64, Arc<CachedFlag>>,
     evaluator: FlagEvaluator,
 }
 
@@ -199,21 +206,67 @@ thread_local! {
 pub fn eval_cached(hash: u64, context: &str) -> Option<EvaluationResult> {
     CACHE.with(|c| {
         let c = c.borrow();
-        let flag = c.flags.get(&hash)?.clone();
-        let key = flag.key.as_deref().unwrap_or("");
-        Some(c.evaluator.evaluate_detached_str(&flag, key, context))
+        let cached = c.flags.get(&hash)?.clone();
+        let key = cached.flag.key.as_deref().unwrap_or("");
+        Some(
+            c.evaluator
+                .evaluate_detached_str(&cached.flag, key, context),
+        )
+    })
+}
+
+/// [`eval_cached`] as a binary result (see [`crate::binary_result`]).
+pub fn eval_cached_bin(hash: u64, context: &str) -> Option<BinaryResult> {
+    CACHE.with(|c| {
+        let c = c.borrow();
+        let cached = c.flags.get(&hash)?.clone();
+        let key = cached.flag.key.as_deref().unwrap_or("");
+        Some(
+            c.evaluator
+                .evaluate_detached_bin(&cached.flag, key, &cached.variant_names, context),
+        )
     })
 }
 
 /// Compiles the flag `payload`, caches it under `hash` and evaluates it.
 pub fn eval_compile(hash: u64, payload: &str, context: &str) -> EvaluationResult {
+    match compile(hash, payload) {
+        Ok(cached) => CACHE.with(|c| {
+            let key = cached.flag.key.as_deref().unwrap_or("");
+            c.borrow()
+                .evaluator
+                .evaluate_detached_str(&cached.flag, key, context)
+        }),
+        Err(e) => e,
+    }
+}
+
+/// [`eval_compile`] as a binary result (see [`crate::binary_result`]).
+pub fn eval_compile_bin(hash: u64, payload: &str, context: &str) -> BinaryResult {
+    match compile(hash, payload) {
+        Ok(cached) => CACHE.with(|c| {
+            let key = cached.flag.key.as_deref().unwrap_or("");
+            c.borrow().evaluator.evaluate_detached_bin(
+                &cached.flag,
+                key,
+                &cached.variant_names,
+                context,
+            )
+        }),
+        Err(e) => BinaryResult::from_variantless(e),
+    }
+}
+
+/// Compiles the flag `payload` and caches it under `hash`.
+#[allow(clippy::result_large_err)]
+fn compile(hash: u64, payload: &str) -> Result<Arc<CachedFlag>, EvaluationResult> {
     let mut flag: FeatureFlag = match serde_json::from_str(payload) {
         Ok(f) => f,
         Err(e) => {
-            return EvaluationResult::error(
+            return Err(EvaluationResult::error(
                 ErrorCode::ParseError,
                 format!("Failed to parse flag payload: {}", e),
-            )
+            ))
         }
     };
     if let Some(t) = &flag.targeting {
@@ -226,21 +279,21 @@ pub fn eval_compile(hash: u64, payload: &str, context: &str) -> EvaluationResult
                     flag.targeting = Some(Value::Bool(true));
                 }
                 Err(e) => {
-                    return EvaluationResult::error(
+                    return Err(EvaluationResult::error(
                         ErrorCode::ParseError,
                         format!("Failed to compile targeting: {}", e),
-                    )
+                    ))
                 }
             }
         }
     }
-    let flag = Arc::new(flag);
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        c.flags.insert(hash, flag.clone());
-        let key = flag.key.as_deref().unwrap_or("");
-        c.evaluator.evaluate_detached_str(&flag, key, context)
-    })
+    let variant_names = sorted_variant_names(&flag);
+    let cached = Arc::new(CachedFlag {
+        flag,
+        variant_names,
+    });
+    CACHE.with(|c| c.borrow_mut().flags.insert(hash, cached.clone()));
+    Ok(cached)
 }
 
 /// Drops every cached flag; returns how many there were.
