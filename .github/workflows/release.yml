@@ -23,6 +23,7 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
       pr: ${{ steps.release.outputs.pr }}
+      python_release_created: ${{ steps.release.outputs['python--release_created'] }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release
@@ -76,30 +77,17 @@ jobs:
           echo "WASM file size: $SIZE bytes ($(echo "scale=2; $SIZE / 1024" | bc) KB)"
           sha256sum flagd_evaluator.wasm
 
-      - name: Copy WASM to language packages
-        run: |
-          for dest in \
-            go/flagd_evaluator.wasm \
-            dotnet/src/FlagdEvaluator/flagd_evaluator.wasm \
-            js/flagd_evaluator.wasm \
-            python/flagd_evaluator_wasm/flagd_evaluator.wasm; do
-            dir=$(dirname "$dest")
-            if [ -d "$dir" ]; then
-              cp flagd_evaluator.wasm "$dest"
-              echo "Copied to $dest"
-            fi
-          done
+      # Only the Go module commits its WASM copy (go:embed needs it in the
+      # module). .NET, JS and Python copy the root binary in at build time and
+      # gitignore their copies.
+      - name: Copy WASM to the Go module
+        run: cp flagd_evaluator.wasm go/flagd_evaluator.wasm
 
       - name: Commit WASM binary
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add flagd_evaluator.wasm
-          git add -f \
-            go/flagd_evaluator.wasm \
-            dotnet/src/FlagdEvaluator/flagd_evaluator.wasm \
-            js/flagd_evaluator.wasm \
-            python/flagd_evaluator_wasm/flagd_evaluator.wasm 2>/dev/null || true
+          git add flagd_evaluator.wasm go/flagd_evaluator.wasm
           if git diff --cached --quiet; then
             echo "WASM binary is already up to date"
           else
@@ -228,3 +216,16 @@ jobs:
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Releases created by release-please with GITHUB_TOKEN don't trigger other
+  # workflows, so python-wheels.yml's own triggers never see them. Publish from
+  # here, only when the python package itself was released.
+  publish-python:
+    name: Publish Python package
+    needs: release-please
+    if: needs.release-please.outputs.python_release_created == 'true'
+    uses: ./.github/workflows/python-wheels.yml
+    with:
+      publish: true
+    secrets:
+      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}

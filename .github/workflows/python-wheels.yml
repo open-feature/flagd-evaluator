@@ -5,8 +5,16 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  release:
-    types: [published]
+  # Called by release.yml when release-please releases the python package.
+  workflow_call:
+    inputs:
+      publish:
+        description: Publish the built wheels and sdist to PyPI
+        type: boolean
+        default: false
+    secrets:
+      PYPI_API_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -121,7 +129,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' && github.event.action == 'published'
+    if: inputs.publish
     needs: [linux, windows, macos, sdist]
     steps:
       - uses: actions/download-artifact@v4
