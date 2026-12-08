@@ -1,4 +1,4 @@
-import { loadWasm, unpackPtrLen, readString, writeToBuffer } from "./wasm-runtime.js";
+import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import type {
@@ -20,8 +20,8 @@ export interface FlagEvaluatorOptions {
 export class FlagEvaluator {
   private wasm: WasmExports;
   private cache: CacheSnapshot;
-  private flagKeyBufPtr: number;
-  private contextBufPtr: number;
+  private flagKeyBuf: WasmBuffer;
+  private contextBuf: WasmBuffer;
   private hasEvalByIndex: boolean;
 
   private constructor(wasm: WasmExports) {
@@ -33,8 +33,18 @@ export class FlagEvaluator {
       flagSetMetadata: {},
     };
     // Pre-allocate reusable buffers
-    this.flagKeyBufPtr = wasm.alloc(MAX_FLAG_KEY_SIZE);
-    this.contextBufPtr = wasm.alloc(MAX_CONTEXT_SIZE);
+    this.flagKeyBuf = new WasmBuffer(
+      wasm.memory,
+      wasm.alloc(MAX_FLAG_KEY_SIZE),
+      MAX_FLAG_KEY_SIZE,
+      "Flag key",
+    );
+    this.contextBuf = new WasmBuffer(
+      wasm.memory,
+      wasm.alloc(MAX_CONTEXT_SIZE),
+      MAX_CONTEXT_SIZE,
+      "Context",
+    );
     this.hasEvalByIndex = typeof wasm.evaluate_by_index === "function";
   }
 
@@ -75,7 +85,7 @@ export class FlagEvaluator {
     const packed = wasm.update_state(configPtr, configBytes.byteLength);
     const [resultPtr, resultLen] = unpackPtrLen(packed);
 
-    // Copy result before dealloc
+    // Read result before dealloc
     const resultJson = readString(wasm.memory, resultPtr, resultLen);
     wasm.dealloc(resultPtr, resultLen);
     wasm.dealloc(configPtr, configBytes.byteLength);
@@ -102,16 +112,13 @@ export class FlagEvaluator {
     const cached = this.cache.preEvaluated.get(flagKey);
     if (cached) return cached;
 
-    const { wasm } = this;
-
-    // Determine context serialization strategy
+    // Determine context serialization strategy. The filtered serializer
+    // handles an empty or undefined context itself (it yields the same JSON as
+    // serializeContext), so no emptiness check is needed here.
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
-    let contextJson: string;
-    if (requiredKeys && context && Object.keys(context).length > 0) {
-      contextJson = serializeFilteredContext(context, requiredKeys, flagKey);
-    } else {
-      contextJson = serializeContext(context, flagKey);
-    }
+    const contextJson = requiredKeys
+      ? serializeFilteredContext(context, requiredKeys, flagKey)
+      : serializeContext(context, flagKey);
 
     // Pick eval path: evaluate_by_index or evaluate_reusable
     const flagIndex = this.cache.flagIndices.get(flagKey);
@@ -135,14 +142,14 @@ export class FlagEvaluator {
     let contextPtr = 0;
     let contextLen = 0;
     if (contextJson) {
-      contextLen = writeToBuffer(wasm.memory, this.contextBufPtr, contextJson);
-      contextPtr = this.contextBufPtr;
+      contextLen = this.contextBuf.write(contextJson);
+      contextPtr = this.contextBuf.ptr;
     }
 
     const packed = wasm.evaluate_by_index!(flagIndex, contextPtr, contextLen);
     const [resultPtr, resultLen] = unpackPtrLen(packed);
 
-    // Copy before dealloc
+    // Decode straight from WASM memory; must happen before dealloc
     const resultJson = readString(wasm.memory, resultPtr, resultLen);
     wasm.dealloc(resultPtr, resultLen);
 
@@ -156,28 +163,24 @@ export class FlagEvaluator {
   ): EvaluationResult {
     const { wasm } = this;
 
-    const flagKeyLen = writeToBuffer(
-      wasm.memory,
-      this.flagKeyBufPtr,
-      flagKey,
-    );
+    const flagKeyLen = this.flagKeyBuf.write(flagKey);
 
     let contextPtr = 0;
     let contextLen = 0;
     if (contextJson) {
-      contextLen = writeToBuffer(wasm.memory, this.contextBufPtr, contextJson);
-      contextPtr = this.contextBufPtr;
+      contextLen = this.contextBuf.write(contextJson);
+      contextPtr = this.contextBuf.ptr;
     }
 
     const packed = wasm.evaluate_reusable(
-      this.flagKeyBufPtr,
+      this.flagKeyBuf.ptr,
       flagKeyLen,
       contextPtr,
       contextLen,
     );
     const [resultPtr, resultLen] = unpackPtrLen(packed);
 
-    // Copy before dealloc
+    // Decode straight from WASM memory; must happen before dealloc
     const resultJson = readString(wasm.memory, resultPtr, resultLen);
     wasm.dealloc(resultPtr, resultLen);
 
@@ -186,8 +189,8 @@ export class FlagEvaluator {
 
   /** Release pre-allocated WASM buffers. */
   dispose(): void {
-    this.wasm.dealloc(this.flagKeyBufPtr, MAX_FLAG_KEY_SIZE);
-    this.wasm.dealloc(this.contextBufPtr, MAX_CONTEXT_SIZE);
+    this.wasm.dealloc(this.flagKeyBuf.ptr, MAX_FLAG_KEY_SIZE);
+    this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
   }
 }
 
