@@ -152,10 +152,14 @@ order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wis
 ### Parity test, per wrapper
 
 Every wrapper adopting the binary result should run the same check: load each file of
-`testbed/flags/*.json` and `testbed/evaluator/flags/testkit-flags.json`, evaluate every flag
-against every context in `tests/fixtures/binary-result-contexts.json` through both the binary
-path and the JSON path, and compare the results field for field (metadata as a map, not as
-text). See `tests/binary_result_tests.rs` (Rust) and `js/tests/binary-result.test.ts` (JS).
+`testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
+`tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
+unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
+evaluate every flag against every context in `tests/fixtures/binary-result-contexts.json` (plus
+no context and, at the core level, malformed context JSON) through both the binary path and the
+JSON path, and compare the results field for field. Compare metadata (and `flagIndices`) as maps,
+not as text: the core serializes them from hash maps in no fixed order. Also check that every
+outcome of the table above occurred, so the test can't pass vacuously. See `tests/binary_result_tests.rs` (Rust) and `js/tests/binary-result.test.ts` (JS).
 
 ## Memory Model
 
