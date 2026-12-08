@@ -73,13 +73,25 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 		return cached, nil
 	}
 
+	// Compile-cache mode: unknown flags are answered here, without WASM.
+	var entry cacheEntry
+	if snap.cacheFlags != nil {
+		var ok bool
+		if entry, ok = snap.cacheFlags[flagKey]; !ok {
+			return &EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
+				ErrorMessage: fmt.Sprintf("Flag '%s' not found in configuration", flagKey),
+				FlagMetadata: snap.notFoundMeta}, nil
+		}
+	}
+
 	// Acquire an instance from the pool
 	inst := <-e.pool
 	defer func() { e.pool <- inst }()
 
 	// If an UpdateState completed between cache.Load() and pool acquire,
 	// the snap has stale indices. Reload to match the instance's generation.
-	if snap.generation != inst.generation {
+	// (Compile-cache mode: instances carry no state; the snapshot is used as is.)
+	if !e.compileCache && snap.generation != inst.generation {
 		snap = e.cache.Load()
 		// Re-check pre-eval cache — flag may now be static
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
@@ -108,6 +120,10 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 		var cancel context.CancelFunc
 		callCtx, cancel = context.WithTimeout(e.ctx, e.evaluationTimeout)
 		defer cancel()
+	}
+
+	if snap.cacheFlags != nil {
+		return e.evaluateCached(callCtx, inst, snap, entry, contextBytes)
 	}
 
 	flagIndex, hasIndex := snap.flagIndex[flagKey]

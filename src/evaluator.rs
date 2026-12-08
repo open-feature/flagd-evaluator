@@ -995,7 +995,7 @@ impl FlagEvaluator {
     }
 
     /// Merges flag-set metadata with flag-level metadata.
-    fn merge_metadata(
+    pub(crate) fn merge_metadata(
         flag_set_metadata: &HashMap<String, JsonValue>,
         flag_metadata: &HashMap<String, JsonValue>,
     ) -> Option<HashMap<String, JsonValue>> {
@@ -1137,6 +1137,45 @@ impl FlagEvaluator {
                     .as_object()
                     .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
             self.evaluate_ctx(flag_key, Ctx::Data(data, arena), None, needs_enrichment)
+        })
+    }
+
+    /// Evaluates a standalone flag (not part of this evaluator's state) against
+    /// a context given as JSON text, enriched unless it carries `$flagd`.
+    /// The flag's metadata is used as-is (callers merge flag-set metadata into
+    /// it beforehand). Used by the per-instance compile cache
+    /// ([`crate::compile_cache`]).
+    pub fn evaluate_detached_str(
+        &self,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        context: &str,
+    ) -> EvaluationResult {
+        let no_flag_set_metadata = HashMap::new();
+        with_arena(|arena| {
+            let data: &DataValue<'_> = if context.is_empty() {
+                arena.null()
+            } else {
+                match DataValue::from_str(context, arena) {
+                    Ok(v) => arena.alloc(v),
+                    Err(e) => {
+                        return EvaluationResult::error(
+                            ErrorCode::ParseError,
+                            format!("Failed to parse context JSON: {}", e),
+                        )
+                    }
+                }
+            };
+            let needs_enrichment = !data
+                .as_object()
+                .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
+            self.evaluate_flag_core(
+                flag,
+                flag_key,
+                Ctx::Data(data, arena),
+                needs_enrichment,
+                &no_flag_set_metadata,
+            )
         })
     }
 

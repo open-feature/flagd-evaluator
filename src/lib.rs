@@ -157,6 +157,7 @@ fn init_panic_hook() {
     });
 }
 
+pub mod compile_cache;
 pub mod error;
 pub mod evaluator;
 pub mod memory;
@@ -522,6 +523,112 @@ pub extern "C" fn evaluate_by_index(
 ) -> u64 {
     let result = evaluate_by_index_internal(flag_index, context_ptr, context_len);
     string_to_memory(&result.to_json_string())
+}
+
+// ============================================================================
+// Spike: per-instance compile cache (see `compile_cache`)
+// ============================================================================
+
+/// Validates and parses a configuration once, returning the update_state
+/// response plus `cacheFlags`: `{flagKey: {hash, payload}}` for every flag that
+/// needs targeting. Keeps no state in this instance.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
+    init_panic_hook();
+    let response = std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees valid memory regions
+        let config = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+            Ok(s) => s,
+            Err(e) => return serde_json::json!({"success": false, "error": e}).to_string(),
+        };
+        let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
+        serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
+            serde_json::json!({"success": false, "error": e.to_string()}).to_string()
+        })
+    })
+    .unwrap_or_else(|_| r#"{"success":false,"error":"prepare_flags panic"}"#.to_string());
+    string_to_memory(&response)
+}
+
+/// Evaluates the cached flag `hash`. Returns 0 (null pointer, length 0) on a
+/// cache miss, else the packed result like `evaluate_by_index`.
+///
+/// # Safety
+/// `context_ptr` must point to `context_len` readable bytes (or be null).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_cached(hash: u64, context_ptr: *const u8, context_len: u32) -> u64 {
+    init_panic_hook();
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees valid memory regions
+        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
+            Ok(v) => v,
+            Err(e) => return Some(e),
+        };
+        compile_cache::eval_cached(hash, context)
+    })
+    .unwrap_or_else(|_| {
+        Some(EvaluationResult::error(
+            ErrorCode::General,
+            "Evaluation panic",
+        ))
+    });
+    match result {
+        Some(r) => string_to_memory(&r.to_json_string()),
+        None => 0,
+    }
+}
+
+/// Compiles the flag payload, caches it under `hash`, and evaluates it.
+///
+/// # Safety
+/// `flag_ptr` / `context_ptr` must point to readable bytes of the given lengths.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_compile(
+    hash: u64,
+    flag_ptr: *const u8,
+    flag_len: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+) -> u64 {
+    init_panic_hook();
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees valid memory regions
+        let payload = match unsafe { memory::str_from_memory(flag_ptr, flag_len) } {
+            Ok(s) => s,
+            Err(e) => {
+                return EvaluationResult::error(
+                    ErrorCode::ParseError,
+                    format!("Failed to read flag payload: {}", e),
+                )
+            }
+        };
+        // SAFETY: The caller guarantees valid memory regions
+        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        compile_cache::eval_compile(hash, payload, context)
+    })
+    .unwrap_or_else(|_| EvaluationResult::error(ErrorCode::General, "Evaluation panic"));
+    string_to_memory(&result.to_json_string())
+}
+
+/// Drops every cached flag in this instance; returns how many there were.
+#[no_mangle]
+pub extern "C" fn clear_cache() -> u32 {
+    compile_cache::clear_cache() as u32
+}
+
+/// Number of flags cached in this instance.
+#[no_mangle]
+pub extern "C" fn cache_len() -> u32 {
+    compile_cache::cache_len() as u32
 }
 
 /// Reads an evaluation context (JSON text) from a WASM memory pointer,

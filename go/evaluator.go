@@ -25,6 +25,15 @@ type wasmInstance struct {
 	flagKeyBufPtr  uint32
 	contextBufPtr  uint32
 	generation     uint64 // set during UpdateState
+
+	// Compile-cache mode (spike); nil unless WithCompileCache.
+	prepareFn     api.Function
+	evalCachedFn  api.Function
+	evalCompileFn api.Function
+	clearCacheFn  api.Function
+	cacheLenFn    api.Function
+	cacheGen      uint64
+	cacheLen      int
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -34,6 +43,9 @@ type cacheSnapshot struct {
 	requiredCtxKey  map[string]map[string]bool
 	flagIndex       map[string]uint32
 	flagSetMetadata map[string]interface{}
+	cacheFlags      map[string]cacheEntry  // compile-cache mode only
+	hashes          map[string]string      // compile-cache mode only
+	notFoundMeta    map[string]interface{} // compile-cache mode only: flag-set metadata without $ keys
 }
 
 // FlagEvaluator evaluates feature flags using a pool of flagd-evaluator WASM
@@ -62,6 +74,9 @@ type FlagEvaluator struct {
 	// Config retained for creating new instances
 	permissiveValidation bool
 	evaluationTimeout    time.Duration
+
+	compileCache      bool
+	compileCacheLimit int
 }
 
 // NewFlagEvaluator creates a new flag evaluator with the given options.
@@ -104,6 +119,8 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		poolSize:             poolSize,
 		permissiveValidation: cfg.permissiveValidation,
 		evaluationTimeout:    cfg.evaluationTimeout,
+		compileCache:         cfg.compileCache,
+		compileCacheLimit:    cfg.compileCacheLimit,
 	}
 
 	// Store empty cache
@@ -174,7 +191,7 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 		}
 	}
 
-	return &wasmInstance{
+	inst := &wasmInstance{
 		module:         mod,
 		allocFn:        allocFn,
 		deallocFn:      deallocFn,
@@ -183,7 +200,19 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 		evalByIndexFn:  evalByIndexFn,
 		flagKeyBufPtr:  flagKeyBufPtr,
 		contextBufPtr:  contextBufPtr,
-	}, nil
+	}
+	if e.compileCache {
+		inst.prepareFn = mod.ExportedFunction("prepare_flags")
+		inst.evalCachedFn = mod.ExportedFunction("eval_cached")
+		inst.evalCompileFn = mod.ExportedFunction("eval_compile")
+		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
+		inst.cacheLenFn = mod.ExportedFunction("cache_len")
+		if inst.prepareFn == nil || inst.evalCachedFn == nil || inst.evalCompileFn == nil || inst.clearCacheFn == nil {
+			mod.Close(e.ctx)
+			return nil, fmt.Errorf("WASM module missing compile-cache exports")
+		}
+	}
+	return inst, nil
 }
 
 // Close releases all resources associated with the evaluator.
@@ -222,6 +251,10 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	configBytes := []byte(configJSON)
 	if len(configBytes) > maxConfigSize {
 		return nil, fmt.Errorf("config exceeds maximum size of %d bytes", maxConfigSize)
+	}
+
+	if e.compileCache {
+		return e.updateStateCached(configBytes)
 	}
 
 	// Drain all instances from pool (blocks until all are returned)

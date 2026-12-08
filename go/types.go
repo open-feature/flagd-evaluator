@@ -35,6 +35,8 @@ type evaluatorConfig struct {
 	permissiveValidation bool
 	poolSize             int
 	evaluationTimeout    time.Duration
+	compileCache         bool
+	compileCacheLimit    int
 }
 
 // WithPermissiveValidation configures the evaluator to accept invalid flag

@@ -215,86 +215,138 @@ impl ParsingResult {
     /// assert_eq!(result.flags.len(), 1);
     /// ```
     pub fn parse(json_str: &str) -> Result<Self, String> {
-        // Parse the JSON string
-        let config: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| format!("Failed to parse JSON: {}", e))?;
+        match Self::parse_streaming(json_str) {
+            Some(parsed) => Ok(parsed),
+            None => {
+                // Slow path, only reached for invalid input: reproduce the errors of
+                // the document-based parser.
+                let config: serde_json::Value = serde_json::from_str(json_str)
+                    .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+                Self::from_value(config)
+            }
+        }
+    }
 
-        // Extract $evaluators if present
+    /// Parses flag by flag from the source text, so the whole document is never
+    /// materialised as a `serde_json::Value` (~20x the size of the JSON text).
+    /// `None` on any error: the caller falls back to the document-based parser to
+    /// report it with the usual message.
+    /// (Ported from feat/host-compiled-blobs.)
+    fn parse_streaming(json_str: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct RawConfig<'a> {
+            #[serde(borrow)]
+            flags: Option<&'a serde_json::value::RawValue>,
+            #[serde(rename = "$evaluators")]
+            evaluators: Option<serde_json::Value>,
+            metadata: Option<serde_json::Value>,
+        }
+
+        // serde would also accept a JSON array for RawConfig; only objects are configs
+        if !json_str.trim_start().starts_with('{') {
+            return None;
+        }
+        let raw: RawConfig = serde_json::from_str(json_str).ok()?;
+        // BTreeMap: same (sorted) iteration order as serde_json::Map in from_value
+        let raw_flags: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_str(raw.flags?.get()).ok()?;
+
+        let evaluators: HashMap<String, serde_json::Value> = match raw.evaluators {
+            Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+            _ => HashMap::new(),
+        };
+
+        let mut flags = HashMap::with_capacity(raw_flags.len());
+        for (flag_name, flag_raw) in raw_flags {
+            let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
+            let flag = Self::prepare_flag(&flag_name, flag, &evaluators).ok()?;
+            flags.insert(flag_name, flag);
+        }
+
+        let flag_set_metadata = match raw.metadata {
+            Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+            _ => HashMap::new(),
+        };
+
+        Some(ParsingResult {
+            flags,
+            flag_set_metadata,
+        })
+    }
+
+    /// Sets the flag key, resolves `$ref`s and pre-compiles the targeting rule.
+    fn prepare_flag(
+        flag_name: &str,
+        mut flag: FeatureFlag,
+        evaluators: &HashMap<String, serde_json::Value>,
+    ) -> Result<FeatureFlag, String> {
+        flag.key = Some(flag_name.to_string());
+
+        // Resolve $ref references in targeting rules if evaluators exist
+        if !evaluators.is_empty() && flag.targeting.is_some() {
+            let targeting = flag.targeting.take().unwrap();
+            let mut visited = std::collections::HashSet::new();
+            match Self::resolve_refs(&targeting, evaluators, &mut visited, 0) {
+                Ok(resolved) => flag.targeting = Some(resolved),
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to resolve $ref in flag '{}': {}",
+                        flag_name, e
+                    ))
+                }
+            }
+        }
+
+        // Pre-compile targeting rules for fast evaluation (non-empty rules only)
+        if let Some(ref targeting) = flag.targeting {
+            if !targeting.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                match engine().compile_arc(targeting) {
+                    Ok(compiled) => flag.compiled_targeting = Some(compiled),
+                    Err(e) => {
+                        // Log warning but don't fail - fall back to runtime compilation
+                        eprintln!(
+                            "Warning: Failed to pre-compile targeting for flag '{}': {}",
+                            flag_name, e
+                        );
+                    }
+                }
+            }
+        }
+        Ok(flag)
+    }
+
+    /// Parse an already-parsed flagd configuration document. Each flag is moved
+    /// out of the document instead of cloned.
+    pub fn from_value(mut config: serde_json::Value) -> Result<Self, String> {
         let evaluators =
             if let Some(eval_obj) = config.get("$evaluators").and_then(|v| v.as_object()) {
-                let mut map = HashMap::new();
-                for (name, rule) in eval_obj {
-                    map.insert(name.clone(), rule.clone());
-                }
-                map
+                eval_obj
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
             } else {
                 HashMap::new()
             };
 
-        // Extract the flags object
-        let flags_obj = config
-            .get("flags")
-            .ok_or_else(|| "Missing 'flags' field in configuration".to_string())?
-            .as_object()
-            .ok_or_else(|| "'flags' must be an object".to_string())?;
+        let flags_obj = match config.get_mut("flags") {
+            None => return Err("Missing 'flags' field in configuration".to_string()),
+            Some(serde_json::Value::Object(map)) => std::mem::take(map),
+            Some(_) => return Err("'flags' must be an object".to_string()),
+        };
 
-        // The shared engine compiles every rule (and later evaluates it)
-        let engine = engine();
-
-        // Parse each flag and set its key
-        let mut flags = HashMap::new();
+        let mut flags = HashMap::with_capacity(flags_obj.len());
         for (flag_name, flag_value) in flags_obj {
-            let mut flag: FeatureFlag = serde_json::from_value(flag_value.clone())
+            let flag: FeatureFlag = serde_json::from_value(flag_value)
                 .map_err(|e| format!("Failed to parse flag '{}': {}", flag_name, e))?;
-            // Set the flag key
-            flag.key = Some(flag_name.clone());
-
-            // Resolve $ref references in targeting rules if evaluators exist
-            if !evaluators.is_empty() && flag.targeting.is_some() {
-                let targeting = flag.targeting.take().unwrap();
-                let mut visited = std::collections::HashSet::new();
-                match Self::resolve_refs(&targeting, &evaluators, &mut visited, 0) {
-                    Ok(resolved) => flag.targeting = Some(resolved),
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed to resolve $ref in flag '{}': {}",
-                            flag_name, e
-                        ))
-                    }
-                }
-            }
-
-            // Pre-compile targeting rules for fast evaluation
-            if let Some(ref targeting) = flag.targeting {
-                // Only compile non-empty targeting rules
-                if !targeting.as_object().map(|o| o.is_empty()).unwrap_or(false) {
-                    match engine.compile_arc(targeting) {
-                        Ok(compiled) => {
-                            flag.compiled_targeting = Some(compiled);
-                        }
-                        Err(e) => {
-                            // Log warning but don't fail - fall back to runtime compilation
-                            eprintln!(
-                                "Warning: Failed to pre-compile targeting for flag '{}': {}",
-                                flag_name, e
-                            );
-                        }
-                    }
-                }
-            }
-
-            flags.insert(flag_name.clone(), flag);
+            let flag = Self::prepare_flag(&flag_name, flag, &evaluators)?;
+            flags.insert(flag_name, flag);
         }
 
-        // Extract flag-set metadata from top-level "metadata" object
-        let mut flag_set_metadata = HashMap::new();
-
         // Flatten top-level "metadata" object into flag_set_metadata
-        if let Some(metadata_value) = config.get("metadata") {
-            if let Some(metadata_obj) = metadata_value.as_object() {
-                for (key, value) in metadata_obj {
-                    flag_set_metadata.insert(key.clone(), value.clone());
-                }
+        let mut flag_set_metadata = HashMap::new();
+        if let Some(serde_json::Value::Object(metadata_obj)) = config.get_mut("metadata") {
+            for (key, value) in std::mem::take(metadata_obj) {
+                flag_set_metadata.insert(key, value);
             }
         }
 
@@ -390,6 +442,50 @@ impl ParsingResult {
             }
             // Primitives don't contain $refs
             _ => Ok(value.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod streaming_parse_tests {
+    use super::*;
+
+    fn via_value(json: &str) -> Result<ParsingResult, String> {
+        let config: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("Failed to parse JSON: {}", e))?;
+        ParsingResult::from_value(config)
+    }
+
+    #[test]
+    fn streaming_parse_matches_document_parse() {
+        let ok = [
+            r#"{"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}}}"#,
+            r#"{"metadata":{"id":"set","version":2},"flags":{"b":{"state":"DISABLED","defaultVariant":"x","variants":{"x":"x"},"metadata":{"m":1}},
+               "c":{"state":"ENABLED","defaultVariant":"x","variants":{"x":1,"y":2},"targeting":{"if":[{"$ref":"r"},"y",null]}}},
+               "$evaluators":{"r":{"==":[{"var":"k"},"v"]}}}"#,
+            r#"{"flags":{"e":{"state":"ENABLED","defaultVariant":"x","variants":{"x":1},"targeting":{}}},"$schema":"s","extra":[1,2]}"#,
+            r#"{"flags":{}}"#,
+        ];
+        for json in ok {
+            let a = ParsingResult::parse(json).unwrap();
+            let b = via_value(json).unwrap();
+            assert_eq!(a.flags, b.flags, "{json}");
+            assert_eq!(a.flag_set_metadata, b.flag_set_metadata, "{json}");
+        }
+        let bad = [
+            r#"{"flags":{"a":{"state":"ENABLED"}}}"#,
+            r#"{"flags":{"a":{"state":"ENABLED","variants":{},"targeting":{"$ref":"missing"}}},"$evaluators":{"x":true}}"#,
+            r#"{"flags":null}"#,
+            r#"{"flags":[]}"#,
+            r#"{"nope":{}}"#,
+            r#"[{"a":{"state":"ENABLED","variants":{}}},null,null]"#,
+            r#"{"flags":{"#,
+            r#"{"flags":{},"flags":{"a":{"state":"ENABLED","variants":{}}}}"#,
+        ];
+        for json in bad {
+            let a = ParsingResult::parse(json).map(|r| r.flags.len());
+            let b = via_value(json).map(|r| r.flags.len());
+            assert_eq!(a, b, "{json}");
         }
     }
 }
