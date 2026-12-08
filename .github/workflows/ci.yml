@@ -35,12 +35,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
 
+      # Plain `cargo test` runs every test target: the lib unit tests, every
+      # tests/*.rs file (new ones included, no list to keep in sync) and the
+      # doc tests. It builds the examples but not the benches.
+      # --test-threads=1 keeps the serial run the lib and integration tests
+      # had before.
       - name: Run tests
-        run: |
-          cargo test --lib --verbose -- --test-threads=1
-          cargo test --test integration_tests --verbose -- --test-threads=1
-          cargo test --test gherkin_tests --verbose
-          cargo test --test binary_result_tests --verbose
+        run: cargo test --verbose -- --test-threads=1
 
   clippy:
     name: Clippy
