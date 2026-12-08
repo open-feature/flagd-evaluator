@@ -3,6 +3,7 @@
 /dist/
 /python/tests/__pycache__
 /python/benchmarks/__pycache__
+__pycache__/
 
 # Cargo.lock is tracked to ensure reproducible WASM builds.
 # The WASM binary's import names include hashes that must match Java host functions.
@@ -47,3 +48,6 @@ temp/
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Unified benchmark results (benchmarks/run-*.sh)
+benchmarks/results/

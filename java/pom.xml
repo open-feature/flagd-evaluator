@@ -31,6 +31,7 @@
         <junit.version>5.14.5</junit.version>
         <assertj.version>3.27.7</assertj.version>
         <jmh.version>1.37</jmh.version>
+        <flagd-core.version>3.0.0</flagd-core.version>
     </properties>
 
     <!-- ===================== -->
@@ -96,9 +97,21 @@
             <scope>test</scope>
         </dependency>
 
-        <!-- Maintained fork of json-logic-java (gzsombor) with operator pre-compilation.
-             Drop-in: same io.github.jamsesso.jsonlogic package; new JsonLogic() enables
-             compilation by default. Used by java-sdk-contrib as of PR #1786. -->
+        <!-- Baseline for the unified comparison benchmark (benchmarks/shared/SPEC.md):
+             the published flagd-core, as used by the flagd in-process provider.
+             Optional: it is bundled into the shaded benchmarks jar but must not become a
+             transitive dependency of the published flagd-evaluator-java artifact. -->
+        <dependency>
+            <groupId>dev.openfeature.contrib.tools</groupId>
+            <artifactId>flagd-core</artifactId>
+            <version>${flagd-core.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Maintained fork of json-logic-java (gzsombor); used directly only by the
+             ResolverComparisonTest reference resolver in src/test. Kept at compile scope
+             because flagd-core needs it at runtime (a test-scoped direct declaration
+             would demote flagd-core's transitive copy to test scope). -->
         <dependency>
             <groupId>io.github.gzsombor</groupId>
             <artifactId>json-logic-java</artifactId>
@@ -197,6 +210,24 @@
                             </resources>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>copy-unified-bench-fixture</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.outputDirectory}/unified-bench</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>${project.basedir}/../benchmarks/shared</directory>
+                                    <includes>
+                                        <include>flags.json</include>
+                                    </includes>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 
@@ -258,6 +289,8 @@
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>org.openjdk.jmh.Main</mainClass>
                                 </transformer>
+                                <!-- merge META-INF/services (json-logic compiler providers used by flagd-core) -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
                         </configuration>
                     </execution>

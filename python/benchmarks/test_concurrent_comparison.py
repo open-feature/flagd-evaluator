@@ -1,9 +1,9 @@
-"""3-way concurrent comparison: PyO3 vs WASM (wasmtime) vs panzi-json-logic.
+"""3-way concurrent comparison: PyO3 vs WASM (wasmtime) vs openfeature-flagd-core.
 
 Measures throughput, per-eval time, and memory under concurrent load.
 - PyO3: Rust native bindings, releases GIL → true parallelism
 - WASM: wasmtime-py, holds GIL + internal lock → serial
-- panzi-json-logic: pure Python, GIL-bound → serial
+- flagd-core: pure Python (FlagdCore, as the flagd provider uses it), GIL-bound → serial
 
 Run with:
     pytest benchmarks/test_concurrent_comparison.py --benchmark-only -v
@@ -11,13 +11,15 @@ Run with:
 """
 
 import concurrent.futures
+import json
 import sys
 import time
 import tracemalloc
 
 import pytest
 from flagd_evaluator import FlagEvaluator
-from json_logic import jsonLogic
+from openfeature.contrib.tools.flagd.core import FlagdCore
+from openfeature.evaluation_context import EvaluationContext
 
 sys.path.insert(0, ".")
 from flagd_evaluator_wasm import WasmFlagEvaluator
@@ -56,19 +58,6 @@ TARGETING_FLAG_CONFIG = {
     }
 }
 
-TARGETING_RULE = {
-    "if": [
-        {
-            "and": [
-                {"==": [{"var": "role"}, "admin"]},
-                {"in": [{"var": "tier"}, ["premium", "enterprise"]]},
-            ]
-        },
-        "granted",
-        None,
-    ]
-}
-
 SMALL_CONTEXT = {
     "targetingKey": "user-123",
     "tier": "premium",
@@ -87,6 +76,22 @@ LARGE_CONTEXT = {
 for _i in range(100):
     LARGE_CONTEXT[f"attr_{_i}"] = f"value_{_i}"
 
+
+
+def _core_ctx(ctx):
+    attrs = dict(ctx)
+    return EvaluationContext(attrs.pop("targetingKey", None), attrs)
+
+
+CORE_SMALL_CONTEXT = _core_ctx(SMALL_CONTEXT)
+CORE_LARGE_CONTEXT = _core_ctx(LARGE_CONTEXT)
+CORE_EMPTY_CONTEXT = EvaluationContext()
+
+_CORE = FlagdCore()
+_CORE.set_flags_and_get_changed_keys(
+    json.dumps({"flags": {**SIMPLE_FLAG_CONFIG["flags"], **TARGETING_FLAG_CONFIG["flags"]}})
+)
+
 ITERATIONS_PER_WORKER = 200
 
 
@@ -96,7 +101,7 @@ ITERATIONS_PER_WORKER = 200
 
 
 class TestConcurrentComparison:
-    """3-way: PyO3 vs WASM vs panzi-json-logic under concurrency."""
+    """3-way: PyO3 vs WASM vs flagd-core under concurrency."""
 
     # -- Single-threaded baselines --
 
@@ -114,10 +119,12 @@ class TestConcurrentComparison:
         result = benchmark(ev.evaluate_bool, "targeted-access", SMALL_CONTEXT, False)
         assert result is True
 
-    def test_1t_panzi_targeting(self, benchmark):
-        """panzi-json-logic: single-threaded targeting evaluation."""
-        result = benchmark(jsonLogic, TARGETING_RULE, SMALL_CONTEXT)
-        assert result == "granted"
+    def test_1t_flagd_core_targeting(self, benchmark):
+        """flagd-core: single-threaded targeting evaluation."""
+        result = benchmark(
+            _CORE.resolve_boolean_value, "targeted-access", False, CORE_SMALL_CONTEXT
+        )
+        assert result.value is True
 
     # -- 4-thread concurrent targeting --
 
@@ -153,13 +160,13 @@ class TestConcurrentComparison:
 
         benchmark.pedantic(workload, rounds=5, warmup_rounds=1)
 
-    def test_4t_panzi_targeting(self, benchmark):
-        """panzi-json-logic: 4 threads targeting (GIL-bound)."""
+    def test_4t_flagd_core_targeting(self, benchmark):
+        """flagd-core: 4 threads targeting (GIL-bound)."""
 
         def workload():
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [
-                    pool.submit(_worker_panzi, ITERATIONS_PER_WORKER)
+                    pool.submit(_worker_flagd_core, ITERATIONS_PER_WORKER)
                     for _ in range(4)
                 ]
                 for f in futures:
@@ -201,13 +208,13 @@ class TestConcurrentComparison:
 
         benchmark.pedantic(workload, rounds=5, warmup_rounds=1)
 
-    def test_16t_panzi_targeting(self, benchmark):
-        """panzi-json-logic: 16 threads targeting (GIL-bound)."""
+    def test_16t_flagd_core_targeting(self, benchmark):
+        """flagd-core: 16 threads targeting (GIL-bound)."""
 
         def workload():
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 futures = [
-                    pool.submit(_worker_panzi, ITERATIONS_PER_WORKER)
+                    pool.submit(_worker_flagd_core, ITERATIONS_PER_WORKER)
                     for _ in range(16)
                 ]
                 for f in futures:
@@ -249,13 +256,13 @@ class TestConcurrentComparison:
 
         benchmark.pedantic(workload, rounds=5, warmup_rounds=1)
 
-    def test_4t_panzi_largeCtx(self, benchmark):
-        """panzi-json-logic: 4 threads, large context (full context)."""
+    def test_4t_flagd_core_largeCtx(self, benchmark):
+        """flagd-core: 4 threads, large context (full context)."""
 
         def workload():
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [
-                    pool.submit(_worker_panzi_large, ITERATIONS_PER_WORKER)
+                    pool.submit(_worker_flagd_core_large, ITERATIONS_PER_WORKER)
                     for _ in range(4)
                 ]
                 for f in futures:
@@ -279,9 +286,9 @@ def _worker_wasm(ev, n):
         ev.evaluate_bool("targeted-access", SMALL_CONTEXT, False)
 
 
-def _worker_panzi(n):
+def _worker_flagd_core(n):
     for _ in range(n):
-        jsonLogic(TARGETING_RULE, SMALL_CONTEXT)
+        _CORE.resolve_boolean_value("targeted-access", False, CORE_SMALL_CONTEXT)
 
 
 def _worker_pyo3_large(ev, n):
@@ -294,9 +301,9 @@ def _worker_wasm_large(ev, n):
         ev.evaluate_bool("targeted-access", LARGE_CONTEXT, False)
 
 
-def _worker_panzi_large(n):
+def _worker_flagd_core_large(n):
     for _ in range(n):
-        jsonLogic(TARGETING_RULE, LARGE_CONTEXT)
+        _CORE.resolve_boolean_value("targeted-access", False, CORE_LARGE_CONTEXT)
 
 
 def _worker_pyo3_simple(ev, n):
@@ -309,9 +316,9 @@ def _worker_wasm_simple(ev, n):
         ev.evaluate_bool("simple-bool", {}, False)
 
 
-def _worker_panzi_simple(n):
+def _worker_flagd_core_simple(n):
     for _ in range(n):
-        jsonLogic(True, {})
+        _CORE.resolve_boolean_value("simple-bool", False, CORE_EMPTY_CONTEXT)
 
 
 # ---------------------------------------------------------------------------
@@ -379,14 +386,14 @@ def main():
 
         results.append(_measure("WASM targeting", f2, threads, iters))
 
-        # Targeting: panzi
+        # Targeting: flagd_core
         def f3(t=threads, n=iters):
             with concurrent.futures.ThreadPoolExecutor(max_workers=t) as pool:
-                fs = [pool.submit(_worker_panzi, n) for _ in range(t)]
+                fs = [pool.submit(_worker_flagd_core, n) for _ in range(t)]
                 for f in fs:
                     f.result()
 
-        results.append(_measure("panzi targeting", f3, threads, iters))
+        results.append(_measure("flagd_core targeting", f3, threads, iters))
 
         # Simple: PyO3
         def f4(ev=ev_pyo3_simple, t=threads, n=iters):
@@ -406,14 +413,14 @@ def main():
 
         results.append(_measure("WASM simple", f5, threads, iters))
 
-        # Simple: panzi
+        # Simple: flagd_core
         def f6(t=threads, n=iters):
             with concurrent.futures.ThreadPoolExecutor(max_workers=t) as pool:
-                fs = [pool.submit(_worker_panzi_simple, n) for _ in range(t)]
+                fs = [pool.submit(_worker_flagd_core_simple, n) for _ in range(t)]
                 for f in fs:
                     f.result()
 
-        results.append(_measure("panzi simple", f6, threads, iters))
+        results.append(_measure("flagd_core simple", f6, threads, iters))
 
     # Large context at 4 threads
     def fl1(ev=ev_pyo3, n=iters):
@@ -434,16 +441,16 @@ def main():
 
     def fl3(n=iters):
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            fs = [pool.submit(_worker_panzi_large, n) for _ in range(4)]
+            fs = [pool.submit(_worker_flagd_core_large, n) for _ in range(4)]
             for f in fs:
                 f.result()
 
-    results.append(_measure("panzi large ctx", fl3, 4, iters))
+    results.append(_measure("flagd_core large ctx", fl3, 4, iters))
 
     # Print results
     print("\n" + "=" * 105)
     print(
-        "PYTHON 3-WAY COMPARISON: PyO3 (Rust native) vs WASM (wasmtime) vs panzi-json-logic"
+        "PYTHON 3-WAY COMPARISON: PyO3 (Rust native) vs WASM (wasmtime) vs flagd-core"
     )
     print("=" * 105)
     print(

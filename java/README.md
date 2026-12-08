@@ -317,8 +317,11 @@ Key observations:
 cd java
 ./mvnw clean package
 
-# Run the old-vs-new comparison benchmark
-java -jar target/benchmarks.jar ResolverComparisonBenchmark
+# Unified cross-language comparison vs the published flagd-core (benchmarks/shared/SPEC.md):
+# U1-U7 evaluation, L1 load, M1 retained memory -> benchmarks/results/java-<variant>.json
+../benchmarks/run-java.sh [variant]
+# or just the JMH part:
+java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
 
 # Run the evaluator benchmarks (layered context, simple context, serialization)
 java -jar target/benchmarks.jar FlagEvaluatorJmhBenchmark

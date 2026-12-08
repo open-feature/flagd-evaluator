@@ -124,8 +124,9 @@ make test
 # Run benchmarks
 make bench
 
-# Run comparison benchmarks (vs diegoholiveira/jsonlogic/v3)
-make bench-comparison
+# Run the unified comparison benchmark (vs published github.com/open-feature/flagd/core,
+# see ../benchmarks/shared/SPEC.md; lives in the separate ../benchmarks/go module)
+make bench-unified
 ```
 
 ## Performance

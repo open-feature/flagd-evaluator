@@ -152,7 +152,15 @@ Native Python bindings offer significant performance improvements over WASM-base
 - **Direct memory sharing** between Rust and Python
 - **Native Python exceptions** with full stack traces
 
-See [benchmarks/bench_vs_wasm.py](benchmarks/bench_vs_wasm.py) for detailed comparisons.
+See [benchmarks/](benchmarks/) for detailed comparisons. The unified cross-language
+comparison against the published `openfeature-flagd-core` (and the wasmtime-py variant),
+following [benchmarks/shared/SPEC.md](../benchmarks/shared/SPEC.md), lives in
+[benchmarks/unified/](benchmarks/unified/) and is run from the repo root with:
+
+```bash
+benchmarks/run-python.sh [variant]          # writes benchmarks/results/python-<variant>.json
+BENCH_SMOKE=1 benchmarks/run-python.sh smoke   # quick sanity run, not for published numbers
+```
 
 ## Development
 

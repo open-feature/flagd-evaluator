@@ -9,11 +9,19 @@
 
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
-    <PackageReference Include="JsonLogic" Version="5.5.0" />
+    <!-- Published flagd-core baseline for the unified comparison suite (benchmarks/shared/SPEC.md). -->
+    <PackageReference Include="OpenFeature.Providers.Flagd.Core" Version="2.0.3" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\FlagdEvaluator\FlagdEvaluator.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Shared cross-language fixture; embedded so BenchmarkDotNet child processes can read it. -->
+    <EmbeddedResource Include="..\..\..\benchmarks\shared\flags.json">
+      <LogicalName>unified-flags.json</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
 </Project>

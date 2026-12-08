@@ -6,11 +6,12 @@
   "main": "src/evaluator.ts",
   "scripts": {
     "test": "vitest run",
-    "bench": "tsx benchmarks/comparison.bench.ts"
+    "bench": "node --expose-gc --import tsx benchmarks/unified.bench.ts"
   },
   "devDependencies": {
+    "@openfeature/core": "^1.12.0",
+    "@openfeature/flagd-core": "5.0.0",
     "@types/node": "^26.6.11",
-    "json-logic-engine": "5.0.7",
     "tinybench": "^6.2.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
