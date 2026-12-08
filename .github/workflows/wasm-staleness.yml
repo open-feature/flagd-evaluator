@@ -7,6 +7,20 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'flagd_evaluator.wasm'
+      - 'go/flagd_evaluator.wasm'
+      - '.github/workflows/wasm-staleness.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'flagd_evaluator.wasm'
+      - 'go/flagd_evaluator.wasm'
+      - '.github/workflows/wasm-staleness.yml'
 
 env:
   CARGO_TERM_COLOR: always
@@ -56,6 +70,7 @@ jobs:
             echo ""
             echo "::warning::The committed flagd_evaluator.wasm is stale — it does not match the WASM built from the current Rust source."
             echo "::warning::This is expected during development. The release-please workflow will rebuild and commit the binary on the release PR."
+            echo "::warning::A binary built outside CI never matches byte for byte: it embeds the absolute \$CARGO_HOME path of the machine that built it."
             echo ""
             echo "To update locally: cargo build --target wasm32-unknown-unknown --no-default-features --release --lib && cp target/wasm32-unknown-unknown/release/flagd_evaluator.wasm ."
           else
@@ -72,6 +87,10 @@ jobs:
           ROOT_HASH=$(sha256sum flagd_evaluator.wasm | awk '{print $1}')
           MISMATCH=0
 
+          # Only go/flagd_evaluator.wasm is committed; the other copies are
+          # git-ignored and only checked if present. The root binary and the
+          # committed copies are always updated together, so a mismatch is an
+          # error, not the expected staleness during development.
           for copy in \
             go/flagd_evaluator.wasm \
             dotnet/src/FlagdEvaluator/flagd_evaluator.wasm \
@@ -80,7 +99,7 @@ jobs:
             if [ -f "$copy" ]; then
               COPY_HASH=$(sha256sum "$copy" | awk '{print $1}')
               if [ "$ROOT_HASH" != "$COPY_HASH" ]; then
-                echo "::warning::$copy does not match root flagd_evaluator.wasm"
+                echo "::error file=$copy::$copy does not match the root flagd_evaluator.wasm"
                 echo "  Root: $ROOT_HASH"
                 echo "  Copy: $COPY_HASH"
                 MISMATCH=1
@@ -92,6 +111,6 @@ jobs:
 
           if [ "$MISMATCH" -eq 1 ]; then
             echo ""
-            echo "::warning::Some language directory WASM copies are out of sync with the root binary."
-            echo "::warning::The release-please workflow will update all copies on the release PR."
+            echo "Copy the root binary to every language directory, e.g.: cp flagd_evaluator.wasm go/flagd_evaluator.wasm"
+            exit 1
           fi
