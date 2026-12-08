@@ -42,6 +42,7 @@ public class Program
                 typeof(ConcurrencyBenchmarks),
                 typeof(ComparisonBenchmarks),
                 typeof(ComparisonLoadBenchmarks),
+                typeof(BoundaryBreakdownBenchmarks),
             ])
             .Run(args);
         return 0;
