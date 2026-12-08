@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -65,12 +64,22 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 
 // evaluateFlag is the internal evaluation pipeline.
 func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
+	res, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
+	return res, err
+}
+
+// evaluateFlagInto evaluates a flag. A result produced by WASM is written to
+// out (allocated when nil), so a caller that only reads the result can keep
+// it on its stack. Results answered on the host (pre-evaluated cache, unknown
+// flags in compile-cache mode) are shared and returned as is; fresh reports
+// whether the returned result (and its FlagMetadata) is owned by the caller.
+func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, fresh bool, err error) {
 	// Load caches atomically (lock-free)
 	snap := e.cache.Load()
 
 	// Fast path: pre-evaluated cache hit (static/disabled flags)
 	if cached, ok := snap.preEvaluated[flagKey]; ok {
-		return cached, nil
+		return cached, false, nil
 	}
 
 	// Compile-cache mode: unknown flags are answered here, without WASM.
@@ -80,7 +89,7 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
 			return &EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
 				ErrorMessage: fmt.Sprintf("Flag '%s' not found in configuration", flagKey),
-				FlagMetadata: snap.notFoundMeta}, nil
+				FlagMetadata: snap.notFoundMeta}, false, nil
 		}
 	}
 
@@ -95,20 +104,20 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 		snap = e.cache.Load()
 		// Re-check pre-eval cache — flag may now be static
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
-			return cached, nil
+			return cached, false, nil
 		}
 	}
 
-	// Determine context serialization strategy
+	// Serialize the context into the instance's reusable scratch buffer.
 	var contextBytes []byte
-	requiredKeys := snap.requiredCtxKey[flagKey]
-	if requiredKeys != nil && len(ctx) > 0 {
-		contextBytes = serializeFilteredContext(ctx, requiredKeys, flagKey)
+	requiredKeys, filtered := snap.requiredCtxKey[flagKey]
+	if filtered && len(ctx) > 0 {
+		contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, requiredKeys, flagKey)
+		inst.keepScratch(contextBytes)
 	} else if len(ctx) > 0 {
-		var err error
 		contextBytes, err = json.Marshal(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal context: %w", err)
+			return nil, false, fmt.Errorf("failed to marshal context: %w", err)
 		}
 	}
 
@@ -122,216 +131,178 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 		defer cancel()
 	}
 
+	if out == nil {
+		out = new(EvaluationResult)
+	}
 	if snap.cacheFlags != nil {
-		return e.evaluateCached(callCtx, inst, snap, entry, contextBytes)
+		err = e.evaluateCached(callCtx, inst, snap, entry, contextBytes, out)
+	} else if flagIndex, hasIndex := snap.flagIndex[flagKey]; hasIndex && inst.evalByIndexFn != nil && filtered {
+		err = evaluateByIndex(callCtx, inst, flagIndex, contextBytes, out)
+	} else {
+		err = evaluateReusable(callCtx, inst, flagKey, contextBytes, out)
 	}
-
-	flagIndex, hasIndex := snap.flagIndex[flagKey]
-	if hasIndex && inst.evalByIndexFn != nil && requiredKeys != nil {
-		return evaluateByIndex(callCtx, inst, flagIndex, contextBytes)
+	if err != nil {
+		return nil, false, err
 	}
-	return evaluateReusable(callCtx, inst, flagKey, contextBytes)
+	return out, true, nil
 }
 
 // evaluateByIndex calls the evaluate_by_index WASM export on a specific instance.
-func evaluateByIndex(ctx context.Context, inst *wasmInstance, flagIndex uint32, contextBytes []byte) (result *EvaluationResult, err error) {
+func evaluateByIndex(ctx context.Context, inst *wasmInstance, flagIndex uint32, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = nil
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()
 
-	var contextPtr, contextLen uint32
-	if len(contextBytes) > 0 {
-		if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, maxContextSize, contextBytes); err != nil {
-			return nil, err
-		}
-		contextPtr = inst.contextBufPtr
-		contextLen = uint32(len(contextBytes))
-	}
-
-	results, err := inst.evalByIndexFn.Call(ctx, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
+	contextPtr, contextLen, err := inst.writeContext(contextBytes)
 	if err != nil {
-		return nil, fmt.Errorf("evaluate_by_index call failed: %w", err)
+		return err
 	}
 
-	return readEvalResult(ctx, inst, results[0])
+	packed, err := inst.call(ctx, inst.evalByIndexFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
+	if err != nil {
+		return fmt.Errorf("evaluate_by_index call failed: %w", err)
+	}
+
+	return readEvalResult(ctx, inst, packed, out)
 }
 
 // evaluateReusable calls the evaluate_reusable WASM export on a specific instance.
-func evaluateReusable(ctx context.Context, inst *wasmInstance, flagKey string, contextBytes []byte) (result *EvaluationResult, err error) {
+func evaluateReusable(ctx context.Context, inst *wasmInstance, flagKey string, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = nil
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()
 
-	flagBytes := []byte(flagKey)
-	if err := writeToPreallocBuffer(inst.module, inst.flagKeyBufPtr, maxFlagKeySize, flagBytes); err != nil {
-		return nil, fmt.Errorf("flag key too large: %w", err)
+	if err := writeStringToPreallocBuffer(inst.module, inst.flagKeyBufPtr, maxFlagKeySize, flagKey); err != nil {
+		return fmt.Errorf("flag key too large: %w", err)
 	}
 
-	var contextPtr, contextLen uint32
-	if len(contextBytes) > 0 {
-		if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, maxContextSize, contextBytes); err != nil {
-			return nil, err
-		}
-		contextPtr = inst.contextBufPtr
-		contextLen = uint32(len(contextBytes))
+	contextPtr, contextLen, err := inst.writeContext(contextBytes)
+	if err != nil {
+		return err
 	}
 
-	results, err := inst.evalReusableFn.Call(ctx,
-		uint64(inst.flagKeyBufPtr), uint64(len(flagBytes)),
+	packed, err := inst.call(ctx, inst.evalReusableFn,
+		uint64(inst.flagKeyBufPtr), uint64(len(flagKey)),
 		uint64(contextPtr), uint64(contextLen))
 	if err != nil {
-		return nil, fmt.Errorf("evaluate_reusable call failed: %w", err)
+		return fmt.Errorf("evaluate_reusable call failed: %w", err)
 	}
 
-	return readEvalResult(ctx, inst, results[0])
+	return readEvalResult(ctx, inst, packed, out)
 }
 
-// readEvalResult reads and parses an evaluation result from a packed u64.
-func readEvalResult(ctx context.Context, inst *wasmInstance, packed uint64) (*EvaluationResult, error) {
+// readEvalResult parses an evaluation result (packed u64) straight from WASM
+// memory into out, then frees it. The parser copies every string it keeps, so
+// nothing in out refers to WASM memory after dealloc.
+func readEvalResult(ctx context.Context, inst *wasmInstance, packed uint64, out *EvaluationResult) error {
 	resultPtr, resultLen := unpackPtrLen(packed)
-	resultBytes, err := readFromWasm(inst.module, resultPtr, resultLen)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read evaluation result: %w", err)
+	view, ok := inst.module.Memory().Read(resultPtr, resultLen)
+	if !ok {
+		return fmt.Errorf("failed to read evaluation result: memory read failed at ptr=%d len=%d", resultPtr, resultLen)
 	}
-	inst.deallocFn.Call(ctx, uint64(resultPtr), uint64(resultLen))
-
-	result, err := parseEvalResult(resultBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse evaluation result: %w", err)
+	perr := parseEvalResultInto(view, out, &inst.interned)
+	_, _ = inst.call(ctx, inst.deallocFn, uint64(resultPtr), uint64(resultLen))
+	if perr != nil {
+		return fmt.Errorf("failed to parse evaluation result: %w", perr)
 	}
-	return result, nil
+	return nil
 }
 
-// serializeFilteredContext builds a JSON context with only the required keys,
-// plus targetingKey and $flagd enrichment. Uses strings.Builder for performance.
-func serializeFilteredContext(ctx map[string]interface{}, requiredKeys map[string]bool, flagKey string) []byte {
-	var b strings.Builder
-	b.Grow(256)
-	b.WriteByte('{')
+// appendFilteredContext appends a JSON context with only the required keys,
+// plus targetingKey and $flagd enrichment, to b.
+func appendFilteredContext(b []byte, ctx map[string]interface{}, requiredKeys []string, flagKey string) []byte {
+	b = append(b, '{')
 
-	first := true
-	writeComma := func() {
-		if !first {
-			b.WriteByte(',')
-		}
-		first = false
-	}
-
-	// Write required keys from context
-	for key := range requiredKeys {
-		if key == "targetingKey" || key == "$flagd.flagKey" || key == "$flagd.timestamp" {
-			continue // handled separately
-		}
+	// Write required keys from context (targetingKey and $flagd.* are
+	// excluded from requiredKeys when the snapshot is built).
+	for _, key := range requiredKeys {
 		val, exists := ctx[key]
 		if !exists {
 			continue
 		}
-		writeComma()
-		b.WriteByte('"')
-		b.WriteString(key)
-		b.WriteString(`":`)
-		writeJSONValue(&b, val)
+		b = append(b, '"')
+		b = append(b, key...)
+		b = append(b, `":`...)
+		b = appendJSONValue(b, val)
+		b = append(b, ',')
 	}
 
 	// Always include targetingKey
-	writeComma()
-	b.WriteString(`"targetingKey":`)
+	b = append(b, `"targetingKey":`...)
 	if tk, ok := ctx["targetingKey"]; ok {
-		writeJSONValue(&b, tk)
+		b = appendJSONValue(b, tk)
 	} else {
-		b.WriteString(`""`)
+		b = append(b, `""`...)
 	}
 
 	// $flagd enrichment
-	writeComma()
-	b.WriteString(`"$flagd":{"flagKey":"`)
-	b.WriteString(flagKey)
-	b.WriteString(`","timestamp":`)
-	b.WriteString(strconv.FormatInt(time.Now().Unix(), 10))
-	b.WriteByte('}')
-
-	b.WriteByte('}')
-	return []byte(b.String())
+	b = append(b, `,"$flagd":{"flagKey":"`...)
+	b = append(b, flagKey...)
+	b = append(b, `","timestamp":`...)
+	b = strconv.AppendInt(b, time.Now().Unix(), 10)
+	b = append(b, '}', '}')
+	return b
 }
 
-// writeJSONValue writes a JSON-encoded value to the builder.
+// appendJSONValue appends a JSON-encoded value to b.
 // For simple types it avoids json.Marshal overhead.
-func writeJSONValue(b *strings.Builder, val interface{}) {
+func appendJSONValue(b []byte, val interface{}) []byte {
 	switch v := val.(type) {
 	case string:
-		b.WriteByte('"')
-		b.WriteString(escapeJSONString(v))
-		b.WriteByte('"')
+		b = append(b, '"')
+		b = appendEscapedJSONString(b, v)
+		return append(b, '"')
 	case bool:
-		if v {
-			b.WriteString("true")
-		} else {
-			b.WriteString("false")
-		}
+		return strconv.AppendBool(b, v)
 	case float64:
-		b.WriteString(strconv.FormatFloat(v, 'f', -1, 64))
+		return strconv.AppendFloat(b, v, 'f', -1, 64)
 	case float32:
-		b.WriteString(strconv.FormatFloat(float64(v), 'f', -1, 32))
+		return strconv.AppendFloat(b, float64(v), 'f', -1, 32)
 	case int:
-		b.WriteString(strconv.Itoa(v))
+		return strconv.AppendInt(b, int64(v), 10)
 	case int64:
-		b.WriteString(strconv.FormatInt(v, 10))
+		return strconv.AppendInt(b, v, 10)
 	case nil:
-		b.WriteString("null")
+		return append(b, "null"...)
 	default:
 		// Fall back to json.Marshal for complex types
 		data, err := json.Marshal(v)
 		if err != nil {
-			b.WriteString("null")
-			return
+			return append(b, "null"...)
 		}
-		b.Write(data)
+		return append(b, data...)
 	}
 }
 
-// escapeJSONString escapes special characters in a JSON string value.
-func escapeJSONString(s string) string {
-	// Fast path: no escaping needed for most strings
-	needsEscape := false
+// appendEscapedJSONString appends s with JSON special characters escaped.
+func appendEscapedJSONString(b []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+	start := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c == '"' || c == '\\' || c < 0x20 {
-			needsEscape = true
-			break
+		if c != '"' && c != '\\' && c >= 0x20 {
+			continue
 		}
-	}
-	if !needsEscape {
-		return s
-	}
-
-	var b strings.Builder
-	b.Grow(len(s) + 10)
-	for i := 0; i < len(s); i++ {
-		c := s[i]
+		b = append(b, s[start:i]...)
 		switch c {
 		case '"':
-			b.WriteString(`\"`)
+			b = append(b, '\\', '"')
 		case '\\':
-			b.WriteString(`\\`)
+			b = append(b, '\\', '\\')
 		case '\n':
-			b.WriteString(`\n`)
+			b = append(b, '\\', 'n')
 		case '\r':
-			b.WriteString(`\r`)
+			b = append(b, '\\', 'r')
 		case '\t':
-			b.WriteString(`\t`)
+			b = append(b, '\\', 't')
 		default:
-			if c < 0x20 {
-				fmt.Fprintf(&b, `\u%04x`, c)
-			} else {
-				b.WriteByte(c)
-			}
+			b = append(b, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
 		}
+		start = i + 1
 	}
-	return b.String()
+	return append(b, s[start:]...)
 }

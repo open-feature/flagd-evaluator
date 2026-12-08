@@ -116,51 +116,46 @@ func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte
 }
 
 // evaluateCached evaluates via the instance's compile cache, compiling on a miss.
-func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, snap *cacheSnapshot, entry cacheEntry, contextBytes []byte) (result *EvaluationResult, err error) {
+func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, snap *cacheSnapshot, entry cacheEntry, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = nil
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()
 	if inst.cacheGen != snap.generation || (e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit) {
-		if _, err := inst.clearCacheFn.Call(ctx); err != nil {
-			return nil, fmt.Errorf("clear_cache call failed: %w", err)
+		if _, err := inst.call(ctx, inst.clearCacheFn); err != nil {
+			return fmt.Errorf("clear_cache call failed: %w", err)
 		}
 		inst.cacheGen = snap.generation
 		inst.cacheLen = 0
 	}
 
-	var contextPtr, contextLen uint32
-	if len(contextBytes) > 0 {
-		if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, maxContextSize, contextBytes); err != nil {
-			return nil, err
-		}
-		contextPtr = inst.contextBufPtr
-		contextLen = uint32(len(contextBytes))
-	}
-	results, err := inst.evalCachedFn.Call(ctx, entry.hash, uint64(contextPtr), uint64(contextLen))
+	contextPtr, contextLen, err := inst.writeContext(contextBytes)
 	if err != nil {
-		return nil, fmt.Errorf("eval_cached call failed: %w", err)
+		return err
 	}
-	if results[0] != 0 {
-		return readEvalResult(ctx, inst, results[0])
+	packed, err := inst.call(ctx, inst.evalCachedFn, entry.hash, uint64(contextPtr), uint64(contextLen))
+	if err != nil {
+		return fmt.Errorf("eval_cached call failed: %w", err)
 	}
-	return e.evaluateCompile(ctx, inst, entry, contextPtr, contextLen)
+	if packed != 0 {
+		return readEvalResult(ctx, inst, packed, out)
+	}
+	return e.evaluateCompile(ctx, inst, entry, contextPtr, contextLen, out)
 }
 
-func (e *FlagEvaluator) evaluateCompile(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32) (*EvaluationResult, error) {
+func (e *FlagEvaluator) evaluateCompile(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) error {
 	flagPtr, flagLen, err := writeToWasm(ctx, inst.module, inst.allocFn, entry.payload)
 	if err != nil {
-		return nil, fmt.Errorf("failed to write flag payload: %w", err)
+		return fmt.Errorf("failed to write flag payload: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(flagPtr), uint64(flagLen))
-	results, err := inst.evalCompileFn.Call(ctx, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen))
+	packed, err := inst.call(ctx, inst.evalCompileFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen))
 	if err != nil {
-		return nil, fmt.Errorf("eval_compile call failed: %w", err)
+		return fmt.Errorf("eval_compile call failed: %w", err)
 	}
 	inst.cacheLen++
-	return readEvalResult(ctx, inst, results[0])
+	return readEvalResult(ctx, inst, packed, out)
 }
 
 // CompileCacheLen reports the summed per-instance cache sizes (spike diagnostics;
@@ -205,7 +200,7 @@ func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[strin
 			if err != nil {
 				return err
 			}
-			if _, err := e.evaluateCached(e.ctx, inst, snap, entry, b); err != nil {
+			if err := e.evaluateCached(e.ctx, inst, snap, entry, b, new(EvaluationResult)); err != nil {
 				return err
 			}
 		}
