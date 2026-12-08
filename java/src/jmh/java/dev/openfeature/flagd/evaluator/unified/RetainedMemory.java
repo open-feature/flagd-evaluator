@@ -1,6 +1,7 @@
 package dev.openfeature.flagd.evaluator.unified;
 
 import dev.openfeature.contrib.tools.flagd.api.Evaluator;
+import dev.openfeature.flagd.evaluator.CompileCacheBenchSupport;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
@@ -8,6 +9,8 @@ import java.lang.management.MemoryMXBean;
 import java.lang.ref.Reference;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * M1 — retained memory after loading 10,000 generated flags.
@@ -24,6 +27,8 @@ import java.nio.file.Paths;
  *   <li>Construct the implementation (for the WASM evaluator: the pool of N WASM instances,
  *       N = available processors), measure settled heap again ("construct").</li>
  *   <li>{@code setFlagsAndGetChangedKeys(config)}, measure settled heap and RSS again.</li>
+ *   <li>For {@code evaluator-cache-worst} (compile cache): evaluate every flag on every pool
+ *       instance, so each instance holds all 5,000 targeting flags compiled.</li>
  *   <li>Keep the implementation strongly reachable ({@link Reference#reachabilityFence}).</li>
  * </ol>
  * Reported {@code mb} = settled-heap delta baseline → after load (construction + flags), in MiB.
@@ -37,25 +42,36 @@ public final class RetainedMemory {
 
     private static final int FLAG_COUNT = 10_000;
     private static final double MIB = 1024.0 * 1024.0;
+    /** Compile cache, worst case: every targeting flag evaluated (compiled) on every pool instance. */
+    private static final String WORST = "evaluator-cache-worst";
 
     private RetainedMemory() {
     }
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
-            System.err.println("usage: RetainedMemory <evaluator|flagd-core>");
+            System.err.println("usage: RetainedMemory <evaluator|evaluator-cache|evaluator-cache-worst|flagd-core>");
             System.exit(2);
         }
         String impl = args[0];
+        boolean worst = WORST.equals(impl);
         String config = UnifiedFixtures.generatedFlagsJson(FLAG_COUNT);
+        List<String> keys = new ArrayList<>(FLAG_COUNT);
+        for (int i = 0; i < FLAG_COUNT; i++) {
+            keys.add("flag-" + i);
+        }
 
         long heap0 = settledHeapUsed();
         long rss0 = rssBytes();
 
-        Evaluator evaluator = UnifiedFixtures.create(impl);
+        Evaluator evaluator = UnifiedFixtures.create(worst ? UnifiedFixtures.IMPL_EVALUATOR_CACHE : impl);
         long heap1 = settledHeapUsed();
 
         evaluator.setFlagsAndGetChangedKeys(config);
+        if (worst) {
+            // Every targeting flag compiled on every pool instance.
+            CompileCacheBenchSupport.evaluateOnEveryInstance(evaluator, keys, UnifiedFixtures.smallContext());
+        }
         // sanity: generated flags are live
         if (!Boolean.TRUE.equals(evaluator.resolveBooleanValue("flag-" + (FLAG_COUNT - 1), false,
                 UnifiedFixtures.smallContext()).getValue())) {

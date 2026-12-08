@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Unified cross-language comparison benchmark — Java (see benchmarks/shared/SPEC.md).
 #
-# Compares this repo's WASM FlagEvaluator against the published flagd-core
-# (dev.openfeature.contrib.tools:flagd-core), both driven through the flagd-api Evaluator interface.
+# Compares this repo's WASM FlagEvaluator (default stateful mode as "evaluator", opt-in compile cache
+# as "evaluator-cache") against the published flagd-core (dev.openfeature.contrib.tools:flagd-core),
+# all driven through the flagd-api Evaluator interface.
 #
 # Usage: benchmarks/run-java.sh [variant]          (variant defaults to "current")
 # Output: benchmarks/results/java-<variant>.json   (rows per SPEC.md "Output")
@@ -11,6 +12,9 @@
 # Production settings come from the @Warmup/@Measurement/@Fork annotations on
 # ComparisonBenchmark (3x2s warmup, 5x3s measurement, 1 fork). For a quick smoke run:
 #   JMH_ARGS="-wi 1 -w 200ms -i 1 -r 200ms" benchmarks/run-java.sh smoke
+# Only some implementations in JMH: JMH_ARGS="-p impl=evaluator,evaluator-cache".
+# M1 also runs "evaluator-cache-worst" (every targeting flag compiled on every pool instance), and
+# MISS measures the compile-cache miss vs hit latency (unified.CompileCacheMiss).
 # Env:
 #   JMH_ARGS    extra JMH CLI args (appended; override annotations)
 #   SKIP_BUILD  =1 to reuse an existing java/target/benchmarks.jar
@@ -43,10 +47,14 @@ echo "==> JMH: U1-U7, L1 (-prof gc)"
   -prof gc -rf json -rff "$RAW" ${JMH_ARGS:-}
 
 echo "==> M1: retained memory after loading 10,000 flags (fresh JVM per impl)"
-for impl in evaluator flagd-core; do
+for impl in evaluator evaluator-cache evaluator-cache-worst flagd-core; do
   "$JAVA" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.RetainedMemory "$impl" 2>/dev/null \
     | tail -n 1 | tee "$WORK/m1-$impl.json"
 done
+
+echo "==> MISS: compile-cache miss vs hit latency (fresh JVM)"
+"$JAVA" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.CompileCacheMiss 2>/dev/null \
+  | tail -n 1 | tee "$WORK/miss.json"
 
 # Version metadata
 prop() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" "$JAVA_DIR/pom.xml" | head -n 1; }
@@ -67,9 +75,15 @@ jmh = json.load(open(raw))
 jdk = jmh[0]["jdkVersion"] if jmh else None
 vm = jmh[0]["vmName"] if jmh else "JVM"
 
-impl_version = {"evaluator": eval_version, "flagd-core": core_version}
+impl_version = {"evaluator": eval_version, "evaluator-cache": eval_version,
+                "evaluator-cache-worst": eval_version, "flagd-core": core_version}
 impl_notes = {
     "evaluator": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool={nproc}",
+    "evaluator-cache": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool={nproc}; "
+                       "compile cache (builder().compileCache(true)): update parses once on one instance, "
+                       "instances compile lazily",
+    "evaluator-cache-worst": f"wasm runtime {wasm_runtime}; PERMISSIVE; pool={nproc}; compile cache, worst case: "
+                             "every targeting flag evaluated (compiled) on every pool instance",
     "flagd-core": f"flagd-api Evaluator interface; new FlagdCore(false, compileTargeting={compile_flag}) (provider AUTO mode)",
 }
 
@@ -105,19 +119,25 @@ for b in jmh:
         rows.append(row(impl, scenario, threads, ns_per_op=ns, ops_per_sec=threads * 1e9 / ns,
                         bytes_per_op=alloc, notes=notes))
 
-for impl in ("evaluator", "flagd-core"):
+for impl in ("evaluator", "evaluator-cache", "evaluator-cache-worst", "flagd-core"):
     m = json.load(open(f"{work}/m1-{impl}.json"))
     notes = (impl_notes[impl] + f"; settled-heap delta (MiB) after System.gc(), fresh JVM; "
              f"construct={m['heap_mb_construct']:.2f} flags={m['heap_mb_flags']:.2f}; rss_delta={m['rss_mb_total']}")
     rows.append(row(impl, "M1", 1, mb=m["heap_mb_total"], notes=notes))
 
-order = {s: i for i, s in enumerate(["U1", "U2", "U3", "U4", "U5", "U6", "U7", "L1", "M1"])}
+miss = json.load(open(f"{work}/miss.json"))
+rows.append(row("evaluator-cache", "MISS", 1, ns_per_op=miss["miss_ns"], ops_per_sec=1e9 / miss["miss_ns"],
+                notes=impl_notes["evaluator-cache"] + f"; compile-cache miss (eval_cached miss + eval_compile of "
+                      f"the payload + evaluate), mean over {miss['flags']} distinct targeting flags, SMALL context, "
+                      f"pool size 1, best of {miss['rounds']} rounds; hit on the same flags = {miss['hit_ns']:.0f} ns"))
+
+order = {s: i for i, s in enumerate(["U1", "U2", "U3", "U4", "U5", "U6", "U7", "L1", "M1", "MISS"])}
 rows.sort(key=lambda r: (order.get(r["scenario"], 99), r["impl"]))
 json.dump(rows, open(out, "w"), indent=2)
-print(f"\n{'scenario':<8} {'impl':<11} {'thr':>3} {'ns/op':>12} {'ops/s':>14} {'B/op':>10} {'ms':>9} {'MiB':>8}")
+print(f"\n{'scenario':<8} {'impl':<21} {'thr':>3} {'ns/op':>12} {'ops/s':>14} {'B/op':>10} {'ms':>9} {'MiB':>8}")
 fmt = lambda v, f: (f % v) if v is not None else "-"
 for r in rows:
-    print(f"{r['scenario']:<8} {r['impl']:<11} {r['threads']:>3} {fmt(r['ns_per_op'],'%.1f'):>12} "
+    print(f"{r['scenario']:<8} {r['impl']:<21} {r['threads']:>3} {fmt(r['ns_per_op'],'%.1f'):>12} "
           f"{fmt(r['ops_per_sec'],'%.0f'):>14} {fmt(r['bytes_per_op'],'%.0f'):>10} {fmt(r['ms'],'%.3f'):>9} "
           f"{fmt(r['mb'],'%.2f'):>8}")
 print(f"\nwrote {out}")

@@ -35,6 +35,8 @@ import java.util.Objects;
  *   <li>{@code evaluator}: this repo's WASM {@link FlagEvaluator}, PERMISSIVE validation (matching
  *       flagd-core's {@code throwIfInvalid=false}), default pool size (= available processors).
  *       Uses the pre-evaluated cache, context-key filtering and index-based evaluation internally.</li>
+ *   <li>{@code evaluator-cache}: the same evaluator with the opt-in compile cache: the host keeps
+ *       the flag definitions, each pool instance compiles a targeting flag on first use.</li>
  *   <li>{@code flagd-core}: published {@link FlagdCore}, constructed exactly like the in-process
  *       provider does by default: {@code new FlagdCore(false, compile)} where {@code compile}
  *       follows the provider's AUTO mode (a JsonLogic compiler provider is discoverable).</li>
@@ -43,6 +45,8 @@ import java.util.Objects;
 public final class UnifiedFixtures {
 
     public static final String IMPL_EVALUATOR = "evaluator";
+    /** The same evaluator with the opt-in compile cache ({@code FlagEvaluator.builder().compileCache(true)}). */
+    public static final String IMPL_EVALUATOR_CACHE = "evaluator-cache";
     public static final String IMPL_FLAGD_CORE = "flagd-core";
 
     /** Bucket the fractional rule assigns to "ab-test" + "user-123" (verified identical for both impls). */
@@ -101,6 +105,12 @@ public final class UnifiedFixtures {
             case IMPL_EVALUATOR:
                 evaluatorBackend();
                 return new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
+            case IMPL_EVALUATOR_CACHE:
+                evaluatorBackend();
+                return FlagEvaluator.builder()
+                        .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                        .compileCache(true)
+                        .build();
             case IMPL_FLAGD_CORE:
                 return new FlagdCore(false, flagdCoreCompileTargeting());
             default:

@@ -52,7 +52,7 @@ public class ComparisonBenchmark {
 
     @State(Scope.Benchmark)
     public static class EvalState {
-        @Param({UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_FLAGD_CORE})
+        @Param({UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_EVALUATOR_CACHE, UnifiedFixtures.IMPL_FLAGD_CORE})
         public String impl;
 
         Evaluator evaluator;
@@ -80,7 +80,7 @@ public class ComparisonBenchmark {
 
     @State(Scope.Benchmark)
     public static class LoadState {
-        @Param({UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_FLAGD_CORE})
+        @Param({UnifiedFixtures.IMPL_EVALUATOR, UnifiedFixtures.IMPL_EVALUATOR_CACHE, UnifiedFixtures.IMPL_FLAGD_CORE})
         public String impl;
 
         Evaluator evaluator;
