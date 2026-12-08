@@ -138,7 +138,8 @@ jobs:
       - name: Generate checksums
         run: |
           cd java/target
-          for jar in *.jar; do
+          # Only the library jar is a release asset; benchmarks.jar is a local tool.
+          for jar in flagd-evaluator-java-*.jar; do
             sha256sum "$jar" > "$jar.sha256"
             echo "SHA256 for $jar:"
             cat "$jar.sha256"
@@ -149,8 +150,8 @@ jobs:
         with:
           name: java
           path: |
-            java/target/*.jar
-            java/target/*.jar.sha256
+            java/target/flagd-evaluator-java-*.jar
+            java/target/flagd-evaluator-java-*.jar.sha256
 
   build-wasm:
     name: Build WASM
