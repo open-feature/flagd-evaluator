@@ -36,7 +36,17 @@ type implFactory struct {
 
 var implFactories = []implFactory{
 	{name: "evaluator", new: newEvaluatorImpl},
+	{name: "evaluator-cache", new: newEvaluatorCacheImpl},
 	{name: "flagd-core", new: newFlagdCoreImpl},
+}
+
+// evaluator-cache: same wrapper with the opt-in compile cache (WithCompileCache).
+func newEvaluatorCacheImpl() (impl, error) {
+	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache())
+	if err != nil {
+		return nil, err
+	}
+	return &evaluatorImpl{e: e}, nil
 }
 
 // ---------------------------------------------------------------------------
