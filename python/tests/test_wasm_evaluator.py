@@ -406,3 +406,125 @@ class TestOptimizations:
         evaluator.close()
         # Double-close should also be safe
         evaluator.close()
+
+
+# ---------------------------------------------------------------------------
+# Pre-allocated buffer bounds (see #133 / #135)
+# ---------------------------------------------------------------------------
+
+_MAX_CONTEXT = 1024 * 1024
+_MAX_FLAG_KEY = 256
+
+_BOUNDS_CONFIG = {
+    "flags": {
+        "targeted": {
+            "state": "ENABLED",
+            "variants": {"on": True, "off": False},
+            "defaultVariant": "off",
+            "targeting": {
+                "if": [{"==": [{"var": "email"}, "admin@example.com"]}, "on", "off"]
+            },
+        }
+    }
+}
+
+
+@pytest.fixture
+def bounded_evaluator():
+    evaluator = WasmFlagEvaluator()
+    evaluator.update_state(_BOUNDS_CONFIG)
+    yield evaluator
+    evaluator.close()
+
+
+def _assert_still_usable(evaluator):
+    assert evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False) is True
+    assert evaluator.evaluate_bool("targeted", {"email": "other@example.com"}, True) is False
+    assert evaluator.evaluate("missing", {"email": "x"})["errorCode"] == "FLAG_NOT_FOUND"
+
+
+class TestBufferBounds:
+    context_error = f"Context exceeds maximum size of {_MAX_CONTEXT} bytes"
+    flag_key_error = f"Flag key exceeds maximum size of {_MAX_FLAG_KEY} bytes"
+
+    def test_context_over_limit_ascii(self, bounded_evaluator):
+        """An ASCII context over the buffer size raises instead of overrunning."""
+        with pytest.raises(ValueError, match=self.context_error):
+            bounded_evaluator.evaluate("targeted", {"email": "a" * (_MAX_CONTEXT + 1)})
+        _assert_still_usable(bounded_evaluator)
+
+    def test_context_over_limit_in_bytes_not_chars(self, bounded_evaluator):
+        """Multi-byte UTF-8: under the limit in characters, over it in bytes."""
+        value = "é" * (_MAX_CONTEXT // 2 + 1)  # 'é': 2 bytes in UTF-8
+        assert len(value) < _MAX_CONTEXT
+        assert len(value.encode("utf-8")) > _MAX_CONTEXT
+        with pytest.raises(ValueError, match=self.context_error):
+            bounded_evaluator.evaluate("targeted", {"email": value})
+        _assert_still_usable(bounded_evaluator)
+
+    def test_context_over_limit_four_byte_chars(self, bounded_evaluator):
+        value = "\U0001f600" * (_MAX_CONTEXT // 4 + 1)  # 4 bytes in UTF-8
+        assert len(value) < _MAX_CONTEXT
+        with pytest.raises(ValueError, match=self.context_error):
+            bounded_evaluator.evaluate_bool("targeted", {"email": value}, False)
+        _assert_still_usable(bounded_evaluator)
+
+    def test_context_over_limit_unfiltered_path(self, bounded_evaluator):
+        """Unknown flag keys take evaluate_reusable with the full context."""
+        with pytest.raises(ValueError, match=self.context_error):
+            bounded_evaluator.evaluate("unknown", {"blob": "é" * (_MAX_CONTEXT // 2 + 1)})
+        _assert_still_usable(bounded_evaluator)
+
+    def test_multibyte_context_under_limit_round_trips(self, bounded_evaluator):
+        """Large non-ASCII values under the limit are passed through intact."""
+        config = {
+            "flags": {
+                "echo": {
+                    "state": "ENABLED",
+                    "variants": {"hit": "hit", "miss": "miss"},
+                    "defaultVariant": "miss",
+                    "targeting": {
+                        "if": [{"==": [{"var": "name"}, "é\U0001f600" * 1000]}, "hit", "miss"]
+                    },
+                }
+            }
+        }
+        bounded_evaluator.update_state(config)
+        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 1000}, "x") == "hit"
+        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 999}, "x") == "miss"
+
+    def test_flag_key_over_limit(self, bounded_evaluator):
+        with pytest.raises(ValueError, match=self.flag_key_error):
+            bounded_evaluator.evaluate("k" * (_MAX_FLAG_KEY + 1), {"email": "x"})
+        _assert_still_usable(bounded_evaluator)
+
+    def test_flag_key_over_limit_in_bytes_not_chars(self, bounded_evaluator):
+        key = "é" * (_MAX_FLAG_KEY // 2 + 1)
+        assert len(key) < _MAX_FLAG_KEY
+        with pytest.raises(ValueError, match=self.flag_key_error):
+            bounded_evaluator.evaluate(key, {"email": "x"})
+        _assert_still_usable(bounded_evaluator)
+
+    def test_flag_key_at_limit(self, bounded_evaluator):
+        result = bounded_evaluator.evaluate("k" * _MAX_FLAG_KEY, {"email": "x"})
+        assert result["errorCode"] == "FLAG_NOT_FOUND"
+
+    def test_usable_after_memory_growth(self, bounded_evaluator):
+        """Results allocated after linear memory grows are still read correctly."""
+        assert bounded_evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False)
+        size_before = bounded_evaluator._memory.data_len(bounded_evaluator._store)
+        flags = dict(_BOUNDS_CONFIG["flags"])
+        for i in range(5000):
+            flags[f"bulk-{i}-" + "x" * 200] = {
+                "state": "ENABLED",
+                "variants": {"on": "v" * 200, "off": "w"},
+                "defaultVariant": "off",
+                "targeting": {"if": [{"==": [{"var": "email"}, f"u{i}"]}, "on", "off"]},
+            }
+        assert bounded_evaluator.update_state({"flags": flags})["success"] is True
+        assert bounded_evaluator._memory.data_len(bounded_evaluator._store) > size_before
+        _assert_still_usable(bounded_evaluator)
+        key = "bulk-4999-" + "x" * 200
+        assert bounded_evaluator.evaluate_string(key, {"email": "u4999"}, "d") == "v" * 200
+        big = {"email": "admin@example.com", "pad": "p" * (_MAX_CONTEXT // 2)}
+        assert bounded_evaluator.evaluate("unknown", big)["errorCode"] == "FLAG_NOT_FOUND"

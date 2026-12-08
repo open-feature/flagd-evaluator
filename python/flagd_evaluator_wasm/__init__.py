@@ -64,6 +64,11 @@ class WasmFlagEvaluator:
         except KeyError:
             self._set_validation_fn = None
 
+        # Cached view over linear memory; refreshed after export calls that
+        # may grow memory (see _refresh_view).
+        self._mem_len = -1
+        self._view = memoryview(b"")
+
         # Pre-allocate buffers
         self._flag_key_buf_ptr = self._alloc(self._store, _MAX_FLAG_KEY_SIZE)
         self._context_buf_ptr = self._alloc(self._store, _MAX_CONTEXT_SIZE)
@@ -72,6 +77,7 @@ class WasmFlagEvaluator:
         if self._set_validation_fn is not None:
             mode = 1 if permissive else 0
             self._set_validation_fn(self._store, mode)
+        self._refresh_view()
 
         # Host-side caches (populated by update_state)
         self._pre_evaluated: dict = {}
@@ -213,23 +219,46 @@ class WasmFlagEvaluator:
     # Memory helpers
     # ------------------------------------------------------------------
 
+    def _refresh_view(self):
+        """Re-create the memory view if linear memory has grown.
+
+        Must be called after every export call that can grow memory (alloc,
+        update_state, evaluate_*) before the view is used again. Memory never
+        shrinks, so an unchanged size means the view is still valid.
+        """
+        size = self._memory.data_len(self._store)
+        if size != self._mem_len:
+            self._view = memoryview(
+                self._memory.get_buffer_ptr(self._store, size)
+            ).cast("B")
+            self._mem_len = size
+
     def _write_to_wasm(self, data: bytes) -> tuple:
         """Allocate WASM memory and write data. Returns (ptr, len).
         Caller must dealloc."""
         data_len = len(data)
         ptr = self._alloc(self._store, data_len)
-        self._memory.write(self._store, data, ptr)
+        self._refresh_view()
+        self._view[ptr : ptr + data_len] = data
         return ptr, data_len
 
-    def _write_to_prealloc(self, buf_ptr: int, buf_size: int, data: bytes):
-        """Write data into a pre-allocated buffer with bounds check."""
-        if len(data) > buf_size:
-            raise ValueError(f"data size {len(data)} exceeds buffer size {buf_size}")
-        self._memory.write(self._store, data, buf_ptr)
+    def _write_to_prealloc(self, buf_ptr: int, buf_size: int, data: bytes, label: str):
+        """Write data into a pre-allocated buffer; never truncates or overruns."""
+        n = len(data)
+        if n > buf_size:
+            raise ValueError(f"{label} exceeds maximum size of {buf_size} bytes")
+        self._view[buf_ptr : buf_ptr + n] = data
 
-    def _read_from_wasm(self, ptr: int, length: int) -> bytes:
-        """Read bytes from WASM memory (returns a copy)."""
-        return bytes(self._memory.read(self._store, ptr, ptr + length))
+    def _take_result(self, packed: int) -> dict:
+        """Decode and parse a packed (ptr, len) result straight from WASM
+        memory, then free it."""
+        self._refresh_view()
+        ptr, length = _unpack_ptr_len(packed)
+        try:
+            text = str(self._view[ptr : ptr + length], "utf-8")
+        finally:
+            self._dealloc(self._store, ptr, length)
+        return json.loads(text)
 
     # ------------------------------------------------------------------
     # Context serialization
@@ -274,11 +303,7 @@ class WasmFlagEvaluator:
             finally:
                 self._dealloc(self._store, config_ptr, config_len)
 
-            result_ptr, result_len = _unpack_ptr_len(packed)
-            result_bytes = self._read_from_wasm(result_ptr, result_len)
-            self._dealloc(self._store, result_ptr, result_len)
-
-            result = json.loads(result_bytes)
+            result = self._take_result(packed)
 
             # Populate pre-evaluated cache
             self._pre_evaluated = result.get("preEvaluated") or {}
@@ -399,7 +424,7 @@ class WasmFlagEvaluator:
 
         if context_bytes:
             self._write_to_prealloc(
-                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes
+                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes, "Context"
             )
             context_ptr = self._context_buf_ptr
             context_len = len(context_bytes)
@@ -407,20 +432,20 @@ class WasmFlagEvaluator:
         packed = self._eval_by_index_fn(
             self._store, flag_index, context_ptr, context_len
         )
-        return self._read_eval_result(packed)
+        return self._take_result(packed)
 
     def _evaluate_reusable(self, flag_key: str, context_bytes: bytes) -> dict:
         """Call evaluate_reusable WASM export."""
         flag_bytes = flag_key.encode("utf-8")
         self._write_to_prealloc(
-            self._flag_key_buf_ptr, _MAX_FLAG_KEY_SIZE, flag_bytes
+            self._flag_key_buf_ptr, _MAX_FLAG_KEY_SIZE, flag_bytes, "Flag key"
         )
 
         context_ptr = 0
         context_len = 0
         if context_bytes:
             self._write_to_prealloc(
-                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes
+                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes, "Context"
             )
             context_ptr = self._context_buf_ptr
             context_len = len(context_bytes)
@@ -432,11 +457,4 @@ class WasmFlagEvaluator:
             context_ptr,
             context_len,
         )
-        return self._read_eval_result(packed)
-
-    def _read_eval_result(self, packed: int) -> dict:
-        """Read and parse an evaluation result from a packed u64."""
-        result_ptr, result_len = _unpack_ptr_len(packed)
-        result_bytes = self._read_from_wasm(result_ptr, result_len)
-        self._dealloc(self._store, result_ptr, result_len)
-        return json.loads(result_bytes)
+        return self._take_result(packed)
