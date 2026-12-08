@@ -116,12 +116,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The flagd-api tests run the flagd-testbed submodule's scenarios.
+          submodules: true
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version: '1.26'
-          cache-dependency-path: go/go.sum
+          cache-dependency-path: |
+            go/go.sum
+            go/internal/conformance/go.sum
 
       - name: Download WASM artifact
         uses: actions/download-artifact@v4
@@ -131,6 +136,21 @@ jobs:
 
       - name: Run Go tests
         run: cd go && go test -short -v -count=1 ./...
+
+      - name: Vet and race-test the flagd-api methods
+        run: |
+          cd go
+          go vet ./...
+          go test -race -count=1 -run 'FlagdAPI' .
+
+      # Separate test-only module: compares the flagd-api methods with
+      # flagd/core's evaluator.NewJSON without adding flagd/core to go/go.mod.
+      - name: Conformance against flagd/core (vet, test, race)
+        run: |
+          cd go/internal/conformance
+          go vet ./...
+          go test -count=1 ./...
+          go test -race -short -count=1 ./...
 
   test-js:
     name: Test JS Package
