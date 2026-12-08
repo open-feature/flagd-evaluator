@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace FlagdEvaluator;
 
 /// <summary>
@@ -10,6 +12,14 @@ internal sealed class CacheSnapshot
     internal IReadOnlyDictionary<string, HashSet<string>> RequiredContextKeys { get; init; }
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
     internal IReadOnlyDictionary<string, object>? FlagSetMetadata { get; init; }
+
+    // Compile-cache mode only (null otherwise): the host-held "cold storage".
+    /// <summary>Targeting flags by key: content hash plus the payload an instance compiles on a miss.</summary>
+    internal IReadOnlyDictionary<string, CompiledFlagEntry>? CacheFlags { get; init; }
+    /// <summary>Definition hash of every flag (including pre-evaluated ones), for changedFlags.</summary>
+    internal IReadOnlyDictionary<string, string>? Hashes { get; init; }
+    /// <summary>Flag-set metadata without internal <c>$</c> keys, returned with FLAG_NOT_FOUND.</summary>
+    internal IReadOnlyDictionary<string, JsonElement>? NotFoundMetadata { get; init; }
 
     internal CacheSnapshot()
     {
@@ -51,3 +61,10 @@ internal sealed class CacheSnapshot
         };
     }
 }
+
+/// <summary>
+/// A targeting flag in compile-cache mode: its 64-bit content hash (the instance-side cache key)
+/// and the UTF-8 payload (canonical rule with <c>$ref</c>s resolved, variants, default variant and
+/// merged metadata) that <c>eval_compile</c> compiles on a miss.
+/// </summary>
+internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload);

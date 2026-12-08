@@ -24,6 +24,13 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int, int, int, long> _evaluateReusable;
     private readonly Func<int, int, int, long>? _evaluateByIndex;
 
+    // Compile-cache exports; null unless compile-cache mode is enabled
+    private readonly Func<int, int, long>? _prepareFlags;
+    private readonly Func<long, int, int, long>? _evalCached;
+    private readonly Func<long, int, int, int, int, long>? _evalCompile;
+    private readonly Func<int>? _clearCache;
+    private readonly Func<int>? _cacheLen;
+
     // Pre-allocated buffers in WASM linear memory
     internal int FlagKeyBufferPtr { get; }
     internal int ContextBufferPtr { get; }
@@ -31,7 +38,12 @@ internal sealed class WasmInstance : IDisposable
     // Generation stamp — set during UpdateState, checked during evaluation
     internal ulong Generation { get; set; }
 
-    internal WasmInstance(WasmRuntime runtime, bool permissiveValidation)
+    // Compile-cache mode: the snapshot generation this instance's cache belongs to, and how many
+    // flags it has compiled since its last clear. Only touched while the instance is checked out.
+    private ulong _cacheGeneration;
+    private int _cacheCount;
+
+    internal WasmInstance(WasmRuntime runtime, bool permissiveValidation, bool compileCache = false)
     {
         var (store, instance) = runtime.CreateInstance();
         _store = store;
@@ -49,6 +61,21 @@ internal sealed class WasmInstance : IDisposable
         _evaluateReusable = instance.GetFunction<int, int, int, int, long>("evaluate_reusable")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_reusable' export");
         _evaluateByIndex = instance.GetFunction<int, int, int, long>("evaluate_by_index");
+
+        if (compileCache)
+        {
+            const string missing = "WASM module missing compile-cache export ";
+            _prepareFlags = instance.GetFunction<int, int, long>("prepare_flags")
+                ?? throw new EvaluatorException(missing + "'prepare_flags'");
+            _evalCached = instance.GetFunction<long, int, int, long>("eval_cached")
+                ?? throw new EvaluatorException(missing + "'eval_cached'");
+            _evalCompile = instance.GetFunction<long, int, int, int, int, long>("eval_compile")
+                ?? throw new EvaluatorException(missing + "'eval_compile'");
+            _clearCache = instance.GetFunction<int>("clear_cache")
+                ?? throw new EvaluatorException(missing + "'clear_cache'");
+            _cacheLen = instance.GetFunction<int>("cache_len")
+                ?? throw new EvaluatorException(missing + "'cache_len'");
+        }
 
         // Pre-allocate buffers
         FlagKeyBufferPtr = _alloc(MaxFlagKeySize);
@@ -134,6 +161,83 @@ internal sealed class WasmInstance : IDisposable
 
         long packed = _evaluateByIndex((int)flagIndex, contextPtr, contextLen);
         return ReadAndDeallocResult(packed);
+    }
+
+    /// <summary>
+    /// Calls prepare_flags (compile-cache mode): validates, parses and compiles the configuration
+    /// once and returns the per-flag payloads. Leaves this instance's own flag state untouched.
+    /// </summary>
+    internal string CallPrepareFlags(string configJson)
+    {
+        if (_prepareFlags == null)
+            throw new EvaluatorException("prepare_flags export not available");
+        var configBytes = Encoding.UTF8.GetBytes(configJson);
+        if (configBytes.Length > MaxConfigSize)
+            throw new EvaluatorException($"Config size {configBytes.Length} exceeds max {MaxConfigSize}");
+        int configPtr = _alloc(configBytes.Length);
+        WriteBytes(configPtr, configBytes);
+
+        try
+        {
+            long packed = _prepareFlags(configPtr, configBytes.Length);
+            return ReadAndDeallocResult(packed);
+        }
+        finally
+        {
+            _dealloc(configPtr, configBytes.Length);
+        }
+    }
+
+    /// <summary>
+    /// Evaluates a flag through this instance's compile cache (eval_cached); on a miss compiles the
+    /// payload, caches it and evaluates (eval_compile). The cache is cleared first when it belongs
+    /// to an older snapshot generation, or when <paramref name="limit"/> (&gt; 0) is reached.
+    /// </summary>
+    internal string CallEvaluateCached(CompiledFlagEntry entry, byte[] contextBytes, ulong generation, int limit)
+    {
+        if (_evalCached == null || _evalCompile == null || _clearCache == null)
+            throw new EvaluatorException("compile-cache exports not available");
+
+        // Content-addressed entries stay correct across generations; clearing only drops flags the
+        // current configuration may no longer use. Only move forward, so a caller still holding an
+        // older snapshot does not wipe a cache that is already current.
+        if (generation > _cacheGeneration || (limit > 0 && _cacheCount >= limit))
+        {
+            _clearCache();
+            _cacheGeneration = Math.Max(_cacheGeneration, generation);
+            _cacheCount = 0;
+        }
+
+        var (contextPtr, contextLen) = WriteContext(contextBytes);
+        long packed = _evalCached((long)entry.Hash, contextPtr, contextLen);
+        if (packed != 0)
+            return ReadAndDeallocResult(packed);
+
+        int flagPtr = _alloc(entry.Payload.Length);
+        WriteBytes(flagPtr, entry.Payload);
+        try
+        {
+            packed = _evalCompile((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen);
+            _cacheCount++;
+            return ReadAndDeallocResult(packed);
+        }
+        finally
+        {
+            _dealloc(flagPtr, entry.Payload.Length);
+        }
+    }
+
+    /// <summary>Number of flags compiled in this instance's cache (0 outside compile-cache mode).</summary>
+    internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;
+
+    private (int Ptr, int Len) WriteContext(byte[] contextBytes)
+    {
+        if (contextBytes.Length == 0)
+            return (0, 0);
+        if (contextBytes.Length > MaxContextSize)
+            throw new EvaluatorException($"Context size {contextBytes.Length} exceeds max {MaxContextSize}");
+        WriteBytes(ContextBufferPtr, contextBytes);
+        return (ContextBufferPtr, contextBytes.Length);
     }
 
     private void WriteBytes(int ptr, byte[] data)

@@ -1,0 +1,285 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using FluentAssertions;
+using Xunit;
+
+namespace FlagdEvaluator.Tests;
+
+/// <summary>
+/// Compile-cache mode (<see cref="FlagEvaluatorOptions.UseCompileCache"/>) must behave exactly like
+/// the default stateful mode. Mirrors go/cache_test.go (TestCompileCacheMatchesStateful).
+/// </summary>
+public class CompileCacheTests : IDisposable
+{
+    private const string Config = """
+    {
+      "$evaluators": {"isAdmin": {"==": [{"var": "role"}, "admin"]}},
+      "metadata": {"flagSetId": "set-1"},
+      "flags": {
+        "simple": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false}},
+        "off": {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}},
+        "const": {"state": "ENABLED", "defaultVariant": "a", "variants": {"a": "A", "b": "B"},
+          "targeting": {"if": [{"==": [1, 1]}, "b", "a"]}},
+        "single-bucket": {"state": "ENABLED", "defaultVariant": "a", "variants": {"a": "A", "b": "B"},
+          "targeting": {"fractional": [["b", 100]]}},
+        "targeted": {"state": "ENABLED", "defaultVariant": "denied", "variants": {"denied": false, "granted": true},
+          "targeting": {"if": [{"$ref": "isAdmin"}, "granted", null]}},
+        "ab": {"state": "ENABLED", "defaultVariant": "control", "variants": {"control": "c", "treatment": "t"},
+          "targeting": {"fractional": [{"cat": [{"var": "$flagd.flagKey"}, {"var": "targetingKey"}]}, ["control", 50], ["treatment", 50]]}},
+        "meta": {"state": "ENABLED", "defaultVariant": "x", "variants": {"x": 1, "y": 2},
+          "metadata": {"owner": "team-a"},
+          "targeting": {"if": [{">": [{"var": "score"}, 50]}, "y", null]}}
+      }
+    }
+    """;
+
+    // "targeted" now defaults to granted for non-admins; "off" is removed.
+    private static readonly string NextConfig = Config
+        .Replace("\"granted\", null", "\"denied\", \"granted\"")
+        .Replace("""
+        "off": {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}},
+        """.Trim(), "");
+
+    private static readonly string[] Keys = ["simple", "off", "const", "single-bucket", "targeted", "ab", "meta", "missing"];
+    private static readonly string[] TargetingKeys = ["single-bucket", "targeted", "ab", "meta"];
+
+    private static readonly Dictionary<string, object?>[] Contexts =
+    [
+        new() { ["role"] = "admin", ["targetingKey"] = "u1", ["score"] = 90 },
+        new() { ["role"] = "user", ["targetingKey"] = "u2", ["score"] = 10 },
+        new(),
+    ];
+
+    private readonly FlagEvaluator _stateful = New(cache: false);
+    private readonly FlagEvaluator _cached = New(cache: true);
+
+    public void Dispose()
+    {
+        _stateful.Dispose();
+        _cached.Dispose();
+    }
+
+    private static FlagEvaluator New(bool cache, int poolSize = 2, int limit = 0, bool permissive = true) =>
+        new(new FlagEvaluatorOptions
+        {
+            PoolSize = poolSize,
+            PermissiveValidation = permissive,
+            UseCompileCache = cache,
+            CompileCacheLimit = limit,
+        });
+
+    /// <summary>JSON of a result with object keys sorted, for order-insensitive deep comparison.</summary>
+    private static string Canonical(EvaluationResult r) => Sort(JsonNode.Parse(JsonSerializer.Serialize(r)))?.ToJsonString() ?? "null";
+
+    private static JsonNode? Sort(JsonNode? n) => n switch
+    {
+        JsonObject o => new JsonObject(o.OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => KeyValuePair.Create(p.Key, Sort(p.Value)))),
+        JsonArray a => new JsonArray(a.Select(Sort).ToArray()),
+        null => null,
+        _ => n.DeepClone(),
+    };
+
+    private void AssertAllEqual()
+    {
+        foreach (var key in Keys)
+        {
+            foreach (var ctx in Contexts)
+            {
+                for (int i = 0; i < 3; i++) // miss, then hits on either instance
+                {
+                    var a = _stateful.EvaluateFlag(key, ctx);
+                    var b = _cached.EvaluateFlag(key, ctx);
+                    Canonical(b).Should().Be(Canonical(a), $"flag {key}, context {JsonSerializer.Serialize(ctx)}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void MatchesStateful()
+    {
+        var r1 = _stateful.UpdateState(Config);
+        var r2 = _cached.UpdateState(Config);
+        r1.Success.Should().BeTrue();
+        r2.Success.Should().BeTrue();
+        r2.ChangedFlags.Should().Equal(r1.ChangedFlags!.OrderBy(k => k, StringComparer.Ordinal));
+
+        AssertAllEqual();
+
+        // Changed flags across updates: "targeted" changed, "off" removed.
+        r1 = _stateful.UpdateState(NextConfig);
+        r2 = _cached.UpdateState(NextConfig);
+        r2.ChangedFlags.Should().Equal(r1.ChangedFlags!.OrderBy(k => k, StringComparer.Ordinal));
+        r2.ChangedFlags.Should().Equal("off", "targeted");
+
+        AssertAllEqual();
+        _cached.EvaluateFlag("targeted", Contexts[1]).Variant.Should().Be("granted");
+    }
+
+    [Fact]
+    public void UnchangedConfigReportsNoChangedFlags()
+    {
+        _stateful.UpdateState(Config);
+        _cached.UpdateState(Config);
+        var r1 = _stateful.UpdateState(Config);
+        var r2 = _cached.UpdateState(Config);
+        r1.ChangedFlags.Should().BeEmpty();
+        r2.ChangedFlags.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ConstantFoldingPreEvaluatesContextIndependentRules()
+    {
+        var r = _cached.UpdateState(Config);
+        r.PreEvaluated.Should().ContainKey("const");
+        r.PreEvaluated!["const"].Variant.Should().Be("b");
+        r.PreEvaluated.Should().ContainKey("simple").And.ContainKey("off");
+        // A single-bucket fractional depends on the targeting key: never folded.
+        r.PreEvaluated.Should().NotContainKey("single-bucket");
+
+        // Folded flags are served by the host without compiling anything.
+        _cached.EvaluateFlag("const", Contexts[0]).Value!.Value.GetString().Should().Be("B");
+        _cached.CompileCacheCount().Should().Be(0);
+    }
+
+    [Fact]
+    public void FlagNotFoundCarriesFlagSetMetadata()
+    {
+        _stateful.UpdateState(Config);
+        _cached.UpdateState(Config);
+        var a = _stateful.EvaluateFlag("missing", Contexts[0]);
+        var b = _cached.EvaluateFlag("missing", Contexts[0]);
+
+        b.Reason.Should().Be("FLAG_NOT_FOUND");
+        b.ErrorCode.Should().Be("FLAG_NOT_FOUND");
+        b.ErrorMessage.Should().Be("Flag 'missing' not found in configuration");
+        b.FlagMetadata!["flagSetId"].GetString().Should().Be("set-1");
+        Canonical(b).Should().Be(Canonical(a));
+        _cached.CompileCacheCount().Should().Be(0);
+    }
+
+    [Fact]
+    public void BeforeFirstUpdateMatchesStateful()
+    {
+        Canonical(_cached.EvaluateFlag("any", Contexts[0]))
+            .Should().Be(Canonical(_stateful.EvaluateFlag("any", Contexts[0])));
+    }
+
+    [Fact]
+    public void MissesCompileOnEveryInstanceThenHit()
+    {
+        _stateful.UpdateState(Config);
+        _cached.UpdateState(Config);
+        _cached.PoolSize.Should().Be(2);
+
+        // Each of the 2 instances misses once per targeting flag and compiles it.
+        _cached.EvaluateOnEveryInstance(TargetingKeys, Contexts[0]);
+        _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
+
+        // Everything after that is a hit on whichever instance serves it: nothing new compiles.
+        AssertAllEqual();
+        _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
+    }
+
+    [Fact]
+    public void UpdateClearsInstanceCachesLazily()
+    {
+        _stateful.UpdateState(Config);
+        _cached.UpdateState(Config);
+        _cached.EvaluateOnEveryInstance(TargetingKeys, Contexts[0]);
+        _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
+
+        _stateful.UpdateState(NextConfig);
+        _cached.UpdateState(NextConfig);
+        // Instances are not touched by the update itself ...
+        _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
+
+        // ... each clears its cache on its next use, then compiles the new definition.
+        _cached.EvaluateOnEveryInstance(["targeted"], Contexts[1]);
+        _cached.CompileCacheCount().Should().Be(2);
+        _cached.EvaluateFlag("targeted", Contexts[1]).Variant.Should().Be("granted");
+        AssertAllEqual();
+    }
+
+    [Fact]
+    public void CompileCacheLimitBoundsEachInstance()
+    {
+        using var limited = New(cache: true, poolSize: 1, limit: 2);
+        limited.UpdateState(Config);
+        limited.EvaluateOnEveryInstance(TargetingKeys, Contexts[0]);
+        limited.CompileCacheCount().Should().BeLessThanOrEqualTo(2);
+
+        _stateful.UpdateState(Config);
+        foreach (var key in TargetingKeys)
+        {
+            Canonical(limited.EvaluateFlag(key, Contexts[0]))
+                .Should().Be(Canonical(_stateful.EvaluateFlag(key, Contexts[0])));
+        }
+    }
+
+    [Fact]
+    public void FailedUpdateKeepsPreviousState()
+    {
+        const string valid = """
+        {"flags": {"targeted": {"state": "ENABLED", "defaultVariant": "denied",
+          "variants": {"denied": false, "granted": true},
+          "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "granted", "denied"]}}}}
+        """;
+        using var strict = New(cache: true, permissive: false);
+        var first = strict.UpdateState(valid);
+        first.Success.Should().BeTrue(first.Error);
+        strict.EvaluateFlag("targeted", Contexts[0]).Variant.Should().Be("granted");
+
+        var bad = strict.UpdateState("""{"flags": {"x": {"state": "NOPE"}}}""");
+        bad.Success.Should().BeFalse();
+        bad.Error.Should().NotBeNullOrEmpty();
+
+        strict.EvaluateFlag("targeted", Contexts[0]).Variant.Should().Be("granted");
+        strict.EvaluateFlag("x", Contexts[0]).ErrorCode.Should().Be("FLAG_NOT_FOUND");
+        // The next good update still diffs against the last good state.
+        strict.UpdateState(valid).ChangedFlags.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ConcurrentEvaluationsDuringUpdates()
+    {
+        using var ev = New(cache: true, poolSize: 4);
+        ev.UpdateState(Config);
+        using var cts = new CancellationTokenSource();
+        var errors = 0;
+        string? firstError = null;
+
+        var workers = Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        {
+            var ctx = Contexts[t % 3];
+            while (!cts.IsCancellationRequested)
+            {
+                foreach (var key in Keys)
+                {
+                    var r = ev.EvaluateFlag(key, ctx);
+                    var ok = key switch
+                    {
+                        "missing" => r.ErrorCode == "FLAG_NOT_FOUND",
+                        // removed by NextConfig: either still there or not found
+                        "off" => r.Reason is "DISABLED" or "FLAG_NOT_FOUND",
+                        // either definition, but never a mix: value must match the variant
+                        "targeted" => (r.Variant == "granted" && r.Value!.Value.GetBoolean())
+                            || (r.Variant == "denied" && !r.Value!.Value.GetBoolean()),
+                        _ => !r.IsError,
+                    };
+                    if (!ok && Interlocked.Increment(ref errors) == 1) firstError = $"{key} t{t}: {JsonSerializer.Serialize(r)}";
+                }
+            }
+        })).ToArray();
+
+        for (int i = 0; i < 20; i++)
+        {
+            ev.UpdateState(i % 2 == 0 ? NextConfig : Config).Success.Should().BeTrue();
+            await Task.Delay(5);
+        }
+        cts.Cancel();
+        await Task.WhenAll(workers);
+        errors.Should().Be(0, firstError);
+    }
+}
