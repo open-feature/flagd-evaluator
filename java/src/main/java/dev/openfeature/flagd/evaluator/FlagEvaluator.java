@@ -29,7 +29,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -133,6 +132,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         long cacheGeneration;
         int cacheCount;
 
+        // Host-side buffers, used only by the thread that has this instance checked out: the
+        // context document before its copy into WASM memory, and the result after its copy out.
+        final ContextWriter context = new ContextWriter(4096);
+        byte[] result = new byte[256];
+
         WasmInstance(Instance instance, boolean compileCache) {
             this.instance = instance;
             this.updateStateFunction = instance.export("update_state");
@@ -174,6 +178,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final Map<String, Set<String>> requiredContextKeys;
         final Map<String, Integer> flagIndices;
         final Map<String, Object> flagSetMetadata;
+        /** Per targeting flag with known required keys: everything the hot path needs, in one lookup. */
+        final Map<String, FlagPlan> plans;
 
         // Compile-cache mode only (null otherwise): the host-held "cold storage".
         /** Targeting flags by key: content hash plus the payload an instance compiles on a miss. */
@@ -204,13 +210,44 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.requiredContextKeys = requiredContextKeys;
             this.flagIndices = flagIndices;
             this.flagSetMetadata = flagSetMetadata;
+            this.plans = buildPlans(requiredContextKeys, flagIndices);
             this.cacheFlags = cacheFlags;
             this.hashes = hashes;
             this.notFoundMetadata = notFoundMetadata;
         }
 
+        private static Map<String, FlagPlan> buildPlans(
+                Map<String, Set<String>> requiredContextKeys, Map<String, Integer> flagIndices) {
+            if (requiredContextKeys.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            Map<String, FlagPlan> plans = new HashMap<>(requiredContextKeys.size() * 2);
+            for (Map.Entry<String, Set<String>> e : requiredContextKeys.entrySet()) {
+                Integer index = flagIndices.get(e.getKey());
+                plans.put(e.getKey(), new FlagPlan(index != null ? index : -1,
+                        new ContextWriter.Plan(e.getKey(), e.getValue())));
+            }
+            return plans;
+        }
+
         static final CacheSnapshot EMPTY = new CacheSnapshot(
             0, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
+    }
+
+    /**
+     * Host-side data for one targeting flag whose required context keys are known: its
+     * {@code evaluate_by_index} index (-1 if none), the precomputed parts of its context
+     * document, and the strings its results repeat.
+     */
+    private static final class FlagPlan {
+        final int index;
+        final ContextWriter.Plan context;
+        final MinimalResultDecoder.StringCache strings = new MinimalResultDecoder.StringCache();
+
+        FlagPlan(int index, ContextWriter.Plan context) {
+            this.index = index;
+            this.context = context;
+        }
     }
 
     /**
@@ -229,7 +266,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     // Pool of WASM instances
-    private final ArrayBlockingQueue<WasmInstance> pool;
+    // LIFO: a thread keeps getting the instance it used last (see InstancePool)
+    private final InstancePool<WasmInstance> pool;
     private final int poolSize;
 
     // Host-side caches — atomically swapped on updateState
@@ -279,7 +317,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throw new IllegalArgumentException("Compile cache limit must be >= 0, got " + compileCacheLimit);
         }
         this.poolSize = poolSize;
-        this.pool = new ArrayBlockingQueue<>(poolSize);
+        this.pool = new InstancePool<>(poolSize);
         this.compileCache = compileCache;
         this.compileCacheLimit = compileCacheLimit;
 
@@ -563,7 +601,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             // The WASM module enriches a context without $flagd itself.
             byte[] contextBytes = contextJson == null || contextJson.isEmpty()
                     ? EMPTY_BYTES : contextJson.getBytes(StandardCharsets.UTF_8);
-            return evaluateCached(type, snap, flagKey, entry, contextBytes);
+            return evaluateCached(type, snap, flagKey, entry, null, contextBytes);
         }
 
         // Acquire instance from pool
@@ -650,31 +688,43 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Evaluates a flag using the numeric index path (evaluate_by_index WASM export).
      *
-     * <p>The context must already be host-enriched ({@code $flagd.*} and {@code targetingKey},
-     * added by {@link EvaluationContextSerializer#serializeFiltered}). The small primitive result
+     * <p>The context is filtered and enriched on the host ({@code $flagd.*} and
+     * {@code targetingKey}) by {@link ContextWriter}, straight into the instance's reusable
+     * buffer, and copied into WASM memory with one bulk write. The small primitive result
      * is decoded directly via {@link MinimalResultDecoder}, falling back to Jackson for object/
      * numeric/{@code Value} results, error/metadata fields, or any shape the fast decoder declines.
      */
-    private <T> EvaluationResult<T> evaluateByIndex(Class<T> type, int flagIndex, String contextJson, WasmInstance inst) throws EvaluatorException {
-        long contextPtr = 0;
-        int contextLen = 0;
-        if (contextJson != null && !contextJson.isEmpty()) {
-            byte[] contextBytes = contextJson.getBytes(StandardCharsets.UTF_8);
-            if (contextBytes.length > MAX_CONTEXT_SIZE) {
-                throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
-            }
-            inst.memory.write((int) inst.contextBufferPtr, contextBytes);
-            contextPtr = inst.contextBufferPtr;
-            contextLen = contextBytes.length;
-        }
-
+    private <T> EvaluationResult<T> evaluateByIndex(
+            Class<T> type, FlagPlan plan, EvaluationContext ctx, WasmInstance inst)
+            throws EvaluatorException {
+        int contextLen = writeContext(inst, plan, ctx);
         try {
-            long packedResult = inst.evaluateByIndexFunction.apply(flagIndex, contextPtr, contextLen)[0];
-
-            return readResult(type, inst, packedResult);
+            long packedResult = inst.evaluateByIndexFunction.apply(plan.index, inst.contextBufferPtr, contextLen)[0];
+            return readResult(type, inst, packedResult, plan.strings);
         } catch (Exception e) {
-            throw new EvaluatorException("Failed to evaluate flag by index: " + flagIndex, e);
+            throw new EvaluatorException("Failed to evaluate flag by index: " + plan.index, e);
         }
+    }
+
+    /**
+     * Writes the flag's filtered, enriched context into the instance's host buffer and copies it
+     * into the instance's pre-allocated WASM context buffer with one bulk write.
+     *
+     * @return the context length in bytes
+     */
+    private static int writeContext(WasmInstance inst, FlagPlan plan, EvaluationContext ctx)
+            throws EvaluatorException {
+        int len = inst.context.write(plan.context, ctx, System.currentTimeMillis() / 1000);
+        return copyContextIn(inst, len);
+    }
+
+    /** Copies the first {@code len} bytes of the instance's context buffer into WASM memory. */
+    private static int copyContextIn(WasmInstance inst, int len) throws EvaluatorException {
+        if (len > MAX_CONTEXT_SIZE) {
+            throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+        }
+        inst.memory.write((int) inst.contextBufferPtr, inst.context.buffer(), 0, len);
+        return len;
     }
 
     /**
@@ -683,21 +733,56 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private static <T> EvaluationResult<T> readResult(Class<T> type, WasmInstance inst, long packedResult)
             throws java.io.IOException {
+        return readResult(type, inst, packedResult, null);
+    }
+
+    private static <T> EvaluationResult<T> readResult(
+            Class<T> type, WasmInstance inst, long packedResult, MinimalResultDecoder.StringCache strings)
+            throws java.io.IOException {
         int resultPtr = (int) (packedResult >>> 32);
         int resultLen = (int) (packedResult & 0xFFFFFFFFL);
 
-        // Copy the result out of WASM memory, then free it.
-        byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
+        // Copy the result out of WASM memory into the instance's reusable buffer, then free it.
+        byte[] resultBytes = readInto(inst, resultPtr, resultLen);
         inst.deallocFunction.apply(resultPtr, resultLen);
 
         // Fast path: decode the common primitive result without Jackson.
-        EvaluationResult<T> fast = MinimalResultDecoder.decode(type, resultBytes, resultLen);
+        EvaluationResult<T> fast = MinimalResultDecoder.decode(type, resultBytes, resultLen, strings);
         if (fast != null) {
             return fast;
         }
         // Fallback: full Jackson parse over the same bytes.
-        String resultJson = new String(resultBytes, StandardCharsets.UTF_8);
-        return OBJECT_MAPPER.readValue(resultJson, JAVA_TYPE_MAP.get(type));
+        return OBJECT_MAPPER.readValue(resultBytes, 0, resultLen, JAVA_TYPE_MAP.get(type));
+    }
+
+    /**
+     * Copies {@code len} bytes at {@code ptr} out of the instance's WASM memory into its reusable
+     * result buffer (grown when needed), eight bytes per read. Avoids the per-call array that
+     * {@link Memory#readBytes} allocates.
+     */
+    private static byte[] readInto(WasmInstance inst, int ptr, int len) {
+        byte[] dst = inst.result;
+        if (dst.length < len) {
+            dst = new byte[Math.max(len, dst.length * 2)];
+            inst.result = dst;
+        }
+        Memory mem = inst.memory;
+        int i = 0;
+        for (; i + 8 <= len; i += 8) {
+            long v = mem.readLong(ptr + i); // little-endian, like WASM memory
+            dst[i] = (byte) v;
+            dst[i + 1] = (byte) (v >>> 8);
+            dst[i + 2] = (byte) (v >>> 16);
+            dst[i + 3] = (byte) (v >>> 24);
+            dst[i + 4] = (byte) (v >>> 32);
+            dst[i + 5] = (byte) (v >>> 40);
+            dst[i + 6] = (byte) (v >>> 48);
+            dst[i + 7] = (byte) (v >>> 56);
+        }
+        for (; i < len; i++) {
+            dst[i] = mem.read(ptr + i);
+        }
+        return dst;
     }
 
     /**
@@ -728,8 +813,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 if (entry == null) {
                     return flagNotFound(snap, flagKey);
                 }
-                byte[] contextBytes = serializeContextBytes(snap, flagKey, context);
-                return evaluateCached(type, snap, flagKey, entry, contextBytes);
+                return evaluateCached(type, snap, flagKey, entry, context, null);
             }
 
             // Acquire instance from pool
@@ -741,8 +825,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 throw new EvaluatorException("Interrupted while acquiring WASM instance", e);
             }
             try {
-                Set<String> requiredKeys = snap.requiredContextKeys.get(flagKey);
-
                 // Generation guard: if the instance is on a different config generation than the
                 // snapshot we read, re-read the snapshot and re-check the pre-evaluated cache.
                 if (snap.generation != inst.generation) {
@@ -751,19 +833,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     if (cached != null) {
                         return (EvaluationResult<T>) (EvaluationResult<?>) cached;
                     }
-                    requiredKeys = snap.requiredContextKeys.get(flagKey);
                 }
 
-                Integer flagIndex = snap.flagIndices.get(flagKey);
+                FlagPlan plan = snap.plans.get(flagKey);
                 EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
 
                 // Primary path: index-based evaluation. The context is enriched entirely on the
-                // host ($flagd.flagKey, $flagd.timestamp, targetingKey via serializeFiltered) and
-                // filtered to the keys the targeting rule references, so no WASM-side enrichment
-                // or flag-key string marshaling is needed.
-                if (flagIndex != null && requiredKeys != null && inst.evaluateByIndexFunction != null) {
-                    String contextJson = EvaluationContextSerializer.serializeFiltered(ctx, requiredKeys, flagKey);
-                    return evaluateByIndex(type, flagIndex, contextJson, inst);
+                // host ($flagd.flagKey, $flagd.timestamp, targetingKey) and filtered to the keys
+                // the targeting rule references, so no WASM-side enrichment or flag-key string
+                // marshaling is needed.
+                if (plan != null && plan.index >= 0 && inst.evaluateByIndexFunction != null) {
+                    return evaluateByIndex(type, plan, ctx, inst);
                 }
 
                 // Deprecated fallback: key-string path. Used only when the WASM module lacks the
@@ -895,28 +975,40 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Serializes the context: filtered to the flag's required keys and enriched on the host when
-     * the keys are known, else in full (the WASM module then enriches it).
+     * Writes the context into the instance's WASM context buffer: filtered to the flag's required
+     * keys and enriched on the host when the keys are known, else in full (the WASM module then
+     * enriches it).
+     *
+     * @return the context length in bytes
      */
-    private byte[] serializeContextBytes(CacheSnapshot snap, String flagKey, EvaluationContext context)
-            throws java.io.IOException {
+    private int fillContext(WasmInstance inst, CacheSnapshot snap, String flagKey, EvaluationContext context)
+            throws java.io.IOException, EvaluatorException {
         EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
-        Set<String> requiredKeys = snap.requiredContextKeys.get(flagKey);
-        String json = requiredKeys != null
-                ? EvaluationContextSerializer.serializeFiltered(ctx, requiredKeys, flagKey)
-                : serializeFullContext(ctx);
-        return json.getBytes(StandardCharsets.UTF_8);
+        FlagPlan plan = snap.plans.get(flagKey);
+        if (plan != null) {
+            return writeContext(inst, plan, ctx);
+        }
+        return copyContextIn(inst, inst.context.copyOf(serializeFullContext(ctx).getBytes(StandardCharsets.UTF_8)));
     }
 
+    /**
+     * Compile-cache evaluation on a pooled instance. The context is either an
+     * {@link EvaluationContext} or, when that is null, raw JSON bytes.
+     */
     private <T> EvaluationResult<T> evaluateCached(
-            Class<T> type, CacheSnapshot snap, String flagKey, CompiledFlagEntry entry, byte[] contextBytes)
-            throws EvaluatorException {
-        if (contextBytes.length > MAX_CONTEXT_SIZE) {
+            Class<T> type, CacheSnapshot snap, String flagKey, CompiledFlagEntry entry,
+            EvaluationContext context, byte[] rawContext) throws EvaluatorException {
+        if (rawContext != null && rawContext.length > MAX_CONTEXT_SIZE) {
             throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
         WasmInstance inst = takeInstance();
         try {
-            return evaluateCachedOn(type, inst, snap.generation, entry, contextBytes);
+            int contextLen = rawContext != null
+                    ? copyContextIn(inst, inst.context.copyOf(rawContext))
+                    : fillContext(inst, snap, flagKey, context);
+            return evaluateCachedOn(type, inst, snap.generation, entry, contextLen);
+        } catch (EvaluatorException e) {
+            throw e;
         } catch (Exception e) {
             throw new EvaluatorException("Failed to evaluate flag: " + flagKey, e);
         } finally {
@@ -926,12 +1018,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Evaluates a flag through this instance's compile cache ({@code eval_cached}); on a miss
-     * compiles the payload, caches it and evaluates ({@code eval_compile}). The context is written
-     * once and reused on a miss. The cache is cleared first when it belongs to an older snapshot
+     * compiles the payload, caches it and evaluates ({@code eval_compile}). The context, already
+     * in the instance's WASM context buffer ({@code contextLen} bytes), is reused on a miss. The cache is cleared first when it belongs to an older snapshot
      * generation, or when the limit (&gt; 0) is reached.
      */
     private <T> EvaluationResult<T> evaluateCachedOn(
-            Class<T> type, WasmInstance inst, long generation, CompiledFlagEntry entry, byte[] contextBytes)
+            Class<T> type, WasmInstance inst, long generation, CompiledFlagEntry entry, int contextLen)
             throws java.io.IOException {
         // Content-addressed entries stay correct across generations; clearing only drops flags the
         // current configuration may no longer use. Only move forward, so a caller still holding an
@@ -942,12 +1034,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             inst.cacheCount = 0;
         }
 
-        long contextPtr = 0;
-        int contextLen = contextBytes.length;
-        if (contextLen > 0) {
-            inst.memory.write((int) inst.contextBufferPtr, contextBytes);
-            contextPtr = inst.contextBufferPtr;
-        }
+        long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
 
         long packed = inst.evalCachedFunction.apply(entry.hash, contextPtr, contextLen)[0];
         if (packed != 0) {
@@ -1023,7 +1110,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     CompiledFlagEntry entry = snap.cacheFlags.get(key);
                     if (entry != null) {
                         evaluateCachedOn(Object.class, inst, snap.generation, entry,
-                                serializeContextBytes(snap, key, context));
+                                fillContext(inst, snap, key, context));
                     }
                 }
             }
