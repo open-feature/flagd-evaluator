@@ -55,7 +55,7 @@ echo ">> U1-U7, L1 (benchtime=$BENCHTIME count=$COUNT)"
 # M1 in a fresh process per sample and implementation, so RSS / heap deltas
 # are not polluted by earlier benchmarks or earlier samples.
 echo ">> M1 ($M1_COUNT fresh processes per implementation)"
-for impl in evaluator flagd-core; do
+for impl in evaluator evaluator-cache flagd-core; do
   for _ in $(seq "$M1_COUNT"); do
     "$WORK/unified.test" -test.run '^$' -test.bench "^BenchmarkM1\$/^${impl}\$" \
       -test.benchtime 1x -test.count 1 | tee -a "$WORK/bench.txt"
@@ -98,8 +98,10 @@ for (scenario, impl), metrics in sorted(samples.items()):
     n_samples = len(metrics.get("ns/op", []))
     notes = [f"mean of {n_samples} samples"]
     version = core_ver if impl == "flagd-core" else eval_ver
-    if impl == "evaluator":
+    if impl.startswith("evaluator"):
         notes.append(f"wazero {wazero_ver}, pool=NumCPU, permissive validation, EvaluateFlag")
+        if impl == "evaluator-cache":
+            notes.append("WithCompileCache")
     else:
         notes.append("store.NewFlags+evaluator.NewJSON, SetState/Resolve<T>Value as in go-sdk-contrib in_process")
     row = {

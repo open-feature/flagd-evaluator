@@ -6,6 +6,8 @@ scenarios, with exactly this flag config and these contexts, so numbers are comp
 ## Implementations compared (per language)
 - `evaluator` — this repo's flagd-evaluator wrapper for that language (production API path, i.e. the
   way a flagd provider would call it: pre-evaluated cache, context-key filtering, index eval if available).
+- `evaluator-cache` — the same wrapper with the opt-in compile cache (Go `WithCompileCache()`,
+  .NET `UseCompileCache = true`), in wrappers that have it.
 - `flagd-core` — the PUBLISHED flagd-core library for that language, latest release, used through its
   public API exactly as the flagd in-process provider uses it:
   - Java:   dev.openfeature.contrib.tools:flagd-core (3.0.0)          [repo: ../java-sdk-contrib/tools/flagd-core]
