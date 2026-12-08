@@ -59,6 +59,8 @@ else
 fi
 FLAGD_CORE_VERSION="$(prop flagd-core.version)"
 COMPILE="$(sed -n 's/^flagd-core compileTargeting (provider AUTO mode): //p' "$WORK/verify.txt")"
+BACKEND="$(sed -n 's/^evaluator wasm backend: //p' "$WORK/verify.txt")"
+WASM_RUNTIME="$WASM_RUNTIME, ${BACKEND:-unknown backend}"
 NPROC="$(nproc)"  # FlagEvaluator default pool size = Runtime.availableProcessors()
 
 python3 -I - "$RAW" "$WORK" "$OUT" "$VARIANT" "${PROJECT_VERSION}+${GIT_SHA}" "$WASM_RUNTIME" \

@@ -12,7 +12,7 @@ This library provides a standalone Java artifact that bundles the flagd-evaluato
 - ✅ **Type-safe API** - Generic evaluation methods with compile-time type checking
 - ✅ **Bundled WASM module** - No need to manually copy WASM files
 - ✅ **Thread-safe** - Safe for concurrent use
-- ✅ **AOT compiled** - Uses Endive's build-time compiler to translate WASM to JVM bytecode
+- ✅ **Native code** - Runs the WASM as native code compiled at build time by Endive Redline (experimental), with JVM bytecode as the automatic fallback
 - ✅ **Full feature support** - All flagd evaluation features including targeting rules
 - ✅ **Performance benchmarks** - JMH benchmarks for tracking performance over time
 - ✅ **Context key filtering** - Only serializes context fields referenced by targeting rules
@@ -34,7 +34,18 @@ This library includes:
 - **OpenFeature SDK** (1.23.0) - Provides core types and context management
 - **Endive WASM Runtime** (1.3.0) - Pure Java WebAssembly runtime (formerly Chicory) with build-time compilation
 - **Jackson** (2.23.0) - JSON serialization with custom OpenFeature serializers
-- **flagd-evaluator WASM module** - Bundled in the JAR
+- **flagd-evaluator WASM module** - Bundled in the JAR, with native code for Linux, macOS and Windows on x86_64 and aarch64
+- **Endive Redline runners** (experimental) and **jffi** (1.4.7) - Load the native code: Panama (FFM) on Java 25+, jffi on Java 11-24
+
+### Native code (Endive Redline)
+
+The evaluator runs on native code when it can, and otherwise on the JVM bytecode generated from the same
+module, with the same results. `WasmRuntime.backend()` says which one is in use. The bytecode is used on other
+platforms, or when no Redline runner can load. On Java 24+, the JVM warns about restricted native access on
+first use; start the JVM with `--enable-native-access=ALL-UNNAMED` to silence it. WASM linear memory lives
+off-heap, so size containers by RSS, not just `-Xmx`. As native memory grows, Redline requests garbage
+collections with `System.gc()` (tune with `-Dendive.redline.gcThreshold=<bytes>`; `-XX:+DisableExplicitGC`
+turns these off).
 - **JMH Benchmarks** (1.37) - Performance benchmarking suite (test scope)
 
 ## Usage
@@ -259,7 +270,7 @@ The build process:
 This library bundles:
 
 1. **WASM Module**: The flagd-evaluator compiled to WebAssembly
-2. **Endive Runtime**: Pure Java WASM runtime (formerly Chicory); the module is compiled to JVM bytecode at build time
+2. **Endive Runtime**: WASM runtime (formerly Chicory); the module is compiled at build time to native code (Redline, via Cranelift) and to JVM bytecode
 3. **OpenFeature SDK**: Official OpenFeature SDK for type-safe flag evaluation
 4. **Host Functions**: 1 required host function for WASM interop (`host::get_current_time_unix_seconds`)
 5. **Jackson Serialization**: Custom serializers for OpenFeature types
@@ -267,7 +278,7 @@ This library bundles:
 
 At runtime:
 - WASM module is loaded from classpath during class initialization
-- The WASM is pre-compiled to JVM bytecode at build time by the `endive-compiler-maven-plugin`
+- The WASM is pre-compiled at build time by the `endive-compiler-maven-plugin`, to native code for six platforms and to JVM bytecode
 - Custom Jackson serializers handle OpenFeature SDK types (`ImmutableMetadata`, `LayeredEvaluationContext`)
 - Each `FlagEvaluator` instance creates its own WASM instance
 - `updateState()` populates three caches: pre-evaluated results, required context keys per flag, and flag index mappings
