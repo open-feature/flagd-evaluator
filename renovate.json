@@ -3,11 +3,66 @@
   "extends": [
     "github>open-feature/community-tooling"
   ],
+  "schedule": ["before 6am on monday"],
   "packageRules": [
     {
-      "description": "datalogic-rs is the evaluation engine and changes behaviour within minor releases: always review",
+      "description": "Rust: one PR for minor and patch updates",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "rust dependencies"
+    },
+    {
+      "description": "Java: one PR for minor and patch updates",
+      "matchManagers": ["maven", "maven-wrapper"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "java dependencies"
+    },
+    {
+      "description": "Go: one PR for minor and patch updates",
+      "matchManagers": ["gomod"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "go dependencies"
+    },
+    {
+      "description": "JavaScript: one PR for minor and patch updates",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "js dependencies"
+    },
+    {
+      "description": ".NET: one PR for minor and patch updates",
+      "matchManagers": ["nuget"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "dotnet dependencies"
+    },
+    {
+      "description": "Python: one PR for minor and patch updates",
+      "matchManagers": ["pep621", "pip_requirements"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "python dependencies"
+    },
+    {
+      "description": "GitHub Actions: one PR for minor and patch updates",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "github actions"
+    },
+    {
+      "description": "Release actions are never automerged by the preset; keep them out of the group so they do not block its automerge",
+      "matchManagers": ["github-actions"],
+      "matchDepNames": [
+        "google-github-actions/release-please-action",
+        "googleapis/release-please-action",
+        "goreleaser/goreleaser-action"
+      ],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": null
+    },
+    {
+      "description": "datalogic-rs is the evaluation engine and changes behaviour within minor releases: own PR, always review",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["datalogic-rs"],
+      "groupName": null,
       "automerge": false
     }
   ]
