@@ -51,3 +51,6 @@ Desktop.ini
 
 # Unified benchmark results (benchmarks/run-*.sh)
 benchmarks/results/
+
+# Local git worktrees
+worktrees/
