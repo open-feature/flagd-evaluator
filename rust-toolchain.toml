@@ -1,0 +1,9 @@
+# One Rust version for local builds, CI and releases: the committed WASM
+# binaries are only byte-identical when everyone builds with the same rustc.
+# Renovate bumps it (see renovate.json); rebuild the WASM with
+# scripts/build-wasm.sh in the same PR.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"
