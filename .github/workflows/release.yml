@@ -76,30 +76,17 @@ jobs:
           echo "WASM file size: $SIZE bytes ($(echo "scale=2; $SIZE / 1024" | bc) KB)"
           sha256sum flagd_evaluator.wasm
 
-      - name: Copy WASM to language packages
-        run: |
-          for dest in \
-            go/flagd_evaluator.wasm \
-            dotnet/src/FlagdEvaluator/flagd_evaluator.wasm \
-            js/flagd_evaluator.wasm \
-            python/flagd_evaluator_wasm/flagd_evaluator.wasm; do
-            dir=$(dirname "$dest")
-            if [ -d "$dir" ]; then
-              cp flagd_evaluator.wasm "$dest"
-              echo "Copied to $dest"
-            fi
-          done
+      # Only the Go module commits its WASM copy (go:embed needs it in the
+      # module). .NET, JS and Python copy the root binary in at build time and
+      # gitignore their copies.
+      - name: Copy WASM to the Go module
+        run: cp flagd_evaluator.wasm go/flagd_evaluator.wasm
 
       - name: Commit WASM binary
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add flagd_evaluator.wasm
-          git add -f \
-            go/flagd_evaluator.wasm \
-            dotnet/src/FlagdEvaluator/flagd_evaluator.wasm \
-            js/flagd_evaluator.wasm \
-            python/flagd_evaluator_wasm/flagd_evaluator.wasm 2>/dev/null || true
+          git add flagd_evaluator.wasm go/flagd_evaluator.wasm
           if git diff --cached --quiet; then
             echo "WASM binary is already up to date"
           else

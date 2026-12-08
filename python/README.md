@@ -14,7 +14,7 @@ Native Python bindings for the [flagd-evaluator](https://github.com/open-feature
 ## Installation
 
 ```bash
-pip install flagd-evaluator
+pip install openfeature-flagd-evaluator
 ```
 
 ## Quick Start

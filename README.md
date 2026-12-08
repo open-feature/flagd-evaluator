@@ -14,7 +14,7 @@ Thin wrapper libraries expose the evaluator via WASM runtimes or native bindings
 | **Java** | Endive (pure JVM) | `dev.openfeature:flagd-evaluator-java` | [java/README.md](java/README.md) |
 | **Go** | wazero (pure Go) | `go get github.com/open-feature/flagd-evaluator/go` | [go/README.md](go/README.md) |
 | **.NET** | Wasmtime | NuGet (coming soon) | [dotnet/README.md](dotnet/README.md) |
-| **Python** | PyO3 (native) | `pip install flagd-evaluator` | [python/README.md](python/README.md) |
+| **Python** | PyO3 (native) | `pip install openfeature-flagd-evaluator` | [python/README.md](python/README.md) |
 | **JavaScript** | Node.js WASM | npm (coming soon) | [js/](js/) |
 | **Rust** | Native library | `flagd-evaluator` crate | [crates.io](https://crates.io/crates/flagd-evaluator) |
 
