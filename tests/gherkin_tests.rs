@@ -64,8 +64,8 @@ impl FlagdWorld {
             let path = entry.path();
 
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                let config =
-                    fs::read_to_string(&path).expect(&format!("Failed to read {:?}", path));
+                let config = fs::read_to_string(&path)
+                    .unwrap_or_else(|_| panic!("Failed to read {:?}", path));
                 let filename = path
                     .file_name()
                     .and_then(|s| s.to_str())

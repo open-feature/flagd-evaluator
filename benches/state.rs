@@ -3,8 +3,9 @@
 //! Measures the performance of update_state with varying configuration sizes,
 //! including change detection overhead when re-applying identical or slightly modified configs.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
+use std::hint::black_box;
 
 /// Generates a flag configuration JSON string with the specified number of flags.
 fn generate_config(num_flags: usize) -> String {
