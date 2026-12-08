@@ -27,8 +27,9 @@ import java.nio.file.Paths;
  *   <li>Keep the implementation strongly reachable ({@link Reference#reachabilityFence}).</li>
  * </ol>
  * Reported {@code mb} = settled-heap delta baseline → after load (construction + flags), in MiB.
- * WASM linear memory in Endive/Chicory is a Java heap array, so it is included. RSS delta is
- * reported alongside but is noisy (heap growth policy, metaspace, JIT code cache).
+ * On the Endive bytecode backend, WASM linear memory is a Java heap array, so it is included.
+ * On Redline native code it is off-heap and shows up only in the RSS delta, which is reported
+ * alongside but is noisy (heap growth policy, metaspace, JIT code cache).
  *
  * <p>Output: a single JSON object on stdout.
  */

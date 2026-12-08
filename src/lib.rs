@@ -2,7 +2,7 @@
 //!
 //! A WebAssembly-based JSON Logic evaluator with custom operators for feature flag evaluation.
 //!
-//! This library is designed to work with Chicory (pure Java WebAssembly runtime) and other
+//! This library is designed to work with Endive (pure Java WebAssembly runtime) and other
 //! WASM runtimes. It provides a minimal API for evaluating JSON Logic rules with support for
 //! custom operators like `fractional` for A/B testing.
 //!
@@ -14,7 +14,7 @@
 //!   like `starts_with` and `ends_with` are provided by datalogic-rs.
 //! - **Feature Flag Evaluation**: State-based flag evaluation following the flagd provider specification
 //! - **Memory Safe**: Clean memory management with explicit alloc/dealloc functions
-//! - **Zero JNI**: Works with pure Java WASM runtimes like Chicory
+//! - **Zero JNI**: Works with pure Java WASM runtimes like Endive
 //!
 //! ## Exported Functions
 //!
@@ -27,7 +27,7 @@
 //! ## Example
 //!
 //! ```ignore
-//! // From Java via Chicory:
+//! // From Java via Endive:
 //! // 1. Update state with flag configuration
 //! // 2. Allocate memory for flag key and context strings
 //! // 3. Copy strings to WASM memory
@@ -119,7 +119,7 @@ mod wasm_evaluator {
 extern "C" {
     /// Gets the current Unix timestamp in seconds from the host environment.
     ///
-    /// This function should be provided by the host (e.g., Java/Chicory) to supply
+    /// This function should be provided by the host (e.g., Java/Endive) to supply
     /// the current time for $flagd.timestamp context enrichment.
     ///
     /// # Returns
@@ -151,7 +151,7 @@ fn init_panic_hook() {
                 String::new()
             };
 
-            // This will be visible in Chicory's error output
+            // This will be visible in the host runtime's error output
             eprintln!("PANIC in WASM module: {}{}", msg, location);
         }));
     });
@@ -209,7 +209,7 @@ pub use validation::{validate_flags_config, ValidationError, ValidationResult};
 /// Re-exports for external access to allocation functions.
 ///
 /// These are the primary memory management functions that should be used
-/// by the host runtime (e.g., Java via Chicory).
+/// by the host runtime (e.g., Java via Endive).
 #[no_mangle]
 pub extern "C" fn alloc(len: u32) -> *mut u8 {
     wasm_alloc(len)
@@ -239,7 +239,7 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: u32) {
 /// }
 /// ```
 ///
-/// # Example (from Java via Chicory)
+/// # Example (from Java via Endive)
 /// ```java
 /// // Set to permissive mode (1)
 /// long result = instance.export("set_validation_mode").apply(1L)[0];
