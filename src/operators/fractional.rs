@@ -174,7 +174,7 @@ impl BucketValue for DataValue<'_> {
 /// This will consistently assign "user123" to either "control" or "treatment"
 /// based on its hash value.
 pub fn fractional(hash_input: &Value, buckets: &[Value]) -> Result<String, String> {
-    if buckets.len() % 2 != 0 {
+    if !buckets.len().is_multiple_of(2) {
         return Err("Every bucket needs a name and a weight".to_string());
     }
     let pairs: Vec<(&Value, Option<&Value>)> = buckets
