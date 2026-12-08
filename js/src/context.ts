@@ -19,7 +19,8 @@ export function serializeContext(
   }
 
   const enriched: Record<string, unknown> = { ...context };
-  if (!("targetingKey" in enriched)) {
+  // An undefined targetingKey is an unset one: JSON.stringify would drop it.
+  if (enriched.targetingKey === undefined) {
     enriched.targetingKey = "";
   }
   enriched.$flagd = { flagKey, timestamp: Math.floor(Date.now() / 1000) };
@@ -49,8 +50,11 @@ export function serializeFilteredContext(
     }
   }
 
-  filtered.targetingKey =
-    context && "targetingKey" in context ? context.targetingKey : "";
+  // An undefined targetingKey is an unset one: JSON.stringify would drop it,
+  // and the core doesn't enrich a context that has $flagd (the index path),
+  // so rules would see no targetingKey instead of "".
+  const targetingKey = context?.targetingKey;
+  filtered.targetingKey = targetingKey === undefined ? "" : targetingKey;
   filtered.$flagd = { flagKey, timestamp: Math.floor(Date.now() / 1000) };
   return JSON.stringify(filtered);
 }
