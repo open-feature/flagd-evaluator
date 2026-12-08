@@ -272,6 +272,15 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 		}
 		return nil, err
 	}
+	if !result.Success {
+		// Rejected configuration: the instances keep their flags, so keep the
+		// host-side caches too (pre-evaluated results, indices, flag-set
+		// metadata) instead of swapping in the empty ones of a failed result.
+		for _, inst := range instances {
+			e.pool <- inst
+		}
+		return result, nil
+	}
 
 	// Update remaining instances in parallel
 	if len(instances) > 1 {

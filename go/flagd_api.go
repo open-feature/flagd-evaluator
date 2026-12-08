@@ -1,0 +1,215 @@
+package evaluator
+
+// The flagd-api method set: FlagEvaluator implements flagdapi.Evaluator from
+// github.com/open-feature/go-sdk-contrib/tools/flagd-api (the Go counterpart
+// of Java's flagd-api Evaluator, which the Java FlagEvaluator implements), so
+// the Go flagd provider (in-process mode) can use it in place of flagd/core's
+// evaluator. The interface uses only builtin and standard-library types, so
+// FlagEvaluator satisfies it structurally; this module does not import
+// go-sdk-contrib.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+)
+
+// ReasonFallback is returned for a flag without a default variant when
+// targeting selects no variant: the caller's default value applies (the
+// flagd provider then reports reason DEFAULT).
+const ReasonFallback = "FALLBACK"
+
+// ResolutionError is the error the Resolve*Value methods return. ErrorCode is
+// a flagd error code: FLAG_NOT_FOUND, PARSE_ERROR, TYPE_MISMATCH, GENERAL, or
+// another code the core reports.
+type ResolutionError struct {
+	code    string
+	message string
+}
+
+// ErrorCode returns the flagd error code.
+func (e *ResolutionError) ErrorCode() string { return e.code }
+
+// Message returns the human-readable detail; it may be empty.
+func (e *ResolutionError) Message() string { return e.message }
+
+func (e *ResolutionError) Error() string {
+	if e.message == "" {
+		return e.code
+	}
+	return e.code + ": " + e.message
+}
+
+func resolutionError(code, message string) error {
+	return &ResolutionError{code: code, message: message}
+}
+
+// SetFlags replaces the flag configuration (flagd-api). On error the previous
+// configuration stays in effect.
+func (e *FlagEvaluator) SetFlags(flagConfigurationJSON string) error {
+	_, err := e.SetFlagsAndGetChangedKeys(flagConfigurationJSON)
+	return err
+}
+
+// SetFlagsAndGetChangedKeys replaces the flag configuration and returns the
+// keys of the flags that were added, removed or changed (flagd-api). On error
+// the previous configuration stays in effect.
+func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) ([]string, error) {
+	res, err := e.UpdateState(flagConfigurationJSON)
+	if err == nil && !res.Success {
+		err = errors.New(res.Error)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid flag configuration: %w", err)
+	}
+	if res.ChangedFlags == nil {
+		return []string{}, nil
+	}
+	return res.ChangedFlags, nil
+}
+
+// FlagSetMetadata returns a copy of the flag-set (top-level) metadata of the
+// current configuration (flagd-api). It is never nil.
+func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
+	md := maps.Clone(e.GetFlagSetMetadata())
+	if md == nil {
+		md = map[string]any{}
+	}
+	return md
+}
+
+// resolveAPI evaluates a flag and maps the result onto the flagd-api
+// conventions. ok is false when the caller's default value applies (errors,
+// DISABLED, FALLBACK); reason and err are then final.
+func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
+	value any, variant string, reason string, metadata map[string]any, ok bool, err error,
+) {
+	res, werr := e.EvaluateFlag(flagKey, evalCtx)
+	if werr != nil {
+		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
+	}
+	switch {
+	case res.Reason == ReasonDisabled:
+		// The core also sets FLAG_NOT_FOUND on disabled flags; a disabled flag
+		// resolves successfully and the caller's default applies (testbed
+		// disabled.feature).
+		return nil, "", ReasonDisabled, cloneMetadata(res.FlagMetadata), false, nil
+	case res.ErrorCode != "":
+		md := res.FlagMetadata
+		if md == nil {
+			// "erroneous flags return the metadata of the associated flag set"
+			// (flagd providers spec, Flag Metadata).
+			return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+		}
+		return nil, "", ReasonError, cloneMetadata(md), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+	case res.Variant == "":
+		// No default variant and no targeting match. The core reports DEFAULT
+		// without a value; FALLBACK makes the provider use the caller's
+		// default and report DEFAULT (DEFAULT with an empty variant would hand
+		// out the zero value).
+		return nil, "", ReasonFallback, cloneMetadata(res.FlagMetadata), false, nil
+	}
+	return res.Value, res.Variant, res.Reason, cloneMetadata(res.FlagMetadata), true, nil
+}
+
+// cloneMetadata returns a fresh, non-nil map without nil values: callers may
+// write into it (the flagd provider adds its own metadata), and cached
+// results are shared between calls.
+func cloneMetadata(md map[string]any) map[string]any {
+	out := make(map[string]any, len(md))
+	for k, v := range md {
+		if v != nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func resolveTyped[T any](e *FlagEvaluator, flagKey string, evalCtx map[string]any) (
+	value T, variant string, reason string, metadata map[string]any, err error,
+) {
+	v, variant, reason, metadata, ok, err := e.resolveAPI(flagKey, evalCtx)
+	if !ok {
+		return value, variant, reason, metadata, err
+	}
+	t, isT := v.(T)
+	if !isT {
+		return value, variant, ReasonError, metadata,
+			resolutionError(ErrorTypeMismatch, fmt.Sprintf("flag %s: variant %q is %T, not %T", flagKey, variant, v, value))
+	}
+	return t, variant, reason, metadata, nil
+}
+
+// ResolveBooleanValue resolves a boolean flag (flagd-api). On error and for
+// the DISABLED and FALLBACK reasons the value is the zero value and the
+// caller applies its default.
+func (e *FlagEvaluator) ResolveBooleanValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
+	value bool, variant string, reason string, metadata map[string]any, err error,
+) {
+	return resolveTyped[bool](e, flagKey, evaluationContext)
+}
+
+// ResolveStringValue resolves a string flag (flagd-api).
+func (e *FlagEvaluator) ResolveStringValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
+	value string, variant string, reason string, metadata map[string]any, err error,
+) {
+	return resolveTyped[string](e, flagKey, evaluationContext)
+}
+
+// ResolveFloatValue resolves a numeric flag as float64 (flagd-api).
+func (e *FlagEvaluator) ResolveFloatValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
+	value float64, variant string, reason string, metadata map[string]any, err error,
+) {
+	return resolveTyped[float64](e, flagKey, evaluationContext)
+}
+
+// ResolveIntValue resolves a numeric flag as int64 (flagd-api). As in
+// flagd/core, any number without a fractional part that fits in an int64 is
+// accepted; anything else is TYPE_MISMATCH.
+func (e *FlagEvaluator) ResolveIntValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
+	value int64, variant string, reason string, metadata map[string]any, err error,
+) {
+	f, variant, reason, md, err := resolveTyped[float64](e, flagKey, evaluationContext)
+	if err != nil || variant == "" {
+		return 0, variant, reason, md, err
+	}
+	if f != math.Trunc(f) || f < math.MinInt64 || f >= 1<<63 {
+		return 0, variant, ReasonError, md,
+			resolutionError(ErrorTypeMismatch, fmt.Sprintf("flag %s: variant %q (%v) is not an integer", flagKey, variant, f))
+	}
+	return int64(f), variant, reason, md, nil
+}
+
+// ResolveObjectValue resolves an object flag (flagd-api). A variant that is
+// not a JSON object (e.g. an array) is TYPE_MISMATCH, as in flagd/core. The
+// returned map is a copy the caller may modify.
+func (e *FlagEvaluator) ResolveObjectValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
+	value map[string]any, variant string, reason string, metadata map[string]any, err error,
+) {
+	value, variant, reason, metadata, err = resolveTyped[map[string]any](e, flagKey, evaluationContext)
+	if err == nil && variant != "" {
+		value = deepCopyJSON(value).(map[string]any)
+	}
+	return value, variant, reason, metadata, err
+}
+
+func deepCopyJSON(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(t))
+		for k, x := range t {
+			m[k] = deepCopyJSON(x)
+		}
+		return m
+	case []any:
+		s := make([]any, len(t))
+		for i, x := range t {
+			s[i] = deepCopyJSON(x)
+		}
+		return s
+	default:
+		return v
+	}
+}
