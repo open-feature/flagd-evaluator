@@ -1,6 +1,8 @@
 import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
+import { buildBinaryTable, decodeBinaryResult } from "./binary-result.js";
+import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
 import type {
   EvaluationResult,
   UpdateStateResult,
@@ -15,6 +17,11 @@ const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
 
 export interface FlagEvaluatorOptions {
   permissiveValidation?: boolean;
+  /**
+   * Use the binary evaluation result when the WASM module has it (default
+   * true). `false` forces the JSON result path, e.g. to compare the two.
+   */
+  binaryResult?: boolean;
 }
 
 export class FlagEvaluator {
@@ -23,8 +30,16 @@ export class FlagEvaluator {
   private flagKeyBuf: WasmBuffer;
   private contextBuf: WasmBuffer;
   private hasEvalByIndex: boolean;
+  private hasBinaryResult: boolean;
+  /** Variant table per flag index, for binary results. */
+  private binaryTable: BinaryFlag[] = [];
+  private readonly readBinaryMessage = (): string => {
+    const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message!());
+    // Module-owned buffer: not freed.
+    return readString(this.wasm.memory, ptr, len);
+  };
 
-  private constructor(wasm: WasmExports) {
+  private constructor(wasm: WasmExports, options?: FlagEvaluatorOptions) {
     this.wasm = wasm;
     this.cache = {
       preEvaluated: new Map(),
@@ -46,6 +61,11 @@ export class FlagEvaluator {
       "Context",
     );
     this.hasEvalByIndex = typeof wasm.evaluate_by_index === "function";
+    this.hasBinaryResult =
+      options?.binaryResult !== false &&
+      typeof wasm.evaluate_by_index_bin === "function" &&
+      typeof wasm.variant_table === "function" &&
+      typeof wasm.binary_result_message === "function";
   }
 
   /** Create a new FlagEvaluator by loading and instantiating the WASM module. */
@@ -54,7 +74,7 @@ export class FlagEvaluator {
     options?: FlagEvaluatorOptions,
   ): Promise<FlagEvaluator> {
     const wasm = await loadWasm(wasmPath);
-    const evaluator = new FlagEvaluator(wasm);
+    const evaluator = new FlagEvaluator(wasm, options);
 
     if (options?.permissiveValidation) {
       const packed = wasm.set_validation_mode(1);
@@ -94,6 +114,9 @@ export class FlagEvaluator {
 
     // Build host-side cache
     this.cache = buildCacheSnapshot(result);
+    if (this.hasBinaryResult && result.success) {
+      this.binaryTable = this.fetchBinaryTable();
+    }
 
     return result;
   }
@@ -127,9 +150,38 @@ export class FlagEvaluator {
       flagIndex !== undefined &&
       requiredKeys !== undefined
     ) {
-      return this.evaluateByIndex(flagIndex, contextJson);
+      return this.hasBinaryResult
+        ? this.evaluateBinary(flagIndex, contextJson)
+        : this.evaluateByIndex(flagIndex, contextJson);
     }
     return this.evaluateReusable(flagKey, contextJson);
+  }
+
+  /** The variant table of the current state, from the `variant_table` export. */
+  private fetchBinaryTable(): BinaryFlag[] {
+    const { wasm } = this;
+    const [ptr, len] = unpackPtrLen(wasm.variant_table!());
+    const json = readString(wasm.memory, ptr, len);
+    wasm.dealloc(ptr, len);
+    return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
+  }
+
+  /**
+   * Evaluate by index with the binary result: one WASM call, no result
+   * memory. Falls back to the JSON result for a code that doesn't fit the
+   * table (not expected).
+   */
+  private evaluateBinary(
+    flagIndex: number,
+    contextJson: string,
+  ): EvaluationResult {
+    const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
+    const contextPtr = contextLen ? this.contextBuf.ptr : 0;
+    const code = this.wasm.evaluate_by_index_bin!(flagIndex, contextPtr, contextLen);
+    const flag = this.binaryTable[flagIndex];
+    const result =
+      flag && decodeBinaryResult(code, flag, this.readBinaryMessage);
+    return result ?? this.evaluateByIndex(flagIndex, contextJson);
   }
 
   /** Evaluate using the flag's numeric index (avoids flag key serialization). */

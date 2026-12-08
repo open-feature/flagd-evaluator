@@ -1,0 +1,333 @@
+{
+  "metadata": {
+    "flagSetId": "edge",
+    "version": 3,
+    "$internal": "hidden"
+  },
+  "flags": {
+    "disabled": {
+      "state": "DISABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "defaultVariant": "on",
+      "metadata": {
+        "owner": "a"
+      }
+    },
+    "static-no-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      }
+    },
+    "targeting-null-no-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "on",
+          null
+        ]
+      }
+    },
+    "targeting-null-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "on",
+          null
+        ]
+      }
+    },
+    "unknown-variant": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "nope",
+          "on"
+        ]
+      }
+    },
+    "empty-variant-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "",
+          "on"
+        ]
+      }
+    },
+    "empty-variant-no-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "",
+          "on"
+        ]
+      }
+    },
+    "non-string-variant-names": {
+      "state": "ENABLED",
+      "variants": {
+        "1": "one",
+        "true": "yes",
+        "2.5": "two and a half"
+      },
+      "defaultVariant": "1",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          true,
+          {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "tier"
+                  },
+                  "basic"
+                ]
+              },
+              2.5,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    "objects-and-metadata": {
+      "state": "ENABLED",
+      "variants": {
+        "a": {
+          "nested": {
+            "list": [
+              1,
+              2.5,
+              "x",
+              null
+            ],
+            "deep": {
+              "k": true
+            }
+          }
+        },
+        "b": [
+          1,
+          2,
+          3
+        ],
+        "z": null,
+        "big": 12345678901234567890,
+        "neg": -1.5e+300
+      },
+      "defaultVariant": "a",
+      "metadata": {
+        "owner": "b",
+        "version": 7,
+        "flagSetId": "override"
+      },
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "b",
+          {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "tier"
+                  },
+                  "basic"
+                ]
+              },
+              "big",
+              {
+                "if": [
+                  {
+                    "==": [
+                      {
+                        "var": "color"
+                      },
+                      "red"
+                    ]
+                  },
+                  "z",
+                  "neg"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "unicode-variants": {
+      "state": "ENABLED",
+      "variants": {
+        "é": 1,
+        "😀": 2,
+        "Ａ": 3,
+        "Z": 4
+      },
+      "defaultVariant": "Z",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "tier"
+              },
+              "premium"
+            ]
+          },
+          "😀",
+          {
+            "if": [
+              {
+                "==": [
+                  {
+                    "var": "tier"
+                  },
+                  "basic"
+                ]
+              },
+              "Ａ",
+              "é"
+            ]
+          }
+        ]
+      }
+    },
+    "fractional": {
+      "state": "ENABLED",
+      "variants": {
+        "red": "r",
+        "blue": "b",
+        "green": "g"
+      },
+      "defaultVariant": "red",
+      "targeting": {
+        "fractional": [
+          [
+            "red",
+            33
+          ],
+          [
+            "blue",
+            33
+          ],
+          [
+            "green",
+            34
+          ]
+        ]
+      }
+    },
+    "full-context": {
+      "state": "ENABLED",
+      "variants": {
+        "some": 1,
+        "none": 0
+      },
+      "defaultVariant": "none",
+      "targeting": {
+        "if": [
+          {
+            "var": ""
+          },
+          "some",
+          "none"
+        ]
+      }
+    },
+    "operator-error": {
+      "state": "ENABLED",
+      "variants": {
+        "on": true,
+        "off": false
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "throw": "boom"
+      }
+    }
+  }
+}

@@ -19,6 +19,14 @@ export interface WasmExports {
     contextLen: number,
   ) => bigint;
   set_validation_mode: (mode: number) => bigint;
+  /** Binary result exports (see ARCHITECTURE.md); absent in older modules. */
+  evaluate_by_index_bin?: (
+    flagIndex: number,
+    contextPtr: number,
+    contextLen: number,
+  ) => number;
+  variant_table?: () => bigint;
+  binary_result_message?: () => bigint;
 }
 
 const encoder = new TextEncoder();
