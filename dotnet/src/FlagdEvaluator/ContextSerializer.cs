@@ -4,85 +4,114 @@ using System.Text.Json;
 namespace FlagdEvaluator;
 
 /// <summary>
-/// Serializes evaluation context to UTF-8 JSON bytes, with optional key filtering.
-/// Uses Utf8JsonWriter for zero-copy serialization.
+/// The context keys a flag's targeting reads, prepared once per configuration: the keys to copy
+/// from the caller's context with their pre-encoded JSON property names, and the encoded flag key.
+/// </summary>
+internal sealed class ContextFilter
+{
+    internal string[] Keys { get; }
+    internal JsonEncodedText[] Names { get; }
+    internal JsonEncodedText FlagKey { get; }
+
+    internal ContextFilter(string flagKey, IEnumerable<string> requiredKeys)
+    {
+        // targetingKey and the $flagd enrichment are always written, separately.
+        Keys = requiredKeys
+            .Where(k => k != "targetingKey" && k != "$flagd.flagKey" && k != "$flagd.timestamp")
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        Names = Keys.Select(k => JsonEncodedText.Encode(k)).ToArray();
+        FlagKey = JsonEncodedText.Encode(flagKey);
+    }
+}
+
+/// <summary>
+/// Serializes the evaluation context to UTF-8 JSON, optionally filtered to the keys a flag uses.
+/// Writes into a per-thread buffer with a per-thread <see cref="Utf8JsonWriter"/>, both reused, and
+/// returns a span over that buffer: the caller copies it into WASM memory before the next call on
+/// the same thread. No allocation per call for the supported value types.
 /// </summary>
 internal static class ContextSerializer
 {
+    private static readonly JsonEncodedText TargetingKey = JsonEncodedText.Encode("targetingKey");
+    private static readonly JsonEncodedText Flagd = JsonEncodedText.Encode("$flagd");
+    private static readonly JsonEncodedText FlagKeyName = JsonEncodedText.Encode("flagKey");
+    private static readonly JsonEncodedText Timestamp = JsonEncodedText.Encode("timestamp");
+
+    // The writer only ever writes well-formed objects here, so its structural validation is skipped.
+    private static readonly JsonWriterOptions WriterOptions = new() { SkipValidation = true };
+
     [ThreadStatic]
     private static ArrayBufferWriter<byte>? t_buffer;
 
+    [ThreadStatic]
+    private static Utf8JsonWriter? t_writer;
+
     /// <summary>
-    /// Serializes a full context dictionary to UTF-8 JSON bytes.
+    /// Serializes a full context dictionary. Returns an empty span for a null or empty context.
     /// </summary>
-    internal static byte[] Serialize(Dictionary<string, object?>? context)
+    internal static ReadOnlySpan<byte> Serialize(Dictionary<string, object?>? context)
     {
         if (context == null || context.Count == 0)
-            return Array.Empty<byte>();
+            return ReadOnlySpan<byte>.Empty;
 
-        var buffer = GetBuffer();
-        buffer.Clear();
-
-        using var writer = new Utf8JsonWriter(buffer);
+        var (buffer, writer) = Rent();
         writer.WriteStartObject();
-
         foreach (var (key, value) in context)
         {
             writer.WritePropertyName(key);
             WriteValue(writer, value);
         }
-
         writer.WriteEndObject();
         writer.Flush();
-
-        return buffer.WrittenSpan.ToArray();
+        return buffer.WrittenSpan;
     }
 
     /// <summary>
-    /// Serializes a filtered context: only required keys + targetingKey + $flagd enrichment.
+    /// Serializes a filtered context: only the flag's required keys, targetingKey ("" when absent)
+    /// and the <c>$flagd</c> enrichment (flagKey, timestamp).
     /// </summary>
-    internal static byte[] SerializeFiltered(
-        Dictionary<string, object?> context,
-        HashSet<string> requiredKeys,
-        string flagKey)
+    internal static ReadOnlySpan<byte> SerializeFiltered(Dictionary<string, object?> context, ContextFilter filter)
     {
-        var buffer = GetBuffer();
-        buffer.Clear();
-
-        using var writer = new Utf8JsonWriter(buffer);
+        var (buffer, writer) = Rent();
         writer.WriteStartObject();
 
-        // Write required keys from context
-        foreach (var key in requiredKeys)
+        var keys = filter.Keys;
+        for (int i = 0; i < keys.Length; i++)
         {
-            if (key == "targetingKey" || key == "$flagd.flagKey" || key == "$flagd.timestamp")
-                continue; // handled separately
-
-            if (context.TryGetValue(key, out var value))
+            if (context.TryGetValue(keys[i], out var value))
             {
-                writer.WritePropertyName(key);
+                writer.WritePropertyName(filter.Names[i]);
                 WriteValue(writer, value);
             }
         }
 
-        // Always include targetingKey
-        writer.WritePropertyName("targetingKey");
+        writer.WritePropertyName(TargetingKey);
         if (context.TryGetValue("targetingKey", out var tk))
             WriteValue(writer, tk);
         else
-            writer.WriteStringValue("");
+            writer.WriteStringValue(""u8);
 
-        // $flagd enrichment
-        writer.WritePropertyName("$flagd");
-        writer.WriteStartObject();
-        writer.WriteString("flagKey", flagKey);
-        writer.WriteNumber("timestamp", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        writer.WriteStartObject(Flagd);
+        writer.WriteString(FlagKeyName, filter.FlagKey);
+        writer.WriteNumber(Timestamp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         writer.WriteEndObject();
 
         writer.WriteEndObject();
         writer.Flush();
+        return buffer.WrittenSpan;
+    }
 
-        return buffer.WrittenSpan.ToArray();
+    private static (ArrayBufferWriter<byte> Buffer, Utf8JsonWriter Writer) Rent()
+    {
+        var buffer = t_buffer ??= new ArrayBufferWriter<byte>(512);
+        buffer.Clear();
+        var writer = t_writer;
+        if (writer == null)
+            t_writer = writer = new Utf8JsonWriter(buffer, WriterOptions);
+        else
+            writer.Reset(buffer);
+        return (buffer, writer);
     }
 
     private static void WriteValue(Utf8JsonWriter writer, object? value)
@@ -121,10 +150,5 @@ internal static class ContextSerializer
                 JsonSerializer.Serialize(writer, value, value.GetType());
                 break;
         }
-    }
-
-    private static ArrayBufferWriter<byte> GetBuffer()
-    {
-        return t_buffer ??= new ArrayBufferWriter<byte>(512);
     }
 }

@@ -116,51 +116,29 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Evaluates a flag using pre-allocated buffers (evaluate_reusable).
+    /// Evaluates a flag by key (evaluate_reusable). The key is encoded straight into the
+    /// pre-allocated key buffer in WASM memory, the context copied into the context buffer, and the
+    /// result parsed from WASM memory: one export call plus the result <c>dealloc</c>.
     /// </summary>
-    internal string CallEvaluateReusable(byte[] flagKeyBytes, byte[] contextBytes)
+    internal EvaluationResult CallEvaluateReusable(string flagKey, ReadOnlySpan<byte> context)
     {
-        if (flagKeyBytes.Length > MaxFlagKeySize)
-            throw new EvaluatorException($"Flag key size {flagKeyBytes.Length} exceeds max {MaxFlagKeySize}");
-
-        WriteBytes(FlagKeyBufferPtr, flagKeyBytes);
-
-        int contextPtr = 0;
-        int contextLen = 0;
-        if (contextBytes.Length > 0)
-        {
-            if (contextBytes.Length > MaxContextSize)
-                throw new EvaluatorException($"Context size {contextBytes.Length} exceeds max {MaxContextSize}");
-            WriteBytes(ContextBufferPtr, contextBytes);
-            contextPtr = ContextBufferPtr;
-            contextLen = contextBytes.Length;
-        }
-
-        long packed = _evaluateReusable(FlagKeyBufferPtr, flagKeyBytes.Length, contextPtr, contextLen);
-        return ReadAndDeallocResult(packed);
+        int keyLen = WriteFlagKey(flagKey);
+        var (contextPtr, contextLen) = WriteContext(context);
+        long packed = _evaluateReusable(FlagKeyBufferPtr, keyLen, contextPtr, contextLen);
+        return ReadResult(packed);
     }
 
     /// <summary>
-    /// Evaluates a flag by index using pre-allocated context buffer.
+    /// Evaluates a flag by index (evaluate_by_index) using the pre-allocated context buffer.
     /// </summary>
-    internal string CallEvaluateByIndex(uint flagIndex, byte[] contextBytes)
+    internal EvaluationResult CallEvaluateByIndex(uint flagIndex, ReadOnlySpan<byte> context)
     {
         if (_evaluateByIndex == null)
             throw new EvaluatorException("evaluate_by_index export not available");
 
-        int contextPtr = 0;
-        int contextLen = 0;
-        if (contextBytes.Length > 0)
-        {
-            if (contextBytes.Length > MaxContextSize)
-                throw new EvaluatorException($"Context size {contextBytes.Length} exceeds max {MaxContextSize}");
-            WriteBytes(ContextBufferPtr, contextBytes);
-            contextPtr = ContextBufferPtr;
-            contextLen = contextBytes.Length;
-        }
-
+        var (contextPtr, contextLen) = WriteContext(context);
         long packed = _evaluateByIndex((int)flagIndex, contextPtr, contextLen);
-        return ReadAndDeallocResult(packed);
+        return ReadResult(packed);
     }
 
     /// <summary>
@@ -193,7 +171,7 @@ internal sealed class WasmInstance : IDisposable
     /// payload, caches it and evaluates (eval_compile). The cache is cleared first when it belongs
     /// to an older snapshot generation, or when <paramref name="limit"/> (&gt; 0) is reached.
     /// </summary>
-    internal string CallEvaluateCached(CompiledFlagEntry entry, byte[] contextBytes, ulong generation, int limit)
+    internal EvaluationResult CallEvaluateCached(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ulong generation, int limit)
     {
         if (_evalCached == null || _evalCompile == null || _clearCache == null)
             throw new EvaluatorException("compile-cache exports not available");
@@ -208,10 +186,10 @@ internal sealed class WasmInstance : IDisposable
             _cacheCount = 0;
         }
 
-        var (contextPtr, contextLen) = WriteContext(contextBytes);
+        var (contextPtr, contextLen) = WriteContext(context);
         long packed = _evalCached((long)entry.Hash, contextPtr, contextLen);
         if (packed != 0)
-            return ReadAndDeallocResult(packed);
+            return ReadResult(packed);
 
         int flagPtr = _alloc(entry.Payload.Length);
         WriteBytes(flagPtr, entry.Payload);
@@ -219,7 +197,7 @@ internal sealed class WasmInstance : IDisposable
         {
             packed = _evalCompile((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen);
             _cacheCount++;
-            return ReadAndDeallocResult(packed);
+            return ReadResult(packed);
         }
         finally
         {
@@ -230,20 +208,59 @@ internal sealed class WasmInstance : IDisposable
     /// <summary>Number of flags compiled in this instance's cache (0 outside compile-cache mode).</summary>
     internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;
 
-    private (int Ptr, int Len) WriteContext(byte[] contextBytes)
+    /// <summary>
+    /// Copies the serialized context into the pre-allocated context buffer. An empty context is
+    /// passed as (0, 0). Throws, before writing anything, when it does not fit the buffer.
+    /// </summary>
+    private (int Ptr, int Len) WriteContext(ReadOnlySpan<byte> context)
     {
-        if (contextBytes.Length == 0)
+        if (context.Length == 0)
             return (0, 0);
-        if (contextBytes.Length > MaxContextSize)
-            throw new EvaluatorException($"Context size {contextBytes.Length} exceeds max {MaxContextSize}");
-        WriteBytes(ContextBufferPtr, contextBytes);
-        return (ContextBufferPtr, contextBytes.Length);
+        if (context.Length > MaxContextSize)
+            throw new EvaluatorException($"Context size {context.Length} bytes exceeds the maximum of {MaxContextSize} bytes");
+        context.CopyTo(_memory.GetSpan(ContextBufferPtr, context.Length));
+        return (ContextBufferPtr, context.Length);
+    }
+
+    /// <summary>
+    /// Encodes the flag key as UTF-8 straight into the pre-allocated key buffer. Throws, before
+    /// writing anything, when the encoded key does not fit the buffer.
+    /// </summary>
+    private int WriteFlagKey(string flagKey)
+    {
+        // Up to 3 UTF-8 bytes per UTF-16 char: short keys skip the exact count.
+        if (flagKey.Length * 3 > MaxFlagKeySize)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(flagKey);
+            if (byteCount > MaxFlagKeySize)
+                throw new EvaluatorException($"Flag key size {byteCount} bytes exceeds the maximum of {MaxFlagKeySize} bytes");
+        }
+        return Encoding.UTF8.GetBytes(flagKey, _memory.GetSpan(FlagKeyBufferPtr, MaxFlagKeySize));
     }
 
     private void WriteBytes(int ptr, byte[] data)
     {
         var span = _memory.GetSpan(ptr, data.Length);
         data.AsSpan().CopyTo(span);
+    }
+
+    /// <summary>
+    /// Unpacks a result pointer+length, parses the evaluation result straight from WASM memory (no
+    /// managed string copy), then deallocates. Nothing calls into WASM between the two, so the
+    /// memory cannot grow and the span stays valid while it is parsed.
+    /// </summary>
+    private EvaluationResult ReadResult(long packed)
+    {
+        int resultPtr = (int)((ulong)packed >> 32);
+        int resultLen = (int)((ulong)packed & 0xFFFFFFFFL);
+        try
+        {
+            return EvaluationResultReader.Read(_memory.GetSpan(resultPtr, resultLen));
+        }
+        finally
+        {
+            _dealloc(resultPtr, resultLen);
+        }
     }
 
     /// <summary>

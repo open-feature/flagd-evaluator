@@ -9,7 +9,8 @@ internal sealed class CacheSnapshot
 {
     internal ulong Generation { get; init; }
     internal IReadOnlyDictionary<string, EvaluationResult> PreEvaluated { get; init; }
-    internal IReadOnlyDictionary<string, HashSet<string>> RequiredContextKeys { get; init; }
+    /// <summary>Per targeting flag, the context keys it reads (prepared for serialization).</summary>
+    internal IReadOnlyDictionary<string, ContextFilter> ContextFilters { get; init; }
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
     internal IReadOnlyDictionary<string, object>? FlagSetMetadata { get; init; }
 
@@ -24,7 +25,7 @@ internal sealed class CacheSnapshot
     internal CacheSnapshot()
     {
         PreEvaluated = new Dictionary<string, EvaluationResult>();
-        RequiredContextKeys = new Dictionary<string, HashSet<string>>();
+        ContextFilters = new Dictionary<string, ContextFilter>();
         FlagIndices = new Dictionary<string, uint>();
         FlagSetMetadata = null;
     }
@@ -38,12 +39,12 @@ internal sealed class CacheSnapshot
             ? new Dictionary<string, EvaluationResult>(result.PreEvaluated)
             : new Dictionary<string, EvaluationResult>();
 
-        var requiredKeys = new Dictionary<string, HashSet<string>>();
+        var filters = new Dictionary<string, ContextFilter>();
         if (result.RequiredContextKeys != null)
         {
             foreach (var (flagKey, keys) in result.RequiredContextKeys)
             {
-                requiredKeys[flagKey] = new HashSet<string>(keys, StringComparer.Ordinal);
+                filters[flagKey] = new ContextFilter(flagKey, keys);
             }
         }
 
@@ -55,7 +56,7 @@ internal sealed class CacheSnapshot
         {
             Generation = generation,
             PreEvaluated = preEvaluated,
-            RequiredContextKeys = requiredKeys,
+            ContextFilters = filters,
             FlagIndices = flagIndices,
             FlagSetMetadata = result.FlagSetMetadata,
         };
