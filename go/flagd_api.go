@@ -86,7 +86,10 @@ func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
 func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	value any, variant string, reason string, metadata map[string]any, ok bool, err error,
 ) {
-	res, werr := e.EvaluateFlag(flagKey, evalCtx)
+	// The result is read here only, so it can live on this stack frame; a
+	// fresh result's metadata map is already caller-owned.
+	var buf EvaluationResult
+	res, fresh, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	if werr != nil {
 		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
 	}
@@ -95,7 +98,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		// The core also sets FLAG_NOT_FOUND on disabled flags; a disabled flag
 		// resolves successfully and the caller's default applies (testbed
 		// disabled.feature).
-		return nil, "", ReasonDisabled, cloneMetadata(res.FlagMetadata), false, nil
+		return nil, "", ReasonDisabled, ownMetadata(res.FlagMetadata, fresh), false, nil
 	case res.ErrorCode != "":
 		md := res.FlagMetadata
 		if md == nil {
@@ -103,15 +106,30 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 			// (flagd providers spec, Flag Metadata).
 			return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 		}
-		return nil, "", ReasonError, cloneMetadata(md), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+		return nil, "", ReasonError, ownMetadata(md, fresh), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 	case res.Variant == "":
 		// No default variant and no targeting match. The core reports DEFAULT
 		// without a value; FALLBACK makes the provider use the caller's
 		// default and report DEFAULT (DEFAULT with an empty variant would hand
 		// out the zero value).
-		return nil, "", ReasonFallback, cloneMetadata(res.FlagMetadata), false, nil
+		return nil, "", ReasonFallback, ownMetadata(res.FlagMetadata, fresh), false, nil
 	}
-	return res.Value, res.Variant, res.Reason, cloneMetadata(res.FlagMetadata), true, nil
+	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, fresh), true, nil
+}
+
+// ownMetadata returns md as a caller-owned, non-nil map without nil values.
+// A fresh map (parsed for this call only) is handed over as is when it
+// already qualifies; anything else is copied (cloneMetadata).
+func ownMetadata(md map[string]any, fresh bool) map[string]any {
+	if !fresh || md == nil {
+		return cloneMetadata(md)
+	}
+	for _, v := range md {
+		if v == nil {
+			return cloneMetadata(md)
+		}
+	}
+	return md
 }
 
 // cloneMetadata returns a fresh, non-nil map without nil values: callers may

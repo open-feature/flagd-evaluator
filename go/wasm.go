@@ -64,3 +64,58 @@ func writeToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, data []byte) 
 	}
 	return nil
 }
+
+// writeStringToPreallocBuffer is writeToPreallocBuffer for a string, without
+// converting it to a []byte first.
+func writeStringToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, s string) error {
+	if uint64(len(s)) > uint64(bufSize) {
+		return fmt.Errorf("data size %d exceeds buffer size %d", len(s), bufSize)
+	}
+	if !mod.Memory().WriteString(bufPtr, s) {
+		return fmt.Errorf("memory write failed at ptr=%d len=%d", bufPtr, len(s))
+	}
+	return nil
+}
+
+// callStackSize covers the largest param/result count of the exports called
+// through wasmInstance.call (eval_compile: 5 params).
+const callStackSize = 8
+
+// call invokes fn with the instance's reusable stack and returns the first
+// result (0 for functions without results). Unlike api.Function.Call it does
+// not allocate. The instance must be exclusively held by the caller.
+func (inst *wasmInstance) call(ctx context.Context, fn api.Function, params ...uint64) (uint64, error) {
+	stack := inst.stack[:]
+	copy(stack, params)
+	if err := fn.CallWithStack(ctx, stack); err != nil {
+		return 0, err
+	}
+	return stack[0], nil
+}
+
+// writeContext copies the serialized context into the instance's
+// pre-allocated context buffer. It returns (0, 0) for an empty context and an
+// error, without writing anything, when the context exceeds the buffer.
+func (inst *wasmInstance) writeContext(contextBytes []byte) (ptr, length uint32, err error) {
+	if len(contextBytes) == 0 {
+		return 0, 0, nil
+	}
+	if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, maxContextSize, contextBytes); err != nil {
+		return 0, 0, fmt.Errorf("evaluation context too large: %w", err)
+	}
+	return inst.contextBufPtr, uint32(len(contextBytes)), nil
+}
+
+// maxRetainedScratch caps the context scratch buffer an instance keeps between
+// calls, so one huge context does not pin memory for the instance's lifetime.
+const maxRetainedScratch = 64 * 1024
+
+// keepScratch retains b (which may have been grown by append) as the
+// instance's context scratch buffer for the next call.
+func (inst *wasmInstance) keepScratch(b []byte) {
+	if cap(b) <= maxRetainedScratch {
+		inst.ctxScratch = b[:0]
+	} else {
+		inst.ctxScratch = nil
+	}
+}

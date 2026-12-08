@@ -17,6 +17,17 @@ import (
 // flagMetadata values are constrained to string, number, or bool per the flagd spec.
 func parseEvalResult(data []byte) (*EvaluationResult, error) {
 	var r EvaluationResult
+	if err := parseEvalResultInto(data, &r, nil); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// parseEvalResultInto is parseEvalResult writing into r. data may be a view
+// of WASM memory: every string kept in r is copied (or interned via in, which
+// may be nil), so r stays valid after data changes.
+func parseEvalResultInto(data []byte, r *EvaluationResult, in *interner) error {
+	*r = EvaluationResult{}
 
 	i := 0
 	n := len(data)
@@ -94,7 +105,7 @@ func parseEvalResult(data []byte) (*EvaluationResult, error) {
 			if i >= n {
 				goto fallback
 			}
-			val := string(data[valStart:i])
+			val := in.str(data[valStart:i])
 			i++
 
 			switch key {
@@ -110,7 +121,7 @@ func parseEvalResult(data []byte) (*EvaluationResult, error) {
 
 		case "value":
 			var end int
-			end, r.Value = parseValue(data, i)
+			end, r.Value = parseValue(data, i, in)
 			if end < 0 {
 				goto fallback
 			}
@@ -136,19 +147,21 @@ func parseEvalResult(data []byte) (*EvaluationResult, error) {
 			i = end
 		}
 	}
-	return &r, nil
+	return nil
 
 fallback:
 	var rf EvaluationResult
 	if err := json.Unmarshal(data, &rf); err != nil {
-		return nil, err
+		*r = EvaluationResult{}
+		return err
 	}
-	return &rf, nil
+	*r = rf
+	return nil
 }
 
 // parseValue parses a JSON value starting at data[i].
 // Returns (new index, parsed value). Returns (-1, nil) on error.
-func parseValue(data []byte, i int) (int, interface{}) {
+func parseValue(data []byte, i int, in *interner) (int, interface{}) {
 	n := len(data)
 	if i >= n {
 		return -1, nil
@@ -182,8 +195,7 @@ func parseValue(data []byte, i int) (int, interface{}) {
 		if i >= n {
 			return -1, nil
 		}
-		val := string(data[strStart:i])
-		return i + 1, val
+		return i + 1, in.value(data[strStart:i])
 	default:
 		// number or complex type — find extent, unmarshal
 		valStart := i
@@ -387,4 +399,52 @@ func isWhitespace(b byte) bool {
 
 func unsafeBytesToString(b []byte) string {
 	return *(*string)(unsafe.Pointer(&b))
+}
+
+// maxInterned bounds an interner; when full it starts over, so names of
+// flags removed by a configuration update are not retained forever.
+const maxInterned = 512
+
+// interner deduplicates the short strings of evaluation results (variant,
+// reason, string values) per WASM instance, so a repeated evaluation does
+// not allocate them again. Go strings are immutable, so sharing is safe. Not
+// safe for concurrent use: each instance is held by one goroutine at a time.
+// A nil *interner copies without interning.
+type interner struct {
+	m map[string]internedString
+}
+
+type internedString struct {
+	s string
+	v interface{} // s boxed once, for EvaluationResult.Value
+}
+
+func (in *interner) lookup(b []byte) internedString {
+	if e, ok := in.m[string(b)]; ok { // no allocation for the lookup
+		return e
+	}
+	s := string(b)
+	e := internedString{s: s, v: s}
+	if len(b) > 64 {
+		return e // long strings are unlikely to repeat; do not retain them
+	}
+	if in.m == nil || len(in.m) >= maxInterned {
+		in.m = make(map[string]internedString, 16)
+	}
+	in.m[s] = e
+	return e
+}
+
+func (in *interner) str(b []byte) string {
+	if in == nil {
+		return string(b)
+	}
+	return in.lookup(b).s
+}
+
+func (in *interner) value(b []byte) interface{} {
+	if in == nil {
+		return string(b)
+	}
+	return in.lookup(b).v
 }

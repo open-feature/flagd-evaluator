@@ -26,6 +26,12 @@ type wasmInstance struct {
 	contextBufPtr  uint32
 	generation     uint64 // set during UpdateState
 
+	// Per-call scratch, reused across evaluations: the instance is held by one
+	// goroutine at a time (pool checkout), so none of these need locking.
+	stack      [callStackSize]uint64 // CallWithStack params/results
+	ctxScratch []byte                // serialized context
+	interned   interner              // variant / reason / string value strings
+
 	// Compile-cache mode (spike); nil unless WithCompileCache.
 	prepareFn     api.Function
 	evalCachedFn  api.Function
@@ -40,7 +46,7 @@ type wasmInstance struct {
 type cacheSnapshot struct {
 	generation      uint64
 	preEvaluated    map[string]*EvaluationResult
-	requiredCtxKey  map[string]map[string]bool
+	requiredCtxKey  map[string][]string // flag -> context keys to forward (targetingKey/$flagd.* excluded); present = filter
 	flagIndex       map[string]uint32
 	flagSetMetadata map[string]interface{}
 	cacheFlags      map[string]cacheEntry  // compile-cache mode only
@@ -126,7 +132,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	// Store empty cache
 	e.cache.Store(&cacheSnapshot{
 		preEvaluated:   make(map[string]*EvaluationResult),
-		requiredCtxKey: make(map[string]map[string]bool),
+		requiredCtxKey: make(map[string][]string),
 		flagIndex:      make(map[string]uint32),
 	})
 
@@ -345,7 +351,7 @@ func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte)
 func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	snap := &cacheSnapshot{
 		preEvaluated:   make(map[string]*EvaluationResult),
-		requiredCtxKey: make(map[string]map[string]bool),
+		requiredCtxKey: make(map[string][]string),
 		flagIndex:      make(map[string]uint32),
 	}
 
@@ -354,13 +360,19 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	}
 
 	if result.RequiredContextKeys != nil {
-		keyCache := make(map[string]map[string]bool, len(result.RequiredContextKeys))
+		keyCache := make(map[string][]string, len(result.RequiredContextKeys))
 		for flagKey, keys := range result.RequiredContextKeys {
-			keySet := make(map[string]bool, len(keys))
+			// Deduplicated; targetingKey and $flagd.* are written separately.
+			forward := make([]string, 0, len(keys))
+			seen := make(map[string]bool, len(keys))
 			for _, k := range keys {
-				keySet[k] = true
+				if k == "targetingKey" || k == "$flagd.flagKey" || k == "$flagd.timestamp" || seen[k] {
+					continue
+				}
+				seen[k] = true
+				forward = append(forward, k)
 			}
-			keyCache[flagKey] = keySet
+			keyCache[flagKey] = forward
 		}
 		snap.requiredCtxKey = keyCache
 	}
