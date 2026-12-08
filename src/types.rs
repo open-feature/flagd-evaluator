@@ -25,6 +25,9 @@ pub enum ResolutionReason {
     Error,
     /// The flag was not found in the configuration.
     FlagNotFound,
+    /// No longer returned by the evaluator: a flag without a default variant
+    /// resolves with [`ResolutionReason::Default`] and no value
+    /// (see [`EvaluationResult::no_variant`]). Kept for compatibility.
     Fallback,
 }
 
@@ -157,6 +160,22 @@ impl EvaluationResult {
             reason: ResolutionReason::FlagNotFound,
             error_code: Some(ErrorCode::FlagNotFound),
             error_message: Some(format!("Flag '{}' not found in configuration", flag_key)),
+            flag_metadata: None,
+        }
+    }
+
+    /// Creates a result without a variant, for a flag without a default
+    /// variant whose targeting (if any) did not select one: reason DEFAULT,
+    /// value `null`, no error. The caller uses its code default, as the flagd
+    /// spec requires (flag definitions: `defaultVariant` may be null or
+    /// omitted, in which case the code default is used).
+    pub fn no_variant() -> Self {
+        Self {
+            value: Value::Null,
+            variant: None,
+            reason: ResolutionReason::Default,
+            error_code: None,
+            error_message: None,
             flag_metadata: None,
         }
     }

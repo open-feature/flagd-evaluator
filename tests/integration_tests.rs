@@ -1667,3 +1667,39 @@ fn test_fractional_boundary_hashes_do_not_panic() {
         );
     }
 }
+
+/// A flag without a default variant resolves with reason DEFAULT, no value
+/// and no error, so the caller uses its code default (flagd spec), also
+/// through the typed API.
+#[test]
+fn test_no_default_variant_resolves_default_without_value() {
+    use flagd_evaluator::types::ResolutionReason;
+    use flagd_evaluator::{FlagEvaluator, ValidationMode};
+    use serde_json::json;
+
+    let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+    let config = json!({
+        "flags": {
+            "static": {"state": "ENABLED", "variants": {"on": true, "off": false}},
+            "targeted": {
+                "state": "ENABLED",
+                "variants": {"on": true, "off": false},
+                "defaultVariant": null,
+                "targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", null]}
+            }
+        }
+    });
+    assert!(evaluator.update_state(&config.to_string()).unwrap().success);
+
+    for (key, context) in [("static", json!({})), ("targeted", json!({"x": 2}))] {
+        let result = evaluator.evaluate_bool(key, context);
+        assert_eq!(result.reason, ResolutionReason::Default, "{key}");
+        assert_eq!(result.value, serde_json::Value::Null, "{key}");
+        assert_eq!(result.variant, None, "{key}");
+        assert_eq!(result.error_code, None, "{key}");
+    }
+
+    let result = evaluator.evaluate_bool("targeted", json!({"x": 1}));
+    assert_eq!(result.reason, ResolutionReason::TargetingMatch);
+    assert_eq!(result.value, json!(true));
+}

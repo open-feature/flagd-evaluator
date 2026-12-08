@@ -574,8 +574,8 @@ impl FlagEvaluator {
 
         if is_empty_targeting {
             return match flag.default_variant.as_ref() {
-                None => EvaluationResult::fallback(flag_key),
-                Some(value) if value.is_empty() => EvaluationResult::fallback(flag_key),
+                None => Self::no_variant(flag_set_metadata, flag),
+                Some(value) if value.is_empty() => Self::no_variant(flag_set_metadata, flag),
                 Some(default_variant) => match flag.variants.get(default_variant) {
                     Some(value) => {
                         let result =
@@ -608,8 +608,8 @@ impl FlagEvaluator {
         let variant_name = match selected {
             Selected::Null => {
                 return match flag.default_variant.as_ref() {
-                    None => EvaluationResult::fallback(flag_key),
-                    Some(value) if value.is_empty() => EvaluationResult::fallback(flag_key),
+                    None => Self::no_variant(flag_set_metadata, flag),
+                    Some(value) if value.is_empty() => Self::no_variant(flag_set_metadata, flag),
                     Some(default_variant) => match flag.variants.get(default_variant) {
                         Some(value) => {
                             let result = EvaluationResult::default_result(
@@ -634,9 +634,9 @@ impl FlagEvaluator {
         // Check for empty variant name
         if variant_name.is_empty() {
             return match flag.default_variant.as_ref() {
-                None => EvaluationResult::fallback(flag_key),
+                None => Self::no_variant(flag_set_metadata, flag),
                 Some(default_variant) if default_variant.is_empty() => {
-                    EvaluationResult::fallback(flag_key)
+                    Self::no_variant(flag_set_metadata, flag)
                 }
                 Some(_) => EvaluationResult::error(
                     ErrorCode::General,
@@ -662,6 +662,20 @@ impl FlagEvaluator {
                 ),
             ),
         }
+    }
+
+    /// The result of a flag without a default variant when no variant was
+    /// selected: reason DEFAULT, no value (the caller's code default), no
+    /// error, with the flag's metadata (flagd `core/pkg/evaluator/json.go`).
+    fn no_variant(
+        flag_set_metadata: &HashMap<String, JsonValue>,
+        flag: &FeatureFlag,
+    ) -> EvaluationResult {
+        Self::with_lazy_metadata(
+            flag_set_metadata,
+            &flag.metadata,
+            EvaluationResult::no_variant(),
+        )
     }
 
     /// Evaluates the flag's targeting rule and reads the selected variant.
@@ -725,6 +739,8 @@ impl FlagEvaluator {
             || result.reason == ResolutionReason::FlagNotFound
             || result.reason == ResolutionReason::Fallback
             || result.reason == ResolutionReason::Disabled
+            // No variant, no value: the caller's code default applies.
+            || result.variant.is_none()
         {
             return result;
         }
