@@ -3,6 +3,8 @@
   "packages": {
     ".": {
       "release-type": "rust",
+      "component": "core",
+      "tag-separator": "/",
       "package-name": "flagd-evaluator",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
@@ -13,7 +15,7 @@
       "draft": false,
       "prerelease": true,
       "prerelease-type": "alpha",
-      "include-component-in-tag": false,
+      "include-component-in-tag": true,
       "include-v-in-tag": true,
       "changelog-type": "default",
       "changelog-sections": [
@@ -71,6 +73,8 @@
     },
     "java": {
       "release-type": "maven",
+      "component": "java",
+      "tag-separator": "/",
       "package-name": "flagd-evaluator-java",
       "prerelease": true,
       "prerelease-type": "alpha",
@@ -133,6 +137,8 @@
     },
     "python": {
       "release-type": "python",
+      "component": "python",
+      "tag-separator": "/",
       "package-name": "flagd-evaluator",
       "prerelease": true,
       "prerelease-type": "alpha",
@@ -259,6 +265,8 @@
     },
     "js": {
       "release-type": "node",
+      "component": "js",
+      "tag-separator": "/",
       "package-name": "@openfeature/flagd-wasm-evaluator",
       "prerelease": true,
       "prerelease-type": "alpha",
@@ -321,6 +329,8 @@
     },
     "dotnet": {
       "release-type": "simple",
+      "component": "dotnet",
+      "tag-separator": "/",
       "package-name": "FlagdEvaluator",
       "prerelease": true,
       "prerelease-type": "alpha",

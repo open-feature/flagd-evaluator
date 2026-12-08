@@ -5,7 +5,7 @@ on:
     branches:
       - main
     tags:
-      - 'v*.*.*'
+      - 'core/v*.*.*'
 
 env:
   CARGO_TERM_COLOR: always
