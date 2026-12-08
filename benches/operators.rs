@@ -3,8 +3,9 @@
 //! Measures the performance of fractional bucketing, semantic version comparison,
 //! and string prefix/suffix matching operators through the DataLogic evaluation engine.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use flagd_evaluator::create_evaluator;
+use std::hint::black_box;
 
 fn bench_fractional(c: &mut Criterion) {
     let logic = create_evaluator();

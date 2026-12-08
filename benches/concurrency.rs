@@ -4,9 +4,10 @@
 //! covering simple and targeting evaluations, mixed workloads, and read/write
 //! contention from concurrent update_state calls.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
 use serde_json::{json, Value};
+use std::hint::black_box;
 use std::sync::{Arc, Mutex};
 use std::thread;
 

@@ -840,7 +840,7 @@ mod tests {
                 "floatFlag": {
                     "state": "ENABLED",
                     "variants": {
-                        "pi": 3.14,
+                        "pi": 2.5,
                         "e": 2.71
                     },
                     "defaultVariant": "pi"
@@ -851,7 +851,7 @@ mod tests {
         evaluator.update_state(config).unwrap();
 
         let result = evaluator.evaluate_float("floatFlag", json!({}));
-        assert_eq!(result.value, json!(3.14));
+        assert_eq!(result.value, json!(2.5));
         assert_eq!(result.variant, Some("pi".to_string()));
     }
 

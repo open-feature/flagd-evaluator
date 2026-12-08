@@ -4,9 +4,10 @@
 //! O(1) evaluation lookup from a 10K-flag store for both static and targeting flags.
 //! Flag distributions approximate production workloads: 70% static, 25% targeting, 5% disabled.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
 use serde_json::json;
+use std::hint::black_box;
 use std::time::Duration;
 
 /// Generates a flag configuration JSON string with the specified number of flags.

@@ -3,9 +3,10 @@
 //! Measures the overhead that FlagEvaluator adds on top of raw DataLogic
 //! evaluation (state lookup, context enrichment with $flagd properties, etc.).
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use flagd_evaluator::{create_evaluator, FlagEvaluator, ValidationMode};
 use serde_json::json;
+use std::hint::black_box;
 
 /// Flag configuration for FlagEvaluator benchmarks.
 const BENCH_CONFIG: &str = r#"{

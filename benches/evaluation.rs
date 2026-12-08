@@ -4,9 +4,10 @@
 //! covering static resolution, targeting matches, disabled flags, error paths,
 //! and the impact of context size on evaluation performance.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use flagd_evaluator::{create_evaluator, FlagEvaluator, ValidationMode};
 use serde_json::{json, Map, Value};
+use std::hint::black_box;
 
 /// Flag configuration containing multiple flag types for benchmarking.
 const BENCH_CONFIG: &str = r#"{
