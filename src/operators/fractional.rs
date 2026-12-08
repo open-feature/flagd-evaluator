@@ -4,10 +4,15 @@
 //! for A/B testing scenarios. The bucketing input is encoded as deterministic
 //! CBOR (see [`super::cbor`]) and hashed with MurmurHash3, as specified by
 //! flagd (open-feature/flagd#2011).
+//!
+//! datalogic-rs 5 evaluates custom operator arguments before the call, so the
+//! operator works on arena values (`&DataValue`) and returns the selected
+//! bucket name without copying it.
 
-use super::cbor::{bucketing_hash, implicit_bucketing_hash};
-use super::common::OperatorResult;
-use datalogic_rs::{ContextStack, Error as DataLogicError, Evaluator, Operator};
+use super::cbor::{bucketing_hash, bucketing_hash_data, implicit_bucketing_hash};
+use datalogic_rs::bumpalo::Bump;
+use datalogic_rs::operator::EvalContext;
+use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue, Error};
 use serde_json::Value;
 
 /// Custom operator for fractional/percentage-based bucket assignment.
@@ -16,34 +21,31 @@ use serde_json::Value;
 /// for A/B testing scenarios.
 pub struct FractionalOperator;
 
-impl Operator for FractionalOperator {
-    fn evaluate(
+impl CustomOperator for FractionalOperator {
+    fn evaluate<'a>(
         &self,
-        args: &[Value],
-        context: &mut ContextStack,
-        evaluator: &dyn Evaluator,
-    ) -> OperatorResult<Value> {
-        if args.is_empty() {
-            return Err(DataLogicError::InvalidArguments(
-                "fractional operator requires at least one bucket definition".into(),
+        args: &[&'a DataValue<'a>],
+        context: &mut EvalContext<'_, 'a>,
+        arena: &'a Bump,
+    ) -> datalogic_rs::Result<&'a DataValue<'a>> {
+        let Some(first) = args.first() else {
+            return Err(Error::invalid_arguments(
+                "fractional operator requires at least one bucket definition",
             ));
-        }
+        };
 
-        // Evaluate the first argument to determine the bucketing input
-        // (flagd ADR "fractional-non-string-rand-units"):
+        // Bucketing input (flagd ADR "fractional-non-string-rand-units"):
         // - null: rejected; the operator returns null so the default variant is used
         // - array: no explicit input; bucket on [flagKey, targetingKey], which
         //   requires a non-empty string targetingKey (otherwise null)
         // - anything else (string, number, boolean, object): explicit input
-        let evaluated_first = evaluator.evaluate(&args[0], context)?;
-        let (hash, start_index) = match evaluated_first {
-            Value::Null => return Ok(Value::Null),
-            Value::Array(_) => {
-                let root = context.root();
-                let data = root.data();
+        let (hash, start_index) = match first {
+            DataValue::Null => return Ok(arena.null()),
+            DataValue::Array(_) => {
+                let data = context.root_input();
                 let targeting_key = match data.get("targetingKey") {
-                    Some(Value::String(s)) if !s.is_empty() => s,
-                    _ => return Ok(Value::Null),
+                    Some(DataValue::String(s)) if !s.is_empty() => *s,
+                    _ => return Ok(arena.null()),
                 };
                 let flag_key = data
                     .get("$flagd")
@@ -52,49 +54,87 @@ impl Operator for FractionalOperator {
                     .unwrap_or("");
                 (implicit_bucketing_hash(flag_key, targeting_key), 0)
             }
-            explicit => (bucketing_hash(&explicit), 1),
+            explicit => (bucketing_hash_data(explicit), 1),
         };
 
-        // Parse bucket definitions from remaining arguments
-        let mut bucket_values: Vec<Value> = Vec::new();
-
+        // Flat list of [name, weight, name, weight, ...]
+        let mut bucket_values: Vec<&'a DataValue<'a>> = Vec::with_capacity(8);
         if start_index == 1 && args.len() == 2 {
             // Single array format: ["key", ["bucket1", 50, "bucket2", 50]]
-            let evaluated_buckets = evaluator.evaluate(&args[1], context)?;
-            if let Some(arr) = evaluated_buckets.as_array() {
-                bucket_values.extend_from_slice(arr);
-            } else {
-                return Err(DataLogicError::InvalidArguments(
-                    "Second argument must be an array of bucket definitions".into(),
-                ));
+            match args[1] {
+                DataValue::Array(items) => bucket_values.extend(items.iter()),
+                _ => {
+                    return Err(Error::invalid_arguments(
+                        "Second argument must be an array of bucket definitions",
+                    ))
+                }
             }
         } else {
             // Multiple array format: ["key", ["bucket1", 50], ["bucket2", 50]]
             // or shorthand: [["bucket1"], ["bucket2", weight]]
             for arg in &args[start_index..] {
-                let evaluated = evaluator.evaluate(arg, context)?;
-                if let Some(bucket_def) = evaluated.as_array() {
-                    // Each bucket is [name, weight] or [name] (weight=1)
-                    if bucket_def.len() >= 2 {
-                        bucket_values.push(bucket_def[0].clone());
-                        bucket_values.push(bucket_def[1].clone());
-                    } else if bucket_def.len() == 1 {
-                        // Shorthand: [name] implies weight of 1
-                        bucket_values.push(bucket_def[0].clone());
-                        bucket_values.push(Value::Number(1.into()));
+                match arg {
+                    DataValue::Array(def) if def.len() >= 2 => {
+                        bucket_values.push(&def[0]);
+                        bucket_values.push(&def[1]);
                     }
-                } else {
-                    return Err(DataLogicError::InvalidArguments(format!(
-                        "Bucket definition must be an array, got: {:?}",
-                        evaluated
-                    )));
+                    // Shorthand: [name] implies weight of 1
+                    DataValue::Array(def) if def.len() == 1 => {
+                        bucket_values.push(&def[0]);
+                        bucket_values.push(arena.i64(1));
+                    }
+                    DataValue::Array(_) => {}
+                    other => {
+                        return Err(Error::invalid_arguments(format!(
+                            "Bucket definition must be an array, got: {:?}",
+                            other
+                        )))
+                    }
                 }
             }
         }
 
         match distribute(hash, &bucket_values) {
-            Ok(bucket_name) => Ok(Value::String(bucket_name)),
-            Err(e) => Err(DataLogicError::Custom(e)),
+            Ok(index) => Ok(bucket_values[index]),
+            Err(e) => Err(Error::custom_message(e)),
+        }
+    }
+
+    fn info(&self) -> CustomOperatorInfo {
+        // Reads targetingKey and $flagd.flagKey from the root for the
+        // shorthand form, so the context must not be projected away.
+        CustomOperatorInfo::opaque()
+    }
+}
+
+/// A bucket-definition element, as a JSON value or an arena value.
+trait BucketValue {
+    fn bucket_name(&self) -> Option<&str>;
+    /// `Ok(weight)`, `Err(true)` for a number that is not a non-negative
+    /// integer, `Err(false)` for a non-number.
+    fn bucket_weight(&self) -> Result<u64, bool>;
+}
+
+impl BucketValue for Value {
+    fn bucket_name(&self) -> Option<&str> {
+        self.as_str()
+    }
+    fn bucket_weight(&self) -> Result<u64, bool> {
+        match self {
+            Value::Number(n) => n.as_u64().ok_or(true),
+            _ => Err(false),
+        }
+    }
+}
+
+impl BucketValue for DataValue<'_> {
+    fn bucket_name(&self) -> Option<&str> {
+        self.as_str()
+    }
+    fn bucket_weight(&self) -> Result<u64, bool> {
+        match self {
+            DataValue::Number(n) => n.as_u64().ok_or(true),
+            _ => Err(false),
         }
     }
 }
@@ -133,46 +173,52 @@ impl Operator for FractionalOperator {
 /// This will consistently assign "user123" to either "control" or "treatment"
 /// based on its hash value.
 pub fn fractional(hash_input: &Value, buckets: &[Value]) -> Result<String, String> {
-    distribute(bucketing_hash(hash_input), buckets)
+    let refs: Vec<&Value> = buckets.iter().collect();
+    let index = distribute(bucketing_hash(hash_input), &refs)?;
+    Ok(buckets[index].as_str().unwrap_or_default().to_string())
 }
 
-/// Selects a bucket for a precomputed bucketing hash.
-fn distribute(hash: u32, buckets: &[Value]) -> Result<String, String> {
+/// Selects a bucket for a precomputed bucketing hash. Returns the index (into
+/// `buckets`) of the selected bucket's name.
+fn distribute<T: BucketValue + ?Sized>(hash: u32, buckets: &[&T]) -> Result<usize, String> {
     if buckets.is_empty() {
         return Err("Fractional operator requires at least one bucket".to_string());
     }
 
     // Parse bucket definitions: [name1, weight1, name2, weight2, ...]
-    let mut bucket_defs: Vec<(String, u64)> = Vec::new();
+    let mut bucket_defs: Vec<(usize, u64)> = Vec::with_capacity(buckets.len() / 2);
     let mut total_weight: u64 = 0;
 
     let mut i = 0;
     while i < buckets.len() {
-        // Get bucket name
-        let name = match &buckets[i] {
-            Value::String(s) => s.clone(),
-            _ => return Err(format!("Bucket name at index {} must be a string", i)),
+        let name_index = i;
+        let name = match buckets[i].bucket_name() {
+            Some(s) => s,
+            None => return Err(format!("Bucket name at index {} must be a string", i)),
         };
 
         i += 1;
 
-        // Get bucket weight
         if i >= buckets.len() {
             return Err(format!("Missing weight for bucket '{}'", name));
         }
 
-        let weight = match &buckets[i] {
-            Value::Number(n) => n.as_u64().ok_or_else(|| {
-                format!("Weight for bucket '{}' must be a positive integer", name)
-            })?,
-            _ => return Err(format!("Weight for bucket '{}' must be a number", name)),
+        let weight = match buckets[i].bucket_weight() {
+            Ok(w) => w,
+            Err(true) => {
+                return Err(format!(
+                    "Weight for bucket '{}' must be a positive integer",
+                    name
+                ))
+            }
+            Err(false) => return Err(format!("Weight for bucket '{}' must be a number", name)),
         };
 
         total_weight = total_weight
             .checked_add(weight)
             .ok_or_else(|| "Total weight overflow".to_string())?;
 
-        bucket_defs.push((name, weight));
+        bucket_defs.push((name_index, weight));
         i += 1;
     }
 
@@ -195,24 +241,19 @@ fn distribute(hash: u32, buckets: &[Value]) -> Result<String, String> {
 
     // `hash` is MurmurHash3 x86_32 (seed 0) over the deterministic CBOR
     // encoding of the bucketing input (see `cbor::bucketing_hash`).
-
-    // Map the 32-bit hash uniformly into [0, totalWeight) using integer arithmetic.
-    // This replaces the previous float-based approach (abs(hash)/i32::MAX * 100)
-    // with higher resolution and no floating-point imprecision.
+    // Map the 32-bit hash uniformly into [0, totalWeight).
     let bucket_value: u64 = (hash as u64 * total_weight) >> 32;
 
-    // Find which bucket this value falls into by accumulating weights
     let mut cumulative_weight: u64 = 0;
-    for (name, weight) in &bucket_defs {
+    for (name_index, weight) in &bucket_defs {
         cumulative_weight += weight;
         if bucket_value < cumulative_weight {
-            return Ok(name.clone());
+            return Ok(*name_index);
         }
     }
 
-    // Unreachable for valid inputs: bucket_value < total_weight is always true
-    // since (hash * total_weight) >> 32 < total_weight. Fall back defensively.
-    Ok(bucket_defs.last().unwrap().0.clone())
+    // Unreachable for valid inputs: bucket_value < total_weight always holds.
+    Ok(bucket_defs.last().unwrap().0)
 }
 
 #[cfg(test)]

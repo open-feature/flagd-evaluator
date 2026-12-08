@@ -2,43 +2,61 @@
 //!
 //! The sem_ver operator compares semantic versions according to the semver.org specification.
 
-use datalogic_rs::{ContextStack, Error as DataLogicError, Evaluator, Operator};
-use serde_json::Value;
+use datalogic_rs::bumpalo::Bump;
+use datalogic_rs::datavalue::NumberValue;
+use datalogic_rs::operator::EvalContext;
+use datalogic_rs::{ArenaExt, CustomOperator, CustomOperatorInfo, DataValue, Error};
+use std::borrow::Cow;
 use std::cmp::Ordering;
-
-use super::common::{resolve_string_from_context, OperatorResult};
 
 /// Custom operator for semantic version comparison.
 ///
 /// Compares semantic versions according to the semver.org specification.
+/// datalogic-rs 5 evaluates the arguments before the call, so `{"var": ...}`
+/// and any other expression arrive as values.
 pub struct SemVerOperator;
 
-impl Operator for SemVerOperator {
-    fn evaluate(
+/// String form of an evaluated sem_ver argument: strings as-is, numbers in
+/// decimal, null as empty (which then fails to parse, giving `false`).
+fn version_arg<'a>(value: &'a DataValue<'a>) -> datalogic_rs::Result<Cow<'a, str>> {
+    match value {
+        DataValue::String(s) => Ok(Cow::Borrowed(s)),
+        DataValue::Number(NumberValue::Integer(i)) => Ok(Cow::Owned(i.to_string())),
+        DataValue::Number(NumberValue::Float(f)) => Ok(Cow::Owned(f.to_string())),
+        DataValue::Null => Ok(Cow::Borrowed("")),
+        _ => Err(Error::invalid_arguments(
+            "Value must be a string, number, null, or var reference",
+        )),
+    }
+}
+
+impl CustomOperator for SemVerOperator {
+    fn evaluate<'a>(
         &self,
-        args: &[Value],
-        context: &mut ContextStack,
-        _evaluator: &dyn Evaluator,
-    ) -> OperatorResult<Value> {
+        args: &[&'a DataValue<'a>],
+        _context: &mut EvalContext<'_, 'a>,
+        arena: &'a Bump,
+    ) -> datalogic_rs::Result<&'a DataValue<'a>> {
         if args.len() < 3 {
-            return Err(DataLogicError::InvalidArguments(
-                "sem_ver operator requires an array with at least 3 elements".into(),
+            return Err(Error::invalid_arguments(
+                "sem_ver operator requires an array with at least 3 elements",
             ));
         }
 
-        let version = resolve_string_from_context(&args[0], context)?;
-        let operator = args[1].as_str().ok_or_else(|| {
-            DataLogicError::InvalidArguments("sem_ver operator must be a string".into())
-        })?;
-        let target = resolve_string_from_context(&args[2], context)?;
+        let version = version_arg(args[0])?;
+        let operator = args[1]
+            .as_str()
+            .ok_or_else(|| Error::invalid_arguments("sem_ver operator must be a string"))?;
+        let target = version_arg(args[2])?;
 
-        match sem_ver(&version, operator, &target) {
-            Ok(result) => Ok(Value::Bool(result)),
-            // For invalid versions, return false instead of error (matching Java behavior).
-            // This allows if statements to gracefully fall through to the next branch
-            // rather than failing the entire flag evaluation.
-            Err(_) => Ok(Value::Bool(false)),
-        }
+        // For invalid versions, return false instead of error (matching Java behavior).
+        // This allows if statements to gracefully fall through to the next branch
+        // rather than failing the entire flag evaluation.
+        Ok(arena.bool(sem_ver(&version, operator, &target).unwrap_or(false)))
+    }
+
+    fn info(&self) -> CustomOperatorInfo {
+        CustomOperatorInfo::pure()
     }
 }
 

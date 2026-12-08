@@ -5,19 +5,20 @@
 //!
 //! ## Operator Trait Implementation
 //!
-//! All custom operators implement the `datalogic_rs::Operator` trait, allowing
-//! them to be registered with the DataLogic engine for seamless evaluation.
+//! All custom operators implement the `datalogic_rs::CustomOperator` trait
+//! (datalogic-rs 5.x): arguments arrive evaluated, as arena values.
 //!
 //! ## Available Operators
 //!
 //! - `FractionalOperator`: Percentage-based bucket assignment for A/B testing
 //! - `SemVerOperator`: Semantic version comparison
+//! - `StartsWithOperator` / `EndsWithOperator`: string prefix/suffix tests
 //!
 //! ## Module Organization
 //!
 //! Each operator is implemented in its own file for easier maintenance:
 //! - `cbor.rs`: Deterministic CBOR encoding of fractional bucketing inputs
-//! - `common.rs`: Shared utilities and helper functions
+//! - `common.rs`: `starts_with` / `ends_with`
 //! - `fractional.rs`: Fractional/percentage-based bucket assignment
 //! - `sem_ver.rs`: Semantic version comparison
 
@@ -26,41 +27,69 @@ mod common;
 pub mod fractional;
 mod sem_ver;
 
+pub use common::{EndsWithOperator, StartsWithOperator};
 pub use fractional::FractionalOperator;
 pub use sem_ver::{SemVer, SemVerOperator};
 
-use datalogic_rs::DataLogic;
+use datalogic_rs::Engine;
+use serde_json::Value;
 use std::sync::OnceLock;
 
-// Global singleton for the DataLogic engine
-// OnceLock ensures thread-safe lazy initialization (though WASM is single-threaded)
-static EVALUATOR: OnceLock<DataLogic> = OnceLock::new();
+// One engine per process: a compiled `Logic` is tied to the engine that
+// compiled it (its projection and custom-operator facts are only trusted
+// there), so rules are compiled and evaluated on the same instance.
+static ENGINE: OnceLock<Engine> = OnceLock::new();
 
-/// Gets a reference to the global singleton DataLogic engine.
-/// The engine is lazily initialized on first access.
-pub fn get_evaluator() -> &'static DataLogic {
-    EVALUATOR.get_or_init(|| {
-        let mut logic = DataLogic::new();
-        logic.add_operator("fractional".to_string(), Box::new(FractionalOperator));
-        logic.add_operator("sem_ver".to_string(), Box::new(SemVerOperator));
-        logic
-    })
+fn build_engine() -> Engine {
+    Engine::builder()
+        .add_operator("fractional", FractionalOperator)
+        .add_operator("sem_ver", SemVerOperator)
+        .add_operator("starts_with", StartsWithOperator)
+        .add_operator("ends_with", EndsWithOperator)
+        .build()
 }
 
-/// Creates a new DataLogic instance with all custom operators registered.
-///
-/// This function initializes the DataLogic engine and registers all flagd-specific
-/// custom operators. Use this instead of `DataLogic::new()` when you need access
-/// to the custom operators.
-///
-/// # Returns
-///
-/// A configured DataLogic instance with the following operators registered:
+/// The process-wide datalogic engine with all flagd operators registered.
+pub fn engine() -> &'static Engine {
+    ENGINE.get_or_init(build_engine)
+}
+
+/// Handle to the shared engine, keeping the datalogic-rs 4.x style
+/// `evaluate_json(rule, data)` entry point used by benches and bindings.
+#[derive(Clone, Copy)]
+pub struct FlagdLogic {
+    engine: &'static Engine,
+}
+
+impl FlagdLogic {
+    /// Compiles `rule` and evaluates it against `data` (both JSON text).
+    pub fn evaluate_json(&self, rule: &str, data: &str) -> Result<Value, datalogic_rs::Error> {
+        self.engine.eval_as(rule, data)
+    }
+
+    /// Compiles a rule on the shared engine.
+    pub fn compile(
+        &self,
+        rule: &Value,
+    ) -> Result<std::sync::Arc<datalogic_rs::Logic>, datalogic_rs::Error> {
+        self.engine.compile_arc(rule)
+    }
+
+    /// The underlying datalogic engine.
+    pub fn engine(&self) -> &'static Engine {
+        self.engine
+    }
+}
+
+/// Gets a handle to the global engine (lazily initialized).
+pub fn get_evaluator() -> FlagdLogic {
+    create_evaluator()
+}
+
+/// Returns a handle to the engine with all flagd custom operators registered:
 /// - `fractional`: For A/B testing bucket assignment
 /// - `sem_ver`: For semantic version comparison
-///
-/// Note: The `starts_with` and `ends_with` operators are provided by datalogic-rs
-/// and are available by default without custom registration.
+/// - `starts_with` / `ends_with`: string prefix/suffix tests
 ///
 /// # Example
 ///
@@ -68,12 +97,9 @@ pub fn get_evaluator() -> &'static DataLogic {
 /// use flagd_evaluator::operators::create_evaluator;
 ///
 /// let engine = create_evaluator();
-/// // Now you can use custom operators in your rules
+/// let v = engine.evaluate_json(r#"{"starts_with": [{"var": "e"}, "a"]}"#, r#"{"e": "abc"}"#).unwrap();
+/// assert_eq!(v, serde_json::json!(true));
 /// ```
-pub fn create_evaluator() -> DataLogic {
-    let mut logic = DataLogic::new();
-    logic.add_operator("fractional".to_string(), Box::new(FractionalOperator));
-    logic.add_operator("sem_ver".to_string(), Box::new(SemVerOperator));
-
-    logic
+pub fn create_evaluator() -> FlagdLogic {
+    FlagdLogic { engine: engine() }
 }

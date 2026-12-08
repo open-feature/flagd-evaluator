@@ -6,12 +6,65 @@
 
 use crate::limits::check_json_depth;
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
-use crate::operators::create_evaluator;
+use crate::operators::{create_evaluator, FlagdLogic};
 use crate::types::{ErrorCode, EvaluationResult, ResolutionReason};
 use crate::validation::validate_flags_config;
-use datalogic_rs::{CompiledLogic, CompiledNode, DataLogic, OpCode, PathSegment};
+use datalogic_rs::bumpalo::Bump;
+use datalogic_rs::{ArenaExt, DataValue, Engine, Logic};
 use serde_json::{Map, Value as JsonValue, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+thread_local! {
+    /// Evaluation arena, reused across evaluations on this thread and reset
+    /// before each one (datalogic-rs 5 evaluates into a `bumpalo::Bump`).
+    static ARENA: RefCell<Bump> = RefCell::new(Bump::with_capacity(16 * 1024));
+}
+
+/// Runs `f` with this thread's evaluation arena, freshly reset.
+fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
+    ARENA.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut bump) => {
+            bump.reset();
+            f(&bump)
+        }
+        // Re-entrant use (not expected): fall back to a private arena.
+        Err(_) => f(&Bump::new()),
+    })
+}
+
+/// An evaluation context as handed to the evaluator.
+enum Ctx<'a> {
+    /// A parsed `serde_json` context (Rust/Python API), owned or borrowed.
+    Json(ContextArg<'a>),
+    /// A context parsed straight into the evaluation arena from JSON text
+    /// (WASM exports): strings borrow from the input.
+    Data(&'a DataValue<'a>, &'a Bump),
+}
+
+/// Evaluation context as passed by the caller: owned (values can be moved out)
+/// or borrowed (only the values that are needed get cloned).
+enum ContextArg<'a> {
+    Owned(Value),
+    Borrowed(&'a Value),
+}
+
+impl ContextArg<'_> {
+    fn into_owned(self) -> Value {
+        match self {
+            ContextArg::Owned(value) => value,
+            ContextArg::Borrowed(value) => value.clone(),
+        }
+    }
+}
+
+/// What the targeting rule selected.
+enum Selected {
+    /// `null`: use the default variant.
+    Null,
+    /// A variant name.
+    Variant(String),
+}
 
 /// Validation mode determines how validation errors are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +106,8 @@ pub enum ValidationMode {
 pub struct FlagEvaluator {
     state: Option<ParsingResult>,
     validation_mode: ValidationMode,
-    /// The DataLogic engine with custom operators (created once, reused for all evaluations)
-    logic: DataLogic,
+    /// Handle to the shared datalogic engine with the flagd operators
+    logic: FlagdLogic,
     /// Index-to-flag-key mapping for O(1) evaluate_by_index lookups
     flag_index_map: Vec<String>,
     /// Top-level context keys each targeting flag reads (always including
@@ -62,28 +115,12 @@ pub struct FlagEvaluator {
     required_context_keys: HashMap<String, Box<[String]>>,
 }
 
-/// Evaluation context as passed by the caller: owned (values can be moved out)
-/// or borrowed (only the values that are needed get cloned).
-enum ContextArg<'a> {
-    Owned(Value),
-    Borrowed(&'a Value),
-}
-
-impl ContextArg<'_> {
-    fn into_owned(self) -> Value {
-        match self {
-            ContextArg::Owned(value) => value,
-            ContextArg::Borrowed(value) => value.clone(),
-        }
-    }
-}
-
 impl std::fmt::Debug for FlagEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlagEvaluator")
             .field("state", &self.state)
             .field("validation_mode", &self.validation_mode)
-            .field("logic", &"<DataLogic>")
+            .field("logic", &"<Engine>")
             .field("flag_index_map", &self.flag_index_map)
             .field("required_context_keys", &self.required_context_keys)
             .finish()
@@ -108,8 +145,8 @@ impl FlagEvaluator {
 
     /// Gets a reference to the DataLogic engine.
     /// This allows reusing the engine without recreation overhead.
-    pub fn logic(&self) -> &DataLogic {
-        &self.logic
+    pub fn logic(&self) -> &'static Engine {
+        self.logic.engine()
     }
 
     /// Updates the flag state with a new configuration.
@@ -448,6 +485,22 @@ impl FlagEvaluator {
         expected_type: Option<ExpectedType>,
         needs_enrichment: bool,
     ) -> EvaluationResult {
+        self.evaluate_ctx(
+            flag_key,
+            Ctx::Json(context),
+            expected_type,
+            needs_enrichment,
+        )
+    }
+
+    /// [`Self::evaluate_with_type_check`] over either context form.
+    fn evaluate_ctx(
+        &self,
+        flag_key: &str,
+        context: Ctx<'_>,
+        expected_type: Option<ExpectedType>,
+        needs_enrichment: bool,
+    ) -> EvaluationResult {
         // Get flag and metadata from state - avoid cloning the flag!
         let state = match &self.state {
             Some(s) => s,
@@ -495,7 +548,7 @@ impl FlagEvaluator {
         &self,
         flag: &FeatureFlag,
         flag_key: &str,
-        context: ContextArg<'_>,
+        context: Ctx<'_>,
         needs_enrichment: bool,
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> EvaluationResult {
@@ -541,96 +594,122 @@ impl FlagEvaluator {
             };
         }
 
-        // Conditionally filter and enrich the context
-        let eval_context = if needs_enrichment {
-            let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
-            Self::build_eval_context(flag_key, context, required_keys)
-        } else {
-            context.into_owned()
+        let selected = match self.run_targeting(flag, flag_key, context, needs_enrichment) {
+            Ok(selected) => selected,
+            Err(e) => {
+                return EvaluationResult::error(
+                    ErrorCode::ParseError,
+                    format!("Evaluation error: {}", e),
+                )
+            }
         };
 
-        // Evaluate targeting using the instance's DataLogic engine
-        let eval_result = if let Some(ref compiled) = flag.compiled_targeting {
-            // Fast path: use pre-compiled targeting with evaluate_owned (no JSON serialization)
-            self.logic.evaluate_owned(compiled, eval_context)
-        } else {
-            // Fallback: compile at runtime (for flags created without pre-compilation)
-            let targeting = flag.targeting.as_ref().unwrap();
-            let rule_str = targeting.to_string();
-            let context_str = eval_context.to_string();
-            self.logic.evaluate_json(&rule_str, &context_str)
-        };
-
-        match eval_result {
-            Ok(result) => {
-                // Check if targeting returned null - this means use default variant
-                if result.is_null() {
-                    return match flag.default_variant.as_ref() {
-                        None => EvaluationResult::fallback(flag_key),
-                        Some(value) if value.is_empty() => EvaluationResult::fallback(flag_key),
-                        Some(default_variant) => match flag.variants.get(default_variant) {
-                            Some(value) => {
-                                let result = EvaluationResult::default_result(
-                                    value.clone(),
-                                    default_variant.clone(),
-                                );
-                                Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
-                            }
-                            None => EvaluationResult::error(
-                                ErrorCode::General,
-                                format!(
-                                    "Default variant '{}' not found in flag variants",
-                                    default_variant
-                                ),
-                            ),
-                        },
-                    };
-                }
-
-                // The result should be a variant name (string)
-                // Optimization: avoid clone if result is already a String
-                let variant_name = match result {
-                    JsonValue::String(s) => s,
-                    other => match other.as_str() {
-                        Some(s) => s.to_string(),
-                        None => other.to_string().trim_matches('"').to_string(),
-                    },
-                };
-
-                // Check for empty variant name
-                if variant_name.is_empty() {
-                    return match flag.default_variant.as_ref() {
-                        None => EvaluationResult::fallback(flag_key),
-                        Some(default_variant) if default_variant.is_empty() => {
-                            EvaluationResult::fallback(flag_key)
+        // Check if targeting returned null - this means use default variant
+        let variant_name = match selected {
+            Selected::Null => {
+                return match flag.default_variant.as_ref() {
+                    None => EvaluationResult::fallback(flag_key),
+                    Some(value) if value.is_empty() => EvaluationResult::fallback(flag_key),
+                    Some(default_variant) => match flag.variants.get(default_variant) {
+                        Some(value) => {
+                            let result = EvaluationResult::default_result(
+                                value.clone(),
+                                default_variant.clone(),
+                            );
+                            Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
                         }
-                        Some(_) => EvaluationResult::error(
+                        None => EvaluationResult::error(
                             ErrorCode::General,
                             format!(
-                                "Targeting rule returned empty variant name for flag '{}'",
-                                flag_key
+                                "Default variant '{}' not found in flag variants",
+                                default_variant
                             ),
                         ),
-                    };
-                }
-
-                // Look up the variant value
-                match flag.variants.get(&variant_name) {
-                    Some(value) => {
-                        let result = EvaluationResult::targeting_match(value.clone(), variant_name);
-                        Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
-                    }
-                    None => EvaluationResult::error(
-                        ErrorCode::General,
-                        format!(
-                            "Targeting rule returned variant '{}' which is not defined in flag variants",
-                            variant_name
-                        ),
-                    ),
-                }
+                    },
+                };
             }
-            Err(e) => {
-                EvaluationResult::error(ErrorCode::ParseError, format!("Evaluation error: {}", e))
+            Selected::Variant(name) => name,
+        };
+
+        // Check for empty variant name
+        if variant_name.is_empty() {
+            return match flag.default_variant.as_ref() {
+                None => EvaluationResult::fallback(flag_key),
+                Some(default_variant) if default_variant.is_empty() => {
+                    EvaluationResult::fallback(flag_key)
+                }
+                Some(_) => EvaluationResult::error(
+                    ErrorCode::General,
+                    format!(
+                        "Targeting rule returned empty variant name for flag '{}'",
+                        flag_key
+                    ),
+                ),
+            };
+        }
+
+        // Look up the variant value
+        match flag.variants.get(&variant_name) {
+            Some(value) => {
+                let result = EvaluationResult::targeting_match(value.clone(), variant_name);
+                Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
+            }
+            None => EvaluationResult::error(
+                ErrorCode::General,
+                format!(
+                    "Targeting rule returned variant '{}' which is not defined in flag variants",
+                    variant_name
+                ),
+            ),
+        }
+    }
+
+    /// Evaluates the flag's targeting rule and reads the selected variant.
+    fn run_targeting(
+        &self,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        context: Ctx<'_>,
+        needs_enrichment: bool,
+    ) -> Result<Selected, String> {
+        let engine = self.logic.engine();
+        // Fallback: compile at runtime (for flags created without pre-compilation)
+        let compiled_now;
+        let compiled: &Logic = match flag.compiled_targeting {
+            Some(ref compiled) => compiled,
+            None => {
+                let targeting = flag.targeting.as_ref().unwrap();
+                compiled_now = engine.compile(targeting).map_err(|e| e.to_string())?;
+                &compiled_now
+            }
+        };
+
+        match context {
+            Ctx::Json(context) => {
+                // Conditionally filter and enrich the context
+                let eval_context = if needs_enrichment {
+                    let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
+                    Self::build_eval_context(flag_key, context, required_keys)
+                } else {
+                    context.into_owned()
+                };
+                with_arena(|arena| {
+                    let result = engine
+                        .evaluate(compiled, &eval_context, arena)
+                        .map_err(|e| e.to_string())?;
+                    Ok(selected_of(result))
+                })
+            }
+            Ctx::Data(data, arena) => {
+                let data = if needs_enrichment {
+                    Self::enrich_data(flag_key, data, arena)
+                } else {
+                    data
+                };
+                let result = engine
+                    .evaluate(compiled, data, arena)
+                    .map_err(|e| e.to_string())?;
+                Ok(selected_of(result))
             }
         }
     }
@@ -759,7 +838,7 @@ impl FlagEvaluator {
                 let result = self.evaluate_flag_core(
                     flag,
                     flag_key,
-                    ContextArg::Owned(Value::Object(Map::new())),
+                    Ctx::Json(ContextArg::Owned(Value::Object(Map::new()))),
                     false,
                     &parsing_result.flag_set_metadata,
                 );
@@ -778,7 +857,7 @@ impl FlagEvaluator {
                 let result = self.evaluate_flag_core(
                     flag,
                     flag_key,
-                    ContextArg::Owned(Value::Object(Map::new())),
+                    Ctx::Json(ContextArg::Owned(Value::Object(Map::new()))),
                     false,
                     &parsing_result.flag_set_metadata,
                 );
@@ -882,8 +961,41 @@ impl FlagEvaluator {
         Value::Object(enriched)
     }
 
+    /// [`Self::build_eval_context`] (unfiltered) for an arena context: a new top-level object
+    /// with every input entry except `$flagd`, then `$flagd` and, if the
+    /// input had none, an empty `targetingKey`. A non-object context
+    /// becomes an object holding only those.
+    fn enrich_data<'a>(
+        flag_key: &str,
+        context: &'a DataValue<'a>,
+        arena: &'a Bump,
+    ) -> &'a DataValue<'a> {
+        let entries = context.as_object().unwrap_or(&[]);
+        let mut out: Vec<(&'a str, DataValue<'a>)> = Vec::with_capacity(entries.len() + 2);
+        let mut has_targeting_key = false;
+        for (key, value) in entries {
+            if *key == "$flagd" {
+                continue;
+            }
+            has_targeting_key |= *key == "targetingKey";
+            out.push((key, *value));
+        }
+        let flagd = arena.object(&[
+            ("flagKey", DataValue::String(arena.alloc_str(flag_key))),
+            (
+                "timestamp",
+                DataValue::from_i64(crate::get_current_time() as i64),
+            ),
+        ]);
+        out.push(("$flagd", *flagd));
+        if !has_targeting_key {
+            out.push(("targetingKey", DataValue::String("")));
+        }
+        arena.object(&out)
+    }
+
     /// Merges flag-set metadata with flag-level metadata.
-    fn merge_metadata(
+    pub(crate) fn merge_metadata(
         flag_set_metadata: &HashMap<String, JsonValue>,
         flag_metadata: &HashMap<String, JsonValue>,
     ) -> Option<HashMap<String, JsonValue>> {
@@ -980,6 +1092,93 @@ impl FlagEvaluator {
         self.evaluate_with_type_check(flag_key, ContextArg::Owned(context), None, needs_enrichment)
     }
 
+    /// [`Self::evaluate_flag_by_index`] for a context given as JSON text: the
+    /// context is parsed straight into the evaluation arena (no
+    /// `serde_json::Value`), and enriched there unless it carries `$flagd`.
+    pub fn evaluate_flag_by_index_str(&self, index: u32, context: &str) -> EvaluationResult {
+        let flag_key = match self.flag_index_map.get(index as usize) {
+            Some(key) => key.as_str(),
+            None => {
+                return EvaluationResult::error(
+                    ErrorCode::FlagNotFound,
+                    format!("No flag at index {}", index),
+                );
+            }
+        };
+        self.evaluate_flag_str(flag_key, context, false)
+    }
+
+    /// Evaluates a flag against a context given as JSON text (empty text is
+    /// no context). With `always_enrich` the context is always enriched with
+    /// `$flagd` / `targetingKey` (like [`Self::evaluate_flag`]); otherwise
+    /// only when it has no `$flagd` (like [`Self::evaluate_flag_pre_enriched`]).
+    pub fn evaluate_flag_str(
+        &self,
+        flag_key: &str,
+        context: &str,
+        always_enrich: bool,
+    ) -> EvaluationResult {
+        with_arena(|arena| {
+            let data: &DataValue<'_> = if context.is_empty() {
+                arena.null()
+            } else {
+                match DataValue::from_str(context, arena) {
+                    Ok(v) => arena.alloc(v),
+                    Err(e) => {
+                        return EvaluationResult::error(
+                            ErrorCode::ParseError,
+                            format!("Failed to parse context JSON: {}", e),
+                        )
+                    }
+                }
+            };
+            let needs_enrichment = always_enrich
+                || !data
+                    .as_object()
+                    .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
+            self.evaluate_ctx(flag_key, Ctx::Data(data, arena), None, needs_enrichment)
+        })
+    }
+
+    /// Evaluates a standalone flag (not part of this evaluator's state) against
+    /// a context given as JSON text, enriched unless it carries `$flagd`.
+    /// The flag's metadata is used as-is (callers merge flag-set metadata into
+    /// it beforehand). Used by the per-instance compile cache
+    /// ([`crate::compile_cache`]).
+    pub fn evaluate_detached_str(
+        &self,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        context: &str,
+    ) -> EvaluationResult {
+        let no_flag_set_metadata = HashMap::new();
+        with_arena(|arena| {
+            let data: &DataValue<'_> = if context.is_empty() {
+                arena.null()
+            } else {
+                match DataValue::from_str(context, arena) {
+                    Ok(v) => arena.alloc(v),
+                    Err(e) => {
+                        return EvaluationResult::error(
+                            ErrorCode::ParseError,
+                            format!("Failed to parse context JSON: {}", e),
+                        )
+                    }
+                }
+            };
+            let needs_enrichment = !data
+                .as_object()
+                .is_some_and(|o| o.iter().any(|(k, _)| *k == "$flagd"));
+            self.evaluate_flag_core(
+                flag,
+                flag_key,
+                Ctx::Data(data, arena),
+                needs_enrichment,
+                &no_flag_set_metadata,
+            )
+        })
+    }
+
     /// Builds required_context_keys and flag_indices maps from parsed flag config.
     ///
     /// Returns (required_context_keys, flag_indices, index_to_key_vec).
@@ -1055,170 +1254,63 @@ enum ExpectedType {
     Object,
 }
 
+/// Reads a targeting result as a variant selection.
+fn selected_of(result: &DataValue<'_>) -> Selected {
+    match result {
+        DataValue::Null => Selected::Null,
+        DataValue::String(s) => Selected::Variant((*s).to_string()),
+        other => Selected::Variant(other.to_string().trim_matches('"').to_string()),
+    }
+}
+
 /// Extracts the set of user-context keys that a compiled targeting rule references.
 ///
 /// Returns `None` if the keys the rule reads cannot be determined statically,
 /// meaning the host must send the full context: whole-context reads
 /// (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`),
-/// non-literal `missing` / `missing_some` key lists, and unknown custom
-/// operators. Returns `Some(keys)` otherwise.
+/// non-literal `missing` / `missing_some` key lists, and custom operators
+/// other than the flagd ones. Returns `Some(keys)` otherwise.
 ///
 /// The returned keys are top-level context field names (first path segment),
 /// excluding `$flagd` (injected by enrichment). `targetingKey` is always
 /// included since the fractional operator uses it.
-pub fn extract_required_context_keys(compiled: &CompiledLogic) -> Option<HashSet<String>> {
+///
+/// Built on datalogic's [`Logic::facts`], which already lists the keys of
+/// literal `missing` / `missing_some` arguments, keeps `val` / `exists` paths
+/// as single literal keys, and flags computed paths.
+pub fn extract_required_context_keys(compiled: &Logic) -> Option<HashSet<String>> {
+    let facts = compiled.facts();
+    if facts.has_computed_reads() {
+        return None;
+    }
+    // `reads_complete` is false for every context-reading custom operator,
+    // including `fractional`; only the flagd operators are known to read the
+    // context through their arguments plus `targetingKey` / `$flagd.flagKey`.
+    if facts
+        .custom_operators()
+        .iter()
+        .any(|op| !CONTEXT_SAFE_CUSTOM_OPERATORS.contains(&op.as_str()))
+    {
+        return None;
+    }
     let mut keys = HashSet::new();
     // Always include targetingKey (used by fractional operator)
     keys.insert("targetingKey".to_string());
-
-    if walk_node_for_vars(&compiled.root, &mut keys) {
-        Some(keys)
-    } else {
-        // Rule accesses entire context — host must send everything
-        None
+    for path in facts.reads() {
+        let first = path.segments().first()?; // the root: entire context access
+        insert_context_key(&mut keys, first);
     }
-}
-
-/// Recursively walks a CompiledNode tree to collect referenced variable paths.
-///
-/// Returns `false` if the rule may read keys that cannot be determined statically
-/// (meaning "send all context").
-#[allow(unreachable_patterns)] // forward-compatibility: new CompiledNode variants in future datalogic-rs versions
-fn walk_node_for_vars(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
-    match node {
-        CompiledNode::Value { .. } => true,
-
-        CompiledNode::Array { nodes } => {
-            for n in nodes.iter() {
-                if !walk_node_for_vars(n, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        CompiledNode::BuiltinOperator { opcode, args } => {
-            // datalogic-rs compiles every var/val/exists with a literal path into a
-            // CompiledVar / CompiledExists node (handled below). One that is still a
-            // BuiltinOperator has a path computed at runtime, e.g.
-            // {"var": {"var": "which"}} or {"var": {"cat": [...]}}, or a form such as
-            // {"val": ""} / {"var": null} that reads the whole context. Any key may be
-            // read, so the host must send everything.
-            if matches!(opcode, OpCode::Var | OpCode::Val | OpCode::Exists) {
-                return false;
-            }
-            // missing / missing_some take key names as plain strings, not var nodes.
-            // {"missing": ["a", "b"]} or {"missing": [["a", "b"]]}: every arg is a
-            // key name or a list of key names.
-            if *opcode == OpCode::Missing {
-                return args.iter().all(|arg| collect_literal_key_names(arg, keys));
-            }
-            // {"missing_some": [min, ["a", "b"]]}: only the second arg holds key names.
-            if *opcode == OpCode::MissingSome {
-                return match &args[..] {
-                    [min, names, ..] => {
-                        walk_node_for_vars(min, keys) && collect_literal_key_names(names, keys)
-                    }
-                    // Fewer than two args: evaluates to [] without reading the context.
-                    _ => args.iter().all(|arg| walk_node_for_vars(arg, keys)),
-                };
-            }
-            // Walk all args
-            for arg in args.iter() {
-                if !walk_node_for_vars(arg, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        CompiledNode::CustomOperator(data) => {
-            // Only operators known to read the context through their arguments (plus
-            // fractional's implicit targetingKey / $flagd.flagKey, which are always
-            // provided) can be analysed. Anything else may read any key.
-            if !CONTEXT_SAFE_CUSTOM_OPERATORS.contains(&data.name.as_str()) {
-                return false;
-            }
-            for arg in data.args.iter() {
-                if !walk_node_for_vars(arg, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        CompiledNode::StructuredObject(data) => {
-            for (_, field_node) in data.fields.iter() {
-                if !walk_node_for_vars(field_node, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        // datalogic-rs 4.0.18: dedicated compiled var node (replaces BuiltinOperator { opcode: Var })
-        CompiledNode::CompiledVar {
-            segments,
-            default_value,
-            ..
-        } => {
-            // Segments are pre-split: var splits "a.b" into ["a", "b"], while val and
-            // exists keep "a.b" as one literal key. The first segment is the
-            // top-level context key either way.
-            let Some(first) = segments.first() else {
-                return false; // {"var": ""} — entire context access
-            };
-            insert_context_key(keys, &segment_key(first));
-            if let Some(default) = default_value {
-                if !walk_node_for_vars(default, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        // datalogic-rs 4.0.18: dedicated compiled exists node
-        CompiledNode::CompiledExists(data) => {
-            let Some(first) = data.segments.first() else {
-                return false;
-            };
-            insert_context_key(keys, &segment_key(first));
-            true
-        }
-
-        // datalogic-rs 4.0.18: split with pre-compiled regex — walk args only
-        CompiledNode::CompiledSplitRegex(data) => {
-            for arg in data.args.iter() {
-                if !walk_node_for_vars(arg, keys) {
-                    return false;
-                }
-            }
-            true
-        }
-
-        // datalogic-rs 4.0.18: throw node — no variable references
-        CompiledNode::CompiledThrow(_) => true,
-
-        // Forward-compatibility: unknown future variants treated as needing full context.
-        _ => false,
-    }
+    Some(keys)
 }
 
 /// Custom operators whose context reads are covered by walking their arguments.
 ///
 /// `fractional` also reads `targetingKey` and `$flagd.flagKey` from the root
 /// context when no bucketing key is given; both are always part of the
-/// filtered context. `sem_ver` resolves `{"var": ...}` arguments, which are
-/// walked like any other var node.
-const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] = &["fractional", "sem_ver"];
-
-/// Returns the context key a path segment refers to.
-fn segment_key(segment: &PathSegment) -> String {
-    match segment {
-        PathSegment::Field(f) | PathSegment::FieldOrIndex(f, _) => f.as_ref().to_string(),
-        PathSegment::Index(i) => i.to_string(),
-    }
-}
+/// filtered context. `sem_ver`, `starts_with` and `ends_with` only read their
+/// (evaluated) arguments, whose var reads datalogic reports like any other.
+const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] =
+    &["fractional", "sem_ver", "starts_with", "ends_with"];
 
 /// Records a top-level context key as required.
 ///
@@ -1228,31 +1320,6 @@ fn insert_context_key(keys: &mut HashSet<String>, key: &str) {
     if key != "$flagd" {
         keys.insert(key.to_string());
     }
-}
-
-/// Collects the key names passed to `missing` / `missing_some`.
-///
-/// The operators read dotted paths (`"user.tier"`) from the context, so the
-/// top-level key is the first segment. Returns `false` if the names are not a
-/// literal (string or array of strings) and are only known at runtime.
-fn collect_literal_key_names(node: &CompiledNode, keys: &mut HashSet<String>) -> bool {
-    let CompiledNode::Value { value } = node else {
-        return false;
-    };
-    let mut insert = |path: &str| {
-        // An empty path resolves to the whole context, which always exists.
-        if path.is_empty() {
-            return;
-        }
-        insert_context_key(keys, path.split('.').next().unwrap_or(path));
-    };
-    match value {
-        JsonValue::String(path) => insert(path.as_str()),
-        JsonValue::Array(items) => items.iter().filter_map(|v| v.as_str()).for_each(insert),
-        // Other literals are ignored by the operators.
-        _ => {}
-    }
-    true
 }
 
 #[cfg(test)]
@@ -1295,10 +1362,12 @@ mod tests {
             required_keys(json!({"var": {"cat": ["user.", {"var": "field"}]}})),
             None
         );
-        // A path built from literals only is constant-folded into a static path.
+        // datalogic-rs 5 folds the `cat` into a literal but keeps the `var`
+        // lookup dynamic (datalogic-rs 4 folded it into a static path), so a
+        // path built from literals only also falls back to the full context.
         assert_eq!(
             required_keys(json!({"var": {"cat": ["user", ".", "tier"]}})),
-            keys(&["targetingKey", "user"])
+            None
         );
         assert_eq!(
             required_keys(json!({"var": [{"var": "which"}, "fallback"]})),

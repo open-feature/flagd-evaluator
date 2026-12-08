@@ -38,11 +38,6 @@ This project adheres to the [OpenFeature Code of Conduct](https://github.com/ope
 
 ### Optional Tools
 
-- **wasm-opt**: For optimizing WASM output size
-  ```bash
-  cargo install wasm-opt
-  ```
-
 - **cargo-watch**: For automatic rebuilding during development
   ```bash
   cargo install cargo-watch

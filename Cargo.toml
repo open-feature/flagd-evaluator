@@ -17,9 +17,9 @@ categories = ["wasm", "web-programming"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-datalogic-rs = "=4.0.21"
+datalogic-rs = { version = "=5.9.0", default-features = false, features = ["serde_json", "ext-array", "ext-object", "ext-control", "ext-math", "error-handling"] }
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
-serde_json = { version = "1.0", features = ["alloc", "float_roundtrip"], default-features = false }
+serde_json = { version = "1.0", features = ["alloc", "float_roundtrip", "raw_value"], default-features = false }
 boon = "0.6"
 murmurhash3 = "0.0.5"
 thiserror = "2.0"
@@ -74,11 +74,13 @@ name = "unified"
 harness = false
 
 [profile.release]
-# Optimize for speed instead of size for better runtime performance
-opt-level = 2
+# opt-level 3 + one codegen unit: half the WASM size of opt-level 2 with 16
+# units, and the same speed or faster on wazero, Endive and Endive Redline.
+# Releases ship this output as-is (no wasm-opt), so tests, benchmarks and
+# releases all use the same binary.
+opt-level = 3
 lto = true
-codegen-units = 16
+codegen-units = 1
 strip = true
 panic = "abort"
-
 
