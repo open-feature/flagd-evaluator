@@ -68,8 +68,12 @@ cargo build --release
 ### WASM Build
 
 ```bash
-cargo build --target wasm32-unknown-unknown --release
+./scripts/build-wasm.sh
 ```
+
+The script runs `cargo build --target wasm32-unknown-unknown --no-default-features --release --lib`
+and remaps `$CARGO_HOME` and the checkout path out of the binary, so the same commit builds a
+byte-identical WASM on every machine. Use it when updating the committed `flagd_evaluator.wasm`.
 
 The WASM file will be located at: `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`
 
@@ -256,7 +260,7 @@ git commit -m "docs: update API examples in README"
    cargo fmt
    cargo clippy -- -D warnings
    cargo test
-   cargo build --target wasm32-unknown-unknown --release
+   ./scripts/build-wasm.sh
    ```
 
 5. **Commit with meaningful messages** (see [Commit Message Guidelines](#commit-message-guidelines))

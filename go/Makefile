@@ -2,7 +2,7 @@
 
 # Build the WASM binary from the Rust source
 wasm:
-	cd .. && cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+	../scripts/build-wasm.sh
 	cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm .
 
 # Run tests

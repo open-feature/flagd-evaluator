@@ -4,8 +4,7 @@ WASM_TARGET = flagd_evaluator.wasm
 .PHONY: wasm build test bench clean
 
 wasm:
-	cargo build --manifest-path $(WASM_SRC)/Cargo.toml \
-		--target wasm32-unknown-unknown --no-default-features --release --lib
+	$(WASM_SRC)/scripts/build-wasm.sh
 	cp $(WASM_SRC)/target/wasm32-unknown-unknown/release/flagd_evaluator.wasm $(WASM_TARGET)
 
 build: wasm

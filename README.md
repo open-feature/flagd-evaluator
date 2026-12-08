@@ -186,8 +186,8 @@ operator return `null`.
 cargo build
 cargo test
 
-# WASM build
-cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+# WASM build (remaps local paths, so the binary is reproducible)
+./scripts/build-wasm.sh
 
 # Lint (required before commit)
 cargo fmt && cargo clippy -- -D warnings

@@ -220,8 +220,8 @@ Launch multiple agents **in parallel** when their work is independent. This maxi
 # Native build (for development/testing)
 cargo build
 
-# WASM build (for production)
-cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+# WASM build (for production; remaps local paths, so the binary is reproducible)
+./scripts/build-wasm.sh
 
 # Python bindings
 cd python && uv sync --group dev && maturin develop

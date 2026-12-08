@@ -69,7 +69,7 @@ jobs:
             ${{ runner.os }}-cargo-release-pr-
 
       - name: Build WASM
-        run: cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+        run: ./scripts/build-wasm.sh
 
       - name: Copy WASM to repo root
         run: |
@@ -180,7 +180,7 @@ jobs:
             ${{ runner.os }}-cargo-release-
 
       - name: Build WASM
-        run: cargo build --target wasm32-unknown-unknown --no-default-features --release --lib
+        run: ./scripts/build-wasm.sh
 
       - name: Generate checksums
         run: |

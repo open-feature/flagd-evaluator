@@ -115,7 +115,8 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 ## Building
 
 ```bash
-# Build WASM from Rust source (requires Rust toolchain)
+# Build WASM from Rust source (requires Rust toolchain); runs ../scripts/build-wasm.sh,
+# which remaps local paths so the binary matches the committed one byte for byte
 make wasm
 
 # Run tests

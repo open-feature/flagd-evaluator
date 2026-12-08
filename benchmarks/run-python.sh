@@ -18,7 +18,7 @@ RESULTS="$ROOT/benchmarks/results"
 mkdir -p "$RESULTS"
 
 echo "==> building WASM module"
-(cd "$ROOT" && cargo build --target wasm32-unknown-unknown --no-default-features --release --lib)
+"$ROOT/scripts/build-wasm.sh"
 cp "$ROOT/target/wasm32-unknown-unknown/release/flagd_evaluator.wasm" "$PY_DIR/flagd_evaluator_wasm/"
 
 echo "==> syncing venv and building release extension"
