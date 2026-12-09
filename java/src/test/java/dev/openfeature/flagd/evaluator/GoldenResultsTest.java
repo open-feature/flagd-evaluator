@@ -50,6 +50,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class GoldenResultsTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    /** The reasons the core itself reports (as this wrapper reports them). */
+    private static final Set<Object> CORE_REASONS = Set.of(
+            "STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK");
     private static final Path ROOT = Paths.get("..").toAbsolutePath().normalize();
 
     @ParameterizedTest(name = "compileCache={0}, bytecode={1}, spawned={2}")
@@ -90,7 +93,13 @@ class GoldenResultsTest {
                         String raw = context == null ? null : MAPPER.writeValueAsString(context);
                         assertThat(canonical(evaluator.evaluateFlag(Object.class, key, raw)))
                                 .as("raw %s %s %s", path.getFileName(), key, context).isEqualTo(want);
-                        outcomes.add(want.get("reason") + "/" + want.get("errorCode") + "/"
+                        Object reason = want.get("reason");
+                        // A resolve rule's own reason, decoded from the binary result's extras.
+                        boolean custom = !CORE_REASONS.contains(reason)
+                                || ("FALLBACK".equals(reason) && want.get("variant") != null)
+                                || ("DISABLED".equals(reason) && want.get("errorCode") == null)
+                                || ("ERROR".equals(reason) && want.get("errorCode") == null);
+                        outcomes.add((custom ? "CUSTOM" : reason) + "/" + want.get("errorCode") + "/"
                                 + (want.get("variant") != null));
                         checked++;
                     }
@@ -110,7 +119,10 @@ class GoldenResultsTest {
                 "DISABLED/FLAG_NOT_FOUND/false",
                 "ERROR/PARSE_ERROR/false",
                 "ERROR/GENERAL/false",
-                "ERROR/FLAG_NOT_FOUND/false");
+                "ERROR/FLAG_NOT_FOUND/false",
+                // resolve extras: rule reasons with and without a variant.
+                "CUSTOM/null/true",
+                "CUSTOM/null/false");
         assertThat(checked).isGreaterThan(skipped ? 100 : 1000);
     }
 
@@ -284,6 +296,90 @@ class GoldenResultsTest {
     }
 
     @Test
+    void decodesResolveExtras() throws Exception {
+        BinaryResult.Flag flag = BinaryResult.Flag.fromTableEntry(FlagEvaluator.OBJECT_MAPPER, MAPPER.readTree(
+                "{\"key\":\"f\",\"variants\":[[\"off\",false],[\"on\",true]],"
+                        + "\"flagMetadata\":{\"team\":\"x\",\"details\":\"flag\",\"version\":3}}"));
+        int code = 1 | (2 << 24) | BinaryResult.HAS_MESSAGE;
+        assertThat(BinaryResult.hasExtras(code)).isTrue();
+        EvaluationResult<Object> r = BinaryResult.decode(code, flag);
+        assertThat(BinaryResult.applyExtras(r,
+                "{\"reason\":\"FALLBACK\",\"metadata\":{\"details\":\"rule\",\"share\":0.25,\"n\":7,\"b\":true}}",
+                flag, FlagEvaluator.OBJECT_MAPPER)).isTrue();
+        assertThat(r.getValue()).isEqualTo(true);
+        assertThat(r.getVariant()).isEqualTo("on");
+        assertThat(r.getReason()).isEqualTo("FALLBACK");
+        assertThat(r.getErrorCode()).isNull();
+        assertThat(r.getErrorMessage()).isNull();
+        ImmutableMetadata md = r.getFlagMetadata();
+        assertThat(md.getString("details")).isEqualTo("rule");
+        assertThat(md.getString("team")).isEqualTo("x");
+        assertThat(md.getInteger("version")).isEqualTo(3);
+        assertThat(md.getDouble("share")).isEqualTo(0.25);
+        assertThat(md.getInteger("n")).isEqualTo(7);
+        assertThat(md.getBoolean("b")).isTrue();
+        // The table's metadata is unchanged.
+        assertThat(flag.flagMetadata.getString("details")).isEqualTo("flag");
+        assertThat(flag.flagMetadata.asUnmodifiableMap()).doesNotContainKey("share");
+
+        // Metadata only: the base reason stays.
+        EvaluationResult<Object> mdOnly = BinaryResult.decode(code, flag);
+        assertThat(BinaryResult.applyExtras(mdOnly, "{\"metadata\":{\"details\":\"x\"}}", flag,
+                FlagEvaluator.OBJECT_MAPPER)).isTrue();
+        assertThat(mdOnly.getReason()).isEqualTo("TARGETING_MATCH");
+        assertThat(mdOnly.getFlagMetadata().getString("details")).isEqualTo("x");
+
+        // An error code with the message flag is an error message, not extras.
+        int error = BinaryResult.NO_VARIANT | (4 << 24) | (4 << 27) | BinaryResult.HAS_MESSAGE;
+        assertThat(BinaryResult.hasExtras(error)).isFalse();
+        assertThat(BinaryResult.applyExtras(BinaryResult.decode(code, flag), "not json", flag,
+                FlagEvaluator.OBJECT_MAPPER)).isFalse();
+        assertThat(BinaryResult.applyExtras(BinaryResult.decode(code, flag), "{\"reason\":1}", flag,
+                FlagEvaluator.OBJECT_MAPPER)).isFalse();
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void passesResolveReasonsThroughWithoutChangingTheOutcome(boolean compileCache) throws Exception {
+        String config = "{\"metadata\": {\"flagSetId\": \"set\"}, \"flags\": {"
+                + "\"f\": {\"state\": \"ENABLED\", \"defaultVariant\": \"off\","
+                + " \"variants\": {\"on\": true, \"off\": false},"
+                + " \"targeting\": {\"resolve\": [\"on\", {\"var\": \"reason\"}, [[\"details\", \"rule\"]]]}},"
+                + "\"nodef\": {\"state\": \"ENABLED\", \"variants\": {\"on\": true},"
+                + " \"targeting\": {\"resolve\": [null, {\"var\": \"reason\"}]}}}}";
+        try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
+            evaluator.updateState(config);
+            for (String reason : List.of("FALLBACK", "DISABLED", "ERROR", "DEFAULT", "STATIC", "UNKNOWN")) {
+                EvaluationContext ctx = toContext(Map.of("reason", reason));
+                ProviderEvaluation<Boolean> typed = evaluator.resolveBooleanValue("f", false, ctx);
+                assertThat(typed.getValue()).as(reason).isTrue();
+                assertThat(typed.getVariant()).as(reason).isEqualTo("on");
+                assertThat(typed.getReason()).as(reason).isEqualTo(reason);
+                assertThat(typed.getErrorCode()).as(reason).isNull();
+                assertThat(typed.getFlagMetadata().getString("details")).isEqualTo("rule");
+                assertThat(typed.getFlagMetadata().getString("flagSetId")).isEqualTo("set");
+                EvaluationResult<Boolean> r = evaluator.evaluateFlag(Boolean.class, "f", ctx);
+                assertThat(r.getReason()).as(reason).isEqualTo(reason);
+                assertThat(r.getErrorMessage()).isNull();
+
+                // A null variant without a default variant: no value, the rule's reason as is.
+                ProviderEvaluation<Boolean> none = evaluator.resolveBooleanValue("nodef", false, ctx);
+                assertThat(none.getValue()).as(reason).isFalse();
+                assertThat(none.getVariant()).isNull();
+                assertThat(none.getReason()).as(reason).isEqualTo(reason);
+                assertThat(none.getErrorCode()).isNull();
+            }
+            // Without a rule reason, the core's FALLBACK is still reported as DEFAULT.
+            ProviderEvaluation<Boolean> base = evaluator.resolveBooleanValue("nodef", false, new MutableContext());
+            assertThat(base.getReason()).isEqualTo("DEFAULT");
+            // The type check still applies to a rule reason spelled DISABLED.
+            ProviderEvaluation<String> mismatch = evaluator.resolveStringValue("f", "x",
+                    toContext(Map.of("reason", "DISABLED")));
+            assertThat(mismatch.getErrorCode()).isEqualTo(dev.openfeature.sdk.ErrorCode.TYPE_MISMATCH);
+        }
+    }
+
+    @Test
     void readsPayloadVariantsInPayloadOrder() throws Exception {
         BinaryResult.Flag flag = BinaryResult.Flag.fromPayload(FlagEvaluator.OBJECT_MAPPER, MAPPER.readTree(
                 "{\"state\":\"ENABLED\",\"variants\":{\"B\":1,\"a\":2.5,\"é\":null},\"metadata\":{}}"));
@@ -320,8 +416,10 @@ class GoldenResultsTest {
         for (String field : List.of("value", "variant", "reason", "errorCode", "errorMessage", "flagMetadata")) {
             m.put(field, result.get(field));
         }
-        // The wrapper reports the core's FALLBACK as DEFAULT (FlagEvaluator.normalizeReason).
-        if ("FALLBACK".equals(m.get("reason"))) {
+        // The wrapper reports the core's FALLBACK as DEFAULT (FlagEvaluator.normalizeReason). The
+        // core's own FALLBACK never has a variant; a FALLBACK with one is a resolve rule's reason,
+        // passed through as is.
+        if ("FALLBACK".equals(m.get("reason")) && m.get("variant") == null) {
             m.put("reason", "DEFAULT");
         }
         try {

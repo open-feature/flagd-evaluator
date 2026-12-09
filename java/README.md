@@ -111,6 +111,11 @@ selected none), the core reports `FALLBACK` with no value and no variant. The Ja
 it as `DEFAULT`, as Java's flagd-core does; the result has no value and no variant, and the
 flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's default.
 
+A `resolve` targeting rule may give its own reason and metadata. The reason is free-form and
+reported as is, `FALLBACK` included (only the core's own `FALLBACK` becomes `DEFAULT`); a rule
+reason spelled like a standard one (`DISABLED`, `ERROR`) is still a successful result with the
+selected value. The rule's metadata is merged over the flag set and flag metadata.
+
 `UpdateStateResult`: `isSuccess()`, `getError()`, `getChangedFlags()`, `getPreEvaluated()`,
 `getRequiredContextKeys()`, `getFlagIndices()`, `getFlagSetMetadata()`.
 
@@ -149,7 +154,8 @@ flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's d
   filtered to the flag's `requiredContextKeys` when they are known. The host passes the current
   Unix time as the `timestamp` argument of `evaluate_by_index_bin`; the module adds `$flagd` and a
   default `targetingKey`. The result comes back as one `i32` code that the host rebuilds with the
-  variant table. The module imports no host functions. The ABI is described in
+  variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
+  read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
 - **Updates** load and validate the configuration on one new instance, spawned at the current
   generation, so the changed flags are computed against the current state. On failure it is

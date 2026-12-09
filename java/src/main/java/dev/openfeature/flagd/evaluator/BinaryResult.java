@@ -17,6 +17,11 @@ import java.util.Map;
  * non-negative {@code i32} instead of a JSON result: the variant index in bits 0–23, the reason in
  * 24–26, the error code in 27–29 and a has-message flag in bit 30. The host rebuilds the result
  * from the code and the flag's {@link Flag variant table entry}.
+ *
+ * <p>The message of a code with the flag set is the error message when the code has an error code.
+ * Without one, the result came from a {@code resolve} targeting result, and the message is its
+ * extras, {@code {"reason":..., "metadata":{...}}} (both optional): the reason replaces the
+ * reported reason as is, and the metadata is merged over the table's (see {@link #applyExtras}).
  */
 final class BinaryResult {
 
@@ -50,8 +55,15 @@ final class BinaryResult {
         final boolean[] copy;
         /** Null when the flag has no metadata. Immutable, so it is shared. */
         final ImmutableMetadata flagMetadata;
+        /** The metadata as bound from JSON, the base of a {@code resolve} result's metadata. */
+        final Map<String, Object> rawMetadata;
 
         Flag(List<String> names, List<Object> values, ImmutableMetadata flagMetadata) {
+            this(names, values, flagMetadata, null);
+        }
+
+        Flag(List<String> names, List<Object> values, ImmutableMetadata flagMetadata,
+             Map<String, Object> rawMetadata) {
             this.names = names.toArray(new String[0]);
             this.values = values.toArray();
             this.copy = new boolean[this.values.length];
@@ -59,6 +71,7 @@ final class BinaryResult {
                 copy[i] = this.values[i] instanceof Map || this.values[i] instanceof List;
             }
             this.flagMetadata = flagMetadata;
+            this.rawMetadata = rawMetadata;
         }
 
         /**
@@ -74,7 +87,8 @@ final class BinaryResult {
                 names.add(pair.get(0).asText());
                 values.add(value(mapper, pair.get(1)));
             }
-            return new Flag(names, values, metadata(mapper, entry.get("flagMetadata")));
+            JsonNode metadata = entry.get("flagMetadata");
+            return new Flag(names, values, metadata(mapper, metadata), rawMetadata(mapper, metadata));
         }
 
         /**
@@ -92,7 +106,8 @@ final class BinaryResult {
                 names.add(e.getKey());
                 values.add(value(mapper, e.getValue()));
             }
-            return new Flag(names, values, metadata(mapper, payload.get("metadata")));
+            JsonNode metadata = payload.get("metadata");
+            return new Flag(names, values, metadata(mapper, metadata), rawMetadata(mapper, metadata));
         }
 
         private static Object value(ObjectMapper mapper, JsonNode node) throws JsonProcessingException {
@@ -105,6 +120,15 @@ final class BinaryResult {
                 return null;
             }
             return mapper.treeToValue(node, ImmutableMetadata.class);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Map<String, Object> rawMetadata(ObjectMapper mapper, JsonNode node)
+                throws JsonProcessingException {
+            if (node == null || node.isNull() || (node.isObject() && node.size() == 0)) {
+                return null;
+            }
+            return java.util.Collections.unmodifiableMap(mapper.treeToValue(node, Map.class));
         }
     }
 
@@ -150,6 +174,51 @@ final class BinaryResult {
 
     static boolean hasMessage(int code) {
         return (code & HAS_MESSAGE) != 0;
+    }
+
+    /** Whether the code carries {@code resolve} extras: the message flag without an error code. */
+    static boolean hasExtras(int code) {
+        return (code & HAS_MESSAGE) != 0 && ((code >>> ERROR_SHIFT) & FIELD_MASK) == 0;
+    }
+
+    /**
+     * Applies the extras of a {@code resolve} result (the message of a code for which
+     * {@link #hasExtras} is true) to the decoded result: the rule's reason replaces the reason as
+     * is (no FALLBACK to DEFAULT mapping), and the rule's metadata is merged over a copy of the
+     * table's metadata into a new {@link ImmutableMetadata}, numbers bound as the table's are.
+     *
+     * @return false when the message is not the documented extras JSON
+     */
+    @SuppressWarnings("unchecked")
+    static boolean applyExtras(EvaluationResult<?> result, String message, Flag flag, ObjectMapper mapper) {
+        final JsonNode extras;
+        try {
+            extras = mapper.readTree(message);
+        } catch (JsonProcessingException e) {
+            return false;
+        }
+        if (extras == null || !extras.isObject()) {
+            return false;
+        }
+        JsonNode reason = extras.get("reason");
+        JsonNode metadata = extras.get("metadata");
+        if ((reason != null && !reason.isTextual()) || (metadata != null && !metadata.isObject())) {
+            return false;
+        }
+        if (reason != null) {
+            result.setReason(reason.asText());
+        }
+        if (metadata != null) {
+            Map<String, Object> merged = flag.rawMetadata != null
+                    ? new LinkedHashMap<>(flag.rawMetadata) : new LinkedHashMap<>();
+            try {
+                merged.putAll(mapper.treeToValue(metadata, Map.class));
+            } catch (JsonProcessingException e) {
+                return false;
+            }
+            result.setFlagMetadata(mapper.convertValue(merged, ImmutableMetadata.class));
+        }
+        return true;
     }
 
     private static boolean carriesMetadata(String reason) {
