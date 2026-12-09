@@ -70,6 +70,19 @@ def _report_fallback_as_default(result: dict) -> dict:
     return result
 
 
+def _fresh_cached_result(cached: dict) -> dict:
+    """A copy of a pre-evaluated result that the caller may mutate: a shallow
+    copy, with a dict or list value and the metadata copied as well."""
+    result = cached.copy()
+    value = result.get("value")
+    if isinstance(value, (dict, list)):
+        result["value"] = _clone_json(value)
+    metadata = result.get("flagMetadata")
+    if metadata is not None:
+        result["flagMetadata"] = _clone_json(metadata)
+    return result
+
+
 def _clone_json(value):
     """Deep copy of a JSON value (dicts, lists and immutable scalars only).
 
@@ -290,6 +303,10 @@ class WasmFlagEvaluator:
     and the generation is swapped under it, so every evaluation sees either
     the old or the new generation. Updates are serialized with a second lock
     and load in their own instance, so evaluations go on while one loads.
+
+    ``close()`` waits for a running update and evaluation, then drops the
+    instance, the snapshot and the host-side caches; later evaluations and
+    updates raise ``RuntimeError``. Closing twice is a no-op.
     """
 
     def __init__(self, *, permissive: bool = False):
@@ -382,6 +399,9 @@ class WasmFlagEvaluator:
         """
         config_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
         with self._update_lock:
+            # close() takes the update lock first, so the evaluator stays open
+            # until this update has swapped its generation in.
+            self._check_open()
             try:
                 inst = self._spawn(self._snapshot)
                 config_ptr, config_len = inst.write(config_bytes)
@@ -473,12 +493,26 @@ class WasmFlagEvaluator:
         return default
 
     def close(self):
-        """Release WASM resources."""
-        with self._lock:
+        """Release the instance, the snapshot and the host-side caches.
+
+        Waits for a running update and evaluation. Afterwards, evaluations and
+        ``update_state`` raise ``RuntimeError``. Closing again is a no-op.
+        """
+        with self._update_lock, self._lock:
             if self._closed:
                 return
-            self._inst.dealloc(self._inst.store, self._context_buf_ptr, _MAX_CONTEXT_SIZE)
             self._closed = True
+            self._inst = None
+            self._snapshot = None
+            self._pre_evaluated = {}
+            self._required_context_keys = {}
+            self._flag_indices = {}
+            self._not_found_metadata = None
+            self._binary_table = []
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("evaluator is closed")
 
     # ------------------------------------------------------------------
     # Internal evaluation pipeline
@@ -486,10 +520,13 @@ class WasmFlagEvaluator:
 
     def _evaluate_locked(self, flag_key: str, context: dict) -> dict:
         """Internal evaluation pipeline. Caller must hold self._lock."""
-        # Fast path: pre-evaluated cache hit (static/disabled flags)
+        if self._closed:
+            raise RuntimeError("evaluator is closed")
+        # Fast path: pre-evaluated cache hit (static/disabled flags). The
+        # caller gets its own copy, as on the binary path.
         cached = self._pre_evaluated.get(flag_key)
         if cached is not None:
-            return cached
+            return _fresh_cached_result(cached)
 
         # Every flag of the configuration has an index; unknown flags are
         # answered here, without WASM.
