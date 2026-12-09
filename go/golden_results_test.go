@@ -1,0 +1,206 @@
+package evaluator
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+)
+
+// Golden results (ARCHITECTURE.md, "Golden results, per wrapper"): every flag
+// of every testbed flag file, the evaluator testkit flags and the shared
+// edge-case flags, plus an unknown flag key, against no context and every
+// context of the shared fixture, evaluated in both modes, must give the
+// result the Rust core gives (tests/fixtures/evaluation-golden.jsonl, generated
+// by tests/golden_results_tests.rs), field for field.
+
+type goldenConfig struct {
+	Path    string
+	Results map[string][]*EvaluationResult // per flag, per context
+}
+
+type goldenFile struct {
+	Contexts []map[string]interface{}
+	Configs  []goldenConfig
+}
+
+// loadGolden reads the JSON Lines file: a header with the contexts, then one
+// result per line, in configuration order, then by flag, then by context.
+func loadGolden(t *testing.T) goldenFile {
+	t.Helper()
+	f, err := os.Open("../tests/fixtures/evaluation-golden.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var g goldenFile
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, 1<<20)
+	for n := 0; scanner.Scan(); n++ {
+		if n == 0 {
+			var header struct {
+				Contexts []map[string]interface{} `json:"contexts"`
+			}
+			if err := json.Unmarshal(scanner.Bytes(), &header); err != nil {
+				t.Fatal(err)
+			}
+			g.Contexts = header.Contexts
+			continue
+		}
+		var line struct {
+			Path   string            `json:"path"`
+			Flag   string            `json:"flag"`
+			Result *EvaluationResult `json:"result"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			t.Fatalf("line %d: %v", n+1, err)
+		}
+		if len(g.Configs) == 0 || g.Configs[len(g.Configs)-1].Path != line.Path {
+			g.Configs = append(g.Configs, goldenConfig{line.Path, map[string][]*EvaluationResult{}})
+		}
+		results := g.Configs[len(g.Configs)-1].Results
+		results[line.Flag] = append(results[line.Flag], line.Result)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func TestGoldenResults(t *testing.T) {
+	golden := loadGolden(t)
+	modes := []struct {
+		name string
+		opts []Option
+	}{
+		{"stateful", []Option{WithPermissiveValidation(), WithPoolSize(1)}},
+		{"compile-cache", []Option{WithPermissiveValidation(), WithPoolSize(1), WithCompileCache()}},
+	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			e, err := NewFlagEvaluator(m.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			compared := 0
+			for _, cfg := range golden.Configs {
+				b, err := os.ReadFile(filepath.Join("..", cfg.Path))
+				if err != nil {
+					t.Fatalf("%s: %v (testbed submodule missing? git submodule update --init testbed)", cfg.Path, err)
+				}
+				if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
+					t.Fatalf("%s: update failed: %+v %v", cfg.Path, r, err)
+				}
+				keys := make([]string, 0, len(cfg.Results))
+				for k := range cfg.Results {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, key := range keys {
+					for i, ctx := range golden.Contexts {
+						got, err := e.EvaluateFlag(key, ctx)
+						if err != nil {
+							t.Fatalf("%s/%s ctx %d: %v", cfg.Path, key, i, err)
+						}
+						want := cfg.Results[key][i]
+						if !reflect.DeepEqual(normalized(got), normalized(want)) {
+							t.Errorf("%s/%s ctx %d:\n got  %+v\n want %+v", cfg.Path, key, i, got, want)
+						}
+						compared++
+					}
+				}
+			}
+			if compared < 1000 {
+				t.Fatalf("only %d evaluations compared", compared)
+			}
+			t.Logf("%d evaluations compared", compared)
+		})
+	}
+}
+
+// normalized treats empty and absent metadata alike.
+func normalized(r *EvaluationResult) EvaluationResult {
+	c := *r
+	if len(c.FlagMetadata) == 0 {
+		c.FlagMetadata = nil
+	}
+	return c
+}
+
+// Before the first configuration, every flag is an error, as in the module.
+func TestEvaluateBeforeUpdate(t *testing.T) {
+	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		r, err := e.EvaluateFlag("any", map[string]interface{}{"targetingKey": "u"})
+		if err != nil || r.Reason != ReasonError || r.ErrorCode != ErrorFlagNotFound ||
+			r.ErrorMessage != "Flag state not initialized. Call update_state first." {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+	}
+}
+
+// A caller's $flagd is replaced and a missing targetingKey becomes "", for
+// flags whose required context keys are unknown too (full context).
+func TestFullContextEnrichment(t *testing.T) {
+	const cfg = `{"flags": {"whole": {"state": "ENABLED", "defaultVariant": "no",
+	  "variants": {"yes": true, "no": false},
+	  "targeting": {"if": [{"and": [
+	    {"==": [{"var": "$flagd.flagKey"}, "whole"]},
+	    {"==": [{"var": "targetingKey"}, ""]},
+	    {"==": [{"var": {"cat": ["x"]}}, "\"q\""]}]}, "yes", "no"]}}}}`
+	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
+			t.Fatal(r, err)
+		}
+		if _, filtered := e.cache.Load().requiredCtxKey["whole"]; filtered {
+			t.Fatal("expected a flag with unknown required keys")
+		}
+		ctx := map[string]interface{}{"$flagd": map[string]interface{}{"flagKey": "spoofed"}, "x": "\"q\""}
+		r, err := e.EvaluateFlag("whole", ctx)
+		if err != nil || r.Variant != "yes" {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+	}
+}
+
+// Results built from the shared table are caller-owned: mutating one does not
+// change the next.
+func TestBinaryResultCallerOwned(t *testing.T) {
+	const cfg = `{"metadata": {"set": "s"}, "flags": {"o": {"state": "ENABLED", "defaultVariant": "a",
+	  "variants": {"a": {"k": [1, {"x": "y"}]}, "b": {"k": []}}, "metadata": {"owner": "team"},
+	  "targeting": {"if": [{"==": [{"var": "v"}, 1]}, "b", null]}}}}`
+	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
+			t.Fatal(r, err)
+		}
+		ctx := map[string]interface{}{"v": 0}
+		r1, err := e.EvaluateFlag("o", ctx)
+		if err != nil || r1.Variant != "a" {
+			t.Fatalf("got %+v, %v", r1, err)
+		}
+		r1.Value.(map[string]interface{})["k"].([]interface{})[1].(map[string]interface{})["x"] = "mutated"
+		r1.FlagMetadata["owner"] = "mutated"
+		r2, _ := e.EvaluateFlag("o", ctx)
+		if r2.Value.(map[string]interface{})["k"].([]interface{})[1].(map[string]interface{})["x"] != "y" || r2.FlagMetadata["owner"] != "team" {
+			t.Fatalf("table shared with callers: %+v", r2)
+		}
+	}
+}

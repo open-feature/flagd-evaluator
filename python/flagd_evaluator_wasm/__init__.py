@@ -6,7 +6,6 @@ flagd-evaluator WASM binary.
 """
 
 import json
-import os
 import time
 import threading
 from pathlib import Path
@@ -17,8 +16,7 @@ __all__ = ["WasmFlagEvaluator"]
 
 _WASM_PATH = Path(__file__).parent / "flagd_evaluator.wasm"
 
-# Pre-allocated buffer sizes (same as Go/Java)
-_MAX_FLAG_KEY_SIZE = 256
+# Pre-allocated context buffer size (same as Go/Java)
 _MAX_CONTEXT_SIZE = 1024 * 1024  # 1 MB
 
 
@@ -147,58 +145,19 @@ def _get_current_time_unix_seconds() -> int:
     return int(time.time())
 
 
-def _date_now_millis(_self: int) -> float:
-    """Legacy Date.getTime shim: Unix time in whole milliseconds, as f64."""
-    return float(time.time_ns() // 1_000_000)
-
-
-def _get_random_values(caller, _self: int, buf_ptr: int) -> None:
-    """Legacy getrandom shim: 32 random bytes into WASM memory."""
-    caller["memory"].write(caller, os.urandom(32), buf_ptr)
-
-
-def _wbindgen_throw(caller, ptr: int, length: int) -> None:
-    data = caller["memory"].read(caller, ptr, ptr + length)
-    msg = bytes(data).decode("utf-8", errors="replace")
-    raise RuntimeError(f"WASM threw: {msg}")
-
-
-def _noop(_arg: int) -> None:
-    return None
-
-
-_I32 = wasmtime.ValType.i32()
 _I64 = wasmtime.ValType.i64()
-_F64 = wasmtime.ValType.f64()
 
-# (module, name or name prefix, params, results, callback, access_caller).
-# Names ending in "_" are prefixes: the wasm-bindgen hash suffix varies.
+# (module, name, params, results, callback): every function the module imports.
 _HOST_FUNCTIONS = (
-    ("host", "get_current_time_unix_seconds", [], [_I64], _get_current_time_unix_seconds, False),
-    # Legacy wasm-bindgen shims, absent from current builds.
-    ("__wbindgen_placeholder__", "__wbg_getRandomValues_", [_I32, _I32], [], _get_random_values, True),
-    ("__wbindgen_placeholder__", "__wbg_new_0_", [], [_I32], lambda: 0, False),
-    ("__wbindgen_placeholder__", "__wbg_getTime_", [_I32], [_F64], _date_now_millis, False),
-    ("__wbindgen_placeholder__", "__wbg___wbindgen_throw_", [_I32, _I32], [], _wbindgen_throw, True),
-    ("__wbindgen_placeholder__", "__wbindgen_object_drop_ref", [_I32], [], _noop, False),
-    ("__wbindgen_placeholder__", "__wbindgen_describe", [_I32], [], _noop, False),
-    ("__wbindgen_externref_xform__", "__wbindgen_externref_table_grow", [_I32], [_I32], lambda _delta: 128, False),
-    ("__wbindgen_externref_xform__", "__wbindgen_externref_table_set_null", [_I32], [], _noop, False),
+    ("host", "get_current_time_unix_seconds", [], [_I64], _get_current_time_unix_seconds),
 )
 
 
 def _host_function(store: wasmtime.Store, module: str, name: str):
     """The host function for an import, or None if there is none."""
-    for mod, pattern, params, results, callback, access_caller in _HOST_FUNCTIONS:
-        if mod != module:
-            continue
-        if name == pattern or (pattern.endswith("_") and name.startswith(pattern)):
-            return wasmtime.Func(
-                store,
-                wasmtime.FuncType(params, results),
-                callback,
-                access_caller=access_caller,
-            )
+    for mod, func_name, params, results, callback in _HOST_FUNCTIONS:
+        if mod == module and func_name == name:
+            return wasmtime.Func(store, wasmtime.FuncType(params, results), callback)
     return None
 
 
@@ -208,13 +167,8 @@ class WasmFlagEvaluator:
     Thread-safe: all WASM calls are serialized with a lock.
     """
 
-    def __init__(self, *, permissive: bool = False, binary_result: bool = True):
-        """Create an evaluator.
-
-        ``binary_result``: use the binary evaluation result when the WASM
-        module has it (default). ``False`` forces the JSON result, e.g. to
-        compare both paths.
-        """
+    def __init__(self, *, permissive: bool = False):
+        """Create an evaluator."""
         engine = wasmtime.Engine()
         self._store = wasmtime.Store(engine)
         linker = wasmtime.Linker(engine)
@@ -227,35 +181,22 @@ class WasmFlagEvaluator:
         instance = linker.instantiate(self._store, module)
 
         # Look up WASM exports
-        self._memory = instance.exports(self._store)["memory"]
-        self._alloc = instance.exports(self._store)["alloc"]
-        self._dealloc = instance.exports(self._store)["dealloc"]
-        self._update_state_fn = instance.exports(self._store)["update_state"]
-        self._eval_reusable_fn = instance.exports(self._store)["evaluate_reusable"]
-
-        # evaluate_by_index may not exist in older WASM builds
-        try:
-            self._eval_by_index_fn = instance.exports(self._store)["evaluate_by_index"]
-        except KeyError:
-            self._eval_by_index_fn = None
-
-        try:
-            self._set_validation_fn = instance.exports(self._store)["set_validation_mode"]
-        except KeyError:
-            self._set_validation_fn = None
-
-        # Binary evaluation result exports; missing in older WASM builds.
         exports = instance.exports(self._store)
-        self._eval_by_index_bin_fn = None
-        self._variant_table_fn = None
-        self._binary_result_message_fn = None
-        if binary_result and self._eval_by_index_fn is not None:
-            try:
-                self._eval_by_index_bin_fn = exports["evaluate_by_index_bin"]
-                self._variant_table_fn = exports["variant_table"]
-                self._binary_result_message_fn = exports["binary_result_message"]
-            except KeyError:
-                self._eval_by_index_bin_fn = None
+        try:
+            self._memory = exports["memory"]
+            self._alloc = exports["alloc"]
+            self._dealloc = exports["dealloc"]
+            self._update_state_fn = exports["update_state"]
+            self._set_validation_fn = exports["set_validation_mode"]
+            # Binary evaluation result (see ARCHITECTURE.md)
+            self._eval_by_index_bin_fn = exports["evaluate_by_index_bin"]
+            self._variant_table_fn = exports["variant_table"]
+            self._binary_result_message_fn = exports["binary_result_message"]
+        except KeyError as e:
+            raise RuntimeError(
+                f"WASM module {_WASM_PATH} lacks the export {e}: "
+                "use the flagd_evaluator.wasm of this package version"
+            ) from None
         # Variant table per flag index, for binary results.
         self._binary_table: list = []
 
@@ -264,20 +205,21 @@ class WasmFlagEvaluator:
         self._mem_len = -1
         self._view = memoryview(b"")
 
-        # Pre-allocate buffers
-        self._flag_key_buf_ptr = self._alloc(self._store, _MAX_FLAG_KEY_SIZE)
+        # Pre-allocate the context buffer
         self._context_buf_ptr = self._alloc(self._store, _MAX_CONTEXT_SIZE)
 
         # Set validation mode
-        if self._set_validation_fn is not None:
-            mode = 1 if permissive else 0
-            self._set_validation_fn(self._store, mode)
+        self._set_validation_fn(self._store, 1 if permissive else 0)
         self._refresh_view()
 
         # Host-side caches (populated by update_state)
         self._pre_evaluated: dict = {}
         self._required_context_keys: dict = {}
         self._flag_indices: dict = {}
+        # Metadata of a FLAG_NOT_FOUND result: flag-set metadata without $ keys.
+        self._not_found_metadata = None
+        # Whether a configuration was loaded: before, no flag has an index.
+        self._loaded = False
 
         self._lock = threading.Lock()
         self._closed = False
@@ -289,10 +231,8 @@ class WasmFlagEvaluator:
     def _register_host_functions(self, linker: wasmtime.Linker, module: wasmtime.Module):
         """Define a host function for every function import of the module.
 
-        See HOST_FUNCTIONS.md: current builds import only
-        host::get_current_time_unix_seconds; the wasm-bindgen shims are kept
-        for older builds, matched by name prefix as the hash suffixes change
-        between builds (as in the Java and .NET wrappers).
+        See HOST_FUNCTIONS.md: the module imports only
+        host::get_current_time_unix_seconds.
         """
         for imp in module.imports:
             func = _host_function(self._store, imp.module, imp.name)
@@ -392,6 +332,10 @@ class WasmFlagEvaluator:
                 self._dealloc(self._store, config_ptr, config_len)
 
             result = self._take_result(packed)
+            if not result.get("success"):
+                # A rejected configuration leaves the module's flags in
+                # place, so the caches stay too.
+                return result
 
             # Populate pre-evaluated cache
             self._pre_evaluated = result.get("preEvaluated") or {}
@@ -405,8 +349,14 @@ class WasmFlagEvaluator:
             # Populate flag index cache
             self._flag_indices = result.get("flagIndices") or {}
 
-            if self._eval_by_index_bin_fn is not None and result.get("success"):
-                self._binary_table = self._fetch_binary_table()
+            visible = {
+                k: v
+                for k, v in (result.get("flagSetMetadata") or {}).items()
+                if not k.startswith("$")
+            }
+            self._not_found_metadata = visible or None
+            self._binary_table = self._fetch_binary_table()
+            self._loaded = True
 
             return result
 
@@ -464,7 +414,6 @@ class WasmFlagEvaluator:
         with self._lock:
             if self._closed:
                 return
-            self._dealloc(self._store, self._flag_key_buf_ptr, _MAX_FLAG_KEY_SIZE)
             self._dealloc(self._store, self._context_buf_ptr, _MAX_CONTEXT_SIZE)
             self._closed = True
 
@@ -479,17 +428,24 @@ class WasmFlagEvaluator:
         if cached is not None:
             return cached
 
-        # Determine context serialization strategy
+        # Every flag of the configuration has an index; unknown flags are
+        # answered here, without WASM.
+        flag_index = self._flag_indices.get(flag_key)
+        if flag_index is None:
+            return self._flag_not_found(flag_key)
+
+        # The context, enriched with targetingKey and $flagd on the host:
+        # filtered to the flag's required keys when they are known, else in
+        # full. An empty context is sent as none (the module enriches it).
         context_bytes = b""
         required_keys = self._required_context_keys.get(flag_key)
         if required_keys is not None and context:
-            # Filtered path: only serialize keys the targeting rule references
             context_bytes = self._serialize_filtered_context(
                 flag_key, context, required_keys
             )
         elif context:
-            # Full serialization (no context key info available)
-            enriched = dict(context)
+            # A caller's $flagd is replaced, as the module does.
+            enriched = {k: v for k, v in context.items() if k != "$flagd"}
             enriched.setdefault("targetingKey", "")
             enriched["$flagd"] = {
                 "flagKey": flag_key,
@@ -497,18 +453,28 @@ class WasmFlagEvaluator:
             }
             context_bytes = json.dumps(enriched, separators=(",", ":")).encode("utf-8")
 
-        # Choose evaluation path
-        flag_index = self._flag_indices.get(flag_key)
-        if (
-            flag_index is not None
-            and self._eval_by_index_fn is not None
-            and required_keys is not None
-        ):
-            if self._eval_by_index_bin_fn is not None:
-                return self._evaluate_binary(flag_index, context_bytes)
-            return self._evaluate_by_index(flag_index, context_bytes)
+        return self._evaluate_binary(flag_index, context_bytes)
 
-        return self._evaluate_reusable(flag_key, context_bytes)
+    def _flag_not_found(self, flag_key: str) -> dict:
+        """The core's result for a flag the configuration doesn't have:
+        FLAG_NOT_FOUND with the flag-set metadata (without $ keys), or, before
+        the first configuration, its error for an evaluation without state."""
+        if not self._loaded:
+            return {
+                "value": None,
+                "reason": "ERROR",
+                "errorCode": "FLAG_NOT_FOUND",
+                "errorMessage": "Flag state not initialized. Call update_state first.",
+            }
+        result = {
+            "value": None,
+            "reason": "FLAG_NOT_FOUND",
+            "errorCode": "FLAG_NOT_FOUND",
+            "errorMessage": f"Flag '{flag_key}' not found in configuration",
+        }
+        if self._not_found_metadata is not None:
+            result["flagMetadata"] = dict(self._not_found_metadata)
+        return result
 
     def _fetch_binary_table(self) -> list:
         """The variant table of the current state, from the variant_table export."""
@@ -524,8 +490,8 @@ class WasmFlagEvaluator:
 
     def _evaluate_binary(self, flag_index: int, context_bytes: bytes) -> dict:
         """Evaluate by index with the binary result: one WASM call, no result
-        memory. Falls back to the JSON result for a code that doesn't fit the
-        table (not expected)."""
+        memory. A code that doesn't fit the table (fetched with the same
+        state, so not expected) is a GENERAL error."""
         context_ptr = 0
         context_len = 0
         if context_bytes:
@@ -547,46 +513,9 @@ class WasmFlagEvaluator:
             )
             if result is not None:
                 return result
-        return self._evaluate_by_index(flag_index, context_bytes)
-
-    def _evaluate_by_index(self, flag_index: int, context_bytes: bytes) -> dict:
-        """Call evaluate_by_index WASM export."""
-        context_ptr = 0
-        context_len = 0
-
-        if context_bytes:
-            self._write_to_prealloc(
-                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes, "Context"
-            )
-            context_ptr = self._context_buf_ptr
-            context_len = len(context_bytes)
-
-        packed = self._eval_by_index_fn(
-            self._store, flag_index, context_ptr, context_len
-        )
-        return self._take_result(packed)
-
-    def _evaluate_reusable(self, flag_key: str, context_bytes: bytes) -> dict:
-        """Call evaluate_reusable WASM export."""
-        flag_bytes = flag_key.encode("utf-8")
-        self._write_to_prealloc(
-            self._flag_key_buf_ptr, _MAX_FLAG_KEY_SIZE, flag_bytes, "Flag key"
-        )
-
-        context_ptr = 0
-        context_len = 0
-        if context_bytes:
-            self._write_to_prealloc(
-                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes, "Context"
-            )
-            context_ptr = self._context_buf_ptr
-            context_len = len(context_bytes)
-
-        packed = self._eval_reusable_fn(
-            self._store,
-            self._flag_key_buf_ptr,
-            len(flag_bytes),
-            context_ptr,
-            context_len,
-        )
-        return self._take_result(packed)
+        return {
+            "value": None,
+            "reason": "ERROR",
+            "errorCode": "GENERAL",
+            "errorMessage": f"Binary result {code & 0xFFFFFFFF:#x} does not fit the variant table",
+        }

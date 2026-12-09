@@ -130,56 +130,30 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 	if err != nil {
 		return err
 	}
-	if entry.bin != nil && inst.evalCachedBinFn != nil && inst.evalCompileBinFn != nil {
-		if ok, err := e.evaluateCachedBin(ctx, inst, entry, contextPtr, contextLen, out); ok || err != nil {
-			return err
-		}
-	}
-	packed, err := inst.call(ctx, inst.evalCachedFn, entry.hash, uint64(contextPtr), uint64(contextLen))
-	if err != nil {
-		return fmt.Errorf("eval_cached call failed: %w", err)
-	}
-	if packed != 0 {
-		return readEvalResult(ctx, inst, packed, out)
-	}
-	return e.evaluateCompile(ctx, inst, entry, contextPtr, contextLen, out)
+	return e.evaluateCachedBin(ctx, inst, entry, contextPtr, contextLen, out)
 }
 
-// evaluateCachedBin is evaluateCached with binary results: eval_cached_bin,
-// then eval_compile_bin on a miss. ok is false when a code does not fit the
-// flag's table (the caller then uses the JSON path).
-func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) (ok bool, err error) {
+// evaluateCachedBin evaluates with binary results: eval_cached_bin, then
+// eval_compile_bin on a miss.
+func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) error {
 	code, err := inst.call(ctx, inst.evalCachedBinFn, entry.hash, uint64(contextPtr), uint64(contextLen))
 	if err != nil {
-		return false, fmt.Errorf("eval_cached_bin call failed: %w", err)
+		return fmt.Errorf("eval_cached_bin call failed: %w", err)
 	}
 	if uint32(code) == binCacheMiss {
 		flagPtr, flagLen, err := writeToWasm(ctx, inst.module, inst.allocFn, entry.payload)
 		if err != nil {
-			return false, fmt.Errorf("failed to write flag payload: %w", err)
+			return fmt.Errorf("failed to write flag payload: %w", err)
 		}
 		code, err = inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen))
 		_, _ = inst.call(ctx, inst.deallocFn, uint64(flagPtr), uint64(flagLen))
 		if err != nil {
-			return false, fmt.Errorf("eval_compile_bin call failed: %w", err)
+			return fmt.Errorf("eval_compile_bin call failed: %w", err)
 		}
 		inst.cacheLen++
 	}
-	return decodeBinary(ctx, inst, uint32(code), entry.bin, out), nil
-}
-
-func (e *FlagEvaluator) evaluateCompile(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) error {
-	flagPtr, flagLen, err := writeToWasm(ctx, inst.module, inst.allocFn, entry.payload)
-	if err != nil {
-		return fmt.Errorf("failed to write flag payload: %w", err)
-	}
-	defer inst.deallocFn.Call(ctx, uint64(flagPtr), uint64(flagLen))
-	packed, err := inst.call(ctx, inst.evalCompileFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen))
-	if err != nil {
-		return fmt.Errorf("eval_compile call failed: %w", err)
-	}
-	inst.cacheLen++
-	return readEvalResult(ctx, inst, packed, out)
+	decodeBinaryOrError(ctx, inst, uint32(code), entry.bin, out)
+	return nil
 }
 
 // CompileCacheLen reports the summed per-instance cache sizes (spike diagnostics;

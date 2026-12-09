@@ -18,23 +18,16 @@
 //!
 //! ## Exported Functions
 //!
-//! - `evaluate_logic`: Evaluates JSON Logic rules directly
-//! - `update_state`: Updates the feature flag configuration state
-//! - `evaluate`: Evaluates a feature flag against context (requires prior `update_state` call)
-//! - `wasm_alloc`: Allocate memory from WASM linear memory
-//! - `wasm_dealloc`: Free allocated memory
+//! The WASM ABI is documented in ARCHITECTURE.md:
 //!
-//! ## Example
+//! - `alloc` / `dealloc`: allocate and free WASM linear memory
+//! - `update_state`, `set_validation_mode`: load the flag configuration
+//! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
+//!   index from `flagIndices` and rebuild the result on the host
+//! - `prepare_flags`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`, `cache_len`: the
+//!   per-instance compile cache
 //!
-//! ```ignore
-//! // From Java via Endive:
-//! // 1. Update state with flag configuration
-//! // 2. Allocate memory for flag key and context strings
-//! // 3. Copy strings to WASM memory
-//! // 4. Call evaluate with pointers
-//! // 5. Parse the returned JSON result
-//! // 6. Free allocated memory
-//! ```
+//! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
 
 use std::panic;
 use std::sync::Once;
@@ -384,148 +377,6 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
     })
 }
 
-/// Evaluates a feature flag against the provided context.
-///
-/// This function retrieves a flag from the previously stored state (set via `update_state`)
-/// and evaluates it against the provided context.
-///
-/// # Arguments
-/// * `flag_key_ptr` - Pointer to the flag key string in WASM memory
-/// * `flag_key_len` - Length of the flag key string
-/// * `context_ptr` - Pointer to the evaluation context JSON string in WASM memory
-/// * `context_len` - Length of the evaluation context JSON string
-///
-/// # Returns
-/// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the EvaluationResult JSON string.
-///
-/// # Response Format
-/// The response matches the flagd provider specification:
-/// ```json
-/// {
-///   "value": <resolved_value>,
-///   "variant": "variant_name",
-///   "reason": "STATIC"|"DEFAULT"|"TARGETING_MATCH"|"DISABLED"|"ERROR"|"FLAG_NOT_FOUND",
-///   "errorCode": "FLAG_NOT_FOUND"|"PARSE_ERROR"|"TYPE_MISMATCH"|"GENERAL",
-///   "errorMessage": "error description"
-/// }
-/// ```
-///
-/// # Safety
-/// The caller must ensure:
-/// - `flag_key_ptr` and `context_ptr` point to valid memory
-/// - The memory regions are valid UTF-8
-/// - The caller will free the returned memory using `dealloc`
-/// - The input buffers (flag_key and context) are freed by this function - caller should NOT dealloc them
-/// - For empty context, pass context_ptr=0 and context_len=0 to skip allocation entirely
-///
-/// # Deprecated
-/// Prefer [`evaluate_by_index`] with a host-enriched context. The indexed export avoids
-/// flag-key string marshaling and WASM-side context enrichment and is the path all
-/// maintained wrappers should use. This export is retained for backward compatibility and
-/// will be removed in a future major version.
-#[deprecated(note = "use evaluate_by_index with a host-enriched context")]
-#[no_mangle]
-pub extern "C" fn evaluate(
-    flag_key_ptr: *mut u8,
-    flag_key_len: u32,
-    context_ptr: *mut u8,
-    context_len: u32,
-) -> u64 {
-    let result = evaluate_internal(
-        flag_key_ptr as *const u8,
-        flag_key_len,
-        context_ptr as *const u8,
-        context_len,
-    );
-
-    // Free input buffers - caller no longer needs to call dealloc for these
-    // This saves 2 WASM calls per evaluation
-    wasm_dealloc(flag_key_ptr, flag_key_len);
-    // Only dealloc context if it was actually allocated (non-null pointer with length > 0)
-    if !context_ptr.is_null() && context_len > 0 {
-        wasm_dealloc(context_ptr, context_len);
-    }
-
-    string_to_memory(&result.to_json_string())
-}
-
-/// Evaluates a feature flag using pre-allocated buffers (no input deallocation).
-///
-/// This is a high-performance variant designed for use with pre-allocated buffers.
-/// Unlike `evaluate` and `evaluate_binary`, this function does NOT deallocate the
-/// input buffers, allowing them to be reused across multiple evaluations.
-///
-/// # Arguments
-/// * `flag_key_ptr` - Pointer to the flag key string in WASM memory
-/// * `flag_key_len` - Length of the flag key string
-/// * `context_ptr` - Pointer to the evaluation context JSON string in WASM memory
-/// * `context_len` - Length of the evaluation context JSON string
-///
-/// # Returns
-/// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the JSON-encoded EvaluationResult string.
-///
-/// # Safety
-/// The caller must ensure:
-/// - `flag_key_ptr` and `context_ptr` point to valid memory
-/// - The memory regions are valid UTF-8
-/// - The caller manages the input buffer lifecycle (they are NOT freed by this function)
-/// - The caller will free the returned result memory using `dealloc`
-/// - For empty context, pass context_ptr=0 and context_len=0
-///
-/// # Deprecated
-/// Prefer [`evaluate_by_index`] with a host-enriched context. Retained for backward
-/// compatibility with existing language wrappers; will be removed in a future major version.
-#[deprecated(note = "use evaluate_by_index with a host-enriched context")]
-#[no_mangle]
-pub extern "C" fn evaluate_reusable(
-    flag_key_ptr: *const u8,
-    flag_key_len: u32,
-    context_ptr: *const u8,
-    context_len: u32,
-) -> u64 {
-    let result = evaluate_internal(flag_key_ptr, flag_key_len, context_ptr, context_len);
-
-    // NOTE: We do NOT deallocate input buffers here - caller manages them
-    // This allows buffer reuse across multiple evaluations
-
-    // Return JSON string (simple and sufficient for small result payloads)
-    string_to_memory(&result.to_json_string())
-}
-
-/// Evaluates a feature flag by numeric index with pre-enriched context.
-///
-/// This is a high-performance variant that:
-/// - Uses O(1) Vec index lookup instead of string-based HashMap lookup
-/// - Expects the context to be pre-enriched with `$flagd.*` and `targetingKey` by the host
-/// - Does NOT deallocate input buffers (caller manages them)
-///
-/// # Arguments
-/// * `flag_index` - Numeric index from the `flagIndices` map returned by `update_state`
-/// * `context_ptr` - Pointer to the pre-enriched evaluation context JSON string
-/// * `context_len` - Length of the context string
-///
-/// # Returns
-/// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the JSON-encoded EvaluationResult string.
-///
-/// # Safety
-/// The caller must ensure:
-/// - `context_ptr` points to valid memory (or is null with context_len=0)
-/// - The memory region is valid UTF-8
-/// - The caller manages the input buffer lifecycle (NOT freed by this function)
-/// - The caller will free the returned result memory using `dealloc`
-#[no_mangle]
-pub extern "C" fn evaluate_by_index(
-    flag_index: u32,
-    context_ptr: *const u8,
-    context_len: u32,
-) -> u64 {
-    let result = evaluate_by_index_internal(flag_index, context_ptr, context_len);
-    string_to_memory(&result.to_json_string())
-}
-
 thread_local! {
     /// The error message of the last binary result, read with
     /// [`binary_result_message`]. Kept until the next binary evaluation.
@@ -560,10 +411,11 @@ fn run_binary(f: impl FnOnce() -> binary_result::BinaryResult + std::panic::Unwi
 
 /// Evaluates a feature flag by numeric index and returns a binary result.
 ///
-/// The same evaluation as [`evaluate_by_index`] (same arguments, same
-/// context contract), packed into one `i32` instead of a JSON result: no
-/// result memory is allocated and nothing has to be freed. The bit layout is
-/// documented in [`binary_result`] and ARCHITECTURE.md.
+/// The evaluation of [`FlagEvaluator::evaluate_flag_by_index_str`] (the
+/// context is used as given when it has `$flagd`, else filtered and enriched),
+/// packed into one `i32`: no result memory is allocated and nothing has to be
+/// freed. The bit layout is documented in [`binary_result`] and
+/// ARCHITECTURE.md.
 ///
 /// The host rebuilds the result from the code and the table it fetched with
 /// [`variant_table`] after each `update_state`. When the code has bit 30
@@ -582,7 +434,6 @@ pub extern "C" fn evaluate_by_index_bin(
 ) -> u32 {
     run_binary(|| {
         wasm_evaluator::with_evaluator(|eval| {
-            // The same checks in the same order as `evaluate_by_index_internal`.
             if eval.get_state().is_none() {
                 return binary_result::BinaryResult::error(
                     &ResolutionReason::Error,
@@ -670,74 +521,9 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     string_to_memory(&response)
 }
 
-/// Evaluates the cached flag `hash`. Returns 0 (null pointer, length 0) on a
-/// cache miss, else the packed result like `evaluate_by_index`.
-///
-/// # Safety
-/// `context_ptr` must point to `context_len` readable bytes (or be null).
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn eval_cached(hash: u64, context_ptr: *const u8, context_len: u32) -> u64 {
-    init_panic_hook();
-    let result = std::panic::catch_unwind(|| {
-        // SAFETY: The caller guarantees valid memory regions
-        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
-            Ok(v) => v,
-            Err(e) => return Some(e),
-        };
-        compile_cache::eval_cached(hash, context)
-    })
-    .unwrap_or_else(|_| {
-        Some(EvaluationResult::error(
-            ErrorCode::General,
-            "Evaluation panic",
-        ))
-    });
-    match result {
-        Some(r) => string_to_memory(&r.to_json_string()),
-        None => 0,
-    }
-}
-
-/// Compiles the flag payload, caches it under `hash`, and evaluates it.
-///
-/// # Safety
-/// `flag_ptr` / `context_ptr` must point to readable bytes of the given lengths.
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn eval_compile(
-    hash: u64,
-    flag_ptr: *const u8,
-    flag_len: u32,
-    context_ptr: *const u8,
-    context_len: u32,
-) -> u64 {
-    init_panic_hook();
-    let result = std::panic::catch_unwind(|| {
-        // SAFETY: The caller guarantees valid memory regions
-        let payload = match unsafe { memory::str_from_memory(flag_ptr, flag_len) } {
-            Ok(s) => s,
-            Err(e) => {
-                return EvaluationResult::error(
-                    ErrorCode::ParseError,
-                    format!("Failed to read flag payload: {}", e),
-                )
-            }
-        };
-        // SAFETY: The caller guarantees valid memory regions
-        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        compile_cache::eval_compile(hash, payload, context)
-    })
-    .unwrap_or_else(|_| EvaluationResult::error(ErrorCode::General, "Evaluation panic"));
-    string_to_memory(&result.to_json_string())
-}
-
-/// [`eval_cached`] as a binary result (see [`evaluate_by_index_bin`]):
-/// returns `CACHE_MISS` (`0x07FFFFFF`) when `hash` is not cached, else the
-/// code. The variant table entry of a cached flag comes from its payload
+/// Evaluates the cached flag `hash` (see [`compile_cache::eval_cached_bin`])
+/// as a binary result (see [`evaluate_by_index_bin`]): returns `CACHE_MISS`
+/// (`0x07FFFFFF`) when `hash` is not cached, else the code. The variant table entry of a cached flag comes from its payload
 /// (see ARCHITECTURE.md).
 ///
 /// # Safety
@@ -758,7 +544,9 @@ pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len
     })
 }
 
-/// [`eval_compile`] as a binary result (see [`evaluate_by_index_bin`]).
+/// Compiles the flag payload, caches it under `hash` and evaluates it (see
+/// [`compile_cache::eval_compile_bin`]), as a binary result (see
+/// [`evaluate_by_index_bin`]).
 ///
 /// # Safety
 /// `flag_ptr` / `context_ptr` must point to readable bytes of the given lengths.
@@ -839,109 +627,6 @@ unsafe fn context_from_memory<'a>(
             ErrorCode::ParseError,
             format!("Failed to read context: {}", e),
         )
-    })
-}
-
-/// Internal implementation of evaluate_by_index.
-fn evaluate_by_index_internal(
-    flag_index: u32,
-    context_ptr: *const u8,
-    context_len: u32,
-) -> EvaluationResult {
-    init_panic_hook();
-
-    let result = std::panic::catch_unwind(|| {
-        wasm_evaluator::with_evaluator(|eval| {
-            if eval.get_state().is_none() {
-                return EvaluationResult::error(
-                    ErrorCode::FlagNotFound,
-                    "Flag state not initialized. Call update_state first.",
-                );
-            }
-
-            // SAFETY: The caller guarantees valid memory regions
-            let context = match unsafe { context_from_memory(context_ptr, context_len) } {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-
-            eval.evaluate_flag_by_index_str(flag_index, context)
-        })
-    });
-
-    result.unwrap_or_else(|panic_err| {
-        let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
-            format!("Evaluation panic: {}", s)
-        } else if let Some(s) = panic_err.downcast_ref::<String>() {
-            format!("Evaluation panic: {}", s)
-        } else {
-            "Evaluation panic: unknown error".to_string()
-        };
-        EvaluationResult::error(ErrorCode::General, msg)
-    })
-}
-
-/// Internal implementation of evaluate.
-fn evaluate_internal(
-    flag_key_ptr: *const u8,
-    flag_key_len: u32,
-    context_ptr: *const u8,
-    context_len: u32,
-) -> EvaluationResult {
-    // Initialize panic hook for better error messages
-    init_panic_hook();
-
-    // Catch any panics and convert them to error responses
-    let result = std::panic::catch_unwind(|| {
-        wasm_evaluator::with_evaluator(|eval| {
-            // SAFETY: The caller guarantees valid memory regions
-            let flag_key = match unsafe { string_from_memory(flag_key_ptr, flag_key_len) } {
-                Ok(s) => s,
-                Err(e) => {
-                    return EvaluationResult::error(
-                        ErrorCode::ParseError,
-                        format!("Failed to read flag key: {}", e),
-                    )
-                }
-            };
-
-            let state = match eval.get_state() {
-                Some(s) => s,
-                None => {
-                    return EvaluationResult::error(
-                        ErrorCode::FlagNotFound,
-                        "Flag state not initialized. Call update_state first.",
-                    )
-                }
-            };
-
-            let flag = state.flags.get(&flag_key);
-
-            // Skip parsing when the flag has no targeting rules — context is unused.
-            // SAFETY: The caller guarantees valid memory regions
-            let context = if flag.is_some_and(|f| f.targeting.is_none()) {
-                ""
-            } else {
-                match unsafe { context_from_memory(context_ptr, context_len) } {
-                    Ok(v) => v,
-                    Err(e) => return e,
-                }
-            };
-
-            // Evaluate using the evaluator instance
-            eval.evaluate_flag_str(&flag_key, context, true)
-        })
-    });
-
-    result.unwrap_or_else(|panic_err| {
-        let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
-            format!("Evaluation panic: {}", s)
-        } else if let Some(s) = panic_err.downcast_ref::<String>() {
-            format!("Evaluation panic: {}", s)
-        } else {
-            "Evaluation panic: unknown error".to_string()
-        };
-        EvaluationResult::error(ErrorCode::General, msg)
     })
 }
 
@@ -1638,20 +1323,53 @@ mod wasm_tests {
         update_state_internal(config_bytes.as_ptr(), config_bytes.len() as u32)
     }
 
-    /// Helper to call evaluate WASM export
+    /// The error message of the last binary result. Packed pointers are
+    /// 32-bit (WASM); natively, read the buffer directly.
+    fn binary_message() -> String {
+        BINARY_MESSAGE.with(|m| m.borrow().clone())
+    }
+
+    /// Calls `evaluate_by_index_bin` and rebuilds the result like a host:
+    /// from the code, the variant table and the message.
+    fn evaluate_index_wasm(index: u32, context: &str) -> EvaluationResult {
+        let table = wasm_evaluator::with_evaluator(|eval| {
+            serde_json::to_value(eval.variant_table()).unwrap()
+        });
+        let code = if context.is_empty() {
+            evaluate_by_index_bin(index, std::ptr::null(), 0)
+        } else {
+            evaluate_by_index_bin(index, context.as_ptr(), context.len() as u32)
+        };
+        let message = binary_message();
+        let empty = json!({"key": "", "variants": []});
+        let entry = table.get(index as usize).unwrap_or(&empty);
+        let variants: Vec<(&str, &Value)> = entry["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| (pair[0].as_str().unwrap(), &pair[1]))
+            .collect();
+        let entry = binary_result::VariantTableEntry {
+            key: entry["key"].as_str().unwrap(),
+            variants,
+            flag_metadata: entry["flagMetadata"]
+                .as_object()
+                .map(|m| m.clone().into_iter().collect()),
+        };
+        binary_result::decode(code, Some(&message), &entry)
+            .unwrap_or_else(|| panic!("code {code:#010x} does not decode"))
+    }
+
+    /// Evaluates a flag by key through the binary export, like a host: the
+    /// index comes from the variant table (one entry per index, in order).
     fn evaluate_wasm(flag_key: &str, context: &str) -> EvaluationResult {
-        let flag_key_bytes = flag_key.as_bytes();
-        let context_bytes = context.as_bytes();
-
-        let packed = evaluate_internal(
-            flag_key_bytes.as_ptr(),
-            flag_key_bytes.len() as u32,
-            context_bytes.as_ptr(),
-            context_bytes.len() as u32,
-        );
-
-        // evaluate_internal already returns EvaluationResult directly
-        packed
+        let index = wasm_evaluator::with_evaluator(|eval| {
+            eval.variant_table()
+                .iter()
+                .position(|entry| entry.key == flag_key)
+                .expect("flag in the variant table")
+        });
+        evaluate_index_wasm(index as u32, context)
     }
 
     #[test]
@@ -1781,14 +1499,7 @@ mod wasm_tests {
                 "timestamp": 1234567890
             }
         });
-        let context_str = context.to_string();
-        let context_bytes = context_str.as_bytes();
-
-        let result = evaluate_by_index_internal(
-            bool_flag_index,
-            context_bytes.as_ptr(),
-            context_bytes.len() as u32,
-        );
+        let result = evaluate_index_wasm(bool_flag_index, &context.to_string());
         assert_eq!(result.value, json!(true));
         assert_eq!(result.reason, ResolutionReason::TargetingMatch);
 
@@ -1801,14 +1512,7 @@ mod wasm_tests {
                 "timestamp": 1234567890
             }
         });
-        let context2_str = context2.to_string();
-        let context2_bytes = context2_str.as_bytes();
-
-        let result2 = evaluate_by_index_internal(
-            bool_flag_index,
-            context2_bytes.as_ptr(),
-            context2_bytes.len() as u32,
-        );
+        let result2 = evaluate_index_wasm(bool_flag_index, &context2.to_string());
         assert_eq!(result2.value, json!(false));
     }
 
@@ -1819,7 +1523,7 @@ mod wasm_tests {
 
         // Packed pointers are 32-bit (WASM); natively, read the buffers the
         // exports return directly.
-        let message = || BINARY_MESSAGE.with(|m| m.borrow().clone());
+        let message = binary_message;
         let table_json = || {
             wasm_evaluator::with_evaluator(|eval| {
                 serde_json::to_string(&eval.variant_table()).unwrap()
@@ -1831,9 +1535,15 @@ mod wasm_tests {
         assert_ne!(code & HAS_MESSAGE, 0);
         assert_eq!(
             message(),
-            evaluate_by_index_internal(0, std::ptr::null(), 0)
-                .error_message
-                .unwrap()
+            "Flag state not initialized. Call update_state first."
+        );
+        assert_eq!(
+            code,
+            HAS_MESSAGE
+                | (binary_result::reason_code(&ResolutionReason::Error) << REASON_SHIFT)
+                | (binary_result::error_code(Some(&ErrorCode::FlagNotFound))
+                    << binary_result::ERROR_SHIFT)
+                | NO_VARIANT
         );
         assert_eq!(table_json(), "[]");
 
@@ -1870,8 +1580,9 @@ mod wasm_tests {
         let code = evaluate_by_index_bin(index, bad.as_ptr(), bad.len() as u32);
         assert_eq!(code & VARIANT_MASK, NO_VARIANT);
         assert_ne!(code & HAS_MESSAGE, 0);
-        let json_result = evaluate_by_index_internal(index, bad.as_ptr(), bad.len() as u32);
-        assert_eq!(message(), json_result.error_message.unwrap());
+        let expected =
+            wasm_evaluator::with_evaluator(|eval| eval.evaluate_flag_by_index_str(index, bad));
+        assert_eq!(message(), expected.error_message.unwrap());
     }
 
     #[test]
@@ -1890,7 +1601,7 @@ mod wasm_tests {
 
         update_state_wasm(config);
 
-        let result = evaluate_by_index_internal(999, std::ptr::null(), 0);
+        let result = evaluate_index_wasm(999, "");
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
     }
@@ -2265,7 +1976,7 @@ mod optimization_tests {
 // ============================================================================
 // Adversarial WASM-boundary tests
 //
-// These tests call update_state_internal / evaluate_internal directly to avoid
+// These tests call update_state_internal / evaluate_by_index_bin directly to avoid
 // the packed-u64 pointer mechanism, which truncates 64-bit native heap addresses
 // to 32 bits and is not suitable for native integration tests.
 // ============================================================================
@@ -2326,28 +2037,23 @@ mod adversarial_wasm_tests {
         }"#;
         update_state_internal(config.as_bytes().as_ptr(), config.len() as u32);
 
-        let key = b"testFlag";
         let tiny_ctx = b"{";
         let over_limit = (limits::MAX_CONTEXT_BYTES + 1) as u32;
 
-        let result = evaluate_internal(
-            key.as_ptr(),
-            key.len() as u32,
-            tiny_ctx.as_ptr(),
-            over_limit,
-        );
+        // The only flag has index 0.
+        let code = evaluate_by_index_bin(0, tiny_ctx.as_ptr(), over_limit);
+        let message = BINARY_MESSAGE.with(|m| m.borrow().clone());
 
         assert_eq!(
-            result.reason,
-            types::ResolutionReason::Error,
-            "Expected ERROR reason for oversized context, got: {:?}",
-            result
+            (code >> binary_result::REASON_SHIFT) & binary_result::FIELD_MASK,
+            binary_result::reason_code(&types::ResolutionReason::Error),
+            "Expected ERROR reason for oversized context, got: {code:#010x} {message}"
         );
         assert_eq!(
-            result.error_code,
-            Some(types::ErrorCode::ParseError),
-            "Expected PARSE_ERROR for oversized context, got: {:?}",
-            result
+            (code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK,
+            binary_result::error_code(Some(&types::ErrorCode::ParseError)),
+            "Expected PARSE_ERROR for oversized context, got: {code:#010x} {message}"
         );
+        assert!(message.contains("exceeds"), "{message}");
     }
 }

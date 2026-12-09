@@ -7,26 +7,15 @@ export interface WasmExports {
   alloc: (len: number) => number;
   dealloc: (ptr: number, len: number) => void;
   update_state: (configPtr: number, configLen: number) => bigint;
-  evaluate_reusable: (
-    flagKeyPtr: number,
-    flagKeyLen: number,
-    contextPtr: number,
-    contextLen: number,
-  ) => bigint;
-  evaluate_by_index?: (
-    flagIndex: number,
-    contextPtr: number,
-    contextLen: number,
-  ) => bigint;
   set_validation_mode: (mode: number) => bigint;
-  /** Binary result exports (see ARCHITECTURE.md); absent in older modules. */
-  evaluate_by_index_bin?: (
+  /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */
+  evaluate_by_index_bin: (
     flagIndex: number,
     contextPtr: number,
     contextLen: number,
   ) => number;
-  variant_table?: () => bigint;
-  binary_result_message?: () => bigint;
+  variant_table: () => bigint;
+  binary_result_message: () => bigint;
 }
 
 const encoder = new TextEncoder();

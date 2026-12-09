@@ -115,7 +115,7 @@ updateState(config)                          evaluateFlag(key, context)
   Pre-evaluate static flags                         |
   Extract required context keys              Filter context keys
   Assign flag indices                        Serialize only needed fields
-       |                                     Call WASM evaluate_by_index
+       |                                     Call WASM evaluate_by_index_bin
        v                                              |
   Return: changedFlags,                               v
     preEvaluated,                            Return: value, variant, reason
@@ -131,7 +131,7 @@ The `updateState` response includes metadata that wrappers use automatically:
 
 2. **Context key filtering** — The WASM module walks each flag's targeting rule tree to extract which context fields it references (e.g., `{"var": "email"}` -> `email`). When evaluating, only those fields are serialized instead of the entire context. A 1000-attribute context where the rule uses 2 fields shrinks from ~50KB to ~200 bytes.
 
-3. **Index-based evaluation** — Each flag gets a stable numeric index during `updateState`. The WASM `evaluate_by_index(u32, ...)` export avoids flag key string serialization and uses O(1) Vec lookup on the Rust side.
+3. **Index-based evaluation with binary results** — Each flag gets a stable numeric index during `updateState`. The WASM `evaluate_by_index_bin(u32, ...)` export avoids flag key string serialization, uses O(1) Vec lookup on the Rust side and returns the result as one `i32` code that the wrapper rebuilds from the variant table: no result JSON to allocate, read or parse. Unknown flags are answered on the host.
 
 With a 1000+ attribute context, these optimizations deliver a **32-34x speedup** over native JSON Logic implementations. See [BENCHMARKS.md](BENCHMARKS.md) for the full comparison matrix.
 

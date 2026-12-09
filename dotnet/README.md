@@ -74,7 +74,7 @@ By default every pool instance holds a full parsed copy of the flag state, so me
 time grow with the pool size. With `UseCompileCache = true`, `UpdateState` validates and parses the
 configuration once, on one instance (`prepare_flags`), and the host keeps each targeting flag as a
 self-contained payload plus a content hash. Instances hold no flag state: each compiles a flag on
-its first evaluation (`eval_compile`) and serves later ones from its own cache (`eval_cached`).
+its first evaluation (`eval_compile_bin`) and serves later ones from its own cache (`eval_cached_bin`).
 Static, disabled and constant-folded flags are answered by the host without WASM, as are unknown
 flags (`FLAG_NOT_FOUND` with the flag-set metadata); `changedFlags` is computed from per-flag hashes.
 
@@ -135,9 +135,9 @@ linear memory is native and not visible to the GC.
 - **WASM Instance Pool**: `BlockingCollection<WasmInstance>` sized to `ProcessorCount` for parallel evaluation
 - **Pre-evaluated Cache**: Static/disabled flags served lock-free via `volatile` reference swap
 - **Context Key Filtering**: Only serialize context keys referenced in targeting rules (32-34x speedup for large contexts)
-- **Index-based Evaluation**: `evaluate_by_index(u32)` avoids flag key string serialization
+- **Binary Results**: `evaluate_by_index_bin(u32)` evaluates by flag index and returns the result as one `i32` code, rebuilt on the host from the variant table (no result JSON, no flag key string); unknown flags are answered on the host
 - **Generation Guard**: Detects stale cache snapshots when `UpdateState` races with `EvaluateFlag`
-- **Pre-allocated Buffers**: Each instance pre-allocates 256B (flag key) + 1MB (context) buffers in WASM memory
+- **Pre-allocated Buffer**: Each instance pre-allocates a 1MB context buffer in WASM memory
 
 ## Thread Safety
 

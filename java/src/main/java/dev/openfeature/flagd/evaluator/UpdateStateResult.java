@@ -102,9 +102,9 @@ public class UpdateStateResult {
     }
 
     /**
-     * Gets the flag key to numeric index mapping for {@code evaluate_by_index}.
+     * Gets the flag key to numeric index mapping for {@code evaluate_by_index_bin}.
      *
-     * <p>Allows calling the WASM {@code evaluate_by_index(index, ...)} export
+     * <p>Allows calling the WASM {@code evaluate_by_index_bin(index, ...)} export
      * instead of passing flag key strings.
      *
      * @return map of flag key to numeric index, or null if not available

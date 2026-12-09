@@ -9,8 +9,7 @@ import (
 )
 
 // Edge cases of the host<->WASM boundary (#135): bounded buffers, the
-// hand-written context writer, reused per-instance scratch and interned
-// result strings.
+// hand-written context writer and reused per-instance scratch.
 
 const boundaryConfig = `{
   "metadata": {"flagSetId": "set"},
@@ -104,7 +103,7 @@ func TestBoundaryContextEscaping(t *testing.T) {
 }
 
 // Results stay correct and caller-owned across repeated evaluations and
-// configuration changes (reused scratch, interned strings, metadata maps).
+// configuration changes (reused scratch, metadata maps).
 func TestBoundaryRepeatedEvaluations(t *testing.T) {
 	for _, m := range apiModes {
 		t.Run(m.name, func(t *testing.T) {

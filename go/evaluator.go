@@ -16,20 +16,17 @@ import (
 // wasmInstance holds per-instance WASM state. Each instance has its own
 // linear memory and can evaluate independently.
 type wasmInstance struct {
-	module         api.Module
-	allocFn        api.Function
-	deallocFn      api.Function
-	updateStateFn  api.Function
-	evalReusableFn api.Function
-	evalByIndexFn  api.Function // nil if unavailable
+	module        api.Module
+	allocFn       api.Function
+	deallocFn     api.Function
+	updateStateFn api.Function
 
-	// Binary result exports; nil if unavailable (JSON path).
+	// Binary result exports (see ARCHITECTURE.md, "Binary Evaluation Result").
 	evalByIndexBinFn api.Function
 	variantTableFn   api.Function
 	binMessageFn     api.Function
-	evalCachedBinFn  api.Function
-	evalCompileBinFn api.Function
-	flagKeyBufPtr    uint32
+	evalCachedBinFn  api.Function // compile-cache mode only
+	evalCompileBinFn api.Function // compile-cache mode only
 	contextBufPtr    uint32
 	generation       uint64 // set during UpdateState
 
@@ -37,16 +34,13 @@ type wasmInstance struct {
 	// goroutine at a time (pool checkout), so none of these need locking.
 	stack      [callStackSize]uint64 // CallWithStack params/results
 	ctxScratch []byte                // serialized context
-	interned   interner              // variant / reason / string value strings
 
 	// Compile-cache mode (spike); nil unless WithCompileCache.
-	prepareFn     api.Function
-	evalCachedFn  api.Function
-	evalCompileFn api.Function
-	clearCacheFn  api.Function
-	cacheLenFn    api.Function
-	cacheGen      uint64
-	cacheLen      int
+	prepareFn    api.Function
+	clearCacheFn api.Function
+	cacheLenFn   api.Function
+	cacheGen     uint64
+	cacheLen     int
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -55,7 +49,7 @@ type cacheSnapshot struct {
 	preEvaluated    map[string]*EvaluationResult
 	requiredCtxKey  map[string]*contextPlan // flag -> how to write its filtered context; present = filter
 	flagIndex       map[string]uint32
-	binTable        []*binaryFlag // per flag index; nil: JSON results only
+	binTable        []*binaryFlag // per flag index
 	flagSetMetadata map[string]interface{}
 	cacheFlags      map[string]cacheEntry  // compile-cache mode only
 	hashes          map[string]string      // compile-cache mode only
@@ -114,7 +108,6 @@ type FlagEvaluator struct {
 
 	compileCache      bool
 	compileCacheLimit int
-	jsonResultsOnly   bool
 }
 
 // NewFlagEvaluator creates a new flag evaluator with the given options.
@@ -159,7 +152,6 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		evaluationTimeout:    cfg.evaluationTimeout,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
-		jsonResultsOnly:      cfg.jsonResultsOnly,
 	}
 
 	// Store empty cache
@@ -194,28 +186,39 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 	allocFn := mod.ExportedFunction("alloc")
 	deallocFn := mod.ExportedFunction("dealloc")
 	updateStateFn := mod.ExportedFunction("update_state")
-	evalReusableFn := mod.ExportedFunction("evaluate_reusable")
-	evalByIndexFn := mod.ExportedFunction("evaluate_by_index") // may be nil
-
-	if allocFn == nil || deallocFn == nil || updateStateFn == nil || evalReusableFn == nil {
-		mod.Close(e.ctx)
-		return nil, fmt.Errorf("WASM module missing required exports")
+	inst := &wasmInstance{
+		module:           mod,
+		allocFn:          allocFn,
+		deallocFn:        deallocFn,
+		updateStateFn:    updateStateFn,
+		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
+		variantTableFn:   mod.ExportedFunction("variant_table"),
+		binMessageFn:     mod.ExportedFunction("binary_result_message"),
+	}
+	required := []api.Function{allocFn, deallocFn, updateStateFn,
+		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn}
+	if e.compileCache {
+		inst.prepareFn = mod.ExportedFunction("prepare_flags")
+		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
+		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
+		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
+		inst.cacheLenFn = mod.ExportedFunction("cache_len")
+		required = append(required, inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn)
+	}
+	for _, fn := range required {
+		if fn == nil {
+			mod.Close(e.ctx)
+			return nil, fmt.Errorf("WASM module missing required exports")
+		}
 	}
 
-	// Pre-allocate buffers
-	results, err := allocFn.Call(e.ctx, maxFlagKeySize)
-	if err != nil {
-		mod.Close(e.ctx)
-		return nil, fmt.Errorf("failed to allocate flag key buffer: %w", err)
-	}
-	flagKeyBufPtr := uint32(results[0])
-
-	results, err = allocFn.Call(e.ctx, maxContextSize)
+	// Pre-allocate the context buffer
+	results, err := allocFn.Call(e.ctx, maxContextSize)
 	if err != nil {
 		mod.Close(e.ctx)
 		return nil, fmt.Errorf("failed to allocate context buffer: %w", err)
 	}
-	contextBufPtr := uint32(results[0])
+	inst.contextBufPtr = uint32(results[0])
 
 	// Set validation mode
 	setValidationFn := mod.ExportedFunction("set_validation_mode")
@@ -229,38 +232,6 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 			return nil, fmt.Errorf("failed to set validation mode: %w", err)
 		}
 	}
-
-	inst := &wasmInstance{
-		module:         mod,
-		allocFn:        allocFn,
-		deallocFn:      deallocFn,
-		updateStateFn:  updateStateFn,
-		evalReusableFn: evalReusableFn,
-		evalByIndexFn:  evalByIndexFn,
-		flagKeyBufPtr:  flagKeyBufPtr,
-		contextBufPtr:  contextBufPtr,
-
-		variantTableFn: mod.ExportedFunction("variant_table"),
-		binMessageFn:   mod.ExportedFunction("binary_result_message"),
-	}
-	if inst.binMessageFn != nil && !e.jsonResultsOnly {
-		if inst.variantTableFn != nil {
-			inst.evalByIndexBinFn = mod.ExportedFunction("evaluate_by_index_bin")
-		}
-		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
-		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
-	}
-	if e.compileCache {
-		inst.prepareFn = mod.ExportedFunction("prepare_flags")
-		inst.evalCachedFn = mod.ExportedFunction("eval_cached")
-		inst.evalCompileFn = mod.ExportedFunction("eval_compile")
-		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
-		inst.cacheLenFn = mod.ExportedFunction("cache_len")
-		if inst.prepareFn == nil || inst.evalCachedFn == nil || inst.evalCompileFn == nil || inst.clearCacheFn == nil {
-			mod.Close(e.ctx)
-			return nil, fmt.Errorf("WASM module missing compile-cache exports")
-		}
-	}
 	return inst, nil
 }
 
@@ -270,7 +241,6 @@ func (e *FlagEvaluator) Close() error {
 	for i := 0; i < e.poolSize; i++ {
 		select {
 		case inst := <-e.pool:
-			inst.deallocFn.Call(e.ctx, uint64(inst.flagKeyBufPtr), maxFlagKeySize)
 			inst.deallocFn.Call(e.ctx, uint64(inst.contextBufPtr), maxContextSize)
 			inst.module.Close(e.ctx)
 		default:
@@ -332,10 +302,13 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	}
 
 	// Variant table for binary results, read once from the first instance
-	// (all instances get the same state). Without it, JSON results are used.
-	var binTable []*binaryFlag
-	if instances[0].evalByIndexBinFn != nil {
-		binTable, _ = fetchVariantTable(e.ctx, instances[0], result.FlagIndices)
+	// (all instances get the same state).
+	binTable, err := fetchVariantTable(e.ctx, instances[0], result.FlagIndices)
+	if err != nil {
+		for _, inst := range instances {
+			e.pool <- inst
+		}
+		return nil, err
 	}
 
 	// Update remaining instances in parallel

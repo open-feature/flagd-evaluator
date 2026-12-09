@@ -2,7 +2,7 @@
  * Unified cross-language comparison benchmark (see benchmarks/shared/SPEC.md).
  *
  * Compares this repo's WASM evaluator (FlagEvaluator, production API path:
- * pre-evaluated cache, context-key filtering, evaluate_by_index) against the
+ * pre-evaluated cache, context-key filtering, evaluate_by_index_bin) against the
  * PUBLISHED @openfeature/flagd-core library, used the way the flagd JS
  * provider's in-process service uses it (new FlagdCore(); setConfigurations();
  * resolve*Evaluation(flagKey, default, mergedContext)).

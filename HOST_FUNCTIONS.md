@@ -10,13 +10,13 @@ The WASM module declares a single import:
 |--------|----------|-----------|
 | `host` | `get_current_time_unix_seconds` | Stable — name never changes |
 
-> **Note:** Previous versions of this module also imported functions from `__wbindgen_placeholder__` and `__wbindgen_externref_xform__` (wasm-bindgen runtime shims for getrandom and chrono). These were eliminated by switching to a custom getrandom backend (`getrandom_backend="custom"`) and using `datalogic-rs` without its optional `wasm` feature. Host implementations no longer need to provide these functions.
+> **Note:** Previous versions of this module also imported functions from `__wbindgen_placeholder__` and `__wbindgen_externref_xform__` (wasm-bindgen runtime shims for getrandom and chrono). These were eliminated by switching to a custom getrandom backend (`getrandom_backend="custom"`) and using `datalogic-rs` without its optional `wasm` feature. Host implementations no longer need to provide these functions, and the wrappers no longer register them.
 
 ## `host::get_current_time_unix_seconds`
 
 **Signature:** `() -> i64`
 
-Provides the current Unix timestamp (seconds since epoch) for `$flagd.timestamp` context enrichment. The WASM sandbox cannot access system time without WASI, so the host must supply it.
+Provides the current Unix timestamp (seconds since epoch) for `$flagd.timestamp` context enrichment, when the module enriches the context itself (the host sent none; otherwise the host adds `$flagd`, see [ARCHITECTURE.md](ARCHITECTURE.md#wasm-exports)). The WASM sandbox cannot access system time without WASI, so the host must supply it.
 
 **Return value:** Unix timestamp in seconds (e.g., `1735689600` for 2025-01-01 00:00:00 UTC).
 

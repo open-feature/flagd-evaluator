@@ -48,20 +48,34 @@ internal static class ContextSerializer
     private static Utf8JsonWriter? t_writer;
 
     /// <summary>
-    /// Serializes a full context dictionary. Returns an empty span for a null or empty context.
+    /// Serializes the whole context, enriched like <see cref="SerializeFiltered"/>: every key but
+    /// targetingKey and <c>$flagd</c> (a caller's <c>$flagd</c> is replaced, as the module does),
+    /// then targetingKey ("" when absent) and the <c>$flagd</c> enrichment. For flags whose
+    /// required context keys are unknown.
     /// </summary>
-    internal static ReadOnlySpan<byte> Serialize(Dictionary<string, object?>? context)
+    internal static ReadOnlySpan<byte> SerializeEnriched(Dictionary<string, object?> context, string flagKey)
     {
-        if (context == null || context.Count == 0)
-            return ReadOnlySpan<byte>.Empty;
-
         var (buffer, writer) = Rent();
         writer.WriteStartObject();
         foreach (var (key, value) in context)
         {
+            if (key == "targetingKey" || key == "$flagd")
+                continue;
             writer.WritePropertyName(key);
             WriteValue(writer, value);
         }
+
+        writer.WritePropertyName(TargetingKey);
+        if (context.TryGetValue("targetingKey", out var tk))
+            WriteValue(writer, tk);
+        else
+            writer.WriteStringValue(""u8);
+
+        writer.WriteStartObject(Flagd);
+        writer.WriteString(FlagKeyName, flagKey);
+        writer.WriteNumber(Timestamp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        writer.WriteEndObject();
+
         writer.WriteEndObject();
         writer.Flush();
         return buffer.WrittenSpan;

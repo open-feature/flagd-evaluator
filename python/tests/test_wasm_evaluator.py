@@ -419,7 +419,6 @@ class TestOptimizations:
 # ---------------------------------------------------------------------------
 
 _MAX_CONTEXT = 1024 * 1024
-_MAX_FLAG_KEY = 256
 
 _BOUNDS_CONFIG = {
     "flags": {
@@ -451,7 +450,6 @@ def _assert_still_usable(evaluator):
 
 class TestBufferBounds:
     context_error = f"Context exceeds maximum size of {_MAX_CONTEXT} bytes"
-    flag_key_error = f"Flag key exceeds maximum size of {_MAX_FLAG_KEY} bytes"
 
     def test_context_over_limit_ascii(self, bounded_evaluator):
         """An ASCII context over the buffer size raises instead of overrunning."""
@@ -476,9 +474,15 @@ class TestBufferBounds:
         _assert_still_usable(bounded_evaluator)
 
     def test_context_over_limit_unfiltered_path(self, bounded_evaluator):
-        """Unknown flag keys take evaluate_reusable with the full context."""
+        """A flag without requiredContextKeys gets the full context."""
+        config = _host_config(int(time.time()))
+        assert bounded_evaluator.update_state(config)["success"] is True
+        assert "dynamic" not in bounded_evaluator._required_context_keys
+        blob = {"blob": "é" * (_MAX_CONTEXT // 2 + 1)}
         with pytest.raises(ValueError, match=self.context_error):
-            bounded_evaluator.evaluate("unknown", {"blob": "é" * (_MAX_CONTEXT // 2 + 1)})
+            bounded_evaluator.evaluate("dynamic", blob)
+        # An unknown flag is answered on the host: its context is never written.
+        assert bounded_evaluator.evaluate("unknown", blob)["errorCode"] == "FLAG_NOT_FOUND"
         _assert_still_usable(bounded_evaluator)
 
     def test_multibyte_context_under_limit_round_trips(self, bounded_evaluator):
@@ -499,21 +503,16 @@ class TestBufferBounds:
         assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 1000}, "x") == "hit"
         assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 999}, "x") == "miss"
 
-    def test_flag_key_over_limit(self, bounded_evaluator):
-        with pytest.raises(ValueError, match=self.flag_key_error):
-            bounded_evaluator.evaluate("k" * (_MAX_FLAG_KEY + 1), {"email": "x"})
+    @pytest.mark.parametrize("key", ["k" * 256, "k" * 10_000, "é" * 129], ids=["256", "10000", "multibyte"])
+    def test_unknown_flag_key_of_any_length(self, bounded_evaluator, key):
+        """Unknown flags are answered on the host: no flag key buffer, no limit."""
+        assert bounded_evaluator.evaluate(key, {"email": "x"}) == {
+            "value": None,
+            "reason": "FLAG_NOT_FOUND",
+            "errorCode": "FLAG_NOT_FOUND",
+            "errorMessage": f"Flag '{key}' not found in configuration",
+        }
         _assert_still_usable(bounded_evaluator)
-
-    def test_flag_key_over_limit_in_bytes_not_chars(self, bounded_evaluator):
-        key = "é" * (_MAX_FLAG_KEY // 2 + 1)
-        assert len(key) < _MAX_FLAG_KEY
-        with pytest.raises(ValueError, match=self.flag_key_error):
-            bounded_evaluator.evaluate(key, {"email": "x"})
-        _assert_still_usable(bounded_evaluator)
-
-    def test_flag_key_at_limit(self, bounded_evaluator):
-        result = bounded_evaluator.evaluate("k" * _MAX_FLAG_KEY, {"email": "x"})
-        assert result["errorCode"] == "FLAG_NOT_FOUND"
 
     def test_usable_after_memory_growth(self, bounded_evaluator):
         """Results allocated after linear memory grows are still read correctly."""
@@ -540,7 +539,7 @@ class TestBufferBounds:
 # Host functions (see HOST_FUNCTIONS.md)
 #
 # The core calls host::get_current_time_unix_seconds when it adds $flagd to
-# the context itself: for an empty context, and on the evaluate_reusable path.
+# the context itself: for an empty context. Otherwise the wrapper adds it.
 # ---------------------------------------------------------------------------
 
 _HOUR = 3600
@@ -554,7 +553,7 @@ def _host_config(now: int) -> dict:
         ]
     }
     # A var path computed at evaluation time: no requiredContextKeys, so the
-    # wrapper takes evaluate_reusable.
+    # wrapper sends the full context.
     dynamic_role = {"==": [{"var": {"cat": ["ro", "le"]}}, "admin"]}
     return {
         "flags": {
@@ -589,9 +588,9 @@ def _host_config(now: int) -> dict:
     }
 
 
-@pytest.fixture(params=[True, False], ids=["binary", "json"])
-def host_evaluator(request):
-    evaluator = WasmFlagEvaluator(binary_result=request.param)
+@pytest.fixture
+def host_evaluator():
+    evaluator = WasmFlagEvaluator()
     assert evaluator.update_state(_host_config(int(time.time())))["success"] is True
     yield evaluator
     evaluator.close()
@@ -614,8 +613,8 @@ class TestHostFunctions:
         assert result["variant"] == "off"
         _assert_host_evaluator_usable(host_evaluator)
 
-    def test_evaluate_reusable_path(self, host_evaluator):
-        """A flag without requiredContextKeys goes through evaluate_reusable."""
+    def test_full_context_path(self, host_evaluator):
+        """A flag without requiredContextKeys gets the full context."""
         assert "dynamic" not in host_evaluator._required_context_keys
         assert host_evaluator.evaluate_bool("dynamic", {"role": "admin"}, False) is True
         assert host_evaluator.evaluate_bool("dynamic", {"role": "user"}, True) is False
@@ -630,7 +629,7 @@ class TestHostFunctions:
         assert host_evaluator.evaluate_bool("timestamp-past", {}, True) is False
         _assert_host_evaluator_usable(host_evaluator)
 
-    def test_timestamp_from_the_host_on_the_reusable_path(self, host_evaluator):
+    def test_timestamp_on_the_full_context_path(self, host_evaluator):
         assert "dynamic-timestamp" not in host_evaluator._required_context_keys
         assert host_evaluator.evaluate_bool("dynamic-timestamp", {"role": "admin"}, False) is True
         assert host_evaluator.evaluate_bool("dynamic-timestamp", {}, True) is False
@@ -647,13 +646,7 @@ class TestHostFunctions:
 
     @pytest.mark.parametrize(
         "module_name, name",
-        [
-            # Prefix entries get a made-up wasm-bindgen hash suffix.
-            (module_name, pattern + "0123456789abcdef" if pattern.endswith("_") else pattern)
-            for module_name, pattern, *_, access_caller in flagd_evaluator_wasm._HOST_FUNCTIONS
-            # Those return nothing and need the caller's memory.
-            if not access_caller
-        ],
+        [(module_name, name) for module_name, name, *_ in flagd_evaluator_wasm._HOST_FUNCTIONS],
     )
     def test_host_function_returns_what_its_type_declares(self, module_name, name):
         """Calling through wasmtime converts the return value by the FuncType:
@@ -671,13 +664,13 @@ class TestHostFunctions:
         now = time.time()
         if name == "get_current_time_unix_seconds":
             assert abs(result - now) < 5
-        if name.startswith("__wbg_getTime_"):
-            assert abs(result / 1000 - now) < 5
 
     def test_unknown_import_is_rejected(self):
         store = wasmtime.Store()
         assert flagd_evaluator_wasm._host_function(store, "host", "something_else") is None
         assert flagd_evaluator_wasm._host_function(store, "env", "get_current_time_unix_seconds") is None
+        # The wasm-bindgen shims of old builds are gone.
+        assert flagd_evaluator_wasm._host_function(store, "__wbindgen_placeholder__", "__wbindgen_describe") is None
 
     def test_unknown_flag_with_and_without_context(self, host_evaluator):
         for context in ({}, {"email": "x"}):
@@ -692,44 +685,45 @@ class TestHostFunctions:
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-def _testbed_present() -> bool:
-    return (_ROOT / "testbed" / "flags").is_dir() and any((_ROOT / "testbed" / "flags").glob("*.json"))
+def _load_golden() -> dict:
+    """Read the JSON Lines golden file (a header with the contexts, then one
+    result per line, in configuration order, then by flag, then by context) into
+    {"contexts": [...], "configs": [{"path", "results": {flag: [result per context]}}]}."""
+    header, *lines = (_ROOT / "tests" / "fixtures" / "evaluation-golden.jsonl").read_text().splitlines()
+    golden = {**json.loads(header), "configs": []}
+    for text in lines:
+        line = json.loads(text)
+        if not golden["configs"] or golden["configs"][-1]["path"] != line["path"]:
+            golden["configs"].append({"path": line["path"], "results": {}})
+        golden["configs"][-1]["results"].setdefault(line["flag"], []).append(line["result"])
+    return golden
 
 
-def _binary_configs():
-    """The binary-result edge flags plus, when the flagd-testbed submodule is
-    checked out, every testbed flag file, as (name, dict)."""
-    files = []
-    if _testbed_present():
-        files += sorted((_ROOT / "testbed" / "flags").glob("*.json"))
-        files.append(_ROOT / "testbed" / "evaluator" / "flags" / "testkit-flags.json")
-    files.append(_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json")
-    return [(str(f.relative_to(_ROOT)), json.loads(f.read_text())) for f in files]
+_GOLDEN = _load_golden()
 
 
-_BINARY_CONTEXTS = json.loads(
-    (_ROOT / "tests" / "fixtures" / "binary-result-contexts.json").read_text()
-)
-
-
-def _canonical(result: dict) -> tuple:
-    """Top-level key order plus the JSON text with sorted keys.
+def _canonical(result: dict) -> str:
+    """The JSON text with sorted keys, an empty flagMetadata dropped.
 
     Metadata is compared as a dict (the core serializes it from a hash map in
     no fixed order); the JSON text tells apart values Python's == does not
     (True vs 1, 1 vs 1.0).
     """
-    return list(result), json.dumps(result, sort_keys=True)
+    if result.get("flagMetadata") == {}:
+        result = {k: v for k, v in result.items() if k != "flagMetadata"}
+    return json.dumps(result, sort_keys=True)
 
 
 def _outcome(result: dict) -> str:
     return f"{result['reason']}/{result.get('errorCode')}/{'variant' in result}"
 
 
-def _binary_parity(binary: WasmFlagEvaluator, reference: WasmFlagEvaluator):
-    """Evaluate every flag of every config against every context on both
-    evaluators. Returns (mismatches, number of checks, outcomes decoded from
-    binary results)."""
+def _golden_mismatches(evaluator: WasmFlagEvaluator):
+    """Evaluate every flag of every golden config against every golden context
+    and compare with tests/fixtures/evaluation-golden.jsonl (generated from the
+    core by tests/golden_results_tests.rs). Configs of a testbed that isn't
+    checked out are skipped. Returns (mismatches, number of checks, outcomes
+    decoded from binary results)."""
     decoded = set()
     decode = flagd_evaluator_wasm._decode_binary_result
 
@@ -741,49 +735,38 @@ def _binary_parity(binary: WasmFlagEvaluator, reference: WasmFlagEvaluator):
 
     mismatches = []
     checked = 0
-    original = flagd_evaluator_wasm._decode_binary_result
     flagd_evaluator_wasm._decode_binary_result = recording_decode
     try:
-        for name, config in _binary_configs():
-            a = binary.update_state(config)
-            b = reference.update_state(config)
-            assert a["success"], f"{name}: {a.get('error')}"
-            assert a["flagIndices"] == b["flagIndices"], name
-            for key in [*config["flags"], "no-such-flag"]:
-                for context in _BINARY_CONTEXTS:
-                    got = binary.evaluate(key, context)
-                    want = reference.evaluate(key, context)
+        for config in _GOLDEN["configs"]:
+            path = _ROOT / config["path"]
+            if not path.exists():
+                continue
+            state = evaluator.update_state(json.loads(path.read_text()))
+            assert state["success"], f"{config['path']}: {state.get('error')}"
+            for key, expected in config["results"].items():
+                for context, want in zip(_GOLDEN["contexts"], expected):
+                    got = evaluator.evaluate(key, context or {})
                     if _canonical(got) != _canonical(want):
-                        mismatches.append((name, key, context, got, want))
+                        mismatches.append((config["path"], key, context, got, want))
                     checked += 1
     finally:
-        flagd_evaluator_wasm._decode_binary_result = original
+        flagd_evaluator_wasm._decode_binary_result = decode
     return mismatches, checked, decoded
 
 
 @pytest.fixture(scope="module")
-def binary_pair():
-    binary = WasmFlagEvaluator(permissive=True)
-    reference = WasmFlagEvaluator(permissive=True, binary_result=False)
-    yield binary, reference
-    binary.close()
-    reference.close()
+def golden_evaluator():
+    evaluator = WasmFlagEvaluator(permissive=True)
+    yield evaluator
+    evaluator.close()
 
 
 class TestBinaryResult:
-    def test_used_when_the_module_has_the_exports(self, binary_pair):
-        binary, reference = binary_pair
-        assert binary._eval_by_index_bin_fn is not None
-        assert reference._eval_by_index_bin_fn is None
-
-    def test_matches_the_json_result(self, binary_pair):
-        mismatches, checked, decoded = _binary_parity(*binary_pair)
+    def test_matches_the_golden_results(self, golden_evaluator):
+        mismatches, checked, decoded = _golden_mismatches(golden_evaluator)
         assert not mismatches, mismatches[:5]
-        # Every flag (and an unknown key) against every context: nothing skipped.
-        assert checked == sum(
-            (len(config["flags"]) + 1) * len(_BINARY_CONTEXTS) for _, config in _binary_configs()
-        )
-        assert checked > (1000 if _testbed_present() else 50)
+        testbed = all((_ROOT / c["path"]).exists() for c in _GOLDEN["configs"])
+        assert checked > (1000 if testbed else 50)
         # Static and disabled flags are answered from preEvaluated on the host,
         # so the binary path sees the outcomes of flags with targeting.
         for expected in (
@@ -810,7 +793,7 @@ class TestBinaryResult:
             ),
         ],
     )
-    def test_parity_catches_a_broken_decoder(self, binary_pair, monkeypatch, broken):
+    def test_golden_comparison_catches_a_broken_decoder(self, golden_evaluator, monkeypatch, broken):
         decode = flagd_evaluator_wasm._decode_binary_result
 
         def broken_decode(code, flag, read_message):
@@ -820,11 +803,40 @@ class TestBinaryResult:
             return result
 
         monkeypatch.setattr(flagd_evaluator_wasm, "_decode_binary_result", broken_decode)
-        mismatches, _, _ = _binary_parity(*binary_pair)
+        mismatches, _, _ = _golden_mismatches(golden_evaluator)
         assert mismatches
 
-    def test_hands_out_fresh_values_and_metadata(self, binary_pair):
-        binary, _ = binary_pair
+    def test_answers_every_flag_before_the_first_update_with_the_cores_error(self):
+        evaluator = WasmFlagEvaluator()
+        assert evaluator.evaluate("any", {"targetingKey": "u"}) == {
+            "value": None,
+            "reason": "ERROR",
+            "errorCode": "FLAG_NOT_FOUND",
+            "errorMessage": "Flag state not initialized. Call update_state first.",
+        }
+        evaluator.close()
+
+    def test_replaces_a_callers_flagd_for_flags_with_unknown_context_keys(self, golden_evaluator):
+        golden_evaluator.update_state({
+            "flags": {
+                "whole": {
+                    "state": "ENABLED",
+                    "variants": {"on": "on", "off": "off"},
+                    "defaultVariant": "off",
+                    "targeting": {"if": [{"and": [
+                        {"==": [{"var": "$flagd.flagKey"}, "whole"]},
+                        {"==": [{"var": "targetingKey"}, ""]},
+                        {"==": [{"var": {"cat": ["oth", "er"]}}, 1]},
+                    ]}, "on", "off"]},
+                }
+            }
+        })
+        assert "whole" not in golden_evaluator._required_context_keys
+        result = golden_evaluator.evaluate("whole", {"$flagd": {"flagKey": "spoofed"}, "other": 1})
+        assert result["variant"] == "on", result
+
+    def test_hands_out_fresh_values_and_metadata(self, golden_evaluator):
+        binary = golden_evaluator
         config = json.loads(
             (_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
         )
@@ -879,19 +891,3 @@ class TestBinaryResult:
         assert decode(0x07FFFFFF, flag, message) is None  # CACHE_MISS
         assert decode(5, flag, message) is None  # index past the table
         assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code
-
-    def test_falls_back_to_json_without_the_exports(self):
-        evaluator = WasmFlagEvaluator(binary_result=False)
-        evaluator.update_state({
-            "flags": {
-                "t": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "off",
-                    "targeting": {"if": [{"==": [{"var": "email"}, "a"]}, "on", "off"]},
-                }
-            }
-        })
-        assert evaluator._binary_table == []
-        assert evaluator.evaluate("t", {"email": "a"})["reason"] == "TARGETING_MATCH"
-        evaluator.close()

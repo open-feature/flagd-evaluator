@@ -20,7 +20,6 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
     private readonly int _compileCacheLimit;
-    private readonly bool _binaryResult;
     private readonly object _updateLock = new();
 
     // Host-side caches — swapped atomically on UpdateState
@@ -33,9 +32,6 @@ public sealed partial class FlagEvaluator : IDisposable
     /// Number of WASM instances in the evaluation pool.
     /// </summary>
     public int PoolSize => _poolSize;
-
-    /// <summary>Whether evaluations use the binary result exports (diagnostics and tests).</summary>
-    internal bool UsesBinaryResult => _binaryResult;
 
     /// <summary>Tests only: called with every result rebuilt from a binary result code.</summary>
     internal Action<EvaluationResult>? BinaryResultObserver { get; set; }
@@ -61,14 +57,10 @@ public sealed partial class FlagEvaluator : IDisposable
         _pool = new InstancePool();
         _cache = new CacheSnapshot();
 
-        bool binary = opts.UseBinaryResult;
         for (int i = 0; i < _poolSize; i++)
         {
-            var instance = new WasmInstance(_runtime, _permissiveValidation, _compileCache);
-            binary &= _compileCache ? instance.HasBinaryCacheResult : instance.HasBinaryResult;
-            _pool.Return(instance);
+            _pool.Return(new WasmInstance(_runtime, _permissiveValidation, _compileCache));
         }
-        _binaryResult = binary;
     }
 
     /// <summary>
@@ -121,7 +113,7 @@ public sealed partial class FlagEvaluator : IDisposable
 
                 // Build and atomically swap cache. Every instance holds the same state, so one
                 // instance's variant table serves all.
-                var table = _binaryResult ? instances[0].CallVariantTable() : null;
+                var table = instances[0].CallVariantTable();
                 _cache = CacheSnapshot.Build(result, gen, table);
 
                 return result;
@@ -159,6 +151,10 @@ public sealed partial class FlagEvaluator : IDisposable
         if (snap.CacheFlags != null)
             return EvaluateCached(snap, flagKey, context);
 
+        // Every flag of the configuration has an index: unknown flags are answered here.
+        if (!snap.FlagIndices.ContainsKey(flagKey))
+            return FlagNotFound(snap, flagKey);
+
         // Acquire an instance from the pool
         var inst = _pool.Take();
         try
@@ -168,25 +164,21 @@ public sealed partial class FlagEvaluator : IDisposable
             if (snap.Generation != inst.Generation)
             {
                 snap = _cache;
-                // Re-check pre-eval cache — flag may now be static
+                // Re-check pre-eval cache — flag may now be static, or gone
                 if (snap.PreEvaluated.TryGetValue(flagKey, out cached))
                     return cached;
+                if (!snap.FlagIndices.ContainsKey(flagKey))
+                    return FlagNotFound(snap, flagKey);
             }
 
             snap.ContextFilters.TryGetValue(flagKey, out var filter);
-            var contextBytes = SerializeContext(filter, context);
+            var contextBytes = SerializeContext(flagKey, filter, context);
 
-            // Pick evaluation path
-            if (filter != null
-                && inst.HasEvaluateByIndex
-                && snap.FlagIndices.TryGetValue(flagKey, out var flagIndex))
-            {
-                var table = snap.VariantTable;
-                if (table != null && flagIndex < table.Length)
-                    return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
-                return inst.CallEvaluateByIndex(flagIndex, contextBytes);
-            }
-            return inst.CallEvaluateReusable(flagKey, contextBytes);
+            var flagIndex = snap.FlagIndices[flagKey];
+            var table = snap.VariantTable;
+            if (flagIndex >= table.Length)
+                throw new EvaluatorException($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
+            return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
         }
         finally
         {
@@ -195,16 +187,45 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// Serializes the context: filtered to the flag's required keys when known, else in full.
-    /// The span points into a per-thread buffer, valid until the next serialization on this thread.
+    /// The core's result for a flag the configuration doesn't have: FLAG_NOT_FOUND with the
+    /// flag-set metadata (without <c>$</c> keys), or, before the first configuration, its error for
+    /// an evaluation without state.
     /// </summary>
-    private static ReadOnlySpan<byte> SerializeContext(ContextFilter? filter, Dictionary<string, object?>? context)
+    private static EvaluationResult FlagNotFound(CacheSnapshot snap, string flagKey)
+    {
+        if (!snap.Loaded)
+        {
+            return new EvaluationResult
+            {
+                Reason = "ERROR",
+                ErrorCode = "FLAG_NOT_FOUND",
+                ErrorMessage = "Flag state not initialized. Call update_state first.",
+            };
+        }
+        return new EvaluationResult
+        {
+            Reason = "FLAG_NOT_FOUND",
+            ErrorCode = "FLAG_NOT_FOUND",
+            ErrorMessage = $"Flag '{flagKey}' not found in configuration",
+            FlagMetadata = snap.NotFoundMetadata != null
+                ? new Dictionary<string, JsonElement>(snap.NotFoundMetadata)
+                : null,
+        };
+    }
+
+    /// <summary>
+    /// Serializes the context, enriched with targetingKey and <c>$flagd</c> on the host: filtered
+    /// to the flag's required keys when known, else in full. An empty context is sent as none (the
+    /// module enriches it). The span points into a per-thread buffer, valid until the next
+    /// serialization on this thread.
+    /// </summary>
+    private static ReadOnlySpan<byte> SerializeContext(string flagKey, ContextFilter? filter, Dictionary<string, object?>? context)
     {
         if (context == null || context.Count == 0)
             return ReadOnlySpan<byte>.Empty;
         if (filter != null)
             return ContextSerializer.SerializeFiltered(context, filter);
-        return ContextSerializer.Serialize(context);
+        return ContextSerializer.SerializeEnriched(context, flagKey);
     }
 
     /// <summary>Evaluates a boolean flag. Returns defaultValue on error or type mismatch.</summary>

@@ -25,4 +25,6 @@ export interface CacheSnapshot {
   requiredContextKeys: Map<string, Set<string>>;
   flagIndices: Map<string, number>;
   flagSetMetadata: Record<string, unknown>;
+  /** The metadata of a FLAG_NOT_FOUND result: flagSetMetadata without `$` keys. */
+  notFoundMetadata: Record<string, unknown> | undefined;
 }

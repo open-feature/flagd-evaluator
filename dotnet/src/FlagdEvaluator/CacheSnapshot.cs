@@ -12,8 +12,8 @@ internal sealed class CacheSnapshot
     /// <summary>Per targeting flag, the context keys it reads (prepared for serialization).</summary>
     internal IReadOnlyDictionary<string, ContextFilter> ContextFilters { get; init; }
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
-    /// <summary>Stateful mode with binary results: the variant table, by flag index (null otherwise).</summary>
-    internal FlagTableEntry[]? VariantTable { get; init; }
+    /// <summary>Stateful mode: the variant table, by flag index (empty otherwise).</summary>
+    internal FlagTableEntry[] VariantTable { get; init; }
     internal IReadOnlyDictionary<string, object>? FlagSetMetadata { get; init; }
 
     // Compile-cache mode only (null otherwise): the host-held "cold storage".
@@ -24,11 +24,15 @@ internal sealed class CacheSnapshot
     /// <summary>Flag-set metadata without internal <c>$</c> keys, returned with FLAG_NOT_FOUND.</summary>
     internal IReadOnlyDictionary<string, JsonElement>? NotFoundMetadata { get; init; }
 
+    /// <summary>Built from a loaded configuration (generation 0 is the initial, empty snapshot).</summary>
+    internal bool Loaded => Generation != 0;
+
     internal CacheSnapshot()
     {
         PreEvaluated = new Dictionary<string, EvaluationResult>();
         ContextFilters = new Dictionary<string, ContextFilter>();
         FlagIndices = new Dictionary<string, uint>();
+        VariantTable = Array.Empty<FlagTableEntry>();
         FlagSetMetadata = null;
     }
 
@@ -60,9 +64,27 @@ internal sealed class CacheSnapshot
             PreEvaluated = preEvaluated,
             ContextFilters = filters,
             FlagIndices = flagIndices,
-            VariantTable = variantTable,
+            VariantTable = variantTable ?? Array.Empty<FlagTableEntry>(),
             FlagSetMetadata = result.FlagSetMetadata,
+            NotFoundMetadata = NotFoundMetadataOf(result.FlagSetMetadata),
         };
+    }
+
+    /// <summary>The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without <c>$</c> keys.</summary>
+    private static Dictionary<string, JsonElement>? NotFoundMetadataOf(IReadOnlyDictionary<string, object>? flagSetMetadata)
+    {
+        Dictionary<string, JsonElement>? notFoundMeta = null;
+        if (flagSetMetadata != null)
+        {
+            foreach (var (key, value) in flagSetMetadata)
+            {
+                if (key.StartsWith('$'))
+                    continue;
+                notFoundMeta ??= new Dictionary<string, JsonElement>();
+                notFoundMeta[key] = value is JsonElement je ? je.Clone() : JsonSerializer.SerializeToElement(value);
+            }
+        }
+        return notFoundMeta;
     }
 }
 
@@ -71,5 +93,5 @@ internal sealed class CacheSnapshot
 /// and the UTF-8 payload (canonical rule with <c>$ref</c>s resolved, variants, default variant and
 /// merged metadata) that <c>eval_compile</c> compiles on a miss.
 /// </summary>
-/// <see cref="Table"/> is the flag's variant table entry for binary results (null when they are off).
-internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload, FlagTableEntry? Table = null);
+/// <see cref="Table"/> is the flag's variant table entry, for its binary results.
+internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload, FlagTableEntry Table);

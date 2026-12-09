@@ -37,7 +37,6 @@ type evaluatorConfig struct {
 	evaluationTimeout    time.Duration
 	compileCache         bool
 	compileCacheLimit    int
-	jsonResultsOnly      bool // tests: disable the binary result path
 }
 
 // WithPermissiveValidation configures the evaluator to accept invalid flag

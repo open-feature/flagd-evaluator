@@ -82,14 +82,15 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		return cached, false, nil
 	}
 
-	// Unknown flags are answered here, without WASM (any key length).
+	// Unknown flags (and every flag before the first configuration) are
+	// answered here, without WASM (any key length).
 	var entry cacheEntry
 	if snap.cacheFlags != nil {
 		var ok bool
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
 			return flagNotFound(snap, flagKey, out), false, nil
 		}
-	} else if _, ok := snap.flagIndex[flagKey]; !ok && snap.loaded {
+	} else if _, ok := snap.flagIndex[flagKey]; !ok {
 		// Stateful mode: every flag of the configuration has an index.
 		return flagNotFound(snap, flagKey, out), false, nil
 	}
@@ -107,22 +108,23 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
 			return cached, false, nil
 		}
-		if _, ok := snap.flagIndex[flagKey]; !ok && snap.loaded {
+		if _, ok := snap.flagIndex[flagKey]; !ok {
 			return flagNotFound(snap, flagKey, out), false, nil
 		}
 	}
 
-	// Serialize the context into the instance's reusable scratch buffer.
+	// Serialize the context, enriched with targetingKey and $flagd, into the
+	// instance's reusable scratch buffer: filtered to the flag's required keys
+	// when they are known, else in full. An empty context is sent as none
+	// (the module enriches it).
 	var contextBytes []byte
-	plan, filtered := snap.requiredCtxKey[flagKey]
-	if filtered && len(ctx) > 0 {
-		contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
-		inst.keepScratch(contextBytes)
-	} else if len(ctx) > 0 {
-		contextBytes, err = json.Marshal(ctx)
-		if err != nil {
-			return nil, false, fmt.Errorf("failed to marshal context: %w", err)
+	if len(ctx) > 0 {
+		if plan, filtered := snap.requiredCtxKey[flagKey]; filtered {
+			contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
+		} else {
+			contextBytes = appendFullContext(inst.ctxScratch[:0], ctx, flagKey)
 		}
+		inst.keepScratch(contextBytes)
 	}
 
 	// Evaluate using the instance.
@@ -140,16 +142,13 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	}
 	if snap.cacheFlags != nil {
 		err = e.evaluateCached(callCtx, inst, snap, entry, contextBytes, out)
-	} else if flagIndex, hasIndex := snap.flagIndex[flagKey]; hasIndex && inst.evalByIndexFn != nil && filtered {
-		var done bool
-		if int(flagIndex) < len(snap.binTable) && inst.evalByIndexBinFn != nil {
-			done, err = evaluateByIndexBin(callCtx, inst, flagIndex, snap.binTable[flagIndex], contextBytes, out)
-		}
-		if !done && err == nil {
-			err = evaluateByIndex(callCtx, inst, flagIndex, contextBytes, out)
-		}
 	} else {
-		err = evaluateReusable(callCtx, inst, flagKey, contextBytes, out)
+		flagIndex := snap.flagIndex[flagKey]
+		var flag *binaryFlag
+		if int(flagIndex) < len(snap.binTable) {
+			flag = snap.binTable[flagIndex]
+		}
+		err = evaluateByIndexBin(callCtx, inst, flagIndex, flag, contextBytes, out)
 	}
 	if err != nil {
 		return nil, false, err
@@ -159,10 +158,16 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 
 // flagNotFound is the FLAG_NOT_FOUND result of the core for a flag that is
 // not in the configuration, written to out (allocated when nil). Its
-// FlagMetadata is the snapshot's shared map.
+// FlagMetadata is the snapshot's shared map. Before the first configuration
+// it is the core's error for an evaluation without state.
 func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *EvaluationResult {
 	if out == nil {
 		out = new(EvaluationResult)
+	}
+	if !snap.loaded {
+		*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,
+			ErrorMessage: "Flag state not initialized. Call update_state first."}
+		return out
 	}
 	*out = EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
 		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
@@ -170,8 +175,10 @@ func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *E
 	return out
 }
 
-// evaluateByIndex calls the evaluate_by_index WASM export on a specific instance.
-func evaluateByIndex(ctx context.Context, inst *wasmInstance, flagIndex uint32, contextBytes []byte, out *EvaluationResult) (err error) {
+// evaluateByIndexBin calls the evaluate_by_index_bin WASM export and rebuilds
+// the result from the code and the flag's variant table: one WASM call, no
+// result memory.
+func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint32, flag *binaryFlag, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("WASM panic: %v", r)
@@ -181,89 +188,12 @@ func evaluateByIndex(ctx context.Context, inst *wasmInstance, flagIndex uint32, 
 	contextPtr, contextLen, err := inst.writeContext(contextBytes)
 	if err != nil {
 		return err
-	}
-
-	packed, err := inst.call(ctx, inst.evalByIndexFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
-	if err != nil {
-		return fmt.Errorf("evaluate_by_index call failed: %w", err)
-	}
-
-	return readEvalResult(ctx, inst, packed, out)
-}
-
-// evaluateByIndexBin calls the evaluate_by_index_bin WASM export and rebuilds
-// the result from the code and the flag's variant table: one WASM call, no
-// result memory. done is false when the code does not fit the table (the
-// caller then uses the JSON path).
-func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint32, flag *binaryFlag, contextBytes []byte, out *EvaluationResult) (done bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			done, err = false, fmt.Errorf("WASM panic: %v", r)
-		}
-	}()
-
-	contextPtr, contextLen, err := inst.writeContext(contextBytes)
-	if err != nil {
-		return false, err
 	}
 	code, err := inst.call(ctx, inst.evalByIndexBinFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
 	if err != nil {
-		return false, fmt.Errorf("evaluate_by_index_bin call failed: %w", err)
+		return fmt.Errorf("evaluate_by_index_bin call failed: %w", err)
 	}
-	return decodeBinary(ctx, inst, uint32(code), flag, out), nil
-}
-
-// evaluateReusable calls the evaluate_reusable WASM export on a specific instance.
-func evaluateReusable(ctx context.Context, inst *wasmInstance, flagKey string, contextBytes []byte, out *EvaluationResult) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("WASM panic: %v", r)
-		}
-	}()
-
-	keyPtr := inst.flagKeyBufPtr
-	if len(flagKey) > maxFlagKeySize {
-		// The core has no key length limit; a key that does not fit the
-		// pre-allocated buffer gets its own allocation.
-		ptr, n, err := writeToWasm(ctx, inst.module, inst.allocFn, []byte(flagKey))
-		if err != nil {
-			return fmt.Errorf("failed to write flag key: %w", err)
-		}
-		defer inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
-		keyPtr = ptr
-	} else if err := writeStringToPreallocBuffer(inst.module, keyPtr, maxFlagKeySize, flagKey); err != nil {
-		return fmt.Errorf("failed to write flag key: %w", err)
-	}
-
-	contextPtr, contextLen, err := inst.writeContext(contextBytes)
-	if err != nil {
-		return err
-	}
-
-	packed, err := inst.call(ctx, inst.evalReusableFn,
-		uint64(keyPtr), uint64(len(flagKey)),
-		uint64(contextPtr), uint64(contextLen))
-	if err != nil {
-		return fmt.Errorf("evaluate_reusable call failed: %w", err)
-	}
-
-	return readEvalResult(ctx, inst, packed, out)
-}
-
-// readEvalResult parses an evaluation result (packed u64) straight from WASM
-// memory into out, then frees it. The parser copies every string it keeps, so
-// nothing in out refers to WASM memory after dealloc.
-func readEvalResult(ctx context.Context, inst *wasmInstance, packed uint64, out *EvaluationResult) error {
-	resultPtr, resultLen := unpackPtrLen(packed)
-	view, ok := inst.module.Memory().Read(resultPtr, resultLen)
-	if !ok {
-		return fmt.Errorf("failed to read evaluation result: memory read failed at ptr=%d len=%d", resultPtr, resultLen)
-	}
-	perr := parseEvalResultInto(view, out, &inst.interned)
-	_, _ = inst.call(ctx, inst.deallocFn, uint64(resultPtr), uint64(resultLen))
-	if perr != nil {
-		return fmt.Errorf("failed to parse evaluation result: %w", perr)
-	}
+	decodeBinaryOrError(ctx, inst, uint32(code), flag, out)
 	return nil
 }
 
@@ -295,6 +225,36 @@ func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPl
 
 	// $flagd enrichment
 	b = append(b, plan.flagdPrefix...)
+	b = strconv.AppendInt(b, time.Now().Unix(), 10)
+	b = append(b, '}', '}')
+	return b
+}
+
+// appendFullContext appends the whole context, enriched like
+// appendFilteredContext: every key but targetingKey and $flagd (a caller's
+// $flagd is replaced, as the module does), then targetingKey ("" when absent)
+// and $flagd. Used for flags whose required keys are unknown.
+func appendFullContext(b []byte, ctx map[string]interface{}, flagKey string) []byte {
+	b = append(b, '{')
+	for key, val := range ctx {
+		if key == "targetingKey" || key == "$flagd" {
+			continue
+		}
+		b = append(b, '"')
+		b = appendEscapedJSONString(b, key)
+		b = append(b, `":`...)
+		b = appendJSONValue(b, val)
+		b = append(b, ',')
+	}
+	b = append(b, `"targetingKey":`...)
+	if tk, ok := ctx["targetingKey"]; ok {
+		b = appendJSONValue(b, tk)
+	} else {
+		b = append(b, `""`...)
+	}
+	b = append(b, `,"$flagd":{"flagKey":"`...)
+	b = appendEscapedJSONString(b, flagKey)
+	b = append(b, `","timestamp":`...)
 	b = strconv.AppendInt(b, time.Now().Unix(), 10)
 	b = append(b, '}', '}')
 	return b

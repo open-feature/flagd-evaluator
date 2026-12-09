@@ -129,7 +129,7 @@ pub struct FlagEvaluator {
     validation_mode: ValidationMode,
     /// Handle to the shared datalogic engine with the flagd operators
     logic: FlagdLogic,
-    /// Index-to-flag-key mapping for O(1) evaluate_by_index lookups
+    /// Index-to-flag-key mapping for O(1) evaluate_by_index_bin lookups
     flag_index_map: Vec<String>,
     /// Top-level context keys each targeting flag reads (always including
     /// `targetingKey`). Flags missing from the map need the full context.
@@ -267,7 +267,7 @@ impl FlagEvaluator {
             .map(|key| sorted_variant_names(&new_parsing_result.flags[key]))
             .collect();
 
-        // Store the index-to-key mapping for evaluate_by_index lookups
+        // Store the index-to-key mapping for evaluate_by_index_bin lookups
         self.flag_index_map = index_to_key;
 
         // Keep the required keys to filter contexts passed to the native API
