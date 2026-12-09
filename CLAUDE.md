@@ -120,7 +120,6 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 | Python bindings (PyO3), building, testing, CI/CD | [python/README.md](python/README.md) |
 | Java library, Endive integration | [java/README.md](java/README.md) |
 | API reference, usage examples, custom operators | [README.md](README.md) |
-| Host function requirements (timestamp, random) | [HOST_FUNCTIONS.md](HOST_FUNCTIONS.md) |
 
 ## External Specifications
 

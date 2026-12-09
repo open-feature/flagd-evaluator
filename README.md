@@ -201,7 +201,6 @@ The WASM file is output to `target/wasm32-unknown-unknown/release/flagd_evaluato
 |-------|------|
 | Architecture, memory model, WASM API | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Benchmarks, performance matrix | [BENCHMARKS.md](BENCHMARKS.md) |
-| Host function requirements | [HOST_FUNCTIONS.md](HOST_FUNCTIONS.md) |
 | Contributing guidelines | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Java package | [java/README.md](java/README.md) |
 | Go package | [go/README.md](go/README.md) |

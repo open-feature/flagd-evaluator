@@ -69,7 +69,11 @@ seconds as the `timestamp` argument. The module always enriches the context: it 
 `$flagd.flagKey` and `$flagd.timestamp` (= `timestamp`), replacing a `$flagd` of the caller, and
 `targetingKey: ""` when the context has no `targetingKey`. `requiredContextKeys` never lists
 `$flagd` (keys that merely start with `$flagd`, such as `$flagdUser`, are user keys and are
-sent). The module imports no host functions: it has no clock of its own.
+sent). The module imports no host functions, so every runtime instantiates it with an empty
+import object: it has no clock of its own, randomness for `ahash` seeding comes from a custom
+getrandom backend (`getrandom_backend="custom"`), and `datalogic-rs` is built without its
+`wasm` feature, so no wasm-bindgen shims are imported. The Python WASM tests check that the
+module has no imports.
 
 ## Binary Evaluation Result
 
