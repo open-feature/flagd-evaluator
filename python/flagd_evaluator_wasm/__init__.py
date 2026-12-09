@@ -42,7 +42,8 @@ _NO_VARIANT = 0xFFFFFF
 _REASON_SHIFT = 24
 _ERROR_SHIFT = 27
 _FIELD_MASK = 0x7
-# Bit 30: the result has an error message (binary_result_message).
+# Bit 30: the result has a message (binary_result_message): the error
+# message with an error code, else the extras of a `resolve` result.
 _HAS_MESSAGE = 1 << 30
 
 # Reason codes 0-5; 6 is unassigned, 7 is not a reason (CACHE_MISS).
@@ -62,11 +63,18 @@ _ERROR_CODES = (None, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL
 _METADATA_REASONS = frozenset(("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "FALLBACK"))
 
 
+def _public_reason(reason: str) -> str:
+    """The reason the wrapper reports for one of the core's own reasons: the
+    core's FALLBACK (no variant, no value: the caller's default applies) is
+    reported as DEFAULT, the reason flagd providers report. A `resolve`
+    rule's reason never goes through this: it is passed through as is."""
+    return "DEFAULT" if reason == "FALLBACK" else reason
+
+
 def _report_fallback_as_default(result: dict) -> dict:
-    """The wrapper reports the core's FALLBACK (no variant, no value: the
-    caller's default applies) as DEFAULT, the reason flagd providers report."""
-    if result.get("reason") == "FALLBACK":
-        result["reason"] = "DEFAULT"
+    """:func:`_public_reason` applied to a core result (preEvaluated results
+    of static and disabled flags, which never carry a rule's reason)."""
+    result["reason"] = _public_reason(result["reason"])
     return result
 
 
@@ -115,11 +123,14 @@ class _BinaryFlag:
 
 
 def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
-    """Rebuild the result a code stands for.
+    """Rebuild the result a code stands for, with the reason the wrapper
+    reports (see :func:`_public_reason`).
 
-    ``read_message`` is called only when the code has a message. Returns None
-    for a code that doesn't fit the layout or the table (the caller then uses
-    the JSON path).
+    ``read_message`` is called only when the code has a message. Without an
+    error code, the message is the extras of a `resolve` result: its reason
+    replaces the reported one as is, its metadata is merged over a copy of
+    the table's. Returns None for a code that doesn't fit the layout or the
+    table, or extras that aren't the documented JSON.
     """
     if code < 0:
         return None
@@ -144,10 +155,25 @@ def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
         result = {"value": value, "variant": flag.names[index], "reason": reason}
     if error_code is not None:
         result["errorCode"] = error_code
-    if code & _HAS_MESSAGE:
+    if code & _HAS_MESSAGE and error_code is not None:
         result["errorMessage"] = read_message()
     if flag.metadata is not None and reason in _METADATA_REASONS:
         result["flagMetadata"] = _clone_json(flag.metadata)
+    result["reason"] = _public_reason(reason)
+    if code & _HAS_MESSAGE and error_code is None:
+        try:
+            extras = json.loads(read_message())
+        except ValueError:
+            return None
+        if not isinstance(extras, dict):
+            return None
+        rule_reason = extras.get("reason")
+        if rule_reason is not None:
+            result["reason"] = rule_reason
+        rule_metadata = extras.get("metadata")
+        if rule_metadata is not None:
+            metadata = result.setdefault("flagMetadata", {})
+            metadata.update(rule_metadata)
     return result
 
 
@@ -449,10 +475,11 @@ class WasmFlagEvaluator:
             return self._evaluate_locked(flag_key, context)
 
     def evaluate_bool(self, flag_key: str, context: dict, default: bool) -> bool:
-        """Evaluate a boolean flag. Returns default on error."""
+        """Evaluate a boolean flag. Returns default on error (an error code:
+        the reason never decides, a `resolve` rule may report any reason)."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode") or result.get("reason") == "ERROR":
+        if result.get("errorCode"):
             return default
         value = result.get("value")
         if isinstance(value, bool):
@@ -463,7 +490,7 @@ class WasmFlagEvaluator:
         """Evaluate a string flag. Returns default on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode") or result.get("reason") == "ERROR":
+        if result.get("errorCode"):
             return default
         value = result.get("value")
         if isinstance(value, str):
@@ -474,7 +501,7 @@ class WasmFlagEvaluator:
         """Evaluate an integer flag. Returns default on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode") or result.get("reason") == "ERROR":
+        if result.get("errorCode"):
             return default
         value = result.get("value")
         if isinstance(value, (int, float)):
@@ -485,7 +512,7 @@ class WasmFlagEvaluator:
         """Evaluate a float flag. Returns default on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode") or result.get("reason") == "ERROR":
+        if result.get("errorCode"):
             return default
         value = result.get("value")
         if isinstance(value, (int, float)):
@@ -610,7 +637,7 @@ class WasmFlagEvaluator:
         if size > self._recycle_above:
             self._respawn()
         if result is not None:
-            return _report_fallback_as_default(result)
+            return result
         return {
             "value": None,
             "reason": "ERROR",
