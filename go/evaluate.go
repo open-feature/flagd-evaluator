@@ -96,8 +96,8 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	}
 
 	// Acquire an instance from the pool
-	inst := <-e.pool
-	defer func() { e.pool <- inst }()
+	inst := e.pool.get()
+	defer func() { e.pool.put(inst) }()
 
 	// If an UpdateState completed between cache.Load() and pool acquire,
 	// the snap has stale indices. Reload to match the instance's generation.

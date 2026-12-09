@@ -47,9 +47,9 @@ func WithCompileCacheLimit(n int) Option {
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	// One instance does the parsing; the others are untouched.
-	inst := <-e.pool
+	inst := e.pool.get()
 	res, err := prepareInstance(e.ctx, inst, configBytes)
-	e.pool <- inst
+	e.pool.put(inst)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 	total := 0
 	insts := make([]*wasmInstance, e.poolSize)
 	for i := range insts {
-		insts[i] = <-e.pool
+		insts[i] = e.pool.get()
 	}
 	for _, inst := range insts {
 		if inst.cacheLenFn != nil {
@@ -170,7 +170,7 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 				total += int(r[0])
 			}
 		}
-		e.pool <- inst
+		e.pool.put(inst)
 	}
 	return total
 }
@@ -180,11 +180,11 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[string]interface{}) error {
 	insts := make([]*wasmInstance, e.poolSize)
 	for i := range insts {
-		insts[i] = <-e.pool
+		insts[i] = e.pool.get()
 	}
 	defer func() {
 		for _, inst := range insts {
-			e.pool <- inst
+			e.pool.put(inst)
 		}
 	}()
 	snap := e.cache.Load()
