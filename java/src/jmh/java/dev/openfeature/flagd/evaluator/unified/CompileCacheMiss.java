@@ -34,7 +34,7 @@ public final class CompileCacheMiss {
         double bestHit = Double.MAX_VALUE;
         try (FlagEvaluator ev = FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
-                .poolSize(1)
+                .poolMin(1).poolMax(1)
                 .compileCache(true)
                 .build()) {
             for (int r = 0; r < ROUNDS; r++) {

@@ -1,0 +1,350 @@
+package dev.openfeature.flagd.evaluator;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The elastic pool on its own, with plain items and an injectable clock. */
+class InstancePoolTest {
+
+    private static final long IDLE = TimeUnit.SECONDS.toNanos(60);
+    private static final long GROW_AFTER = TimeUnit.MICROSECONDS.toNanos(50);
+
+    static final class Item {
+        final int id;
+        final int generation;
+        boolean oversized;
+
+        Item(int id, int generation) {
+            this.id = id;
+            this.generation = generation;
+        }
+
+        @Override
+        public String toString() {
+            return "item-" + id + "@" + generation;
+        }
+    }
+
+    /** Counts spawns and retirements; items of an older generation or oversized are not reusable. */
+    static final class Life implements InstancePool.Lifecycle<Item> {
+        final AtomicInteger spawned = new AtomicInteger();
+        final AtomicInteger retired = new AtomicInteger();
+        final AtomicInteger live = new AtomicInteger();
+        final AtomicInteger maxLive = new AtomicInteger();
+        volatile int generation;
+        volatile boolean failSpawn;
+
+        @Override
+        public Item spawn() {
+            if (failSpawn) {
+                throw new IllegalStateException("spawn failed");
+            }
+            maxLive.accumulateAndGet(live.incrementAndGet(), Math::max);
+            return new Item(spawned.incrementAndGet(), generation);
+        }
+
+        @Override
+        public boolean reusable(Item item) {
+            return item.generation == generation && !item.oversized;
+        }
+
+        @Override
+        public void retire(Item item) {
+            live.decrementAndGet();
+            retired.incrementAndGet();
+        }
+    }
+
+    /** A clock that moves only when told to. */
+    static final class FakeClock {
+        final AtomicLong now = new AtomicLong(1_000_000_000L);
+
+        long get() {
+            return now.get();
+        }
+
+        void advance(long nanos) {
+            now.addAndGet(nanos);
+        }
+    }
+
+    private static InstancePool<Item> pool(Life life, int min, int max, FakeClock clock) {
+        InstancePool<Item> pool = new InstancePool<>(life, min, max, IDLE, GROW_AFTER, clock::get);
+        pool.fill();
+        return pool;
+    }
+
+    @Test
+    void fillSpawnsMinEagerly() {
+        Life life = new Life();
+        InstancePool<Item> pool = new InstancePool<>(life, 2, 4, IDLE);
+        pool.fill();
+        assertThat(pool.size()).isEqualTo(2);
+        assertThat(pool.freeCount()).isEqualTo(2);
+        assertThat(life.spawned).hasValue(2);
+    }
+
+    @Test
+    void rejectsInvalidBounds() {
+        Life life = new Life();
+        assertThatThrownBy(() -> new InstancePool<>(life, 0, 4, IDLE)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new InstancePool<>(life, 3, 2, IDLE)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new InstancePool<>(life, 1, 2, -1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void isLastInFirstOut() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 3, 3, new FakeClock());
+        Item a = pool.take();
+        Item b = pool.take();
+        pool.put(b);
+        assertThat(pool.take()).isSameAs(b);
+        pool.put(a);
+        pool.put(b);
+        assertThat(pool.take()).isSameAs(b);
+        assertThat(pool.take()).isSameAs(a);
+    }
+
+    @Test
+    void growsToMaxUnderSustainedContentionAndNeverBeyond() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = new InstancePool<>(life, 1, 3, IDLE); // real clock, 50 µs
+        pool.fill();
+        List<Item> held = new ArrayList<>();
+        // Each take finds nothing free and waits 50 µs, then spawns: 1 -> 2 -> 3.
+        for (int i = 0; i < 3; i++) {
+            held.add(pool.take());
+        }
+        assertThat(pool.size()).isEqualTo(3);
+        assertThat(life.spawned).hasValue(3);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Item> waiter = executor.submit(pool::take);
+            Thread.sleep(100); // far longer than the grow wait: still no fourth instance
+            assertThat(waiter.isDone()).isFalse();
+            assertThat(pool.size()).isEqualTo(3);
+            pool.put(held.get(0));
+            assertThat(waiter.get(5, TimeUnit.SECONDS)).isSameAs(held.get(0));
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(life.spawned).hasValue(3);
+    }
+
+    @Test
+    void manyThreadsNeverExceedMax() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = new InstancePool<>(life, 2, 4, IDLE);
+        pool.fill();
+        int threads = 16;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        CopyOnWriteArrayList<Throwable> errors = new CopyOnWriteArrayList<>();
+        List<Future<?>> futures = new ArrayList<>();
+        AtomicInteger inUse = new AtomicInteger();
+        AtomicInteger maxInUse = new AtomicInteger();
+        for (int t = 0; t < threads; t++) {
+            futures.add(executor.submit(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 200; i++) {
+                        Item item = pool.take();
+                        maxInUse.accumulateAndGet(inUse.incrementAndGet(), Math::max);
+                        Thread.sleep(0, 200_000); // hold it: sustained contention
+                        inUse.decrementAndGet();
+                        pool.put(item);
+                    }
+                } catch (Throwable e) {
+                    errors.add(e);
+                }
+            }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get(60, TimeUnit.SECONDS);
+        }
+        executor.shutdown();
+        assertThat(errors).isEmpty();
+        assertThat(pool.size()).isEqualTo(4);
+        assertThat(life.maxLive.get()).isEqualTo(4);
+        assertThat(maxInUse.get()).isLessThanOrEqualTo(4);
+    }
+
+    @Test
+    void aShortWaitDoesNotGrow() throws Exception {
+        Life life = new Life();
+        FakeClock clock = new FakeClock(); // never reaches the grow wait
+        InstancePool<Item> pool = pool(life, 1, 4, clock);
+        Item held = pool.take();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Item> waiter = executor.submit(pool::take);
+            Thread.sleep(50);
+            assertThat(waiter.isDone()).isFalse();
+            pool.put(held);
+            assertThat(waiter.get(5, TimeUnit.SECONDS)).isSameAs(held);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.spawned).hasValue(1);
+    }
+
+    @Test
+    void shrinksToMinAfterIdle() throws Exception {
+        Life life = new Life();
+        FakeClock clock = new FakeClock();
+        InstancePool<Item> pool = new InstancePool<>(life, 1, 3, IDLE, 0, clock::get); // grow on any wait
+        pool.fill();
+        Item a = pool.take();
+        Item b = pool.take();
+        Item c = pool.take();
+        assertThat(pool.size()).isEqualTo(3);
+        pool.put(a);
+        clock.advance(IDLE / 2);
+        pool.put(b);
+        pool.put(c);
+
+        // a has been idle past the timeout, b and c not yet
+        clock.advance(IDLE / 2 + 1);
+        Item first = pool.take();
+        assertThat(first).isSameAs(c);
+        assertThat(pool.size()).isEqualTo(2);
+        assertThat(life.retired).hasValue(1);
+        pool.put(first);
+
+        // everything idle: back down to min, never below
+        clock.advance(IDLE * 2);
+        Item last = pool.take();
+        assertThat(pool.size()).isEqualTo(1);
+        pool.put(last);
+        clock.advance(IDLE * 2);
+        assertThat(pool.take()).isSameAs(last);
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.retired).hasValue(2);
+    }
+
+    @Test
+    void recyclesAnOversizedInstanceOnReturn() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 2, new FakeClock());
+        Item item = pool.take();
+        item.oversized = true;
+        pool.put(item);
+        assertThat(life.retired).hasValue(1);
+        assertThat(pool.size()).isZero();
+        Item next = pool.take(); // below min: spawned at once
+        assertThat(next).isNotSameAs(item);
+        assertThat(pool.size()).isEqualTo(1);
+    }
+
+    @Test
+    void retiresOlderGenerationsWhenFreeAndWhenReturned() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 2, 4, new FakeClock());
+        Item busy = pool.take();
+        life.generation = 1;
+        pool.retireStale(); // the free one goes now
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.retired).hasValue(1);
+        pool.put(busy); // the busy one when it comes back
+        assertThat(pool.size()).isZero();
+        assertThat(life.retired).hasValue(2);
+        pool.fill();
+        Item fresh = pool.take();
+        assertThat(fresh.generation).isEqualTo(1);
+        // a free instance that went stale without retireStale is retired on take
+        pool.put(fresh);
+        life.generation = 2;
+        assertThat(pool.take().generation).isEqualTo(2);
+    }
+
+    @Test
+    void aRetiredInstanceIsReplacedOnNextDemand() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
+        Item trapped = pool.take();
+        pool.retire(trapped);
+        assertThat(pool.size()).isZero();
+        assertThat(life.spawned).hasValue(1); // lazily: nothing spawned yet
+        Item replacement = pool.take();
+        assertThat(replacement).isNotSameAs(trapped);
+        assertThat(life.spawned).hasValue(2);
+        assertThat(pool.size()).isEqualTo(1);
+    }
+
+    @Test
+    void aFailedSpawnGivesItsSlotBack() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
+        pool.retire(pool.take());
+        life.failSpawn = true;
+        assertThatThrownBy(pool::take).isInstanceOf(IllegalStateException.class);
+        assertThat(pool.size()).isZero();
+        life.failSpawn = false;
+        assertThat(pool.take()).isNotNull();
+        assertThat(pool.size()).isEqualTo(1);
+    }
+
+    @Test
+    void adoptRespectsMax() {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
+        pool.adopt(new Item(99, 0));
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.retired).hasValue(1);
+    }
+
+    @Test
+    void drainWaitsForEveryInstance() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 2, 2, new FakeClock());
+        Item held = pool.take();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<List<Item>> drained = executor.submit(pool::drain);
+            Thread.sleep(50);
+            assertThat(drained.isDone()).isFalse();
+            pool.put(held);
+            assertThat(drained.get(5, TimeUnit.SECONDS)).hasSize(2);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void takeIsInterruptible() {
+        InstancePool<Item> pool = pool(new Life(), 1, 1, new FakeClock());
+        Thread.currentThread().interrupt();
+        assertThatThrownBy(pool::take).isInstanceOf(InterruptedException.class);
+        assertThat(Thread.interrupted()).isFalse();
+    }
+
+    @Test
+    void closeRetiresFreeInstancesNowAndBusyOnesOnReturn() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 2, 2, new FakeClock());
+        Item busy = pool.take();
+        pool.close();
+        assertThat(life.retired).hasValue(1);
+        pool.put(busy);
+        assertThat(life.retired).hasValue(2);
+        assertThat(life.live).hasValue(0);
+        assertThatThrownBy(pool::take).isInstanceOf(IllegalStateException.class);
+    }
+}

@@ -149,7 +149,7 @@ class WasmBoundaryTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void rejectsAnOversizedContextAndKeepsWorking(boolean compileCache) throws Exception {
-        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolSize(1).compileCache(compileCache).build()) {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).poolMax(1).compileCache(compileCache).build()) {
             evaluator.updateState(CONFIG);
             MutableContext huge = new MutableContext("u");
             huge.add("blob", "x".repeat(1024 * 1024));
@@ -175,7 +175,7 @@ class WasmBoundaryTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void largeContextThenSmallContextDoesNotLeakOldBytes(boolean compileCache) throws Exception {
-        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolSize(1).compileCache(compileCache).build()) {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).poolMax(1).compileCache(compileCache).build()) {
             evaluator.updateState(CONFIG);
             MutableContext large = new MutableContext("someone-with-a-long-targeting-key-" + "k".repeat(5000));
             large.add("user", "nobody");
@@ -189,7 +189,7 @@ class WasmBoundaryTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void moreThreadsThanInstancesGetTheirOwnResults(boolean compileCache) throws Exception {
-        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolSize(3).compileCache(compileCache).build()) {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(3).poolMax(3).compileCache(compileCache).build()) {
             evaluator.updateState(CONFIG);
             int threads = 12;
             int iterations = 300;
@@ -228,58 +228,12 @@ class WasmBoundaryTest {
 
     @Test
     void closeReleasesEveryInstance() throws Exception {
-        FlagEvaluator evaluator = FlagEvaluator.builder().poolSize(4).build();
+        FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(4).poolMax(4).build();
         evaluator.updateState(CONFIG);
         MutableContext ctx = new MutableContext("a");
         ctx.add("user", "a");
         assertThat(evaluator.evaluateFlag(String.class, "echo", ctx).getValue()).isEqualTo("hit");
         evaluator.close();
         evaluator.close(); // idempotent
-    }
-
-    // ── instance pool ──────────────────────────────────────────────
-
-    @Test
-    void poolIsLastInFirstOut() throws Exception {
-        InstancePool<String> pool = new InstancePool<>(3);
-        pool.addAll(List.of("a", "b", "c"));
-        assertThat(pool.take()).isEqualTo("c");
-        pool.add("c");
-        assertThat(pool.take()).isEqualTo("c");
-        assertThat(pool.take()).isEqualTo("b");
-        assertThat(pool.poll()).isEqualTo("a");
-        assertThat(pool.poll()).isNull();
-    }
-
-    @Test
-    void poolTakeBlocksUntilAnInstanceIsReturned() throws Exception {
-        InstancePool<String> pool = new InstancePool<>(1);
-        pool.add("only");
-        String held = pool.take();
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try {
-            Future<String> waiter = executor.submit(pool::take);
-            Thread.sleep(100);
-            assertThat(waiter.isDone()).isFalse();
-            pool.add(held);
-            assertThat(waiter.get(5, TimeUnit.SECONDS)).isEqualTo("only");
-        } finally {
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    void poolTakeIsInterruptible() throws Exception {
-        InstancePool<String> pool = new InstancePool<>(1);
-        Thread.currentThread().interrupt();
-        assertThatThrownBy(pool::take).isInstanceOf(InterruptedException.class);
-        assertThat(Thread.interrupted()).isFalse();
-    }
-
-    @Test
-    void poolRejectsMoreThanItsCapacity() {
-        InstancePool<String> pool = new InstancePool<>(1);
-        pool.add("a");
-        assertThatThrownBy(() -> pool.add("b")).isInstanceOf(IllegalStateException.class);
     }
 }

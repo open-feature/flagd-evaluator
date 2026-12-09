@@ -73,18 +73,20 @@ try (FlagEvaluator evaluator = new FlagEvaluator()) {
 ```java
 FlagEvaluator evaluator = FlagEvaluator.builder()
     .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE) // default STRICT
-    .poolSize(8)                                             // default: available processors
+    .poolMin(2)                                              // instances created up front and kept; default 2
+    .poolMax(4)                                              // most instances under contention; default 4
+    .idleTimeout(Duration.ofSeconds(60))                     // instances beyond poolMin retire after this; default 60 s
     .compileCache(true)                                      // default off
     .compileCacheLimit(1000)                                 // most flags one instance keeps compiled; 0 = unbounded (default)
     .build();
 ```
 
-The constructors `FlagEvaluator()`, `FlagEvaluator(ValidationMode)` and
-`FlagEvaluator(ValidationMode, int poolSize)` cover the first two options.
+The constructors `FlagEvaluator()` and `FlagEvaluator(ValidationMode)` use the defaults for
+everything else.
 
 - **Strict** validation rejects configurations that fail the flagd schema; **permissive** accepts
   them (as flagd's in-process providers do).
-- **Compile cache:** `updateState` validates and parses the configuration once, on one pool
+- **Compile cache:** `updateState` validates and parses the configuration once, on one
   instance, and the host keeps each targeting flag's definition (a content hash and a
   self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
@@ -114,10 +116,28 @@ flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's d
 
 ## How it works
 
-- **Instance pool.** A `FlagEvaluator` holds `poolSize` WASM instances, each with its own linear
-  memory and a pre-allocated context buffer. An evaluation of a targeting flag takes an instance,
-  evaluates and returns it. The pool is last-in-first-out, so a thread that evaluates repeatedly
-  gets the same instance back, with its code and memory still hot in the CPU caches.
+- **Instance pool.** A `FlagEvaluator` holds `poolMin` to `poolMax` WASM instances, each with its
+  own linear memory and a pre-allocated context buffer. An evaluation of a targeting flag takes an
+  instance, evaluates and returns it. The pool is last-in-first-out, so a thread that evaluates
+  repeatedly gets the same instance back, with its code and memory still hot in the CPU caches.
+  - **Generations and spawn.** A generation is a loaded configuration plus a copy of the linear
+    memory of the idle instance that loaded it. A new instance is *spawned* from it: the module is
+    instantiated (on Redline, reusing the native code loaded once per JVM, though each instance
+    still maps its own copy of it), its memory is grown to the generation's size, and the copy is
+    written into it. No parsing, no validation. The module's only mutable global,
+    `__stack_pointer`, is back at its initial value between calls, so the memory is the whole
+    state.
+  - **Grow.** `poolMin` instances are spawned up front. A caller that finds no free instance
+    waits; if it has waited 50 µs and the pool is below `poolMax`, it spawns one. A single
+    collision costs about one evaluation, so only sustained contention grows the pool.
+  - **Shrink.** Instances beyond `poolMin` that stay free longer than `idleTimeout` are retired,
+    oldest first. The check runs when an instance is taken or returned; there is no background
+    thread.
+  - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
+    call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods). The next
+    caller that needs an instance spawns a replacement.
+  - **Recycle.** An instance whose memory has grown past twice its generation's is retired when
+    it is returned (WASM memory never shrinks).
 - **Host-side answers.** `updateState` publishes an immutable snapshot with one volatile write:
   pre-evaluated results for static and disabled flags, each flag's index and required context
   keys, and the variant table. Static and disabled flags are returned from the snapshot without
@@ -129,12 +149,15 @@ flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's d
   default `targetingKey`. The result comes back as one `i32` code that the host rebuilds with the
   variant table. The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
-- **Updates** take all instances out of the pool, update them (in parallel beyond the first) and
-  stamp them with a new generation; an evaluation that took an instance across an update reloads
-  the snapshot. With the compile cache, `updateState` borrows one instance, publishes the new
-  snapshot and bumps the generation; each instance clears its cache on its next use. Cache entries
-  are keyed by content hash, so an evaluation racing with an update sees the old or the new flag,
-  never a mix.
+- **Updates** load and validate the configuration on one new instance, spawned at the current
+  generation, so the changed flags are computed against the current state. On failure it is
+  retired and the current generation keeps serving. On success its memory becomes the new
+  generation and the snapshot is published with one volatile write; the loading instance joins the
+  pool, free instances of the previous generation are retired at once and busy ones when they are
+  returned. An evaluation answers from the generation of the instance it took, so it sees the old
+  or the new configuration, never a mix. With the compile cache, the loading instance runs
+  `prepare_flags`; instances hold no flag state, so the new generation keeps the previous memory
+  copy and each new instance starts with an empty cache.
 
 `FlagEvaluator` is thread-safe and `AutoCloseable`.
 
