@@ -1,6 +1,22 @@
-# Benchmark Standard
+# Benchmarks
 
-This document defines the standardized benchmark matrix for flagd-evaluator across all language implementations (Rust, Java, Python). All benchmarks should follow this matrix to enable direct cross-language performance comparison.
+There are two kinds of benchmarks:
+
+- **Unified cross-language suite** ([benchmarks/shared/SPEC.md](benchmarks/shared/SPEC.md)): the
+  same flags, contexts and scenarios (U1–U7, L1, M1) in Rust, Go, Java, .NET, Python and JS,
+  comparing each wrapper (and its compile-cache mode, where it has one) with the published
+  flagd-core of that language. Run with `benchmarks/run-<lang>.sh`.
+- **Language-specific suites**: Criterion (Rust), JMH (Java), BenchmarkDotNet (.NET),
+  `go test -bench` (Go) and pytest-benchmark (Python), following the matrix below.
+
+## Results
+
+The latest cross-language results are posted on
+[issue #61](https://github.com/open-feature/flagd-evaluator/issues/61), with the hardware, run
+conditions and harness settings of each run: the quiet re-runs of main @ `09d3a26` (2026-12-08,
+Java 2026-12-09) on an Intel Core Ultra X9 388H laptop (16 cores, 62 GiB, Arch Linux). They
+predate the binary-only exports (#150), `BinaryPlan` (#151), the cache-hot Go pool (#152) and the
+core-side `$flagd` injection (#153); a fresh measurement of the current main is pending.
 
 ## Evaluation Scenarios
 
@@ -75,17 +91,12 @@ Every language implementation should benchmark the following scenarios. The comb
 | C9 | Mixed workload, 16 threads | 16 | Realistic high-load production mix |
 | C10 | Read/write contention, 16 threads | 16 | Contention under heavy parallel load |
 
-### Comparison Benchmarks (language-specific)
+### Comparison Benchmarks
 
-| ID | Scenario | What it measures |
-|----|----------|------------------|
-| X1 | Old resolver vs new evaluator (simple) | Baseline improvement |
-| X2 | Old resolver vs new evaluator (targeting) | Rule evaluation improvement |
-| X3 | Old vs new under concurrency (4 threads) | Thread scaling improvement |
-
-**Java**: Old = `json-logic-java` via `MinimalInProcessResolver`; New = WASM via Chicory
-**Python**: Old = `json-logic-utils` (pure Python); New = PyO3 native bindings
-**Rust**: N/A (Rust *is* the engine; compare `datalogic-rs` direct vs through evaluator)
+Comparisons with each language's existing implementation use the unified suite, which runs the
+published flagd-core (Java `flagd-core`, Go `flagd/core`, .NET `OpenFeature.Providers.Flagd.Core`,
+Python `openfeature-flagd-core`, JS `@openfeature/flagd-core`) through its public API. No
+flagd-core exists for Rust; the Rust column shows the native evaluator.
 
 ## Context Definitions
 
@@ -176,6 +187,14 @@ Use deterministic generation (seeded random) so results are reproducible.
 
 ## Running Benchmarks
 
+### Unified suite (all languages)
+```bash
+benchmarks/run-rust.sh [variant]     # also: run-go.sh, run-java.sh, run-dotnet.sh, run-python.sh, run-js.sh
+```
+
+Each script writes `benchmarks/results/<lang>-<variant>.json` (gitignored); its header documents
+the smoke-run options.
+
 ### Rust
 ```bash
 cargo bench                          # all suites
@@ -198,10 +217,20 @@ that is only active outside the timed loops.
 ### Java
 ```bash
 cd java
-./mvnw clean package
+./mvnw -DskipTests package
 java -jar target/benchmarks.jar                              # all benchmarks
 java -jar target/benchmarks.jar ConcurrentFlagEvaluatorBenchmark  # concurrent only
 java -jar target/benchmarks.jar -prof gc                     # with GC profiling
+```
+
+### Go
+```bash
+cd go && make bench
+```
+
+### .NET
+```bash
+cd dotnet && make bench
 ```
 
 ### Python
@@ -225,21 +254,12 @@ When reporting benchmark results, always include:
    - Allocation rate (if available)
 5. **Comparison table** when measuring old vs new
 
-Results should be committed to language-specific README files, not to this document.
-
-### Java boundary optimization (summary)
-
-Recent Java work consolidated evaluation onto the indexed WASM export (`evaluate_by_index`,
-host-enriched context) and replaced Jackson result parsing with an allocation-light decoder
-(`MinimalResultDecoder`, falling back to Jackson for non-primitive results). On the focused
-JMH comparison suite this lowered targeting-evaluation latency by ~17–21% and roughly halved
-per-evaluation JVM allocation (~2.3 KB → ~1.2 KB/op, flat across context sizes). The
-comparison baseline also moved to the maintained `io.github.gzsombor` json-logic fork. Full
-methodology and numbers live in the per-language README and the benchmark run artifacts.
+Also record the commit measured and the date. Post unified-suite results on
+[issue #61](https://github.com/open-feature/flagd-evaluator/issues/61), not in this repository.
 
 ## Performance Expectations
 
-The following targets define acceptable performance at each scale. Implementations that regress beyond the thresholds below should be investigated before merging.
+The following are targets, not measurements: they define acceptable performance at each scale. Implementations that regress beyond the thresholds below should be investigated before merging.
 
 ### Throughput Targets (ops/sec)
 

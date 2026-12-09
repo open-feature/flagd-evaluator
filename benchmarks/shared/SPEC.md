@@ -5,7 +5,7 @@ scenarios, with exactly this flag config and these contexts, so numbers are comp
 
 ## Implementations compared (per language)
 - `evaluator` — this repo's flagd-evaluator wrapper for that language (production API path, i.e. the
-  way a flagd provider would call it: pre-evaluated cache, context-key filtering, index eval if available).
+  way a flagd provider would call it: pre-evaluated results, context-key filtering, binary results).
 - `evaluator-cache` — the same wrapper with the opt-in compile cache (Go `WithCompileCache()`,
   .NET `UseCompileCache = true`, Java `FlagEvaluator.builder().compileCache(true)`), in wrappers that have it.
 - `flagd-core` — the PUBLISHED flagd-core library for that language, latest release, used through its
@@ -16,10 +16,8 @@ scenarios, with exactly this flag config and these contexts, so numbers are comp
   - .NET:   OpenFeature.Providers.Flagd.Core (2.0.3, NuGet)            [repo: ../dotnet-sdk-contrib/src/OpenFeature.Providers.Flagd.Core]
   - JS:     @openfeature/flagd-core (5.0.0, npm)                       [repo: ../js-sdk-contrib/libs/shared/flagd-core]
   - Rust:   no flagd-core library exists; Rust column shows the native evaluator only.
-  (Paths are relative to /home/simon/Work/openFeature/flagd-evaluator. Check the latest released version
-  in the registry; use it and report the version.)
-  The hand-written local "old resolver" copies (MinimalInProcessResolver, old-resolver.ts, raw json-logic
-  baselines) are REPLACED by flagd-core in the comparison benchmark. Delete them if nothing else uses them.
+  (Repo paths assume sibling checkouts of the open-feature repositories next to this one. Use the latest
+  released version from the registry and report it.)
 
 ## Flag config
 `benchmarks/shared/flags.json` (copy byte-for-byte from the spec dir). Load it once per trial.
