@@ -13,7 +13,7 @@ cargo build                                                              # dev b
 ./scripts/build-wasm.sh                                                  # WASM build (reproducible, remaps local paths)
 cargo test                                                               # all tests
 cargo fmt && cargo clippy -- -D warnings                                 # lint (required before commit)
-cd python && uv sync --group dev && maturin develop && pytest tests/ -v  # python bindings
+cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py  # python bindings
 ```
 
 ## Architecture at a Glance

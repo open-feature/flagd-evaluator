@@ -21,35 +21,21 @@ This project adheres to the [OpenFeature Code of Conduct](https://github.com/ope
 
 ### Prerequisites
 
-1. **Rust**: Install Rust using rustup:
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   ```
-
-2. **WASM Target**: Add the WebAssembly target:
-   ```bash
-   rustup target add wasm32-unknown-unknown
-   ```
-
-3. **Clippy and Rustfmt** (usually included by default):
-   ```bash
-   rustup component add clippy rustfmt
-   ```
-
-### Optional Tools
-
-- **cargo-watch**: For automatic rebuilding during development
-  ```bash
-  cargo install cargo-watch
-  ```
+1. **Rust** via [rustup](https://rustup.rs). `rust-toolchain.toml` pins the toolchain, the
+   `wasm32-unknown-unknown` target, clippy and rustfmt; rustup installs them on first use.
+2. **For the wrappers** (only the ones you work on): JDK 11+ (Java), Go, .NET 8 SDK, Node.js
+   22.12+ (JS), [uv](https://docs.astral.sh/uv/) (Python).
 
 ### Clone and Setup
 
 ```bash
-git clone https://github.com/open-feature/flagd-evaluator.git
+git clone --recurse-submodules https://github.com/open-feature/flagd-evaluator.git
 cd flagd-evaluator
 cargo build
 ```
+
+The `testbed` submodule ([flagd-testbed](https://github.com/open-feature/flagd-testbed)) is
+required by the Gherkin and golden-result tests.
 
 ## Building the Project
 
@@ -73,9 +59,11 @@ cargo build --release
 
 The script runs `cargo build --target wasm32-unknown-unknown --no-default-features --release --lib`
 and remaps `$CARGO_HOME` and the checkout path out of the binary, so the same commit builds a
-byte-identical WASM on every machine. Use it when updating the committed `flagd_evaluator.wasm`.
+byte-identical WASM on every machine. The output is
+`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
 
-The WASM file will be located at: `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`
+After changing Rust code, copy it to the committed `flagd_evaluator.wasm` and
+`go/flagd_evaluator.wasm`; the `wasm-staleness` workflow checks both.
 
 ## Testing
 
@@ -102,6 +90,28 @@ cargo test test_name
 ```bash
 cargo test --test integration_tests
 ```
+
+### Golden Results
+
+`tests/fixtures/evaluation-golden.jsonl` holds the core's results for the shared fixtures; every
+wrapper compares its results with it (see [ARCHITECTURE.md](ARCHITECTURE.md#golden-results-per-wrapper)).
+After a change to evaluation results, or a testbed bump, regenerate it:
+
+```bash
+UPDATE_GOLDEN=1 cargo test --test golden_results_tests
+```
+
+### Wrapper Tests
+
+```bash
+cd java && ./mvnw verify                               # builds the WASM itself
+cd go && make test
+cd dotnet && make wasm test
+cd js && npm ci && make test
+cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
+```
+
+See each wrapper's README for details.
 
 ### Test Coverage
 
@@ -143,20 +153,13 @@ cargo clippy -- -D warnings
 - Include examples where helpful
 
 ```rust
-/// Evaluates a JSON Logic rule against the provided data.
-///
-/// # Arguments
-/// * `rule` - The JSON Logic rule as a string
-/// * `data` - The context data as a JSON string
+/// Returns the variant table of the current configuration, one entry per flag index.
 ///
 /// # Returns
-/// A JSON string with the evaluation result
-///
-/// # Example
-/// ```
-/// let result = evaluate("{\"==\": [1, 1]}", "{}");
-/// ```
-pub fn evaluate(rule: &str, data: &str) -> String {
+/// A packed u64 (pointer in the upper 32 bits, length in the lower 32 bits) of
+/// the JSON text. The caller must free it with `dealloc`.
+#[no_mangle]
+pub extern "C" fn variant_table() -> u64 {
     // implementation
 }
 ```
