@@ -136,7 +136,8 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 // evaluateCachedBin evaluates with binary results: eval_cached_bin, then
 // eval_compile_bin on a miss.
 func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) error {
-	code, err := inst.call(ctx, inst.evalCachedBinFn, entry.hash, uint64(contextPtr), uint64(contextLen))
+	now := nowSeconds()
+	code, err := inst.call(ctx, inst.evalCachedBinFn, entry.hash, uint64(contextPtr), uint64(contextLen), now)
 	if err != nil {
 		return fmt.Errorf("eval_cached_bin call failed: %w", err)
 	}
@@ -145,7 +146,7 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 		if err != nil {
 			return fmt.Errorf("failed to write flag payload: %w", err)
 		}
-		code, err = inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen))
+		code, err = inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen), now)
 		_, _ = inst.call(ctx, inst.deallocFn, uint64(flagPtr), uint64(flagLen))
 		if err != nil {
 			return fmt.Errorf("eval_compile_bin call failed: %w", err)

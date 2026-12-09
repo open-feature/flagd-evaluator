@@ -73,13 +73,18 @@ class WasmBackendTest {
 
     /**
      * Calls a binary-result export with the leading arguments, then a (ptr, len) pair per string
-     * argument; returns the code and, when the code has one, the error message.
+     * argument, then the {@code $flagd.timestamp} argument; returns the code and, when the code has
+     * one, the error message.
      */
+    /** A fixed {@code $flagd.timestamp}, so both backends evaluate the same context. */
+    private static final long TIMESTAMP = 1_765_000_000L;
+
     private static String callCode(Instance instance, String export, long[] leading, String... args) {
         ExportFunction alloc = instance.export("alloc");
         ExportFunction dealloc = instance.export("dealloc");
         Memory memory = instance.memory();
-        long[] params = new long[leading.length + args.length * 2];
+        long[] params = new long[leading.length + args.length * 2 + 1];
+        params[params.length - 1] = TIMESTAMP;
         System.arraycopy(leading, 0, params, 0, leading.length);
         for (int i = 0; i < args.length; i++) {
             byte[] bytes = args[i].getBytes(StandardCharsets.UTF_8);

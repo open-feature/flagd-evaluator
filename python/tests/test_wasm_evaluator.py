@@ -536,10 +536,8 @@ class TestBufferBounds:
 
 
 # ---------------------------------------------------------------------------
-# Host functions (see HOST_FUNCTIONS.md)
-#
-# The core calls host::get_current_time_unix_seconds when it adds $flagd to
-# the context itself: for an empty context. Otherwise the wrapper adds it.
+# $flagd enrichment: the module adds $flagd to every context, with the
+# timestamp the wrapper passes to evaluate_by_index_bin. It imports nothing.
 # ---------------------------------------------------------------------------
 
 _HOUR = 3600
@@ -604,7 +602,7 @@ def _assert_host_evaluator_usable(evaluator):
     assert evaluator.evaluate_bool("timestamp-window", {}, False) is True
 
 
-class TestHostFunctions:
+class TestFlagdEnrichment:
     def test_empty_context_on_a_targeting_flag(self, host_evaluator):
         """An empty context leaves $flagd enrichment to the core."""
         assert "targeted" in host_evaluator._flag_indices
@@ -621,7 +619,7 @@ class TestHostFunctions:
         assert host_evaluator.evaluate_bool("dynamic", {}, True) is False
         _assert_host_evaluator_usable(host_evaluator)
 
-    def test_timestamp_from_the_host_on_the_index_path(self, host_evaluator):
+    def test_timestamp_on_the_filtered_path(self, host_evaluator):
         """$flagd.timestamp is the current time in seconds: not 0, not millis."""
         result = host_evaluator.evaluate("timestamp-window", {})
         assert result["reason"] == "TARGETING_MATCH", result
@@ -635,42 +633,30 @@ class TestHostFunctions:
         assert host_evaluator.evaluate_bool("dynamic-timestamp", {}, True) is False
         _assert_host_evaluator_usable(host_evaluator)
 
-    def test_every_import_of_the_module_has_a_host_function(self):
+    def test_the_module_imports_nothing(self):
         engine = wasmtime.Engine()
         module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
-        store = wasmtime.Store(engine)
-        imports = [(imp.module, imp.name) for imp in module.imports]
-        assert ("host", "get_current_time_unix_seconds") in imports
-        for module_name, name in imports:
-            assert flagd_evaluator_wasm._host_function(store, module_name, name) is not None, name
+        assert list(module.imports) == []
 
-    @pytest.mark.parametrize(
-        "module_name, name",
-        [(module_name, name) for module_name, name, *_ in flagd_evaluator_wasm._HOST_FUNCTIONS],
-    )
-    def test_host_function_returns_what_its_type_declares(self, module_name, name):
-        """Calling through wasmtime converts the return value by the FuncType:
-        a list for a single result raises TypeError (the original bug)."""
-        store = wasmtime.Store()
-        func = flagd_evaluator_wasm._host_function(store, module_name, name)
-        func_type = func.type(store)
-        result = func(store, *[0] * len(func_type.params))
-        if not func_type.results:
-            assert result is None
-            return
-        assert len(func_type.results) == 1
-        kind = str(func_type.results[0])
-        assert isinstance(result, float if kind == "f64" else int), (kind, result)
-        now = time.time()
-        if name == "get_current_time_unix_seconds":
-            assert abs(result - now) < 5
-
-    def test_unknown_import_is_rejected(self):
-        store = wasmtime.Store()
-        assert flagd_evaluator_wasm._host_function(store, "host", "something_else") is None
-        assert flagd_evaluator_wasm._host_function(store, "env", "get_current_time_unix_seconds") is None
-        # The wasm-bindgen shims of old builds are gone.
-        assert flagd_evaluator_wasm._host_function(store, "__wbindgen_placeholder__", "__wbindgen_describe") is None
+    def test_replaces_a_callers_flagd_on_the_filtered_path(self):
+        evaluator = WasmFlagEvaluator()
+        now = int(time.time())
+        assert evaluator.update_state({"flags": {"f": {
+            "state": "ENABLED",
+            "variants": {"on": "on", "off": "off"},
+            "defaultVariant": "off",
+            "targeting": {"if": [{"and": [
+                {"==": [{"var": "$flagd.flagKey"}, "f"]},
+                {">": [{"var": "$flagd.timestamp"}, now - _HOUR]},
+                {"==": [{"var": "targetingKey"}, ""]},
+                {"==": [{"var": "$flagdUser"}, "u"]},
+            ]}, "on", "off"]},
+        }}})["success"] is True
+        assert "f" in evaluator._required_context_keys
+        spoofed = {"$flagd": {"flagKey": "spoofed", "timestamp": 1}, "$flagdUser": "u"}
+        assert evaluator.evaluate("f", spoofed)["variant"] == "on"
+        assert evaluator.evaluate("f", {"$flagdUser": "v"})["variant"] == "off"
+        evaluator.close()
 
     def test_unknown_flag_with_and_without_context(self, host_evaluator):
         for context in ({}, {"email": "x"}):

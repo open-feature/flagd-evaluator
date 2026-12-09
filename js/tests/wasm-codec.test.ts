@@ -88,9 +88,14 @@ function legacyEvaluate(
     const [ptr, len] = unpackPtrLen(packed);
     return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, len).slice());
   };
-  const bytes = new TextEncoder().encode(serializeContext(context, flagKey));
+  const bytes = new TextEncoder().encode(serializeContext(context));
   new Uint8Array(wasm.memory.buffer).set(bytes, contextBuf.ptr);
-  const code = wasm.evaluate_by_index_bin(flagIndex, contextBuf.ptr, bytes.byteLength);
+  const code = wasm.evaluate_by_index_bin(
+    flagIndex,
+    contextBuf.ptr,
+    bytes.byteLength,
+    BigInt(Math.floor(Date.now() / 1000)),
+  );
 
   const packed = wasm.variant_table();
   const tableJson = read(packed);
@@ -164,21 +169,19 @@ describe("WASM memory codec", () => {
     expect(noKey).toEqual(evaluator.evaluateFlag("ab-test", {}));
   });
 
-  it("filtered and full serialization agree on an empty context", () => {
+  it("serializes no $flagd and no default targetingKey: the core adds them", () => {
     const keys = new Set(["tier", "targetingKey", "$flagd.flagKey"]);
-    const strip = (s: string) => {
-      const o = JSON.parse(s);
-      delete o.$flagd.timestamp;
-      return o;
-    };
-    for (const ctx of [{}, undefined]) {
-      expect(strip(serializeFilteredContext(ctx, keys, "f"))).toEqual(
-        strip(serializeContext(ctx, "f")),
-      );
-    }
-    expect(serializeContext(Object.create({ inherited: 1 }), "f")).toContain(
-      '"targetingKey":""',
+    expect(serializeFilteredContext(undefined, keys)).toBe("");
+    expect(serializeFilteredContext({}, keys)).toBe("{}");
+    expect(serializeContext(undefined)).toBe("");
+    expect(serializeContext({})).toBe("");
+    // Only own keys count: an object with inherited keys only is empty.
+    expect(serializeContext(Object.create({ inherited: 1 }))).toBe("");
+    expect(serializeFilteredContext({ tier: "a", targetingKey: undefined }, keys)).toBe(
+      '{"tier":"a"}',
     );
+    // A caller's $flagd is passed through; the core replaces it.
+    expect(serializeContext({ $flagd: { flagKey: "x" } })).toBe('{"$flagd":{"flagKey":"x"}}');
   });
 
   it("encodes multi-byte UTF-8 context values", () => {

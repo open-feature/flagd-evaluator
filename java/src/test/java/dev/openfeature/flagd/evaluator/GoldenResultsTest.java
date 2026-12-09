@@ -173,6 +173,34 @@ class GoldenResultsTest {
 
     @ParameterizedTest(name = "compileCache={0}")
     @CsvSource({"false", "true"})
+    void replacesACallersFlagdAndSendsKeysThatStartWithFlagd(boolean compileCache) throws Exception {
+        // Known required keys (the filtered path). "$flagdUser" is a user key, sent like any
+        // other.
+        String config = "{\"flags\": {\"f\": {\"state\": \"ENABLED\", \"defaultVariant\": \"no\","
+                + " \"variants\": {\"yes\": true, \"no\": false},"
+                + " \"targeting\": {\"if\": [{\"and\": ["
+                + " {\"==\": [{\"var\": \"$flagd.flagKey\"}, \"f\"]},"
+                + " {\">\": [{\"var\": \"$flagd.timestamp\"}, 1700000000]},"
+                + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
+                + " {\"==\": [{\"var\": \"$flagdUser\"}, \"u\"]}]}, \"yes\", \"no\"]}}}}";
+        try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
+            UpdateStateResult update = evaluator.updateState(config);
+            if (update.getRequiredContextKeys() != null) {
+                assertThat(update.getRequiredContextKeys().get("f")).contains("$flagdUser");
+            }
+            Map<String, Object> spoofed = Map.of("$flagd", Map.of("flagKey", "spoofed", "timestamp", 1),
+                    "$flagdUser", "u");
+            assertThat(evaluator.evaluateFlag(Boolean.class, "f", toContext(spoofed)).getVariant())
+                    .isEqualTo("yes");
+            assertThat(evaluator.evaluateFlag(Boolean.class, "f", MAPPER.writeValueAsString(spoofed))
+                    .getVariant()).isEqualTo("yes");
+            assertThat(evaluator.evaluateFlag(Boolean.class, "f", toContext(Map.of("$flagdUser", "v")))
+                    .getVariant()).isEqualTo("no");
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
     void handsOutFreshObjectValues(boolean compileCache) throws Exception {
         try (FlagEvaluator binary = evaluator(compileCache, false)) {
             binary.updateState(new String(Files.readAllBytes(

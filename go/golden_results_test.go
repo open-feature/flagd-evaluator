@@ -176,6 +176,39 @@ func TestFullContextEnrichment(t *testing.T) {
 	}
 }
 
+// The module enriches filtered contexts too: a caller's $flagd is replaced,
+// $flagd.timestamp is set, an unset targetingKey becomes "", and keys that
+// merely start with "$flagd" are user keys.
+func TestFilteredContextEnrichment(t *testing.T) {
+	const cfg = `{"flags": {"f": {"state": "ENABLED", "defaultVariant": "no",
+	  "variants": {"yes": true, "no": false},
+	  "targeting": {"if": [{"and": [
+	    {"==": [{"var": "$flagd.flagKey"}, "f"]},
+	    {">": [{"var": "$flagd.timestamp"}, 1700000000]},
+	    {"==": [{"var": "targetingKey"}, ""]},
+	    {"==": [{"var": "$flagdUser"}, "u"]}]}, "yes", "no"]}}}}`
+	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
+			t.Fatal(r, err)
+		}
+		if _, filtered := e.cache.Load().requiredCtxKey["f"]; !filtered {
+			t.Fatal("expected a flag with known required keys")
+		}
+		ctx := map[string]interface{}{"$flagd": map[string]interface{}{"flagKey": "spoofed", "timestamp": 1}, "$flagdUser": "u"}
+		if r, err := e.EvaluateFlag("f", ctx); err != nil || r.Variant != "yes" {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+		if r, err := e.EvaluateFlag("f", map[string]interface{}{"$flagdUser": "v"}); err != nil || r.Variant != "no" {
+			t.Fatalf("got %+v, %v", r, err)
+		}
+	}
+}
+
 // Results built from the shared table are caller-owned: mutating one does not
 // change the next.
 func TestBinaryResultCallerOwned(t *testing.T) {

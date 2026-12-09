@@ -294,7 +294,7 @@ This library bundles:
 1. **WASM Module**: The flagd-evaluator compiled to WebAssembly
 2. **Endive Runtime**: WASM runtime (formerly Chicory); the module is compiled at build time to native code (Redline, via Cranelift) and to JVM bytecode
 3. **OpenFeature SDK**: Official OpenFeature SDK for type-safe flag evaluation
-4. **Host Functions**: 1 required host function for WASM interop (`host::get_current_time_unix_seconds`)
+4. **No host functions**: the module imports nothing; `$flagd.timestamp` is passed as an export argument
 5. **Jackson Serialization**: Custom serializers for OpenFeature types
 6. **Java API**: Type-safe wrapper around WASM exports
 

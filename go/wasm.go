@@ -65,7 +65,7 @@ func writeToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, data []byte) 
 }
 
 // callStackSize covers the largest param/result count of the exports called
-// through wasmInstance.call (eval_compile_bin: 5 params).
+// through wasmInstance.call (eval_compile_bin: 6 params).
 const callStackSize = 8
 
 // call invokes fn with the instance's reusable stack and returns the first

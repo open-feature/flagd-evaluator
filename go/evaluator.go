@@ -60,23 +60,19 @@ type cacheSnapshot struct {
 
 // contextPlan is the precomputed, per-configuration part of a flag's filtered
 // context document: the JSON-escaped field names of the context keys to
-// forward (targetingKey and $flagd.* excluded) and the escaped $flagd prefix.
+// forward. The module adds $flagd and a default targetingKey.
 type contextPlan struct {
-	keys        []string // context keys to forward, as in the context map
-	fields      [][]byte // `"<escaped key>":` for each of keys
-	flagdPrefix []byte   // `,"$flagd":{"flagKey":"<escaped flag key>","timestamp":`
+	keys   []string // context keys to forward, as in the context map
+	fields [][]byte // `"<escaped key>":` for each of keys
 }
 
-func newContextPlan(flagKey string, keys []string) *contextPlan {
+func newContextPlan(keys []string) *contextPlan {
 	p := &contextPlan{keys: keys, fields: make([][]byte, len(keys))}
 	for i, k := range keys {
 		b := append(make([]byte, 0, len(k)+3), '"')
 		b = appendEscapedJSONString(b, k)
 		p.fields[i] = append(b, '"', ':')
 	}
-	b := append(make([]byte, 0, len(flagKey)+40), `,"$flagd":{"flagKey":"`...)
-	b = appendEscapedJSONString(b, flagKey)
-	p.flagdPrefix = append(b, `","timestamp":`...)
 	return p
 }
 
@@ -130,11 +126,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	// Create runtime
 	r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig())
 
-	// Register host functions (shared across all instances)
-	if err := registerHostFunctions(ctx, r); err != nil {
-		r.Close(ctx)
-		return nil, fmt.Errorf("failed to register host functions: %w", err)
-	}
+	// The module imports nothing: no host functions to register.
 
 	// Compile WASM module once
 	compiled, err := r.CompileModule(ctx, wasmBytes)
@@ -389,17 +381,17 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	if result.RequiredContextKeys != nil {
 		keyCache := make(map[string]*contextPlan, len(result.RequiredContextKeys))
 		for flagKey, keys := range result.RequiredContextKeys {
-			// Deduplicated; targetingKey and $flagd.* are written separately.
+			// Deduplicated; $flagd is the module's (it never lists it).
 			forward := make([]string, 0, len(keys))
 			seen := make(map[string]bool, len(keys))
 			for _, k := range keys {
-				if k == "targetingKey" || k == "$flagd.flagKey" || k == "$flagd.timestamp" || seen[k] {
+				if k == "$flagd" || seen[k] {
 					continue
 				}
 				seen[k] = true
 				forward = append(forward, k)
 			}
-			keyCache[flagKey] = newContextPlan(flagKey, forward)
+			keyCache[flagKey] = newContextPlan(forward)
 		}
 		snap.requiredCtxKey = keyCache
 	}

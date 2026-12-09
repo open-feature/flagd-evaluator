@@ -365,7 +365,7 @@ class EvaluationContextSerializerTest {
 
         Set<String> requiredKeys = new HashSet<>(Arrays.asList("email", "targetingKey"));
 
-        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys, "myFlag");
+        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys);
 
         @SuppressWarnings("unchecked")
         Map<String, Object> result = objectMapper.readValue(json, Map.class);
@@ -380,47 +380,40 @@ class EvaluationContextSerializerTest {
         assertThat(result).doesNotContainKey("country");
         assertThat(result).doesNotContainKey("department");
 
-        // Should include $flagd enrichment
-        assertThat(result).containsKey("$flagd");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> flagd = (Map<String, Object>) result.get("$flagd");
-        assertThat(flagd).containsEntry("flagKey", "myFlag");
-        assertThat(flagd).containsKey("timestamp");
+        // $flagd is added by the WASM module
+        assertThat(result).doesNotContainKey("$flagd");
     }
 
     @Test
-    void testSerializeFilteredAlwaysIncludesTargetingKey() throws Exception {
+    void testSerializeFilteredLeavesOutUnrequiredTargetingKey() throws Exception {
         MutableContext context = new MutableContext("user-abc")
             .add("email", "test@example.com");
 
         // Required keys don't include targetingKey explicitly
         Set<String> requiredKeys = new HashSet<>(Arrays.asList("email"));
 
-        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys, "testFlag");
+        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys);
 
         @SuppressWarnings("unchecked")
         Map<String, Object> result = objectMapper.readValue(json, Map.class);
 
-        // targetingKey should always be included
-        assertThat(result).containsEntry("targetingKey", "user-abc");
-        assertThat(result).containsEntry("email", "test@example.com");
-        assertThat(result).containsKey("$flagd");
+        // Only the required keys: the module adds targetingKey and $flagd
+        assertThat(result).containsOnlyKeys("email");
     }
 
     @Test
-    void testSerializeFilteredWithEmptyTargetingKey() throws Exception {
+    void testSerializeFilteredWithUnsetTargetingKey() throws Exception {
         MutableContext context = new MutableContext()
             .add("email", "test@example.com");
 
         Set<String> requiredKeys = new HashSet<>(Arrays.asList("email", "targetingKey"));
 
-        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys, "testFlag");
+        String json = EvaluationContextSerializer.serializeFiltered(context, requiredKeys);
 
         @SuppressWarnings("unchecked")
         Map<String, Object> result = objectMapper.readValue(json, Map.class);
 
-        // targetingKey should default to empty string
-        assertThat(result).containsEntry("targetingKey", "");
-        assertThat(result).containsEntry("email", "test@example.com");
+        // An unset targetingKey is left out: the module defaults it to ""
+        assertThat(result).containsOnlyKeys("email");
     }
 }

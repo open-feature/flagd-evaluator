@@ -25,7 +25,6 @@ import java.util.List;
  * section. This eliminates hardcoded wasm-bindgen hash suffixes that break when Rust
  * dependencies change. Functions are matched by stable prefix patterns:
  * <ul>
- *   <li>{@code host::get_current_time_unix_seconds} — Unix timestamp
  *   <li>{@code __wbg_getRandomValues_*} — cryptographic entropy
  *   <li>{@code __wbg_new_0_*} / {@code __wbg_getTime_*} — Date shim (legacy)
  *   <li>{@code __wbindgen_throw_*} — error propagation
@@ -114,32 +113,12 @@ public final class WasmRuntime {
      * @return a HostFunction implementation, or null if unrecognized
      */
     private static HostFunction createHostFunction(String module, String name) {
-        if ("host".equals(module)) {
-            return createStableHostFunction(name);
-        }
         if ("__wbindgen_placeholder__".equals(module)) {
             return createWbindgenFunction(module, name);
         }
         if ("__wbindgen_externref_xform__".equals(module)) {
             return createExternrefFunction(module, name);
         }
-        return null;
-    }
-
-    /**
-     * Create a handler for stable host:: imports (known names, no hashes).
-     */
-    private static HostFunction createStableHostFunction(String name) {
-        if ("get_current_time_unix_seconds".equals(name)) {
-            return new HostFunction(
-                    "host", name,
-                    FunctionType.of(List.of(), List.of(ValType.I64)),
-                    (Instance instance, long... args) -> {
-                        long currentTimeSeconds = System.currentTimeMillis() / 1000;
-                        return new long[] {currentTimeSeconds};
-                    });
-        }
-        // Unknown host function — register a no-op to avoid link errors
         return null;
     }
 

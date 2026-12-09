@@ -35,6 +35,9 @@ export class FlagEvaluator {
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
   private contextBuf: WasmBuffer;
+  /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
+  private second = -1;
+  private secondBig = 0n;
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
   private readonly readBinaryMessage = (): string => {
@@ -148,13 +151,13 @@ export class FlagEvaluator {
     const flagIndex = this.cache.flagIndices.get(flagKey);
     if (flagIndex === undefined) return this.flagNotFound(flagKey);
 
-    // The context, enriched with targetingKey and $flagd on the host: filtered
-    // to the flag's required keys when they are known, else in full. Both
+    // The context, filtered to the flag's required keys when they are known,
+    // else in full; the core adds `$flagd` and a default targetingKey. Both
     // serializers handle an empty or undefined context.
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
     const contextJson = requiredKeys
-      ? serializeFilteredContext(context, requiredKeys, flagKey)
-      : serializeContext(context, flagKey);
+      ? serializeFilteredContext(context, requiredKeys)
+      : serializeContext(context);
     return this.evaluateBinary(flagIndex, contextJson);
   }
 
@@ -203,7 +206,27 @@ export class FlagEvaluator {
   ): EvaluationResult {
     const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
-    const code = this.wasm.evaluate_by_index_bin(flagIndex, contextPtr, contextLen);
+    const code = this.wasm.evaluate_by_index_bin(
+      flagIndex,
+      contextPtr,
+      contextLen,
+      this.timestamp(),
+    );
+    return this.decode(flagIndex, code);
+  }
+
+  /** The current Unix time in seconds, as the export's i64 argument. */
+  private timestamp(): bigint {
+    const second = Math.floor(Date.now() / 1000);
+    if (second !== this.second) {
+      this.second = second;
+      this.secondBig = BigInt(second);
+    }
+    return this.secondBig;
+  }
+
+  /** The result of a binary code for the flag at `flagIndex`. */
+  private decode(flagIndex: number, code: number): EvaluationResult {
     const flag = this.binaryTable[flagIndex];
     const result =
       flag && decodeBinaryResult(code, flag, this.readBinaryMessage);

@@ -130,37 +130,6 @@ def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
     return result
 
 
-# ---------------------------------------------------------------------------
-# Host functions (see HOST_FUNCTIONS.md)
-#
-# wasmtime-py converts a host function's return value by the result count of
-# its FuncType: None for no results, a single value for one result, and a
-# sequence only for several results. Returning [x] for one result raises
-# TypeError inside the call, which traps and leaves the instance unusable.
-# ---------------------------------------------------------------------------
-
-
-def _get_current_time_unix_seconds() -> int:
-    """host::get_current_time_unix_seconds: Unix time in whole seconds."""
-    return int(time.time())
-
-
-_I64 = wasmtime.ValType.i64()
-
-# (module, name, params, results, callback): every function the module imports.
-_HOST_FUNCTIONS = (
-    ("host", "get_current_time_unix_seconds", [], [_I64], _get_current_time_unix_seconds),
-)
-
-
-def _host_function(store: wasmtime.Store, module: str, name: str):
-    """The host function for an import, or None if there is none."""
-    for mod, func_name, params, results, callback in _HOST_FUNCTIONS:
-        if mod == module and func_name == name:
-            return wasmtime.Func(store, wasmtime.FuncType(params, results), callback)
-    return None
-
-
 class WasmFlagEvaluator:
     """Feature flag evaluator backed by the flagd-evaluator WASM module.
 
@@ -175,8 +144,12 @@ class WasmFlagEvaluator:
 
         module = wasmtime.Module.from_file(engine, str(_WASM_PATH))
 
-        # Register host functions before instantiation
-        self._register_host_functions(linker, module)
+        # The module imports nothing ($flagd.timestamp is an export argument).
+        for imp in module.imports:
+            raise RuntimeError(
+                f"WASM module imports {imp.module}::{imp.name}: "
+                "use the flagd_evaluator.wasm of this package version"
+            )
 
         instance = linker.instantiate(self._store, module)
 
@@ -223,25 +196,6 @@ class WasmFlagEvaluator:
 
         self._lock = threading.Lock()
         self._closed = False
-
-    # ------------------------------------------------------------------
-    # Host function registration
-    # ------------------------------------------------------------------
-
-    def _register_host_functions(self, linker: wasmtime.Linker, module: wasmtime.Module):
-        """Define a host function for every function import of the module.
-
-        See HOST_FUNCTIONS.md: the module imports only
-        host::get_current_time_unix_seconds.
-        """
-        for imp in module.imports:
-            func = _host_function(self._store, imp.module, imp.name)
-            if func is None:
-                raise RuntimeError(
-                    f"WASM module imports {imp.module}::{imp.name}, "
-                    "which has no host function"
-                )
-            linker.define(self._store, imp.module, imp.name, func)
 
     # ------------------------------------------------------------------
     # Memory helpers
@@ -292,25 +246,11 @@ class WasmFlagEvaluator:
     # Context serialization
     # ------------------------------------------------------------------
 
-    def _serialize_filtered_context(
-        self, flag_key: str, context: dict, required_keys: set
-    ) -> bytes:
-        """Serialize only the keys the targeting rule references, plus enrichment."""
-        filtered = {}
-        for key in required_keys:
-            if key in ("targetingKey", "$flagd.flagKey", "$flagd.timestamp"):
-                continue
-            if key in context:
-                filtered[key] = context[key]
-
-        # Always include targetingKey
-        filtered["targetingKey"] = context.get("targetingKey", "")
-
-        # $flagd enrichment
-        filtered["$flagd"] = {
-            "flagKey": flag_key,
-            "timestamp": int(time.time()),
-        }
+    @staticmethod
+    def _serialize_filtered_context(context: dict, required_keys: set) -> bytes:
+        """Serialize only the keys the targeting rule references. The module
+        adds $flagd and a default targetingKey."""
+        filtered = {key: context[key] for key in required_keys if key in context}
         return json.dumps(filtered, separators=(",", ":")).encode("utf-8")
 
     # ------------------------------------------------------------------
@@ -434,24 +374,17 @@ class WasmFlagEvaluator:
         if flag_index is None:
             return self._flag_not_found(flag_key)
 
-        # The context, enriched with targetingKey and $flagd on the host:
-        # filtered to the flag's required keys when they are known, else in
-        # full. An empty context is sent as none (the module enriches it).
+        # The context, filtered to the flag's required keys when they are
+        # known, else in full; an empty context is sent as none. The module
+        # adds $flagd (replacing a caller's) and targetingKey ("" when absent).
         context_bytes = b""
         required_keys = self._required_context_keys.get(flag_key)
         if required_keys is not None and context:
-            context_bytes = self._serialize_filtered_context(
-                flag_key, context, required_keys
-            )
+            context_bytes = self._serialize_filtered_context(context, required_keys)
         elif context:
-            # A caller's $flagd is replaced, as the module does.
-            enriched = {k: v for k, v in context.items() if k != "$flagd"}
-            enriched.setdefault("targetingKey", "")
-            enriched["$flagd"] = {
-                "flagKey": flag_key,
-                "timestamp": int(time.time()),
-            }
-            context_bytes = json.dumps(enriched, separators=(",", ":")).encode("utf-8")
+            # A caller's $flagd is left out: the module replaces it anyway.
+            full = {k: v for k, v in context.items() if k != "$flagd"}
+            context_bytes = json.dumps(full, separators=(",", ":")).encode("utf-8")
 
         return self._evaluate_binary(flag_index, context_bytes)
 
@@ -501,8 +434,9 @@ class WasmFlagEvaluator:
             context_ptr = self._context_buf_ptr
             context_len = len(context_bytes)
 
+        # $flagd.timestamp: the current Unix time in seconds.
         code = self._eval_by_index_bin_fn(
-            self._store, flag_index, context_ptr, context_len
+            self._store, flag_index, context_ptr, context_len, int(time.time())
         )
         # The call may grow memory; keep the view valid for the next write.
         self._refresh_view()

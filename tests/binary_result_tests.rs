@@ -14,6 +14,24 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The `$flagd.timestamp` of the host-enriched contexts below.
+const TS: i64 = 1_700_000_000;
+
+/// The timestamp to pass to the binary path so it enriches like the JSON path:
+/// the host-enriched contexts' own, else the current time (as the JSON path
+/// uses).
+fn ts_for(context: &str) -> i64 {
+    if context.contains("$flagd") {
+        TS
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+}
 
 fn testbed(relative: &str) -> PathBuf {
     let path = Path::new("testbed").join(relative);
@@ -67,7 +85,7 @@ fn context_texts(flag_key: &str) -> Vec<String> {
             .or_insert_with(|| Value::String(String::new()));
         enriched.insert(
             "$flagd".into(),
-            json!({"flagKey": flag_key, "timestamp": 1_700_000_000}),
+            json!({"flagKey": flag_key, "timestamp": TS}),
         );
         texts.push(Value::Object(enriched).to_string());
     }
@@ -112,7 +130,7 @@ fn indexed_binary_results_match_json_results() {
             assert_eq!(entry.key, key);
             for context in context_texts(&key) {
                 let json_result = ev.evaluate_flag_by_index_str(index, &context);
-                let bin = ev.evaluate_flag_by_index_bin(index, &context);
+                let bin = ev.evaluate_flag_by_index_bin(index, &context, ts_for(&context));
                 assert_parity(
                     &format!("{name} {key} {context}"),
                     &json_result,
@@ -133,7 +151,7 @@ fn indexed_binary_results_match_json_results() {
         // An index past the flags.
         let past = table.len() as u32;
         let json_result = ev.evaluate_flag_by_index_str(past, "{}");
-        let bin = ev.evaluate_flag_by_index_bin(past, "{}");
+        let bin = ev.evaluate_flag_by_index_bin(past, "{}", TS);
         let empty = VariantTableEntry {
             key: "",
             variants: vec![],
@@ -236,20 +254,26 @@ fn compile_cache_binary_results_match_json_results() {
                     Some(metadata.into_iter().collect())
                 },
             };
-            let miss = compile_cache::eval_cached_bin(flag.hash, "{}");
+            let miss = compile_cache::eval_cached_bin(flag.hash, "{}", TS);
             assert!(miss.is_none(), "{name} {key}: cached before compile");
             for (i, context) in context_texts(&key).into_iter().enumerate() {
                 let what = format!("{name} {key} {context}");
                 let (json_result, bin) = if i == 0 {
                     compile_cache::clear_cache();
-                    let bin = compile_cache::eval_compile_bin(flag.hash, &flag.payload, &context);
+                    let bin = compile_cache::eval_compile_bin(
+                        flag.hash,
+                        &flag.payload,
+                        &context,
+                        ts_for(&context),
+                    );
                     compile_cache::clear_cache();
                     let json = compile_cache::eval_compile(flag.hash, &flag.payload, &context);
                     (json, bin)
                 } else {
                     (
                         compile_cache::eval_cached(flag.hash, &context).unwrap(),
-                        compile_cache::eval_cached_bin(flag.hash, &context).unwrap(),
+                        compile_cache::eval_cached_bin(flag.hash, &context, ts_for(&context))
+                            .unwrap(),
                     )
                 };
                 assert_parity(&what, &json_result, &bin, &entry);
@@ -261,7 +285,7 @@ fn compile_cache_binary_results_match_json_results() {
 #[test]
 fn compile_errors_have_binary_results() {
     let json_result = compile_cache::eval_compile(1, "{not a flag", "{}");
-    let bin = compile_cache::eval_compile_bin(1, "{not a flag", "{}");
+    let bin = compile_cache::eval_compile_bin(1, "{not a flag", "{}", TS);
     let empty = VariantTableEntry {
         key: "",
         variants: vec![],

@@ -1,8 +1,9 @@
 //! The binary evaluation path, as the WASM wrappers drive it (#135).
 //!
 //! Every wrapper evaluates through `evaluate_by_index_bin`: the host filters
-//! the context to the flag's required keys, adds `targetingKey` and `$flagd`,
-//! serializes it to JSON and passes it with the flag index. This bench feeds
+//! the context to the flag's required keys, serializes it to JSON and passes
+//! it with the flag index and the timestamp (the core adds `$flagd` and an
+//! empty `targetingKey` when absent). This bench feeds
 //! [`FlagEvaluator::evaluate_flag_by_index_bin`] exactly those contexts for the
 //! unified scenarios (`benchmarks/shared/SPEC.md`) that reach the core:
 //!
@@ -26,17 +27,13 @@ const SCENARIOS: &[(&str, &str, &str)] = &[
     (
         "U2",
         "targeted-access",
-        r#"{"role":"admin","tier":"premium","targetingKey":"user-123","$flagd":{"flagKey":"targeted-access","timestamp":1765000000}}"#,
+        r#"{"role":"admin","tier":"premium","targetingKey":"user-123"}"#,
     ),
-    (
-        "U4",
-        "ab-test",
-        r#"{"targetingKey":"user-123","$flagd":{"flagKey":"ab-test","timestamp":1765000000}}"#,
-    ),
+    ("U4", "ab-test", r#"{"targetingKey":"user-123"}"#),
     (
         "U5",
         "semver-gate",
-        r#"{"appVersion":"2.4.1","targetingKey":"user-123","$flagd":{"flagKey":"semver-gate","timestamp":1765000000}}"#,
+        r#"{"appVersion":"2.4.1","targetingKey":"user-123"}"#,
     ),
 ];
 
@@ -53,10 +50,16 @@ fn bench_binary(c: &mut Criterion) {
     let mut group = c.benchmark_group("binary");
     for (id, flag, ctx) in SCENARIOS {
         let index = indices[*flag];
-        let r = e.evaluate_flag_by_index_bin(index, ctx);
+        let r = e.evaluate_flag_by_index_bin(index, ctx, 1_765_000_000);
         assert_eq!(r.message, None, "{id}: {:?}", r.message);
         group.bench_function(*id, |b| {
-            b.iter(|| black_box(e.evaluate_flag_by_index_bin(black_box(index), black_box(ctx))))
+            b.iter(|| {
+                black_box(e.evaluate_flag_by_index_bin(
+                    black_box(index),
+                    black_box(ctx),
+                    1_765_000_000,
+                ))
+            })
         });
     }
     group.finish();

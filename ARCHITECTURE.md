@@ -42,18 +42,17 @@ Unless noted otherwise, WASM export functions return a **packed u64**: upper 32 
 | `alloc` | `(len) -> *mut u8` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `set_validation_mode` | `(mode) -> u64` | Set strict (0) or permissive (1) validation |
-| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len) -> i32` | Evaluate by the index from `flagIndices`, binary result code (no result memory) |
+| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices`, binary result code (no result memory) |
 | `variant_table` | `() -> u64` | Variant table of the current state, for binary results (caller `dealloc`s) |
 | `binary_result_message` | `() -> u64` | Error message of the last binary result (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse once, return per-flag payloads and hashes |
-| `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
-| `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len) -> i32` | Compile cache: compile a payload, cache it and evaluate |
+| `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
+| `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag |
 | `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
 
-The JSON evaluation exports (`evaluate`, `evaluate_reusable`, `evaluate_by_index`, `eval_cached`,
-`eval_compile`) were removed in favour of the binary result (#136): every wrapper evaluates through
-the exports above. The Rust API (`FlagEvaluator::evaluate_flag`, used by the Python native bindings)
+Evaluation goes through the binary result only (#136): every wrapper evaluates through the
+exports above. The Rust API (`FlagEvaluator::evaluate_flag`, used by the Python native bindings)
 still returns the JSON result and is the oracle for the golden results below.
 
 **Unknown flags.** Every flag of the configuration has an index in `flagIndices`, so a key without
@@ -63,16 +62,20 @@ and the flag-set metadata without `$`-prefixed keys (absent when empty). Before 
 successful `update_state`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
 message `Flag state not initialized. Call update_state first.`
 
-**Context.** When the host sends a context, it enriches it itself: `targetingKey` (`""` when the
-caller has none) and `$flagd` (`flagKey`, `timestamp`), replacing a `$flagd` of the caller. The
-context is filtered to the flag's `requiredContextKeys` when the flag has them, and sent in full
-otherwise. An empty context may be sent as none (pointer and length 0); the module then enriches
-it, with the timestamp of `host::get_current_time_unix_seconds`.
+**Context.** The host sends the caller's context as JSON, filtered to the flag's
+`requiredContextKeys` when the flag has them and in full otherwise, **without** `$flagd`; an
+empty context may be sent as none (pointer and length 0). It passes the current Unix time in
+seconds as the `timestamp` argument. The module always enriches the context: it adds
+`$flagd.flagKey` and `$flagd.timestamp` (= `timestamp`), replacing a `$flagd` of the caller, and
+`targetingKey: ""` when the context has no `targetingKey`. `requiredContextKeys` never lists
+`$flagd` (keys that merely start with `$flagd`, such as `$flagdUser`, are user keys and are
+sent). The module imports no host functions: it has no clock of its own.
 
 ## Binary Evaluation Result
 
 `evaluate_by_index_bin` evaluates the flag with the given index (the context contract is above:
-the host filters the context and adds `$flagd` and `targetingKey`) and returns the outcome as one
+the host filters the context and passes the timestamp; the module adds `$flagd` and
+`targetingKey`) and returns the outcome as one
 non-negative `i32`. Nothing is allocated for the result and nothing has to be freed: one boundary
 crossing per evaluation. The host rebuilds the result from the code and a **variant table** it
 fetches once per configuration. The code is implemented in `src/binary_result.rs`;
@@ -85,6 +88,12 @@ an empty variant name). An evaluation then parses the context, runs the rule and
 selected name up in the sorted names: no flag lookup by key, no value, variant or metadata
 copies, and an error message only when the code has one (written straight into the
 `binary_result_message` buffer).
+
+The three evaluation exports take `$flagd.timestamp` as their last argument (#135). The core
+writes `$flagd` itself, so the host never serializes it: the context stays small (`$flagd` alone
+is about the size of a small filtered context), the module needs no clock import, and the
+enrichment lives in one place. A wrapper and its `.wasm` go together: each wrapper embeds or
+ships the module it was built with.
 
 ### Bit layout
 

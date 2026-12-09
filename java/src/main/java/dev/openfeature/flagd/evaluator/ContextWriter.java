@@ -11,15 +11,14 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Writes the filtered, host-enriched evaluation context as UTF-8 JSON straight into a reusable
- * byte buffer, ready for one bulk copy into WASM memory.
+ * Writes the (filtered) evaluation context as UTF-8 JSON straight into a reusable byte buffer,
+ * ready for one bulk copy into WASM memory: without Jackson, without an intermediate
+ * {@code String} and without a second UTF-8 encoding pass. The per-flag key names are encoded
+ * once, in {@link Plan}.
  *
- * <p>Produces the same JSON document as
- * {@link dev.openfeature.flagd.evaluator.jackson.EvaluationContextSerializer#serializeFiltered}
- * (the flag's required keys, then {@code targetingKey}, then {@code $flagd.flagKey} and
- * {@code $flagd.timestamp}), without Jackson, without an intermediate {@code String} and without
- * a second UTF-8 encoding pass. The per-flag parts that never change (the key names and the
- * {@code $flagd} prefix) are encoded once, in {@link Plan}.
+ * <p>No {@code $flagd} and no default {@code targetingKey} are written: the WASM module adds
+ * {@code $flagd.flagKey}, {@code $flagd.timestamp} (passed as an export argument) and an empty
+ * {@code targetingKey} when absent, replacing a caller's {@code $flagd}.
  *
  * <p>Not thread-safe: a buffer belongs to one WASM instance, which one thread holds at a time.
  */
@@ -33,15 +32,15 @@ final class ContextWriter {
 
     /** The precomputed, immutable part of a flag's context document. */
     static final class Plan {
-        final String[] keys;        // required context keys, without $flagd*
+        final String[] keys;        // the flag's required context keys
         final byte[][] fieldNames;  // "key": for each of keys, UTF-8
-        final boolean targetingKeyRequired;
-        final byte[] flagdPrefix;   // "$flagd":{"flagKey":"<flagKey>","timestamp":
 
-        Plan(String flagKey, Set<String> requiredKeys) {
+        Plan(Set<String> requiredKeys) {
             List<String> ks = new ArrayList<>(requiredKeys.size());
             for (String k : requiredKeys) {
-                if (!k.startsWith("$flagd")) {
+                // The core never lists $flagd itself; keys that merely start with "$flagd"
+                // (e.g. "$flagdUser") are user keys and are sent.
+                if (!"$flagd".equals(k)) {
                     ks.add(k);
                 }
             }
@@ -53,12 +52,6 @@ final class ContextWriter {
                 w.put((byte) ':');
                 fieldNames[i] = w.toByteArray();
             }
-            this.targetingKeyRequired = requiredKeys.contains("targetingKey");
-            ContextWriter w = new ContextWriter(flagKey.length() + 40);
-            w.ascii("\"$flagd\":{\"flagKey\":");
-            w.string(flagKey);
-            w.ascii(",\"timestamp\":");
-            this.flagdPrefix = w.toByteArray();
         }
     }
 
@@ -83,11 +76,12 @@ final class ContextWriter {
     }
 
     /**
-     * Replaces the buffer content with the flag's context document.
+     * Replaces the buffer content with the flag's required keys of the context. A missing value
+     * is left out.
      *
-     * @return the document length in bytes
+     * @return the document length in bytes (0 when no required key is set: no context)
      */
-    int write(Plan plan, EvaluationContext ctx, long timestampSeconds) {
+    int write(Plan plan, EvaluationContext ctx) {
         len = 0;
         put((byte) '{');
         String[] keys = plan.keys;
@@ -97,52 +91,53 @@ final class ContextWriter {
                 put(plan.fieldNames[i]);
                 value(value);
                 put((byte) ',');
-            } else if ("targetingKey".equals(keys[i])) {
+            } else if ("targetingKey".equals(keys[i]) && ctx.getTargetingKey() != null) {
                 put(plan.fieldNames[i]);
                 targetingKey(ctx);
                 put((byte) ',');
             }
         }
-        if (!plan.targetingKeyRequired) {
+        return close();
+    }
+
+    /**
+     * Replaces the buffer content with the whole context, without a caller's {@code $flagd} (the
+     * module replaces it anyway). For flags whose required context keys are unknown.
+     *
+     * @return the document length in bytes (0 for an empty context)
+     */
+    int writeFull(EvaluationContext ctx) {
+        len = 0;
+        put((byte) '{');
+        for (String key : ctx.keySet()) {
+            if ("$flagd".equals(key)) {
+                continue;
+            }
+            Value value = "targetingKey".equals(key) ? null : ctx.getValue(key);
+            string(key);
+            put((byte) ':');
+            if (value != null) {
+                value(value);
+            } else {
+                targetingKey(ctx);
+            }
+            put((byte) ',');
+        }
+        if (!ctx.keySet().contains("targetingKey") && ctx.getTargetingKey() != null) {
             put(TARGETING_KEY_FIELD);
             targetingKey(ctx);
             put((byte) ',');
         }
-        put(plan.flagdPrefix);
-        ascii(Long.toString(timestampSeconds));
-        put((byte) '}');
-        put((byte) '}');
-        return len;
+        return close();
     }
 
-    /**
-     * Replaces the buffer content with the whole context, enriched like {@link #write}: every
-     * attribute except {@code targetingKey} and {@code $flagd} (a caller's {@code $flagd} is
-     * replaced, as the WASM module does), then {@code targetingKey} ("" when absent) and
-     * {@code $flagd}. For flags whose required context keys are unknown.
-     *
-     * @return the document length in bytes
-     */
-    int writeFull(String flagKey, EvaluationContext ctx, long timestampSeconds) {
-        len = 0;
-        put((byte) '{');
-        for (String key : ctx.keySet()) {
-            if ("targetingKey".equals(key) || "$flagd".equals(key)) {
-                continue;
-            }
-            string(key);
-            put((byte) ':');
-            value(ctx.getValue(key));
-            put((byte) ',');
+    /** Ends an object written as fields each followed by a comma; empty: no document. */
+    private int close() {
+        if (len == 1) {
+            len = 0;
+            return 0;
         }
-        put(TARGETING_KEY_FIELD);
-        targetingKey(ctx);
-        ascii(",\"$flagd\":{\"flagKey\":");
-        string(flagKey);
-        ascii(",\"timestamp\":");
-        ascii(Long.toString(timestampSeconds));
-        put((byte) '}');
-        put((byte) '}');
+        buf[len - 1] = '}';
         return len;
     }
 
