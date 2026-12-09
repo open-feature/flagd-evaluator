@@ -28,7 +28,8 @@ type wasmInstance struct {
 	evalCachedBinFn  api.Function // compile-cache mode only
 	evalCompileBinFn api.Function // compile-cache mode only
 	contextBufPtr    uint32
-	generation       uint64 // set during UpdateState
+	generation       uint64      // set during UpdateState
+	idle             atomic.Bool // free in the pool (see instancePool)
 
 	// Per-call scratch, reused across evaluations: the instance is held by one
 	// goroutine at a time (pool checkout), so none of these need locking.
@@ -89,8 +90,8 @@ type FlagEvaluator struct {
 	rt       wazero.Runtime
 	compiled wazero.CompiledModule
 
-	// Pool of WASM instances (buffered channel)
-	pool     chan *wasmInstance
+	// Pool of WASM instances
+	pool     *instancePool
 	poolSize int
 
 	// Host-side caches — atomically swapped on UpdateState
@@ -146,7 +147,6 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		ctx:                  ctx,
 		rt:                   r,
 		compiled:             compiled,
-		pool:                 make(chan *wasmInstance, poolSize),
 		poolSize:             poolSize,
 		permissiveValidation: cfg.permissiveValidation,
 		evaluationTimeout:    cfg.evaluationTimeout,
@@ -162,14 +162,16 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	})
 
 	// Create pool of instances
+	insts := make([]*wasmInstance, 0, poolSize)
 	for i := 0; i < poolSize; i++ {
 		inst, err := e.newInstance(i)
 		if err != nil {
-			e.Close()
+			r.Close(ctx)
 			return nil, fmt.Errorf("failed to create WASM instance %d: %w", i, err)
 		}
-		e.pool <- inst
+		insts = append(insts, inst)
 	}
+	e.pool = newInstancePool(insts)
 
 	return e, nil
 }
@@ -239,13 +241,13 @@ func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
 func (e *FlagEvaluator) Close() error {
 	// Drain and close all instances
 	for i := 0; i < e.poolSize; i++ {
-		select {
-		case inst := <-e.pool:
-			inst.deallocFn.Call(e.ctx, uint64(inst.contextBufPtr), maxContextSize)
-			inst.module.Close(e.ctx)
-		default:
+		inst := e.pool.tryGet()
+		if inst == nil {
 			// Instance is in use; skip (runtime.Close will clean up)
+			continue
 		}
+		inst.deallocFn.Call(e.ctx, uint64(inst.contextBufPtr), maxContextSize)
+		inst.module.Close(e.ctx)
 	}
 	return e.rt.Close(e.ctx)
 }
@@ -279,7 +281,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	// Drain all instances from pool (blocks until all are returned)
 	instances := make([]*wasmInstance, e.poolSize)
 	for i := 0; i < e.poolSize; i++ {
-		instances[i] = <-e.pool
+		instances[i] = e.pool.get()
 	}
 
 	// Update first instance and capture result
@@ -287,7 +289,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	if err != nil {
 		// Return all instances before failing
 		for _, inst := range instances {
-			e.pool <- inst
+			e.pool.put(inst)
 		}
 		return nil, err
 	}
@@ -296,7 +298,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 		// host-side caches too (pre-evaluated results, indices, flag-set
 		// metadata) instead of swapping in the empty ones of a failed result.
 		for _, inst := range instances {
-			e.pool <- inst
+			e.pool.put(inst)
 		}
 		return result, nil
 	}
@@ -306,7 +308,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	binTable, err := fetchVariantTable(e.ctx, instances[0], result.FlagIndices)
 	if err != nil {
 		for _, inst := range instances {
-			e.pool <- inst
+			e.pool.put(inst)
 		}
 		return nil, err
 	}
@@ -338,7 +340,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	// Atomically swap caches, then return instances
 	e.cache.Store(snap)
 	for _, inst := range instances {
-		e.pool <- inst
+		e.pool.put(inst)
 	}
 
 	return result, nil

@@ -135,11 +135,11 @@ func withoutPool(t *testing.T, e *FlagEvaluator, f func()) {
 	t.Helper()
 	insts := make([]*wasmInstance, e.poolSize)
 	for i := range insts {
-		insts[i] = <-e.pool
+		insts[i] = e.pool.get()
 	}
 	defer func() {
 		for _, inst := range insts {
-			e.pool <- inst
+			e.pool.put(inst)
 		}
 	}()
 	done := make(chan struct{})
