@@ -6,6 +6,7 @@ between the PyO3 (FlagEvaluator) and WASM (WasmFlagEvaluator) implementations.
 
 import json
 import time
+import threading
 from pathlib import Path
 
 import pytest
@@ -442,6 +443,12 @@ def bounded_evaluator():
     evaluator.close()
 
 
+def _memory_size(evaluator) -> int:
+    """The serving instance's memory size in bytes."""
+    inst = evaluator._inst
+    return inst.memory.data_len(inst.store)
+
+
 def _assert_still_usable(evaluator):
     assert evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False) is True
     assert evaluator.evaluate_bool("targeted", {"email": "other@example.com"}, True) is False
@@ -517,7 +524,7 @@ class TestBufferBounds:
     def test_usable_after_memory_growth(self, bounded_evaluator):
         """Results allocated after linear memory grows are still read correctly."""
         assert bounded_evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False)
-        size_before = bounded_evaluator._memory.data_len(bounded_evaluator._store)
+        size_before = _memory_size(bounded_evaluator)
         flags = dict(_BOUNDS_CONFIG["flags"])
         for i in range(5000):
             flags[f"bulk-{i}-" + "x" * 200] = {
@@ -527,7 +534,8 @@ class TestBufferBounds:
                 "targeting": {"if": [{"==": [{"var": "email"}, f"u{i}"]}, "on", "off"]},
             }
         assert bounded_evaluator.update_state({"flags": flags})["success"] is True
-        assert bounded_evaluator._memory.data_len(bounded_evaluator._store) > size_before
+        # The instance that loaded the configuration (and grew) now serves.
+        assert _memory_size(bounded_evaluator) > size_before
         _assert_still_usable(bounded_evaluator)
         key = "bulk-4999-" + "x" * 200
         assert bounded_evaluator.evaluate_string(key, {"email": "u4999"}, "d") == "v" * 200
@@ -704,12 +712,14 @@ def _outcome(result: dict) -> str:
     return f"{result['reason']}/{result.get('errorCode')}/{'variant' in result}"
 
 
-def _golden_mismatches(evaluator: WasmFlagEvaluator):
+def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
     """Evaluate every flag of every golden config against every golden context
     and compare with tests/fixtures/evaluation-golden.jsonl (generated from the
     core by tests/golden_results_tests.rs). Configs of a testbed that isn't
-    checked out are skipped. Returns (mismatches, number of checks, outcomes
-    decoded from binary results)."""
+    checked out are skipped. With ``spawned``, each config is evaluated on an
+    instance spawned from the snapshot of the one that loaded it (memory
+    copied, nothing parsed or validated). Returns (mismatches, number of
+    checks, outcomes decoded from binary results)."""
     decoded = set()
     decode = flagd_evaluator_wasm._decode_binary_result
 
@@ -729,6 +739,11 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator):
                 continue
             state = evaluator.update_state(json.loads(path.read_text()))
             assert state["success"], f"{config['path']}: {state.get('error')}"
+            if spawned:
+                loader = evaluator._inst
+                with evaluator._lock:
+                    evaluator._respawn()
+                assert evaluator._inst is not loader
             for key, expected in config["results"].items():
                 for context, want in zip(_GOLDEN["contexts"], expected):
                     # The wrapper reports the core's FALLBACK as DEFAULT.
@@ -751,8 +766,9 @@ def golden_evaluator():
 
 
 class TestBinaryResult:
-    def test_matches_the_golden_results(self, golden_evaluator):
-        mismatches, checked, decoded = _golden_mismatches(golden_evaluator)
+    @pytest.mark.parametrize("spawned", [False, True], ids=["loading-instance", "spawned-instance"])
+    def test_matches_the_golden_results(self, golden_evaluator, spawned):
+        mismatches, checked, decoded = _golden_mismatches(golden_evaluator, spawned)
         assert not mismatches, mismatches[:5]
         testbed = all((_ROOT / c["path"]).exists() for c in _GOLDEN["configs"])
         assert checked > (1000 if testbed else 50)
@@ -904,3 +920,386 @@ class TestBinaryResult:
         assert decode(0xFFFFFF | (6 << 24), flag, message) is None  # unassigned reason
         assert decode(5, flag, message) is None  # index past the table
         assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code
+
+
+# ---------------------------------------------------------------------------
+# Instance lifecycle: spawn from a snapshot, replace on update, recovery from
+# a trap and recycling of a grown instance (#160)
+# ---------------------------------------------------------------------------
+
+
+def _lifecycle_config(on: str, off: str = "off") -> dict:
+    """A targeting flag ``t`` that returns ``on`` when the context's ``x`` is
+    truthy, and a static flag ``s``."""
+    return {
+        "flags": {
+            "t": {
+                "state": "ENABLED",
+                "variants": {"on": on, "off": off},
+                "defaultVariant": "off",
+                "targeting": {"if": [{"var": "x"}, "on", "off"]},
+            },
+            "s": {"state": "ENABLED", "variants": {"a": on}, "defaultVariant": "a"},
+        }
+    }
+
+
+_INVALID = {"flags": {"t": {"state": "ENABLED", "variants": {}}}}
+
+# A context pointer beyond the instance's memory: the guest's read of the
+# context is out of bounds and traps.
+_OUT_OF_BOUNDS = 0xFFFF_FF00
+
+
+@pytest.fixture
+def lifecycle_evaluator():
+    evaluator = WasmFlagEvaluator()
+    assert evaluator.update_state(_lifecycle_config("v1"))["success"] is True
+    yield evaluator
+    evaluator.close()
+
+
+def _trap_next_evaluation(inst) -> None:
+    """Make the instance's next evaluation trap without changing the core:
+    call the real export with a context pointer beyond its memory."""
+    real = inst.evaluate_by_index_bin
+    inst.evaluate_by_index_bin = lambda store, index, _ptr, length, ts: real(
+        store, index, _OUT_OF_BOUNDS, max(length, 64), ts
+    )
+
+
+def _leb128(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _read_leb128(data: bytes, pos: int, signed: bool = False) -> tuple:
+    result = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            break
+    if signed and byte & 0x40:
+        result -= 1 << shift
+    return result, pos
+
+
+def _sections(module: bytes):
+    """(id, start, end) of each section's contents, in order."""
+    pos = 8
+    while pos < len(module):
+        section_id = module[pos]
+        size, start = _read_leb128(module, pos + 1)
+        yield section_id, pos, start, start + size
+        pos = start + size
+
+
+def _mutable_globals(module: bytes) -> list:
+    """(index, initial value) of each mutable global the module defines."""
+    found = []
+    for section_id, _, start, _ in _sections(module):
+        if section_id != 6:
+            continue
+        count, pos = _read_leb128(module, start)
+        for index in range(count):
+            mutable = module[pos + 1]
+            opcode = module[pos + 2]
+            assert opcode in (0x41, 0x42), f"global {index}: not an i32/i64.const initializer"
+            value, pos = _read_leb128(module, pos + 3, signed=True)
+            assert module[pos] == 0x0B
+            pos += 1
+            if mutable:
+                found.append((index, value))
+    return found
+
+
+def _export_global(module: bytes, index: int, name: str) -> bytes:
+    """The module with one more export: global ``index`` as ``name``."""
+    for section_id, header, start, end in _sections(module):
+        if section_id != 7:
+            continue
+        count, entries = _read_leb128(module, start)
+        encoded = name.encode()
+        contents = (
+            _leb128(count + 1)
+            + module[entries:end]
+            + _leb128(len(encoded)) + encoded + b"\x03" + _leb128(index)
+        )
+        return module[:header] + b"\x07" + _leb128(len(contents)) + contents + module[end:]
+    raise AssertionError("the module has no export section")
+
+
+class TestSnapshotAssumption:
+    def test_the_stack_pointer_is_the_only_mutable_global_and_back_at_its_initial_value(
+        self, tmp_path, monkeypatch
+    ):
+        """The memory is an idle instance's whole state: the module imports
+        nothing, and its only mutable global (``__stack_pointer``, not
+        exported) is at its initial value whenever no call runs. Checked on a
+        copy of the module that exports the global."""
+        module = flagd_evaluator_wasm._WASM_PATH.read_bytes()
+        mutable = _mutable_globals(module)
+        assert len(mutable) == 1, mutable
+        index, initial = mutable[0]
+        path = tmp_path / "exported-stack-pointer.wasm"
+        path.write_bytes(_export_global(module, index, "__stack_pointer"))
+        monkeypatch.setattr(flagd_evaluator_wasm, "_WASM_PATH", path)
+
+        # Permissive: the edge-case fixture below has flags without a default variant.
+        evaluator = WasmFlagEvaluator(permissive=True)
+        instances = []
+        spawn = evaluator._spawn
+
+        def recording_spawn(snapshot):
+            inst = spawn(snapshot)
+            instances.append(inst)
+            return inst
+
+        evaluator._spawn = recording_spawn
+
+        def stack_pointer(inst) -> int:
+            return inst.instance.exports(inst.store)["__stack_pointer"].value(inst.store)
+
+        def assert_idle():
+            for inst in [evaluator._inst, *instances]:
+                assert stack_pointer(inst) == initial
+
+        assert_idle()  # after setup
+        assert evaluator.update_state(_lifecycle_config("v1"))["success"] is True
+        assert_idle()
+        assert evaluator.evaluate("t", {"x": True})["value"] == "v1"
+        assert evaluator.evaluate("t", {})["value"] == "off"
+        # Rejected in both validation modes.
+        assert evaluator.update_state({"flags": {"t": "not a flag"}})["success"] is False
+        assert_idle()
+        config = json.loads(
+            (_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
+        )
+        assert evaluator.update_state(config)["success"] is True
+        for key in config["flags"]:
+            evaluator.evaluate(key, {"color": "blue", "tier": "premium"})
+        assert_idle()
+        evaluator.close()
+
+
+class TestSpawn:
+    def test_copies_the_snapshot_into_a_fresh_instance(self, lifecycle_evaluator):
+        ev = lifecycle_evaluator
+        loader = ev._inst
+        with ev._lock:
+            ev._respawn()
+        assert ev._inst is not loader
+        assert bytes(ev._inst.view) == ev._snapshot
+        assert ev.evaluate("t", {"x": True})["value"] == "v1"
+
+
+class TestUpdate:
+    def test_loads_the_configuration_in_a_fresh_instance_and_serves_with_it(
+        self, lifecycle_evaluator
+    ):
+        ev = lifecycle_evaluator
+        before = (ev._inst, ev._snapshot)
+        result = ev.update_state(_lifecycle_config("v2"))
+        assert result["success"] is True
+        assert sorted(result["changedFlags"]) == ["s", "t"]
+        assert ev._inst is not before[0]
+        assert ev._snapshot is not before[1]
+        assert ev._recycle_above == 2 * len(ev._snapshot)
+        assert ev.evaluate("t", {"x": True})["value"] == "v2"
+        assert ev.evaluate("s", {})["value"] == "v2"
+
+    def _assert_unchanged(self, ev, before):
+        assert ev._inst is before["inst"]
+        assert ev._snapshot is before["snapshot"]
+        assert ev._pre_evaluated is before["pre"]
+        assert ev._flag_indices is before["indices"]
+        assert ev._binary_table is before["table"]
+        assert ev.evaluate("t", {"x": True})["value"] == "v1"
+        assert ev.evaluate("s", {})["value"] == "v1"
+        # The next configuration's changed flags are relative to the one serving.
+        following = ev.update_state(_lifecycle_config("v1", "other"))
+        assert following["success"] is True
+        assert following["changedFlags"] == ["t"]
+
+    def _state(self, ev):
+        return {
+            "inst": ev._inst,
+            "snapshot": ev._snapshot,
+            "pre": ev._pre_evaluated,
+            "indices": ev._flag_indices,
+            "table": ev._binary_table,
+        }
+
+    def test_keeps_the_current_instance_serving_when_a_configuration_is_rejected(
+        self, lifecycle_evaluator
+    ):
+        ev = lifecycle_evaluator
+        before = self._state(ev)
+        result = ev.update_state(_INVALID)
+        assert result["success"] is False
+        assert result["error"]
+        self._assert_unchanged(ev, before)
+
+    def test_keeps_the_current_instance_serving_when_loading_traps(self, lifecycle_evaluator):
+        ev = lifecycle_evaluator
+        before = self._state(ev)
+        spawn = ev._spawn
+
+        def trapping_spawn(snapshot):
+            inst = spawn(snapshot)
+            real = inst.update_state
+            inst.update_state = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
+            return inst
+
+        ev._spawn = trapping_spawn
+        result = ev.update_state(_lifecycle_config("v2"))
+        del ev._spawn
+        assert result["success"] is False
+        assert "out of bounds" in result["error"]
+        self._assert_unchanged(ev, before)
+
+    def test_concurrent_evaluations_see_whole_generations(self):
+        """Each generation has its flags at other indices (pad flags first):
+        an evaluation that mixed the host caches of one generation with the
+        instance of another would return another flag's value."""
+        flags = 8
+
+        def generation(g: int) -> dict:
+            config = {"flags": {}}
+            for j in range(g % 4):
+                config["flags"][f"_pad{j}"] = {
+                    "state": "ENABLED",
+                    "variants": {"on": "pad", "off": "pad"},
+                    "defaultVariant": "off",
+                    "targeting": {"if": [{"var": "x"}, "on", "off"]},
+                }
+            for k in reversed(range(flags)) if g % 2 else range(flags):
+                config["flags"][f"f{k}"] = {
+                    "state": "ENABLED",
+                    "variants": {"on": f"{g}:f{k}", "off": "off"},
+                    "defaultVariant": "off",
+                    "targeting": {"if": [{"var": "x"}, "on", "off"]},
+                }
+            return config
+
+        ev = WasmFlagEvaluator()
+        assert ev.update_state(generation(0))["success"] is True
+        done = threading.Event()
+        errors = []
+        seen = set()
+
+        def evaluate(worker: int):
+            last = 0
+            i = worker
+            try:
+                while not done.is_set():
+                    key = f"f{i % flags}"
+                    i += 1
+                    result = ev.evaluate(key, {"x": True})
+                    assert result["variant"] == "on", result
+                    g, flag = result["value"].split(":")
+                    assert flag == key, result
+                    assert int(g) >= last, (last, result)
+                    last = int(g)
+                    seen.add(last)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        workers = [threading.Thread(target=evaluate, args=(w,)) for w in range(4)]
+        for worker in workers:
+            worker.start()
+        try:
+            for g in range(1, 21):
+                assert ev.update_state(generation(g))["success"] is True
+                # Every evaluation after the update returns sees the new generation.
+                assert ev.evaluate("f0", {"x": True})["value"] == f"{g}:f0"
+                assert ev.update_state(_INVALID)["success"] is False
+        finally:
+            done.set()
+            for worker in workers:
+                worker.join()
+        ev.close()
+        assert not errors, errors[:3]
+        assert len(seen) > 1, seen
+
+
+class TestRecovery:
+    def test_returns_an_error_for_the_call_that_trapped_then_evaluates_on_a_fresh_instance(
+        self, lifecycle_evaluator
+    ):
+        ev = lifecycle_evaluator
+        trapped = ev._inst
+        _trap_next_evaluation(trapped)
+
+        result = ev.evaluate("t", {"x": True})
+        assert result["value"] is None
+        assert result["reason"] == "ERROR"
+        assert result["errorCode"] == "GENERAL"
+        assert "out of bounds memory access" in result["errorMessage"]
+        assert ev._inst is not trapped
+
+        assert ev.evaluate("t", {"x": True}) == {
+            "value": "v1",
+            "variant": "on",
+            "reason": "TARGETING_MATCH",
+        }
+        # The typed helpers return the default for a trapped call.
+        _trap_next_evaluation(ev._inst)
+        assert ev.evaluate_string("t", {"x": True}, "default") == "default"
+        assert ev.evaluate_string("t", {"x": True}, "default") == "v1"
+        # The fresh instance is a copy of the snapshot: a later update works too.
+        assert ev.update_state(_lifecycle_config("v2"))["success"] is True
+        assert ev.evaluate("t", {"x": True})["value"] == "v2"
+
+    def test_retires_the_trapped_instance_whose_state_is_broken(self, lifecycle_evaluator):
+        ev = lifecycle_evaluator
+        trapped = ev._inst
+        real = trapped.evaluate_by_index_bin
+        _trap_next_evaluation(trapped)
+        ev.evaluate("t", {"x": True})
+
+        # The trapped instance still holds the core's evaluator borrowed:
+        # every later call on it traps. It no longer serves.
+        with pytest.raises(wasmtime.Trap) as trap:
+            real(trapped.store, 0, 0, 0, 0)
+        assert trap.value.trap_code == wasmtime.TrapCode.UNREACHABLE
+        assert ev._inst is not trapped
+
+    def test_keeps_the_instance_for_a_context_that_is_too_large(self, lifecycle_evaluator):
+        ev = lifecycle_evaluator
+        before = ev._inst
+        with pytest.raises(ValueError, match="Context exceeds maximum size"):
+            ev.evaluate("t", {"x": "x" * (2 * _MAX_CONTEXT)})
+        assert ev._inst is before
+
+
+class TestRecycle:
+    def test_replaces_an_instance_whose_memory_grew_past_twice_the_snapshot(
+        self, lifecycle_evaluator
+    ):
+        ev = lifecycle_evaluator
+        before = ev._inst
+
+        # A small evaluation keeps the instance.
+        assert ev.evaluate("t", {"x": True})["value"] == "v1"
+        assert ev._inst is before
+
+        # A large context makes the guest grow its memory past the limit.
+        big = {"x": [[]] * 150_000}
+        result = ev.evaluate("t", big)
+        assert (result["value"], result["variant"]) == ("v1", "on")
+        assert before.memory.data_len(before.store) > ev._recycle_above
+        assert ev._inst is not before
+        assert _memory_size(ev) == len(ev._snapshot)
+
+        assert ev.evaluate("t", {"x": True})["value"] == "v1"

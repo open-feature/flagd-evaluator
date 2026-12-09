@@ -138,60 +138,181 @@ def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
     return result
 
 
-class WasmFlagEvaluator:
-    """Feature flag evaluator backed by the flagd-evaluator WASM module.
+def _trap_message(error: Exception) -> str:
+    """The cause of a trap: the last line of wasmtime's message, without the backtrace."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    return lines[-1] if lines else type(error).__name__
 
-    Thread-safe: all WASM calls are serialized with a lock.
-    """
 
-    def __init__(self, *, permissive: bool = False):
-        """Create an evaluator."""
-        engine = wasmtime.Engine()
-        self._store = wasmtime.Store(engine)
-        linker = wasmtime.Linker(engine)
+# A call into the module that traps raises one of these. The instance's memory
+# may then be mid-operation (the core's evaluator stays borrowed, so every
+# later call on that instance traps too): it is never used again.
+_TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
-        module = wasmtime.Module.from_file(engine, str(_WASM_PATH))
 
-        # The module imports nothing ($flagd.timestamp is an export argument).
-        for imp in module.imports:
-            raise RuntimeError(
-                f"WASM module imports {imp.module}::{imp.name}: "
-                "use the flagd_evaluator.wasm of this package version"
-            )
+class _Instance:
+    """One instance of the module, in its own store, with the exports the
+    wrapper calls and a view over its linear memory."""
 
-        instance = linker.instantiate(self._store, module)
+    __slots__ = (
+        "store",
+        "instance",
+        "memory",
+        "alloc",
+        "dealloc",
+        "update_state",
+        "set_validation_mode",
+        "evaluate_by_index_bin",
+        "variant_table",
+        "binary_result_message",
+        "view",
+        "_mem_len",
+    )
 
-        # Look up WASM exports
-        exports = instance.exports(self._store)
+    def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module):
+        self.store = wasmtime.Store(engine)
+        self.instance = wasmtime.Instance(self.store, module, [])
+        exports = self.instance.exports(self.store)
         try:
-            self._memory = exports["memory"]
-            self._alloc = exports["alloc"]
-            self._dealloc = exports["dealloc"]
-            self._update_state_fn = exports["update_state"]
-            self._set_validation_fn = exports["set_validation_mode"]
+            self.memory = exports["memory"]
+            self.alloc = exports["alloc"]
+            self.dealloc = exports["dealloc"]
+            self.update_state = exports["update_state"]
+            self.set_validation_mode = exports["set_validation_mode"]
             # Binary evaluation result (see ARCHITECTURE.md)
-            self._eval_by_index_bin_fn = exports["evaluate_by_index_bin"]
-            self._variant_table_fn = exports["variant_table"]
-            self._binary_result_message_fn = exports["binary_result_message"]
+            self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
+            self.variant_table = exports["variant_table"]
+            self.binary_result_message = exports["binary_result_message"]
         except KeyError as e:
             raise RuntimeError(
                 f"WASM module {_WASM_PATH} lacks the export {e}: "
                 "use the flagd_evaluator.wasm of this package version"
             ) from None
-        # Variant table per flag index, for binary results.
-        self._binary_table: list = []
-
         # Cached view over linear memory; refreshed after export calls that
-        # may grow memory (see _refresh_view).
+        # may grow memory (see refresh_view).
         self._mem_len = -1
-        self._view = memoryview(b"")
+        self.view = memoryview(b"")
+        self.refresh_view()
 
-        # Pre-allocate the context buffer
-        self._context_buf_ptr = self._alloc(self._store, _MAX_CONTEXT_SIZE)
+    def refresh_view(self) -> int:
+        """Re-create the memory view if linear memory has grown; returns the
+        memory size in bytes.
 
+        Must be called after every export call that can grow memory (alloc,
+        update_state, evaluate_*) before the view is used again. Memory never
+        shrinks, so an unchanged size means the view is still valid.
+        """
+        size = self.memory.data_len(self.store)
+        if size != self._mem_len:
+            self.view = memoryview(self.memory.get_buffer_ptr(self.store, size)).cast("B")
+            self._mem_len = size
+        return size
+
+    def write(self, data: bytes) -> tuple:
+        """Allocate memory and write data. Returns (ptr, len). Caller must dealloc."""
+        data_len = len(data)
+        ptr = self.alloc(self.store, data_len)
+        self.refresh_view()
+        self.view[ptr : ptr + data_len] = data
+        return ptr, data_len
+
+    def take_result(self, packed: int):
+        """Decode and parse a packed (ptr, len) result straight from memory,
+        then free it."""
+        self.refresh_view()
+        ptr, length = _unpack_ptr_len(packed)
+        try:
+            text = str(self.view[ptr : ptr + length], "utf-8")
+        finally:
+            self.dealloc(self.store, ptr, length)
+        return json.loads(text)
+
+    def read_binary_message(self) -> str:
+        """The error message of the last binary result. The buffer is
+        module-owned: no dealloc."""
+        ptr, length = _unpack_ptr_len(self.binary_result_message(self.store))
+        self.refresh_view()
+        return str(self.view[ptr : ptr + length], "utf-8")
+
+    def fetch_binary_table(self) -> list:
+        """The variant table of the instance's state, from the variant_table export."""
+        return [_BinaryFlag(entry) for entry in self.take_result(self.variant_table(self.store))]
+
+    def snapshot(self) -> bytes:
+        """A copy of the whole linear memory. Taken only while no call runs.
+
+        The module imports nothing and its only mutable global,
+        ``__stack_pointer``, is back at its initial value whenever no call
+        runs, so the memory is the instance's whole state.
+        """
+        self.refresh_view()
+        return bytes(self.view)
+
+    def restore(self, snapshot: bytes) -> None:
+        """Bring a fresh instance to a snapshot: grow its memory to the
+        snapshot's page count and write the snapshot's bytes into it."""
+        pages = len(snapshot) // _PAGE_SIZE
+        current = self.memory.size(self.store)
+        if pages > current:
+            self.memory.grow(self.store, pages - current)
+        self.refresh_view()
+        self.view[: len(snapshot)] = snapshot
+
+
+# WASM page size in bytes.
+_PAGE_SIZE = 65536
+
+
+class WasmFlagEvaluator:
+    """Feature flag evaluator backed by the flagd-evaluator WASM module.
+
+    The evaluator runs one instance at a time, which serves a **generation**:
+    one loaded and validated configuration (or none yet) and a snapshot of the
+    instance's memory, taken while it is idle (after setup, and after each
+    successful ``update_state``). The module is compiled once; a replacement
+    instance is *spawned* from the snapshot (instantiated, its memory grown to
+    the snapshot's size and the snapshot written in), with no parse and no
+    validation:
+
+    - **update:** ``update_state`` loads and validates the configuration in a
+      fresh instance spawned from the current snapshot. On success, that
+      instance, its snapshot and the host-side caches become the current
+      generation together; on failure, it is dropped and the current instance
+      keeps serving, untouched.
+    - **recovery:** an evaluation whose WASM call traps returns an
+      ERROR/GENERAL result, and the instance is replaced by one spawned from
+      the snapshot, so the next evaluation succeeds.
+    - **recycle:** WASM memory never shrinks. When an evaluation leaves the
+      instance's memory above twice the snapshot's size, the instance is
+      replaced by one spawned from the snapshot.
+
+    Thread-safe: calls into the serving instance are serialized with a lock,
+    and the generation is swapped under it, so every evaluation sees either
+    the old or the new generation. Updates are serialized with a second lock
+    and load in their own instance, so evaluations go on while one loads.
+    """
+
+    def __init__(self, *, permissive: bool = False):
+        """Create an evaluator."""
+        self._engine = wasmtime.Engine()
+        self._module = wasmtime.Module.from_file(self._engine, str(_WASM_PATH))
+
+        # The module imports nothing ($flagd.timestamp is an export argument).
+        for imp in self._module.imports:
+            raise RuntimeError(
+                f"WASM module imports {imp.module}::{imp.name}: "
+                "use the flagd_evaluator.wasm of this package version"
+            )
+
+        inst = _Instance(self._engine, self._module)
+        # Pre-allocate the context buffer before the first snapshot: it has the
+        # same address in every instance spawned from it.
+        self._context_buf_ptr = inst.alloc(inst.store, _MAX_CONTEXT_SIZE)
         # Set validation mode
-        self._set_validation_fn(self._store, 1 if permissive else 0)
-        self._refresh_view()
+        inst.set_validation_mode(inst.store, 1 if permissive else 0)
+
+        # The setup is done: the first generation, without a configuration.
+        self._attach(inst, inst.snapshot())
 
         # Host-side caches (populated by update_state)
         self._pre_evaluated: dict = {}
@@ -199,56 +320,39 @@ class WasmFlagEvaluator:
         self._flag_indices: dict = {}
         # Metadata of an ERROR/FLAG_NOT_FOUND result: flag-set metadata without $ keys.
         self._not_found_metadata = None
+        # Variant table per flag index, for binary results.
+        self._binary_table: list = []
         # Whether a configuration was loaded: before, no flag has an index.
         self._loaded = False
 
+        # Serializes calls into the serving instance and generation swaps.
         self._lock = threading.Lock()
+        # Serializes updates: each loads from the snapshot the previous one swapped in.
+        self._update_lock = threading.Lock()
         self._closed = False
 
     # ------------------------------------------------------------------
-    # Memory helpers
+    # Instances
     # ------------------------------------------------------------------
 
-    def _refresh_view(self):
-        """Re-create the memory view if linear memory has grown.
+    def _attach(self, inst: _Instance, snapshot: bytes) -> None:
+        """Serve with ``inst``, an instance at ``snapshot``; the previous
+        instance is dropped. Caller holds self._lock (or is the constructor)."""
+        self._inst = inst
+        self._snapshot = snapshot
+        # Memory size in bytes above which the instance is recycled.
+        self._recycle_above = 2 * len(snapshot)
 
-        Must be called after every export call that can grow memory (alloc,
-        update_state, evaluate_*) before the view is used again. Memory never
-        shrinks, so an unchanged size means the view is still valid.
-        """
-        size = self._memory.data_len(self._store)
-        if size != self._mem_len:
-            self._view = memoryview(
-                self._memory.get_buffer_ptr(self._store, size)
-            ).cast("B")
-            self._mem_len = size
+    def _spawn(self, snapshot: bytes) -> _Instance:
+        """A fresh instance at ``snapshot``."""
+        inst = _Instance(self._engine, self._module)
+        inst.restore(snapshot)
+        return inst
 
-    def _write_to_wasm(self, data: bytes) -> tuple:
-        """Allocate WASM memory and write data. Returns (ptr, len).
-        Caller must dealloc."""
-        data_len = len(data)
-        ptr = self._alloc(self._store, data_len)
-        self._refresh_view()
-        self._view[ptr : ptr + data_len] = data
-        return ptr, data_len
-
-    def _write_to_prealloc(self, buf_ptr: int, buf_size: int, data: bytes, label: str):
-        """Write data into a pre-allocated buffer; never truncates or overruns."""
-        n = len(data)
-        if n > buf_size:
-            raise ValueError(f"{label} exceeds maximum size of {buf_size} bytes")
-        self._view[buf_ptr : buf_ptr + n] = data
-
-    def _take_result(self, packed: int) -> dict:
-        """Decode and parse a packed (ptr, len) result straight from WASM
-        memory, then free it."""
-        self._refresh_view()
-        ptr, length = _unpack_ptr_len(packed)
-        try:
-            text = str(self._view[ptr : ptr + length], "utf-8")
-        finally:
-            self._dealloc(self._store, ptr, length)
-        return json.loads(text)
+    def _respawn(self) -> None:
+        """Replace the instance with one spawned from the current snapshot.
+        Caller holds self._lock."""
+        self._attach(self._spawn(self._snapshot), self._snapshot)
 
     # ------------------------------------------------------------------
     # Context serialization
@@ -268,46 +372,54 @@ class WasmFlagEvaluator:
     def update_state(self, config: dict) -> dict:
         """Update flag configuration. Accepts a dict, returns result dict.
 
-        Populates internal caches for pre-evaluated flags, required context
-        keys, and flag indices.
+        The configuration is loaded and validated in a fresh instance spawned
+        from the current snapshot, so the changed flags are relative to the
+        serving configuration. On success, that instance, its snapshot and the
+        host-side caches (pre-evaluated flags, required context keys, flag
+        indices, variant table) replace the current ones together. On failure
+        (a rejected configuration, or a trap while loading), the current
+        instance keeps serving and the result reports the error.
         """
-        with self._lock:
-            config_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
-            config_ptr, config_len = self._write_to_wasm(config_bytes)
+        config_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
+        with self._update_lock:
             try:
-                packed = self._update_state_fn(self._store, config_ptr, config_len)
-            finally:
-                self._dealloc(self._store, config_ptr, config_len)
+                inst = self._spawn(self._snapshot)
+                config_ptr, config_len = inst.write(config_bytes)
+                packed = inst.update_state(inst.store, config_ptr, config_len)
+                inst.dealloc(inst.store, config_ptr, config_len)
+                result = inst.take_result(packed)
+                if not result.get("success"):
+                    # The loading instance is dropped; the current one keeps serving.
+                    return result
+                binary_table = inst.fetch_binary_table()
+                snapshot = inst.snapshot()
+            except _TRAPS as e:
+                # The loading instance is dropped; the current one keeps serving.
+                return {"success": False, "error": f"update_state failed: {_trap_message(e)}"}
 
-            result = self._take_result(packed)
-            if not result.get("success"):
-                # A rejected configuration leaves the module's flags in
-                # place, so the caches stay too.
-                return result
-
-            # Populate pre-evaluated cache
-            self._pre_evaluated = {
+            pre_evaluated = {
                 k: _report_fallback_as_default(v)
                 for k, v in (result.get("preEvaluated") or {}).items()
             }
-
-            # Populate required context keys cache (list -> set)
-            raw_keys = result.get("requiredContextKeys") or {}
-            self._required_context_keys = {
-                k: set(v) for k, v in raw_keys.items()
+            # requiredContextKeys: list -> set
+            required_context_keys = {
+                k: set(v) for k, v in (result.get("requiredContextKeys") or {}).items()
             }
-
-            # Populate flag index cache
-            self._flag_indices = result.get("flagIndices") or {}
-
             visible = {
                 k: v
                 for k, v in (result.get("flagSetMetadata") or {}).items()
                 if not k.startswith("$")
             }
-            self._not_found_metadata = visible or None
-            self._binary_table = self._fetch_binary_table()
-            self._loaded = True
+
+            # Swap the generation: instance, snapshot and caches together.
+            with self._lock:
+                self._attach(inst, snapshot)
+                self._pre_evaluated = pre_evaluated
+                self._required_context_keys = required_context_keys
+                self._flag_indices = result.get("flagIndices") or {}
+                self._not_found_metadata = visible or None
+                self._binary_table = binary_table
+                self._loaded = True
 
             return result
 
@@ -365,7 +477,7 @@ class WasmFlagEvaluator:
         with self._lock:
             if self._closed:
                 return
-            self._dealloc(self._store, self._context_buf_ptr, _MAX_CONTEXT_SIZE)
+            self._inst.dealloc(self._inst.store, self._context_buf_ptr, _MAX_CONTEXT_SIZE)
             self._closed = True
 
     # ------------------------------------------------------------------
@@ -420,44 +532,48 @@ class WasmFlagEvaluator:
             result["flagMetadata"] = dict(self._not_found_metadata)
         return result
 
-    def _fetch_binary_table(self) -> list:
-        """The variant table of the current state, from the variant_table export."""
-        entries = self._take_result(self._variant_table_fn(self._store))
-        return [_BinaryFlag(entry) for entry in entries]
-
-    def _read_binary_message(self) -> str:
-        """The error message of the last binary result. The buffer is
-        module-owned: no dealloc."""
-        packed = self._binary_result_message_fn(self._store)
-        ptr, length = _unpack_ptr_len(packed)
-        return str(self._view[ptr : ptr + length], "utf-8")
-
     def _evaluate_binary(self, flag_index: int, context_bytes: bytes) -> dict:
         """Evaluate by index with the binary result: one WASM call, no result
         memory. A code that doesn't fit the table (fetched with the same
-        state, so not expected) is a GENERAL error."""
-        context_ptr = 0
-        context_len = 0
-        if context_bytes:
-            self._write_to_prealloc(
-                self._context_buf_ptr, _MAX_CONTEXT_SIZE, context_bytes, "Context"
-            )
-            context_ptr = self._context_buf_ptr
-            context_len = len(context_bytes)
+        state, so not expected) is a GENERAL error.
 
-        # $flagd.timestamp: the current Unix time in seconds.
-        code = self._eval_by_index_bin_fn(
-            self._store, flag_index, context_ptr, context_len, int(time.time())
-        )
-        # The call may grow memory; keep the view valid for the next write.
-        self._refresh_view()
-        table = self._binary_table
-        if flag_index < len(table):
-            result = _decode_binary_result(
-                code, table[flag_index], self._read_binary_message
+        A trap returns a GENERAL error and replaces the instance; an instance
+        whose memory grew past the recycle limit is replaced after the call.
+        Caller holds self._lock.
+        """
+        inst = self._inst
+        context_ptr = 0
+        context_len = len(context_bytes)
+        if context_len:
+            # A context that doesn't fit raises here, before any WASM call.
+            if context_len > _MAX_CONTEXT_SIZE:
+                raise ValueError(f"Context exceeds maximum size of {_MAX_CONTEXT_SIZE} bytes")
+            context_ptr = self._context_buf_ptr
+            inst.view[context_ptr : context_ptr + context_len] = context_bytes
+
+        try:
+            # $flagd.timestamp: the current Unix time in seconds.
+            code = inst.evaluate_by_index_bin(
+                inst.store, flag_index, context_ptr, context_len, int(time.time())
             )
-            if result is not None:
-                return _report_fallback_as_default(result)
+            # The call may grow memory; keep the view valid for the next write.
+            size = inst.refresh_view()
+            result = None
+            table = self._binary_table
+            if flag_index < len(table):
+                result = _decode_binary_result(code, table[flag_index], inst.read_binary_message)
+        except _TRAPS as e:
+            self._respawn()
+            return {
+                "value": None,
+                "reason": "ERROR",
+                "errorCode": "GENERAL",
+                "errorMessage": f"Evaluation trapped: {_trap_message(e)}",
+            }
+        if size > self._recycle_above:
+            self._respawn()
+        if result is not None:
+            return _report_fallback_as_default(result)
         return {
             "value": None,
             "reason": "ERROR",
