@@ -266,9 +266,7 @@ func TestP99LatencyStability(t *testing.T) {
 // This catches issues that only manifest under pool contention + GC pressure.
 //
 // Pool contention note: the pool size matches numGoroutines so every goroutine
-// can always hold an instance.  WithEvaluationTimeout provides a safety net
-// against wazero interpreter stalls under CI GC pressure: if a single WASM
-// call exceeds the deadline, it is cancelled rather than hanging forever.
+// can always hold an instance.
 func TestP99LatencyStabilityConcurrent(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping concurrent latency stability test in short mode")
@@ -281,15 +279,11 @@ func TestP99LatencyStabilityConcurrent(t *testing.T) {
 		// timeout.  12 windows were used originally but caused 600-second
 		// hangs when goroutines stalled inside wazero under GC pressure.
 		numWindows = 6
-		// Per-call safety net: cancel any single WASM evaluation that exceeds
-		// this duration so goroutines cannot block the test indefinitely.
-		evalTimeout = 5 * time.Second
 	)
 
 	e, err := NewFlagEvaluator(
 		WithPermissiveValidation(),
 		WithPoolMin(numGoroutines), WithPoolMax(numGoroutines),
-		WithEvaluationTimeout(evalTimeout),
 	)
 	if err != nil {
 		t.Fatalf("failed to create evaluator: %v", err)

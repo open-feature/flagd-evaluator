@@ -37,7 +37,6 @@ type evaluatorConfig struct {
 	poolMax              int
 	idleTimeout          time.Duration
 	clock                func() int64 // pool clock, monotonic nanoseconds (tests)
-	evaluationTimeout    time.Duration
 	compileCache         bool
 	compileCacheLimit    int
 }
@@ -75,17 +74,6 @@ func WithPoolMax(n int) Option {
 func WithIdleTimeout(d time.Duration) Option {
 	return func(c *evaluatorConfig) {
 		c.idleTimeout = d
-	}
-}
-
-// WithEvaluationTimeout sets a per-call deadline for WASM evaluation.
-// If a single EvaluateFlag call exceeds this duration, it is cancelled and
-// returns an error. This prevents goroutines from hanging indefinitely inside
-// the wazero interpreter under GC pressure or resource contention.
-// A value of 0 (the default) disables the per-call timeout.
-func WithEvaluationTimeout(d time.Duration) Option {
-	return func(c *evaluatorConfig) {
-		c.evaluationTimeout = d
 	}
 }
 

@@ -142,28 +142,18 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		inst.keepScratch(contextBytes)
 	}
 
-	// Evaluate using the instance.
-	// Wrap with a per-call timeout when configured to prevent goroutines from
-	// hanging indefinitely inside the wazero interpreter under GC pressure.
-	callCtx := e.ctx
-	if e.evaluationTimeout > 0 {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(e.ctx, e.evaluationTimeout)
-		defer cancel()
-	}
-
 	if out == nil {
 		out = new(EvaluationResult)
 	}
 	if snap.cacheFlags != nil {
-		err = e.evaluateCached(callCtx, inst, snap, entry, contextBytes, out)
+		err = e.evaluateCached(e.ctx, inst, snap, entry, contextBytes, out)
 	} else {
 		flagIndex := snap.flagIndex[flagKey]
 		var flag *binaryFlag
 		if int(flagIndex) < len(snap.binTable) {
 			flag = snap.binTable[flagIndex]
 		}
-		err = evaluateByIndexBin(callCtx, inst, flagIndex, flag, contextBytes, out)
+		err = evaluateByIndexBin(e.ctx, inst, flagIndex, flag, contextBytes, out)
 	}
 	if err != nil {
 		return nil, false, err

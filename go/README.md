@@ -85,7 +85,6 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 | `WithPoolMin(n)` | Instances the pool starts with and shrinks back to (default 2) |
 | `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default 4; at least the minimum) |
 | `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
-| `WithEvaluationTimeout(d)` | Per-call deadline for a WASM evaluation (default none) |
 | `WithCompileCache()` | Compile-cache mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Compile-cache mode: drop an instance's cache when it would exceed `n` flags (0 = unbounded) |
 
@@ -211,8 +210,7 @@ const ReasonFallback = "FALLBACK"
   maps and object values are copies the caller may modify.
 - **Context.** The evaluation context is passed through as is. The core adds
   `$flagd.flagKey` and `$flagd.timestamp`, replacing a caller-supplied `$flagd`, so the
-  provider must not add them. `ctx` is not used; for a per-call deadline use
-  `WithEvaluationTimeout`.
+  provider must not add them. `ctx` is not used.
 
 **Differences from flagd/core's `evaluator.NewJSON`.** `internal/conformance` is a separate,
 test-only module (so flagd/core stays out of this module's `go.mod`). It runs both evaluators

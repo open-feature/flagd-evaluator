@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -110,7 +109,6 @@ type FlagEvaluator struct {
 
 	// Config retained for creating new instances
 	permissiveValidation bool
-	evaluationTimeout    time.Duration
 
 	compileCache      bool
 	compileCacheLimit int
@@ -157,7 +155,6 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		rt:                   r,
 		compiled:             compiled,
 		permissiveValidation: cfg.permissiveValidation,
-		evaluationTimeout:    cfg.evaluationTimeout,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
 	}
