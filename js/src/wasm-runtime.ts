@@ -173,19 +173,57 @@ function buildImports(
   return imports;
 }
 
-/** Load and instantiate the WASM module. */
-export async function loadWasm(wasmPath: string): Promise<WasmExports> {
-  const wasmBytes = readFileSync(wasmPath);
-  const module = await WebAssembly.compile(wasmBytes);
-  const moduleImports = WebAssembly.Module.imports(module);
+/** Compile the WASM module once; every instance is instantiated from it. */
+export async function compileWasm(wasmPath: string): Promise<WebAssembly.Module> {
+  return WebAssembly.compile(readFileSync(wasmPath));
+}
 
+/** Instantiate the compiled module: a fresh instance at the module's initial memory. */
+export function instantiate(module: WebAssembly.Module): WasmExports {
   // Use a ref object so host functions can access memory after instantiation
   const memoryRef: { memory: WebAssembly.Memory | null } = { memory: null };
-  const imports = buildImports(moduleImports, memoryRef);
+  const imports = buildImports(WebAssembly.Module.imports(module), memoryRef);
 
-  const instance = await WebAssembly.instantiate(module, imports);
+  const instance = new WebAssembly.Instance(module, imports);
   const exports = instance.exports as unknown as WasmExports;
   memoryRef.memory = exports.memory;
 
   return exports;
+}
+
+/** WASM page size in bytes. */
+export const WASM_PAGE = 65536;
+
+/**
+ * An idle instance's linear memory: all its bytes, which fill whole pages.
+ *
+ * The module's only mutable global is `__stack_pointer`, which is back at its
+ * initial value whenever no call is running, and it imports nothing, so the
+ * memory is the instance's whole state. Copying it into a fresh instance of the
+ * same module gives an instance in the same state, without parsing or
+ * validating the configuration again.
+ */
+export interface MemorySnapshot {
+  readonly bytes: Uint8Array;
+}
+
+/** A copy of the memory of an idle instance (no call running). */
+export function takeSnapshot(memory: WebAssembly.Memory): MemorySnapshot {
+  return { bytes: new Uint8Array(memory.buffer.slice(0)) };
+}
+
+/**
+ * Spawn an instance at a snapshot: instantiate the module, grow its memory to
+ * the snapshot's page count and write the snapshot's bytes into it.
+ */
+export function spawn(
+  module: WebAssembly.Module,
+  snapshot: MemorySnapshot,
+): WasmExports {
+  const wasm = instantiate(module);
+  const pages = snapshot.bytes.byteLength / WASM_PAGE;
+  const current = wasm.memory.buffer.byteLength / WASM_PAGE;
+  if (pages > current) wasm.memory.grow(pages - current);
+  new Uint8Array(wasm.memory.buffer).set(snapshot.bytes);
+  return wasm;
 }

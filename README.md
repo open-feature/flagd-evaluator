@@ -72,7 +72,10 @@ evaluator.dispose();
 ```
 
 The TypeScript wrapper lives in `js/` (Node.js 22.12+, entry `src/evaluator.ts`); it uses one WASM
-instance per `FlagEvaluator` and has no compile-cache mode. `cd js && make test` builds the module
+instance per `FlagEvaluator` and has no compile-cache mode. `updateState` loads and validates a
+configuration in a fresh instance spawned from a snapshot of the current one's memory, and swaps it
+in only on success; an evaluation that traps returns a `GENERAL` error and the instance is replaced
+from the snapshot, as is an instance whose memory grows past twice the snapshot. `cd js && make test` builds the module
 and runs the tests (including the golden results); `make bench` runs the
 [unified benchmark](benchmarks/shared/SPEC.md).
 
