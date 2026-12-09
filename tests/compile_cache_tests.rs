@@ -81,3 +81,84 @@ fn cache_matches_stateful() {
     assert_ne!(changed["targeted"].hash, cache_flags["targeted"].hash);
     assert_eq!(changed["ab"].hash, cache_flags["ab"].hash);
 }
+
+/// `prepare_flags` serialized as JSON, for comparing two preparations.
+fn prepared_json(config: &str, mode: ValidationMode) -> serde_json::Value {
+    serde_json::to_value(prepare_flags(config, mode)).unwrap()
+}
+
+#[test]
+fn prepare_flags_yaml_matches_json() {
+    let value: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+    let yaml = serde_yaml::to_string(&value).unwrap();
+    assert!(!yaml.trim_start().starts_with('{'));
+    for mode in [ValidationMode::Permissive, ValidationMode::Strict] {
+        let from_json = prepared_json(CONFIG, mode);
+        assert_eq!(from_json["success"], true, "{from_json}");
+        assert_eq!(prepared_json(&yaml, mode), from_json);
+    }
+
+    let handwritten = r#"
+flags:
+  simple:
+    state: ENABLED
+    defaultVariant: "on"
+    variants:
+      "on": true
+      "off": false
+  targeted:
+    state: ENABLED
+    defaultVariant: denied
+    variants: {denied: false, granted: true}
+    targeting:
+      if:
+        - {"==": [{var: role}, admin]}
+        - granted
+        - null
+"#;
+    let json = r#"{"flags": {
+  "simple": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false}},
+  "targeted": {"state": "ENABLED", "defaultVariant": "denied", "variants": {"denied": false, "granted": true},
+    "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "granted", null]}}}}"#;
+    let from_json = prepared_json(json, ValidationMode::Strict);
+    assert_eq!(from_json["success"], true, "{from_json}");
+    assert_eq!(
+        prepared_json(handwritten, ValidationMode::Strict),
+        from_json
+    );
+}
+
+#[test]
+fn prepare_flags_invalid_yaml_is_an_error() {
+    let prepared = prepare_flags("flags: [unclosed", ValidationMode::Permissive);
+    assert!(!prepared.update.success);
+    assert!(prepared.cache_flags.is_none() && prepared.hashes.is_none());
+    let error = prepared.update.error.unwrap();
+    assert!(error.starts_with("Failed to parse YAML"), "{error}");
+
+    // Valid YAML that is not a valid flag configuration fails like its JSON.
+    let schema_yaml = prepared_json("flags:\n  f:\n    state: ENABLED\n", ValidationMode::Strict);
+    let schema_json = prepared_json(
+        r#"{"flags": {"f": {"state": "ENABLED"}}}"#,
+        ValidationMode::Strict,
+    );
+    assert_eq!(schema_yaml["success"], false);
+    assert_eq!(schema_yaml, schema_json);
+}
+
+#[test]
+fn prepare_flags_json_errors_unchanged() {
+    // Input starting with `{` is JSON: a syntax error is a JSON error, not YAML.
+    let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+    for config in ["{\"flags\": ", "  {not json}"] {
+        let prepared = prepare_flags(config, ValidationMode::Permissive);
+        assert!(!prepared.update.success, "{config}");
+        let error = prepared.update.error.unwrap();
+        assert!(!error.contains("YAML"), "{error}");
+        let expected = match stateful.update_state(config) {
+            Ok(r) => r.error,
+            Err(e) => Some(e),
+        };
+        assert_eq!(Some(error), expected);
+    }
+}

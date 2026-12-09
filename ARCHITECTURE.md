@@ -73,7 +73,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices` |
 | `variant_table` | `() -> u64` | Variant table of the current state |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
-| `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse once, return per-flag payloads and hashes |
+| `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
 | `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
@@ -233,7 +233,7 @@ extra call, for the message. Static and disabled flags are normally answered fro
 ### Compile-cache path
 
 In compile-cache mode the host keeps the flag state and the instances only compile. The host
-calls `prepare_flags` once per configuration: it returns the `update_state` response (without
+calls `prepare_flags` once per configuration, JSON or YAML detected as in `update_state`: it returns the `update_state` response (without
 `changedFlags` and `flagIndices`) plus `cacheFlags`, `{flagKey: {hash, payload}}` for every
 targeting flag, and `hashes`, a definition hash per flag the host compares to compute
 `changedFlags`. A payload is self-contained (variants, default variant, merged metadata, the

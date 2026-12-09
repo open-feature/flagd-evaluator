@@ -297,17 +297,9 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
         }
     };
 
-    // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
-    let method: fn(&mut evaluator::FlagEvaluator, &str) -> Result<_, String> =
-        if config_str.trim_start().starts_with('{') {
-            |eval, s| eval.update_state(s)
-        } else {
-            |eval, s| eval.update_state_from_yaml(s)
-        };
-
-    // Parse and store the configuration using the singleton evaluator
+    // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        match method(eval, &config_str) {
+        match eval.update_state_json_or_yaml(&config_str) {
             Ok(response) => {
                 // Convert UpdateStateResponse to JSON
                 serde_json::to_string(&response).unwrap_or_else(|e| {
@@ -462,7 +454,8 @@ pub extern "C" fn variant_table() -> u64 {
 // Per-instance compile cache (see `compile_cache`)
 // ============================================================================
 
-/// Validates and parses a configuration once, returning the update_state
+/// Validates and parses a configuration (JSON, or YAML when it does not start
+/// with `{`, as in [`update_state`]) once, returning the update_state
 /// response plus `cacheFlags`: `{flagKey: {hash, payload}}` for every flag that
 /// needs targeting. Keeps no state in this instance.
 ///

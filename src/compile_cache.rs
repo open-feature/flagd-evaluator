@@ -83,12 +83,13 @@ pub fn is_context_independent(logic: &datalogic_rs::Logic) -> bool {
     !facts.reads_data() && facts.is_deterministic()
 }
 
-/// Validates and parses `config` once and builds the per-flag payloads for
+/// Validates and parses `config` (JSON, or YAML when it does not start with
+/// `{`) once and builds the per-flag payloads for
 /// every flag that needs targeting evaluation (static and disabled flags are
 /// in `preEvaluated`).
 pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     let mut ev = FlagEvaluator::new(mode);
-    let update = match ev.update_state(config) {
+    let update = match ev.update_state_json_or_yaml(config) {
         Ok(r) => r,
         Err(e) => {
             return PrepareResponse {
