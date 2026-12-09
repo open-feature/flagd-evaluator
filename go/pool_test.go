@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -557,7 +558,7 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("UpdateState starved under evaluation load")
 			}
-			if n := e.pool.len(); n > defaultPoolMax {
+			if n := e.pool.len(); n > e.pool.max {
 				t.Fatalf("pool size %d above its maximum", n)
 			}
 		}
@@ -818,4 +819,16 @@ func TestPoolCloseWithInstanceInUse(t *testing.T) {
 		t.Fatal("Close blocked on a checked-out instance")
 	}
 	_ = held
+}
+
+func TestPoolDefaultMax(t *testing.T) {
+	want := max(runtime.NumCPU(), defaultPoolMin)
+	e, err := NewFlagEvaluator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if e.pool.min != defaultPoolMin || e.pool.max != want {
+		t.Fatalf("default pool bounds %d..%d, want %d..%d", e.pool.min, e.pool.max, defaultPoolMin, want)
+	}
 }

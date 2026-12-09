@@ -63,8 +63,8 @@ func WithPoolMin(n int) Option {
 	}
 }
 
-// WithPoolMax sets the largest number of WASM instances (default 4, at least
-// the minimum): the limit of targeting evaluations running in parallel. The
+// WithPoolMax sets the largest number of WASM instances (default
+// runtime.NumCPU(), at least the minimum): the limit of targeting evaluations running in parallel. The
 // pool grows only under sustained contention, when a caller has waited 50 µs
 // for an instance.
 func WithPoolMax(n int) Option {

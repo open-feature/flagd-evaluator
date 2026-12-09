@@ -127,7 +127,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		pc.min = defaultPoolMin
 	}
 	if pc.max <= 0 {
-		pc.max = defaultPoolMax
+		pc.max = defaultPoolMax()
 	}
 	if pc.max < pc.min {
 		pc.max = pc.min
