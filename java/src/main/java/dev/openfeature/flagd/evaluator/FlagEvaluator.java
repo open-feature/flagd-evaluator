@@ -72,6 +72,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     // Pre-allocated buffer sizes for WASM memory
     private static final int MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
+    /**
+     * Prototype (#135): send contexts without {@code $flagd} to the {@code _ts} exports, the
+     * timestamp as an argument ({@code -Dflagd.evaluator.flagdOutOfBand=true}).
+     */
+    static final boolean FLAGD_OUT_OF_BAND = Boolean.getBoolean("flagd.evaluator.flagdOutOfBand");
     private static final int MAX_CONFIG_SIZE = 100 * 1024 * 1024;   // 100MB
 
     static {
@@ -98,6 +103,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
         // Binary-result exports (see BinaryResult)
         final ExportFunction evaluateByIndexBinFunction;
+        // Prototype (#135): $flagd out of band, null when off
+        final ExportFunction evaluateByIndexBinTsFunction;
+        final ExportFunction evalCachedBinTsFunction;
+        final ExportFunction evalCompileBinTsFunction;
         final ExportFunction variantTableFunction;
         final ExportFunction binaryMessageFunction;
 
@@ -126,6 +135,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.memory = instance.memory();
 
             this.evaluateByIndexBinFunction = instance.export("evaluate_by_index_bin");
+            this.evaluateByIndexBinTsFunction = FLAGD_OUT_OF_BAND ? instance.export("evaluate_by_index_bin_ts") : null;
+            this.evalCachedBinTsFunction = FLAGD_OUT_OF_BAND && compileCache ? instance.export("eval_cached_bin_ts") : null;
+            this.evalCompileBinTsFunction = FLAGD_OUT_OF_BAND && compileCache ? instance.export("eval_compile_bin_ts") : null;
             this.variantTableFunction = instance.export("variant_table");
             this.binaryMessageFunction = instance.export("binary_result_message");
 
@@ -682,7 +694,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         if (contextJson == null || contextJson.isEmpty()) {
             return EMPTY_BYTES;
         }
-        if (contextJson.contains("$flagd")) {
+        if (!FLAGD_OUT_OF_BAND && contextJson.contains("$flagd")) {
             try {
                 JsonNode node = OBJECT_MAPPER.readTree(contextJson);
                 if (node instanceof ObjectNode && node.has("$flagd")) {
@@ -704,7 +716,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throws EvaluatorException {
         try {
             long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
-            int code = (int) inst.evaluateByIndexBinFunction.apply(plan.index, contextPtr, contextLen)[0];
+            int code = FLAGD_OUT_OF_BAND
+                    ? (int) inst.evaluateByIndexBinTsFunction.apply(
+                            plan.index, contextPtr, contextLen, System.currentTimeMillis() / 1000)[0]
+                    : (int) inst.evaluateByIndexBinFunction.apply(plan.index, contextPtr, contextLen)[0];
             return binaryResult(inst, code, plan.binary);
         } catch (RuntimeException e) {
             throw new EvaluatorException("Failed to evaluate flag by index: " + plan.index, e);
@@ -749,6 +764,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private static int writeContext(WasmInstance inst, String flagKey, FlagPlan plan, EvaluationContext ctx)
             throws EvaluatorException {
+        if (FLAGD_OUT_OF_BAND) {
+            return copyContextIn(inst, plan != null && plan.context != null
+                    ? inst.context.writeNoFlagd(plan.context, ctx)
+                    : inst.context.writeFullNoFlagd(ctx));
+        }
         long now = System.currentTimeMillis() / 1000;
         int len = plan != null && plan.context != null
                 ? inst.context.write(plan.context, ctx, now)
@@ -1036,13 +1056,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
-        int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen)[0];
+        long now = System.currentTimeMillis() / 1000;
+        int code = FLAGD_OUT_OF_BAND
+                ? (int) inst.evalCachedBinTsFunction.apply(entry.hash, contextPtr, contextLen, now)[0]
+                : (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen)[0];
         if (code == BinaryResult.CACHE_MISS) {
             long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
             try {
                 inst.memory.write((int) flagPtr, entry.payload);
-                code = (int) inst.evalCompileBinFunction.apply(
-                        entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen)[0];
+                code = FLAGD_OUT_OF_BAND
+                        ? (int) inst.evalCompileBinTsFunction.apply(
+                                entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen, now)[0]
+                        : (int) inst.evalCompileBinFunction.apply(
+                                entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen)[0];
                 inst.cacheCount++;
             } finally {
                 inst.deallocFunction.apply(flagPtr, entry.payload.length);

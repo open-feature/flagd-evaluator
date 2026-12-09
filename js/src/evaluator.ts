@@ -1,6 +1,10 @@
 import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
-import { serializeContext, serializeFilteredContext } from "./context.js";
+import {
+  serializeContext,
+  serializeContextNoFlagd,
+  serializeFilteredContext,
+} from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
 import type {
@@ -16,6 +20,8 @@ const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
 
 export interface FlagEvaluatorOptions {
   permissiveValidation?: boolean;
+  /** Prototype (#135): send contexts without `$flagd`, the timestamp as an argument. */
+  flagdOutOfBand?: boolean;
 }
 
 /** The exports the evaluator calls; a module without one of them is rejected. */
@@ -35,6 +41,11 @@ export class FlagEvaluator {
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
   private contextBuf: WasmBuffer;
+  /** Whether contexts go without `$flagd` to `evaluate_by_index_bin_ts`. */
+  private outOfBand = false;
+  /** The current second, and as a BigInt for the export (one per second). */
+  private second = -1;
+  private secondBig = 0n;
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
   private readonly readBinaryMessage = (): string => {
@@ -77,6 +88,8 @@ export class FlagEvaluator {
       );
     }
     const evaluator = new FlagEvaluator(wasm);
+    evaluator.outOfBand =
+      !!options?.flagdOutOfBand && typeof wasm.evaluate_by_index_bin_ts === "function";
 
     if (options?.permissiveValidation) {
       const packed = wasm.set_validation_mode(1);
@@ -152,6 +165,22 @@ export class FlagEvaluator {
     // to the flag's required keys when they are known, else in full. Both
     // serializers handle an empty or undefined context.
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
+    if (this.outOfBand) {
+      const json = serializeContextNoFlagd(context, requiredKeys);
+      const len = json ? this.contextBuf.write(json) : 0;
+      const second = Math.floor(Date.now() / 1000);
+      if (second !== this.second) {
+        this.second = second;
+        this.secondBig = BigInt(second);
+      }
+      const code = this.wasm.evaluate_by_index_bin_ts!(
+        flagIndex,
+        len ? this.contextBuf.ptr : 0,
+        len,
+        this.secondBig,
+      );
+      return this.decode(flagIndex, code);
+    }
     const contextJson = requiredKeys
       ? serializeFilteredContext(context, requiredKeys, flagKey)
       : serializeContext(context, flagKey);
@@ -204,6 +233,11 @@ export class FlagEvaluator {
     const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
     const code = this.wasm.evaluate_by_index_bin(flagIndex, contextPtr, contextLen);
+    return this.decode(flagIndex, code);
+  }
+
+  /** The result of a binary code for the flag at `flagIndex`. */
+  private decode(flagIndex: number, code: number): EvaluationResult {
     const flag = this.binaryTable[flagIndex];
     const result =
       flag && decodeBinaryResult(code, flag, this.readBinaryMessage);

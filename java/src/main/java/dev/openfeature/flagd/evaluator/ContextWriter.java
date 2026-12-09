@@ -146,6 +146,73 @@ final class ContextWriter {
         return len;
     }
 
+    /**
+     * Replaces the buffer content with the flag's filtered context <b>without</b> {@code $flagd}
+     * and without a defaulted {@code targetingKey} (prototype, #135): the module adds both, with
+     * the timestamp passed to {@code evaluate_by_index_bin_ts}. A missing value is left out.
+     *
+     * @return the document length in bytes (0 when no required key is set: no context)
+     */
+    int writeNoFlagd(Plan plan, EvaluationContext ctx) {
+        len = 0;
+        put((byte) '{');
+        String[] keys = plan.keys;
+        for (int i = 0; i < keys.length; i++) {
+            Value value = ctx.getValue(keys[i]);
+            if (value != null) {
+                put(plan.fieldNames[i]);
+                value(value);
+                put((byte) ',');
+            } else if ("targetingKey".equals(keys[i]) && ctx.getTargetingKey() != null) {
+                put(plan.fieldNames[i]);
+                targetingKey(ctx);
+                put((byte) ',');
+            }
+        }
+        return close();
+    }
+
+    /**
+     * Replaces the buffer content with the whole context, without {@code $flagd} (prototype, see
+     * {@link #writeNoFlagd}).
+     *
+     * @return the document length in bytes (0 for an empty context)
+     */
+    int writeFullNoFlagd(EvaluationContext ctx) {
+        len = 0;
+        put((byte) '{');
+        for (String key : ctx.keySet()) {
+            if ("$flagd".equals(key)) {
+                continue;
+            }
+            Value value = "targetingKey".equals(key) ? null : ctx.getValue(key);
+            string(key);
+            put((byte) ':');
+            if (value != null) {
+                value(value);
+            } else {
+                targetingKey(ctx);
+            }
+            put((byte) ',');
+        }
+        if (!ctx.keySet().contains("targetingKey") && ctx.getTargetingKey() != null) {
+            put(TARGETING_KEY_FIELD);
+            targetingKey(ctx);
+            put((byte) ',');
+        }
+        return close();
+    }
+
+    /** Ends an object written as fields each followed by a comma; empty: no document. */
+    private int close() {
+        if (len == 1) {
+            len = 0;
+            return 0;
+        }
+        buf[len - 1] = '}';
+        return len;
+    }
+
     /** Replaces the buffer content with the given bytes. */
     int copyOf(byte[] bytes) {
         len = 0;

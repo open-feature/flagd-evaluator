@@ -928,7 +928,7 @@ impl FlagEvaluator {
             }
             Ctx::Data(data, arena) => {
                 let data = if needs_enrichment {
-                    Self::enrich_data(flag_key, data, arena)
+                    Self::enrich_data(flag_key, data, crate::get_current_time() as i64, arena)
                 } else {
                     data
                 };
@@ -1196,6 +1196,7 @@ impl FlagEvaluator {
     fn enrich_data<'a>(
         flag_key: &str,
         context: &'a DataValue<'a>,
+        timestamp: i64,
         arena: &'a Bump,
     ) -> &'a DataValue<'a> {
         let entries = context.as_object().unwrap_or(&[]);
@@ -1210,10 +1211,7 @@ impl FlagEvaluator {
         }
         let flagd = arena.object(&[
             ("flagKey", DataValue::String(arena.alloc_str(flag_key))),
-            (
-                "timestamp",
-                DataValue::from_i64(crate::get_current_time() as i64),
-            ),
+            ("timestamp", DataValue::from_i64(timestamp)),
         ]);
         out.push(("$flagd", *flagd));
         if !has_targeting_key {
@@ -1378,6 +1376,36 @@ impl FlagEvaluator {
         context: &str,
         message: &mut String,
     ) -> u32 {
+        self.evaluate_by_index_ts_into(index, context, None, message)
+    }
+
+    /// [`Self::evaluate_flag_by_index_bin`] with `$flagd.timestamp` given by
+    /// the host (prototype, #135): the context is always enriched by the
+    /// core (`$flagd` replaced, `targetingKey` defaulted to `""`), so the
+    /// host sends it without `$flagd` and no host import is called.
+    pub fn evaluate_flag_by_index_bin_ts(
+        &self,
+        index: u32,
+        context: &str,
+        timestamp: i64,
+    ) -> BinaryResult {
+        let mut message = String::new();
+        let code = self.evaluate_by_index_ts_into(index, context, Some(timestamp), &mut message);
+        BinaryResult {
+            code,
+            message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
+        }
+    }
+
+    /// [`Self::evaluate_by_index_into`], with the timestamp of
+    /// [`Self::evaluate_flag_by_index_bin_ts`] when given.
+    pub(crate) fn evaluate_by_index_ts_into(
+        &self,
+        index: u32,
+        context: &str,
+        timestamp: Option<i64>,
+        message: &mut String,
+    ) -> u32 {
         // The same checks in the same order as `evaluate_flag_by_index_str`.
         let Some(plan) = self.binary_plans.get(index as usize) else {
             return emit_error(
@@ -1400,7 +1428,7 @@ impl FlagEvaluator {
                 ),
             });
         }
-        self.evaluate_plan_into(plan, context, message)
+        self.evaluate_plan_ts_into(plan, context, timestamp, message)
     }
 
     /// Evaluates a [`BinaryPlan`] against a context given as JSON text
@@ -1412,8 +1440,21 @@ impl FlagEvaluator {
         context: &str,
         message: &mut String,
     ) -> u32 {
+        self.evaluate_plan_ts_into(plan, context, None, message)
+    }
+
+    /// [`Self::evaluate_plan_into`]; with a `timestamp`, the context is always
+    /// enriched with it (see [`Self::evaluate_flag_by_index_bin_ts`]).
+    pub(crate) fn evaluate_plan_ts_into(
+        &self,
+        plan: &BinaryPlan,
+        context: &str,
+        timestamp: Option<i64>,
+        message: &mut String,
+    ) -> u32 {
         with_arena(|arena| {
-            let (data, needs_enrichment) = match parse_context(context, false, arena) {
+            let (data, needs_enrichment) = match parse_context(context, timestamp.is_some(), arena)
+            {
                 Ok(parsed) => parsed,
                 Err(e) => return emit(&BinaryResult::from_variantless(e), message),
             };
@@ -1426,7 +1467,8 @@ impl FlagEvaluator {
                 } => (logic, on_null, on_empty),
             };
             let data = if needs_enrichment {
-                Self::enrich_data(&plan.key, data, arena)
+                let timestamp = timestamp.unwrap_or_else(|| crate::get_current_time() as i64);
+                Self::enrich_data(&plan.key, data, timestamp, arena)
             } else {
                 data
             };

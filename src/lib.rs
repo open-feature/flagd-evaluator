@@ -436,6 +436,36 @@ pub extern "C" fn evaluate_by_index_bin(
     context_ptr: *const u8,
     context_len: u32,
 ) -> u32 {
+    evaluate_by_index(flag_index, context_ptr, context_len, None)
+}
+
+/// [`evaluate_by_index_bin`] with `$flagd.timestamp` given by the host
+/// (prototype, #135): the host sends the filtered context **without**
+/// `$flagd` (and may leave out an empty `targetingKey`); the module adds
+/// `$flagd.flagKey`, `$flagd.timestamp` = `timestamp` and, if absent,
+/// `targetingKey: ""`, replacing a `$flagd` of the caller. No host import is
+/// called.
+///
+/// # Safety
+/// As [`evaluate_by_index_bin`].
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn evaluate_by_index_bin_ts(
+    flag_index: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: i64,
+) -> u32 {
+    evaluate_by_index(flag_index, context_ptr, context_len, Some(timestamp))
+}
+
+/// The body of [`evaluate_by_index_bin`] and [`evaluate_by_index_bin_ts`].
+fn evaluate_by_index(
+    flag_index: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: Option<i64>,
+) -> u32 {
     run_binary(|message| {
         wasm_evaluator::with_evaluator(|eval| {
             if eval.get_state().is_none() {
@@ -455,7 +485,7 @@ pub extern "C" fn evaluate_by_index_bin(
                     return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
                 }
             };
-            eval.evaluate_by_index_into(flag_index, context, message)
+            eval.evaluate_by_index_ts_into(flag_index, context, timestamp, message)
         })
     })
 }
@@ -540,6 +570,27 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len: u32) -> u32 {
+    eval_cached(hash, context_ptr, context_len, None)
+}
+
+/// [`eval_cached_bin`] with the host's `$flagd.timestamp` (prototype, see
+/// [`evaluate_by_index_bin_ts`]).
+///
+/// # Safety
+/// As [`eval_cached_bin`].
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_cached_bin_ts(
+    hash: u64,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: i64,
+) -> u32 {
+    eval_cached(hash, context_ptr, context_len, Some(timestamp))
+}
+
+/// The body of [`eval_cached_bin`] and [`eval_cached_bin_ts`].
+fn eval_cached(hash: u64, context_ptr: *const u8, context_len: u32, timestamp: Option<i64>) -> u32 {
     run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
         let context = match unsafe { context_from_memory(context_ptr, context_len) } {
@@ -548,7 +599,8 @@ pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len
                 return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
             }
         };
-        compile_cache::eval_cached_into(hash, context, message).unwrap_or(binary_result::CACHE_MISS)
+        compile_cache::eval_cached_ts_into(hash, context, timestamp, message)
+            .unwrap_or(binary_result::CACHE_MISS)
     })
 }
 
@@ -566,6 +618,43 @@ pub extern "C" fn eval_compile_bin(
     flag_len: u32,
     context_ptr: *const u8,
     context_len: u32,
+) -> u32 {
+    eval_compile(hash, flag_ptr, flag_len, context_ptr, context_len, None)
+}
+
+/// [`eval_compile_bin`] with the host's `$flagd.timestamp` (prototype, see
+/// [`evaluate_by_index_bin_ts`]).
+///
+/// # Safety
+/// As [`eval_compile_bin`].
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn eval_compile_bin_ts(
+    hash: u64,
+    flag_ptr: *const u8,
+    flag_len: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: i64,
+) -> u32 {
+    eval_compile(
+        hash,
+        flag_ptr,
+        flag_len,
+        context_ptr,
+        context_len,
+        Some(timestamp),
+    )
+}
+
+/// The body of [`eval_compile_bin`] and [`eval_compile_bin_ts`].
+fn eval_compile(
+    hash: u64,
+    flag_ptr: *const u8,
+    flag_len: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: Option<i64>,
 ) -> u32 {
     run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
@@ -589,7 +678,7 @@ pub extern "C" fn eval_compile_bin(
                 return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
             }
         };
-        compile_cache::eval_compile_into(hash, payload, context, message)
+        compile_cache::eval_compile_ts_into(hash, payload, context, timestamp, message)
     })
 }
 

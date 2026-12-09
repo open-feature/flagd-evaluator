@@ -58,3 +58,23 @@ export function serializeFilteredContext(
   filtered.$flagd = { flagKey, timestamp: Math.floor(Date.now() / 1000) };
   return JSON.stringify(filtered);
 }
+
+/**
+ * The context for the `_ts` exports (prototype, #135): filtered to the
+ * required keys when given, **without** `$flagd` and without a default
+ * `targetingKey`. The core adds both (replacing a caller's `$flagd`), with
+ * the timestamp passed as an argument. An empty or missing context is sent
+ * as none (empty string).
+ */
+export function serializeContextNoFlagd(
+  context: Record<string, unknown> | undefined,
+  requiredKeys: Set<string> | undefined,
+): string {
+  if (!context) return "";
+  if (!requiredKeys) return JSON.stringify(context);
+  const filtered: Record<string, unknown> = {};
+  for (const key of requiredKeys) {
+    if (key in context) filtered[key] = context[key];
+  }
+  return JSON.stringify(filtered);
+}

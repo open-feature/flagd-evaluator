@@ -225,12 +225,30 @@ pub fn eval_cached_bin(hash: u64, context: &str) -> Option<BinaryResult> {
 
 /// [`eval_cached_bin`] writing the message, if any, into `message`.
 pub(crate) fn eval_cached_into(hash: u64, context: &str, message: &mut String) -> Option<u32> {
+    eval_cached_ts_into(hash, context, None, message)
+}
+
+/// [`eval_cached_bin`] with the host's `$flagd.timestamp` (prototype, see
+/// `FlagEvaluator::evaluate_flag_by_index_bin_ts`).
+pub fn eval_cached_bin_ts(hash: u64, context: &str, timestamp: i64) -> Option<BinaryResult> {
+    let mut message = String::new();
+    let code = eval_cached_ts_into(hash, context, Some(timestamp), &mut message)?;
+    Some(with_message(code, message))
+}
+
+/// [`eval_cached_into`], with a host timestamp when given.
+pub(crate) fn eval_cached_ts_into(
+    hash: u64,
+    context: &str,
+    timestamp: Option<i64>,
+    message: &mut String,
+) -> Option<u32> {
     CACHE.with(|c| {
         let c = c.borrow();
         let cached = c.flags.get(&hash)?;
         Some(
             c.evaluator
-                .evaluate_plan_into(&cached.plan, context, message),
+                .evaluate_plan_ts_into(&cached.plan, context, timestamp, message),
         )
     })
 }
@@ -262,11 +280,34 @@ pub(crate) fn eval_compile_into(
     context: &str,
     message: &mut String,
 ) -> u32 {
+    eval_compile_ts_into(hash, payload, context, None, message)
+}
+
+/// [`eval_compile_bin`] with the host's `$flagd.timestamp` (prototype).
+pub fn eval_compile_bin_ts(
+    hash: u64,
+    payload: &str,
+    context: &str,
+    timestamp: i64,
+) -> BinaryResult {
+    let mut message = String::new();
+    let code = eval_compile_ts_into(hash, payload, context, Some(timestamp), &mut message);
+    with_message(code, message)
+}
+
+/// [`eval_compile_into`], with a host timestamp when given.
+pub(crate) fn eval_compile_ts_into(
+    hash: u64,
+    payload: &str,
+    context: &str,
+    timestamp: Option<i64>,
+    message: &mut String,
+) -> u32 {
     match compile(hash, payload) {
         Ok(cached) => CACHE.with(|c| {
             c.borrow()
                 .evaluator
-                .evaluate_plan_into(&cached.plan, context, message)
+                .evaluate_plan_ts_into(&cached.plan, context, timestamp, message)
         }),
         Err(e) => {
             let result = BinaryResult::from_variantless(e);

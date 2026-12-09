@@ -14,6 +14,13 @@ export interface WasmExports {
     contextPtr: number,
     contextLen: number,
   ) => number;
+  /** Prototype (#135): context without `$flagd`, timestamp as an argument. */
+  evaluate_by_index_bin_ts?: (
+    flagIndex: number,
+    contextPtr: number,
+    contextLen: number,
+    timestamp: bigint,
+  ) => number;
   variant_table: () => bigint;
   binary_result_message: () => bigint;
 }
