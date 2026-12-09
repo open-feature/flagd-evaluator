@@ -83,7 +83,7 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 |--------|--------|
 | `WithPermissiveValidation()` | Accept invalid configurations with warnings instead of rejecting them |
 | `WithPoolMin(n)` | Instances the pool starts with and shrinks back to (default 2) |
-| `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default `runtime.NumCPU()`; at least the minimum) |
+| `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default `runtime.GOMAXPROCS(0)` at construction, which respects container CPU limits; at least the minimum) |
 | `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
 | `WithCompileCache()` | Compile-cache mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Compile-cache mode: drop an instance's cache when it would exceed `n` flags (0 = unbounded) |

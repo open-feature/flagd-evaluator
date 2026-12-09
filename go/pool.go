@@ -20,10 +20,12 @@ const (
 	growAfter = 50 * time.Microsecond
 )
 
-// defaultPoolMax is the default pool maximum: the CPU count, so saturated
-// concurrency gets one instance per core. NewFlagEvaluator raises it to the
-// minimum when there are fewer CPUs.
-func defaultPoolMax() int { return runtime.NumCPU() }
+// defaultPoolMax is the default pool maximum: GOMAXPROCS, the number of
+// goroutines that can run at once, so saturated concurrency gets one instance
+// per usable CPU. GOMAXPROCS respects container CPU limits, can be set by the
+// user, and is read when NewFlagEvaluator runs rather than fixed at process
+// start. NewFlagEvaluator raises it to the minimum when it is smaller.
+func defaultPoolMax() int { return runtime.GOMAXPROCS(0) }
 
 // instanceSource creates and drops the pool's instances.
 type instanceSource interface {
