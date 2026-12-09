@@ -219,7 +219,7 @@ make test    # go test -v -count=1 ./...
 make bench   # Go micro-benchmarks
 make bench-unified   # cross-language comparison vs flagd/core (../benchmarks/go, see ../benchmarks/shared/SPEC.md)
 
-cd internal/conformance && go test ./...   # differential tests vs flagd/core (separate module)
+cd internal/conformance && go test ./...   # flagd api-testkit and differential tests vs flagd/core (separate module)
 ```
 
 `../scripts/build-wasm.sh` remaps local paths, so the module matches the committed
@@ -231,7 +231,12 @@ Notable tests:
   (`../tests/fixtures/evaluation-golden.jsonl`, see
   [ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)).
 - `flagd_api_testbed_test.go` runs the testbed's evaluator suite (`testbed/evaluator/gherkin`,
-  the flagd-api-testkit scenarios) with a small built-in Gherkin runner, through a factory, so
-  it can be replaced by the Go flagd-api testkit once that is released.
+  the flagd-api-testkit scenarios) with a small built-in Gherkin runner, so this module needs
+  no test dependencies.
+- `internal/conformance/testkit_test.go` runs flagd's api-testkit
+  (`github.com/open-feature/flagd/api-testkit`, the testbed's evaluator features from the
+  `flagd-testbed/v4` Go module) against `FlagEvaluator` in both modes, and asserts
+  `var _ flagdapi.Evaluator = (*FlagEvaluator)(nil)` at compile time. The `fractional-v1` and
+  `fractional-v2` scenarios are excluded, as for flagd/core.
 - `flagd_api_test.go` covers mapping, errors, changed keys, rejected configurations and
   concurrency (`go test -race`); `pool_test.go` covers the instance pool.

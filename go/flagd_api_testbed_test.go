@@ -8,8 +8,8 @@ package evaluator_test
 // Scenario Outline, tagged Examples, data tables) covering exactly the step
 // vocabulary of those features; an unknown step fails the test. It talks to
 // the evaluator only through the evaluatorUnderTest interface and a factory,
-// so it can be replaced by the go-sdk-contrib flagd-api-testkit
-// (testkit.Run(t, factory)) once that is released.
+// so this module needs no test dependencies. internal/conformance runs the
+// same features through flagd's api-testkit (github.com/open-feature/flagd/api-testkit).
 
 import (
 	"context"
@@ -27,8 +27,8 @@ import (
 	evaluator "github.com/open-feature/flagd-evaluator/go"
 )
 
-// evaluatorUnderTest is the resolver part of go-sdk-contrib's flagdapi.Evaluator
-// (tools/flagd-api), builtin types only.
+// evaluatorUnderTest is the resolver part of flagdapi.Evaluator
+// (github.com/open-feature/flagd/api), builtin types only.
 type evaluatorUnderTest interface {
 	SetFlags(flagConfigurationJSON string) error
 	ResolveBooleanValue(ctx context.Context, flagKey string, evalCtx map[string]any) (bool, string, string, map[string]any, error)
