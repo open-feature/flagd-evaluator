@@ -231,21 +231,20 @@ describe("WASM memory codec", () => {
 
   it("refreshes cached views when WASM memory grows", async () => {
     const ev = await FlagEvaluator.create(WASM_PATH);
-    const { wasm } = ev as unknown as Internals;
     ev.updateState(SHARED_FLAGS);
 
     // Populate the cached views.
     const before = ev.evaluateFlag("targeted-access", SMALL);
     expect(before.value).toBe(true);
-    const oldBuffer = wasm.memory.buffer;
-    const oldSize = oldBuffer.byteLength;
+    const oldSize = (ev as unknown as Internals).wasm.memory.buffer.byteLength;
 
-    // A large config grows WASM memory and detaches the old ArrayBuffer.
+    // A large config grows WASM memory (in the instance that loads it, which
+    // then serves).
     const big = JSON.parse(generatedConfig(20_000));
     Object.assign(big.flags, JSON.parse(SHARED_FLAGS).flags);
     ev.updateState(JSON.stringify(big));
+    const { wasm } = ev as unknown as Internals;
     expect(wasm.memory.buffer.byteLength).toBeGreaterThan(oldSize);
-    expect(oldBuffer.byteLength).toBe(0); // detached
 
     for (const [id, flagKey, context] of SCENARIOS) {
       expect(ev.evaluateFlag(flagKey, context), id).toEqual(

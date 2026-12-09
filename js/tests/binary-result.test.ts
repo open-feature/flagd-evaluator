@@ -91,7 +91,12 @@ describe("binary evaluation result", () => {
     binary = await FlagEvaluator.create(WASM_PATH, { permissiveValidation: true });
   });
 
-  it("matches the golden result for every flag and context", () => {
+  // The instance that loaded the configuration, and one spawned from its
+  // snapshot (memory copied, nothing parsed or validated).
+  it.each([
+    ["the instance that loaded the configuration", false],
+    ["an instance spawned from the snapshot", true],
+  ])("matches the golden result for every flag and context on %s", (_, spawned) => {
     let checked = 0;
     for (const { path, results } of GOLDEN.configs) {
       const file = resolve(ROOT, path);
@@ -101,6 +106,12 @@ describe("binary evaluation result", () => {
       }
       const state = binary.updateState(readFileSync(file, "utf8"));
       expect(state.success, `${path}: ${state.error}`).toBe(true);
+      if (spawned) {
+        const internals = binary as unknown as { wasm: object; respawn(): void };
+        const loader = internals.wasm;
+        internals.respawn();
+        expect(internals.wasm).not.toBe(loader);
+      }
       for (const [key, expected] of Object.entries(results)) {
         GOLDEN.contexts.forEach((context, i) => {
           const got = binary.evaluateFlag(key, context ?? undefined);

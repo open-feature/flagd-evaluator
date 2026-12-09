@@ -1,5 +1,13 @@
-import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
-import type { WasmExports } from "./wasm-runtime.js";
+import {
+  compileWasm,
+  instantiate,
+  readString,
+  spawn,
+  takeSnapshot,
+  unpackPtrLen,
+  WasmBuffer,
+} from "./wasm-runtime.js";
+import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
@@ -29,11 +37,36 @@ const REQUIRED_EXPORTS = [
   "binary_result_message",
 ] as const;
 
+/**
+ * Evaluates flags in one WASM instance.
+ *
+ * The instance serves a **generation**: one loaded and validated configuration
+ * (or none yet) and a snapshot of the instance's memory, taken while it is
+ * idle. A replacement instance is spawned from the snapshot (see `spawn`):
+ *
+ * - **update:** `updateState` loads and validates the configuration in a fresh
+ *   instance spawned from the current snapshot. On success, that instance and
+ *   its snapshot become the current generation; on failure, it is dropped and
+ *   the current instance keeps serving, untouched.
+ * - **recovery:** an evaluation whose WASM call traps returns a GENERAL error;
+ *   the instance, whose memory may be mid-operation, is replaced by one spawned
+ *   from the snapshot, so the next evaluation succeeds.
+ * - **recycle:** WASM memory never shrinks. When an evaluation leaves the
+ *   instance's memory above twice the snapshot's size, the instance is replaced
+ *   by one spawned from the snapshot after that evaluation.
+ */
 export class FlagEvaluator {
+  private readonly module: WebAssembly.Module;
   private wasm: WasmExports;
+  /** The current generation's memory snapshot. */
+  private snapshot: MemorySnapshot;
+  /** Memory size in bytes above which the instance is recycled: twice the snapshot. */
+  private recycleAbove: number;
   private cache: CacheSnapshot;
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
+  /** The context buffer, allocated before the first snapshot: at the same address in every instance. */
+  private readonly contextPtr: number;
   private contextBuf: WasmBuffer;
   /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
   private second = -1;
@@ -46,8 +79,8 @@ export class FlagEvaluator {
     return readString(this.wasm.memory, ptr, len);
   };
 
-  private constructor(wasm: WasmExports) {
-    this.wasm = wasm;
+  private constructor(module: WebAssembly.Module, wasm: WasmExports) {
+    this.module = module;
     this.cache = {
       preEvaluated: new Map(),
       requiredContextKeys: new Map(),
@@ -56,12 +89,29 @@ export class FlagEvaluator {
       notFoundMetadata: undefined,
     };
     // Pre-allocate the reusable context buffer
-    this.contextBuf = new WasmBuffer(
-      wasm.memory,
-      wasm.alloc(MAX_CONTEXT_SIZE),
-      MAX_CONTEXT_SIZE,
-      "Context",
-    );
+    this.contextPtr = wasm.alloc(MAX_CONTEXT_SIZE);
+    // The setup is done: the first generation, without a configuration.
+    this.wasm = wasm;
+    this.snapshot = takeSnapshot(wasm.memory);
+    this.recycleAbove = 2 * this.snapshot.bytes.byteLength;
+    this.contextBuf = this.contextBufferOf(wasm);
+  }
+
+  private contextBufferOf(wasm: WasmExports): WasmBuffer {
+    return new WasmBuffer(wasm.memory, this.contextPtr, MAX_CONTEXT_SIZE, "Context");
+  }
+
+  /** Serve with `wasm`, an instance at `snapshot`; the previous instance is dropped. */
+  private attach(wasm: WasmExports, snapshot: MemorySnapshot): void {
+    this.wasm = wasm;
+    this.contextBuf = this.contextBufferOf(wasm);
+    this.snapshot = snapshot;
+    this.recycleAbove = 2 * snapshot.bytes.byteLength;
+  }
+
+  /** Replace the instance with one spawned from the current generation's snapshot. */
+  private respawn(): void {
+    this.attach(spawn(this.module, this.snapshot), this.snapshot);
   }
 
   /** Create a new FlagEvaluator by loading and instantiating the WASM module. */
@@ -69,7 +119,8 @@ export class FlagEvaluator {
     wasmPath: string,
     options?: FlagEvaluatorOptions,
   ): Promise<FlagEvaluator> {
-    const wasm = await loadWasm(wasmPath);
+    const module = await compileWasm(wasmPath);
+    const wasm = instantiate(module);
     const missing = REQUIRED_EXPORTS.filter(
       (name) => typeof wasm[name] !== "function",
     );
@@ -79,7 +130,6 @@ export class FlagEvaluator {
           "use the flagd_evaluator.wasm of this package version",
       );
     }
-    const evaluator = new FlagEvaluator(wasm);
 
     if (options?.permissiveValidation) {
       const packed = wasm.set_validation_mode(1);
@@ -89,43 +139,64 @@ export class FlagEvaluator {
       wasm.dealloc(ptr, len);
     }
 
-    return evaluator;
+    return new FlagEvaluator(module, wasm);
   }
 
-  /** Update flag state. Returns the parsed result with changed flags. */
+  /**
+   * Update flag state. Returns the parsed result with changed flags.
+   *
+   * The configuration is loaded and validated in a fresh instance spawned from
+   * the current snapshot, so the changed flags are relative to the current
+   * state. On success, that instance and its snapshot replace the current
+   * ones; on failure (a rejected configuration, or a trap while loading), the
+   * current instance keeps serving and the result reports the error.
+   */
   updateState(configJson: string): UpdateStateResult {
-    const { wasm } = this;
     const configBytes = new TextEncoder().encode(configJson);
     if (configBytes.byteLength > MAX_CONFIG_SIZE) {
       throw new Error(`Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`);
     }
 
-    // Allocate and write config
-    const configPtr = wasm.alloc(configBytes.byteLength);
-    if (configPtr === 0) {
-      throw new Error('Failed to allocate WASM memory for config');
+    const wasm = spawn(this.module, this.snapshot);
+    let result: UpdateStateResult;
+    let binaryTable: BinaryFlag[] | undefined;
+    try {
+      // Allocate and write config
+      const configPtr = wasm.alloc(configBytes.byteLength);
+      if (configPtr === 0) {
+        throw new Error("Failed to allocate WASM memory for config");
+      }
+      new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
+
+      const packed = wasm.update_state(configPtr, configBytes.byteLength);
+      const [resultPtr, resultLen] = unpackPtrLen(packed);
+
+      // Read result before dealloc
+      const resultJson = readString(wasm.memory, resultPtr, resultLen);
+      wasm.dealloc(resultPtr, resultLen);
+      wasm.dealloc(configPtr, configBytes.byteLength);
+
+      result = JSON.parse(resultJson);
+      if (result.success) binaryTable = fetchBinaryTable(wasm);
+    } catch (e) {
+      // The loading instance is dropped; the current one keeps serving.
+      return { success: false, error: `update_state failed: ${errorMessage(e)}` };
     }
-    new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
 
-    const packed = wasm.update_state(configPtr, configBytes.byteLength);
-    const [resultPtr, resultLen] = unpackPtrLen(packed);
-
-    // Read result before dealloc
-    const resultJson = readString(wasm.memory, resultPtr, resultLen);
-    wasm.dealloc(resultPtr, resultLen);
-    wasm.dealloc(configPtr, configBytes.byteLength);
-
-    const result: UpdateStateResult = JSON.parse(resultJson);
     // The returned preEvaluated reports the same reasons as evaluations.
     for (const pre of Object.values(result.preEvaluated ?? {})) {
       pre.reason = publicReason(pre.reason);
     }
 
-    // Build host-side cache. A rejected configuration leaves the module's
-    // flags in place, so the cache stays too.
-    if (result.success) {
-      this.cache = buildCacheSnapshot(result);
-      this.binaryTable = this.fetchBinaryTable();
+    // A rejected configuration drops the loading instance: the current
+    // instance and host-side cache keep serving.
+    if (result.success && binaryTable) {
+      const cache = buildCacheSnapshot(result);
+      const snapshot = takeSnapshot(wasm.memory);
+      // Swap the generation: instance, snapshot and cache together.
+      this.attach(wasm, snapshot);
+      this.cache = cache;
+      this.binaryTable = binaryTable;
       this.loaded = true;
     }
 
@@ -190,33 +261,42 @@ export class FlagEvaluator {
     return result;
   }
 
-  /** The variant table of the current state, from the `variant_table` export. */
-  private fetchBinaryTable(): BinaryFlag[] {
-    const { wasm } = this;
-    const [ptr, len] = unpackPtrLen(wasm.variant_table());
-    const json = readString(wasm.memory, ptr, len);
-    wasm.dealloc(ptr, len);
-    return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
-  }
-
   /**
    * Evaluate by index with the binary result: one WASM call, no result
    * memory. A code that doesn't fit the table (fetched with the same state,
    * so not expected) is a GENERAL error.
+   *
+   * A trap returns a GENERAL error and replaces the instance; an instance
+   * whose memory grew past the recycle limit is replaced after the call.
    */
   private evaluateBinary(
     flagIndex: number,
     contextJson: string,
   ): EvaluationResult {
+    // A context that doesn't fit throws here, before any WASM call.
     const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
-    const code = this.wasm.evaluate_by_index_bin(
-      flagIndex,
-      contextPtr,
-      contextLen,
-      this.timestamp(),
-    );
-    return this.decode(flagIndex, code);
+    const wasm = this.wasm;
+    let result: EvaluationResult;
+    try {
+      const code = wasm.evaluate_by_index_bin(
+        flagIndex,
+        contextPtr,
+        contextLen,
+        this.timestamp(),
+      );
+      result = this.decode(flagIndex, code);
+    } catch (e) {
+      this.respawn();
+      return {
+        value: null,
+        reason: "ERROR",
+        errorCode: "GENERAL",
+        errorMessage: `Evaluation trapped: ${errorMessage(e)}`,
+      };
+    }
+    if (wasm.memory.buffer.byteLength > this.recycleAbove) this.respawn();
+    return result;
   }
 
   /** The current Unix time in seconds, as the export's i64 argument. */
@@ -248,6 +328,18 @@ export class FlagEvaluator {
   dispose(): void {
     this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
   }
+}
+
+/** The variant table of an instance's current state, from the `variant_table` export. */
+function fetchBinaryTable(wasm: WasmExports): BinaryFlag[] {
+  const [ptr, len] = unpackPtrLen(wasm.variant_table());
+  const json = readString(wasm.memory, ptr, len);
+  wasm.dealloc(ptr, len);
+  return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 /**
