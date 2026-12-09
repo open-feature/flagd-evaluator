@@ -53,10 +53,31 @@ internal sealed class WasmInstance : IDisposable
     {
         var inst = new WasmInstance(runtime, compileCache);
         inst.ContextBufferPtr = inst._alloc(MaxContextSize);
-        var setValidationFn = inst._instance.GetFunction<int, long>("set_validation_mode");
-        if (setValidationFn != null)
-            setValidationFn(permissiveValidation ? 1 : 0);
+        try
+        {
+            inst.SetValidationMode(permissiveValidation ? 1 : 0);
+        }
+        catch
+        {
+            inst.Dispose();
+            throw;
+        }
         return inst;
+    }
+
+    /// <summary>
+    /// Calls the <c>set_validation_mode</c> export, which returns a status: 0 when the mode is
+    /// set, 1 when the mode is invalid.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The module rejects the mode.</exception>
+    internal void SetValidationMode(int mode)
+    {
+        var setValidationFn = _instance.GetFunction<int, int>("set_validation_mode")
+            ?? throw new InvalidOperationException("WASM module lacks the set_validation_mode export");
+        var status = setValidationFn(mode);
+        if (status != 0)
+            throw new InvalidOperationException(
+                $"Failed to set validation mode {mode}: invalid mode (status {status})");
     }
 
     /// <summary>

@@ -2,6 +2,7 @@ import {
   compileWasm,
   instantiate,
   readString,
+  setValidationMode,
   spawn,
   takeSnapshot,
   unpackPtrLen,
@@ -131,13 +132,7 @@ export class FlagEvaluator {
       );
     }
 
-    if (options?.permissiveValidation) {
-      const packed = wasm.set_validation_mode(1);
-      const [ptr, len] = unpackPtrLen(packed);
-      // Must read before dealloc
-      readString(wasm.memory, ptr, len);
-      wasm.dealloc(ptr, len);
-    }
+    setValidationMode(wasm, options?.permissiveValidation ? 1 : 0);
 
     return new FlagEvaluator(module, wasm);
   }

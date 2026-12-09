@@ -734,6 +734,15 @@ class TestFlagdEnrichment:
         module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
         assert list(module.imports) == []
 
+    def test_an_invalid_validation_mode_is_rejected(self):
+        engine = wasmtime.Engine()
+        module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
+        inst = flagd_evaluator_wasm._Instance(engine, module)
+        flagd_evaluator_wasm._set_validation_mode(inst, 0)
+        flagd_evaluator_wasm._set_validation_mode(inst, 1)
+        with pytest.raises(RuntimeError, match="invalid mode"):
+            flagd_evaluator_wasm._set_validation_mode(inst, 2)
+
     def test_replaces_a_callers_flagd_on_the_filtered_path(self):
         evaluator = WasmFlagEvaluator()
         now = int(time.time())

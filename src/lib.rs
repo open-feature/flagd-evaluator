@@ -201,43 +201,21 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: u32) {
 /// * `mode` - Validation mode: 0 = Strict (reject invalid configs), 1 = Permissive (accept with warnings)
 ///
 /// # Returns
-/// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the response JSON string.
-///
-/// # Response Format
-/// ```json
-/// {
-///   "success": true|false,
-///   "error": null|"error message"
-/// }
-/// ```
+/// A status code: `0` when the mode is set, `1` when `mode` is not a valid
+/// mode (the current mode is left unchanged). Nothing is allocated.
 ///
 /// # Example (from Java via Endive)
 /// ```java
 /// // Set to permissive mode (1)
-/// long result = instance.export("set_validation_mode").apply(1L)[0];
-///
-/// // Set to strict mode (0) - this is the default
-/// long result = instance.export("set_validation_mode").apply(0L)[0];
+/// long status = instance.export("set_validation_mode").apply(1L)[0];
+/// if (status != 0) throw new IllegalStateException("invalid validation mode");
 /// ```
-///
-/// # Safety
-/// The caller must ensure:
-/// - The mode value is either 0 (Strict) or 1 (Permissive)
-/// - The caller will free the returned memory using `dealloc`
 #[export_name = "set_validation_mode"]
-pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u64 {
+pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
     let validation_mode = match mode {
         0 => ValidationMode::Strict,
         1 => ValidationMode::Permissive,
-        _ => {
-            let response = serde_json::json!({
-                "success": false,
-                "error": "Invalid validation mode. Use 0 for Strict or 1 for Permissive."
-            })
-            .to_string();
-            return string_to_memory(&response);
-        }
+        _ => return 1,
     };
 
     // Update validation mode on the singleton evaluator
@@ -245,13 +223,7 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u64 {
         eval.set_validation_mode(validation_mode);
     });
 
-    let response = serde_json::json!({
-        "success": true,
-        "error": null
-    })
-    .to_string();
-
-    string_to_memory(&response)
+    0
 }
 
 /// Updates the feature flag state with a new configuration.
@@ -1415,6 +1387,22 @@ mod wasm_tests {
         let response_json = update_state_wasm(config);
         let response: Value = serde_json::from_str(&response_json).unwrap();
         assert_eq!(response["success"], true);
+    }
+
+    #[test]
+    fn test_wasm_set_validation_mode_status() {
+        let _guard = reset_wasm_evaluator();
+        let mode = || wasm_evaluator::with_evaluator(|e| e.validation_mode());
+
+        assert_eq!(set_validation_mode_wasm(1), 0);
+        assert_eq!(mode(), ValidationMode::Permissive);
+        assert_eq!(set_validation_mode_wasm(0), 0);
+        assert_eq!(mode(), ValidationMode::Strict);
+
+        // An invalid mode is rejected and leaves the mode unchanged.
+        assert_eq!(set_validation_mode_wasm(2), 1);
+        assert_eq!(set_validation_mode_wasm(u32::MAX), 1);
+        assert_eq!(mode(), ValidationMode::Strict);
     }
 
     #[test]

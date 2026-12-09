@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/tetratelabs/wazero"
@@ -108,12 +109,25 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 		if e.permissiveValidation {
 			mode = 1
 		}
-		if _, err := setValidationFn.Call(e.ctx, mode); err != nil {
+		if err := setValidationMode(e.ctx, setValidationFn, mode); err != nil {
 			inst.module.Close(e.ctx)
-			return nil, fmt.Errorf("failed to set validation mode: %w", err)
+			return nil, err
 		}
 	}
 	return inst, nil
+}
+
+// setValidationMode calls the set_validation_mode export, which returns a
+// status: 0 when the mode is set, 1 when the mode is invalid.
+func setValidationMode(ctx context.Context, fn api.Function, mode uint64) error {
+	results, err := fn.Call(ctx, mode)
+	if err != nil {
+		return fmt.Errorf("failed to set validation mode: %w", err)
+	}
+	if len(results) == 0 || results[0] != 0 {
+		return fmt.Errorf("failed to set validation mode %d: invalid mode", mode)
+	}
+	return nil
 }
 
 // spawnFrom creates an instance at img's generation: instantiate, grow the

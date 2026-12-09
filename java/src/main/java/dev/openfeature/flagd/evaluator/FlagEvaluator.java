@@ -369,11 +369,25 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Setup: one instance with the validation mode and the context buffer, whose memory is
         // generation 0. It becomes the pool's first instance.
         Instance instance = newInstance(bytecode);
-        instance.export("set_validation_mode").apply(validationMode.getValue());
+        setValidationMode(instance, validationMode.getValue());
         this.contextBufferPtr = instance.export("alloc").apply(MAX_CONTEXT_SIZE)[0];
         this.current = snapshot(instance.memory(), 0, CacheSnapshot.EMPTY);
         pool.adopt(new WasmInstance(instance, compileCache, current, contextBufferPtr));
         pool.fill();
+    }
+
+    /**
+     * Calls the {@code set_validation_mode} export, which returns a status: 0 when the mode is
+     * set, 1 when the mode is invalid.
+     *
+     * @throws IllegalStateException if the module rejects the mode
+     */
+    static void setValidationMode(Instance instance, long mode) {
+        long status = instance.export("set_validation_mode").apply(mode)[0];
+        if (status != 0) {
+            throw new IllegalStateException("Failed to set validation mode " + mode + ": invalid mode (status "
+                    + status + ")");
+        }
     }
 
     private static long saturatedNanos(Duration d) {

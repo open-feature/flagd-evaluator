@@ -69,7 +69,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `alloc` | `(len) -> ptr` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `update_state` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
-| `set_validation_mode` | `(mode) -> u64` | Strict (0, default) or permissive (1) validation |
+| `set_validation_mode` | `(mode) -> u32` | Strict (0, default) or permissive (1) validation; returns status 0, or 1 for an invalid mode |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices` |
 | `variant_table` | `() -> u64` | Variant table of the current state |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |

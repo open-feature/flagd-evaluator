@@ -189,6 +189,14 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
+def _set_validation_mode(inst: "_Instance", mode: int) -> None:
+    """Call the set_validation_mode export, which returns a status: 0 when the
+    mode is set, 1 when the mode is invalid."""
+    status = inst.set_validation_mode(inst.store, mode)
+    if status != 0:
+        raise RuntimeError(f"Failed to set validation mode {mode}: invalid mode (status {status})")
+
+
 class _Instance:
     """One instance of the module, in its own store, with the exports the
     wrapper calls and a view over its linear memory."""
@@ -351,8 +359,7 @@ class WasmFlagEvaluator:
         # Pre-allocate the context buffer before the first snapshot: it has the
         # same address in every instance spawned from it.
         self._context_buf_ptr = inst.alloc(inst.store, _MAX_CONTEXT_SIZE)
-        # Set validation mode
-        inst.set_validation_mode(inst.store, 1 if permissive else 0)
+        _set_validation_mode(inst, 1 if permissive else 0)
 
         # The setup is done: the first generation, without a configuration.
         self._attach(inst, inst.snapshot())
