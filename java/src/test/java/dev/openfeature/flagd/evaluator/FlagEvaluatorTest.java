@@ -320,7 +320,14 @@ class FlagEvaluatorTest {
                 "  }\n" +
                 "}";
 
-        UpdateStateResult result = evaluator.updateState(config);
+        // Flag indices are a stateful-mode result: compile-cache mode keys flags by content hash.
+        UpdateStateResult result;
+        try (FlagEvaluator stateful = FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .compileCache(false)
+                .build()) {
+            result = stateful.updateState(config);
+        }
         assertThat(result.isSuccess()).isTrue();
 
         // Should have indices for all flags

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the unified cross-language benchmark suite (benchmarks/shared/SPEC.md) for .NET:
-# this repo's Wasmtime-based evaluator (default stateful mode as "evaluator", opt-in compile-cache
+# this repo's Wasmtime-based evaluator (stateful mode as "evaluator", the default compile-cache
 # mode as "evaluator-cache") vs the published OpenFeature.Providers.Flagd.Core (NuGet), and writes benchmarks/results/dotnet-<variant>.json.
 #
 # Usage: benchmarks/run-dotnet.sh [variant] [extra BenchmarkDotNet args...]

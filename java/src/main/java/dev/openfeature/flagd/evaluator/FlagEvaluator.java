@@ -39,10 +39,16 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Pre-evaluated (static/disabled) flags are served lock-free from a volatile
  * snapshot. Targeting flags take a WASM instance from the pool, evaluate, and return it.
  *
+ * <p>By default the evaluator runs in compile-cache mode (see {@link Builder#compileCache(boolean)}):
+ * the host keeps every targeting flag's definition and each WASM instance compiles a flag on its
+ * first use. In stateful mode ({@code compileCache(false)}) every instance holds the parsed flag
+ * state instead.
+ *
  * <p>Every successful {@link #updateState(String)} creates a new <em>generation</em>: the loaded
- * configuration plus a copy of the linear memory of the instance that loaded it. New instances are
- * spawned from that copy, without parsing or validating again; instances of an older generation
- * are retired when they are returned, so no instance ever serves a mix of two configurations. An
+ * configuration plus the linear memory new instances are spawned from, without parsing or
+ * validating again: in stateful mode a copy of the memory of the instance that loaded it, in
+ * compile-cache mode the memory after setup. Instances of an older generation are retired when
+ * they are returned, so no instance ever serves a mix of two configurations. An
  * instance whose call traps is retired, never returned to the pool. The thread that retires an
  * instance spawns its replacement from the current generation when the pool would otherwise drop
  * below {@code poolMin}, so evaluations do not pay for it.
@@ -301,6 +307,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     static final int DEFAULT_POOL_MIN = 2;
     /** Default {@link Builder#poolMax(int)}. */
     static final int DEFAULT_POOL_MAX = 4;
+    /** Default {@link Builder#compileCache(boolean)}. */
+    static final boolean DEFAULT_COMPILE_CACHE = true;
     /** Default {@link Builder#idleTimeout(Duration)}. */
     static final Duration DEFAULT_IDLE_TIMEOUT = Duration.ofSeconds(60);
     /** A returned instance whose memory exceeds this many times its generation's is retired. */
@@ -325,19 +333,22 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private final long contextBufferPtr;
 
     /**
-     * Creates a new flag evaluator with strict validation mode and the default pool.
+     * Creates a new flag evaluator with strict validation mode, the default pool and the compile
+     * cache.
      */
     public FlagEvaluator() {
         this(ValidationMode.STRICT);
     }
 
     /**
-     * Creates a new flag evaluator with the specified validation mode and the default pool.
+     * Creates a new flag evaluator with the specified validation mode, the default pool and the
+     * compile cache.
      *
      * @param validationMode the validation mode to use
      */
     public FlagEvaluator(ValidationMode validationMode) {
-        this(validationMode, DEFAULT_POOL_MIN, DEFAULT_POOL_MAX, DEFAULT_IDLE_TIMEOUT, false, 0, false);
+        this(validationMode, DEFAULT_POOL_MIN, DEFAULT_POOL_MAX, DEFAULT_IDLE_TIMEOUT, DEFAULT_COMPILE_CACHE, 0,
+                false);
     }
 
     private FlagEvaluator(ValidationMode validationMode, int poolMin, int poolMax, Duration idleTimeout,
@@ -402,14 +413,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Returns a builder for a {@link FlagEvaluator} with non-default options, such as the
-     * pool bounds or the opt-in compile cache.
+     * pool bounds or stateful mode.
      *
      * <pre>{@code
      * FlagEvaluator evaluator = FlagEvaluator.builder()
      *     .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
      *     .poolMin(2)
      *     .poolMax(8)
-     *     .compileCache(true)
+     *     .compileCache(false)
      *     .build();
      * }</pre>
      *
@@ -421,14 +432,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 to 4 instances, idle
-     * timeout 60 s, compile cache off.
+     * timeout 60 s, compile cache on.
      */
     public static final class Builder {
         private ValidationMode validationMode = ValidationMode.STRICT;
         private int poolMin = DEFAULT_POOL_MIN;
         private Integer poolMax;
         private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
-        private boolean compileCache;
+        private boolean compileCache = DEFAULT_COMPILE_CACHE;
         private int compileCacheLimit;
         private boolean bytecode;
 
@@ -486,7 +497,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         /**
-         * Enables the compile cache (default off).
+         * Selects compile-cache mode (default on) or, with {@code false}, stateful mode.
          *
          * <p>With the cache, {@link FlagEvaluator#updateState(String)} validates and parses the
          * configuration once, on a single WASM instance, and the host keeps every targeting
@@ -495,6 +506,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * disabled and constant-folded flags and unknown flags are answered on the host. This
          * makes updates cheaper and keeps memory proportional to the flags actually evaluated,
          * at the cost of one compilation per flag and instance on first use.
+         *
+         * <p>In stateful mode every WASM instance holds the parsed flag state: the instance that
+         * loads a configuration becomes the snapshot new instances are spawned from.
          *
          * @param compileCache whether to use the compile cache
          * @return this builder

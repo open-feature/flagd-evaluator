@@ -32,12 +32,22 @@ public class FlagdEvaluatorComplianceTest extends AbstractEvaluatorTest {
         System.out.println("flagd-api-testkit compliance backend: " + WasmRuntime.backend());
     }
 
+    /**
+     * Set while {@link FlagdEvaluatorStatefulComplianceTest} runs: the testkit finds this factory
+     * through SPI only, so that suite switches the mode here.
+     */
+    static volatile boolean stateful;
+
     @Override
     public Evaluator create(String flagsJson) throws Exception {
         // Load permissively, like the reference FlagdCore and flagd's in-process providers:
         // the testkit flag set deliberately contains schema-invalid targeting (operator-error
         // scenarios) whose failures must surface at evaluation time, not reject the whole set.
-        FlagEvaluator evaluator = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
+        // This suite runs the default (compile-cache) mode.
+        FlagEvaluator evaluator = stateful
+                ? FlagEvaluator.builder().validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                        .compileCache(false).build()
+                : new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
         evaluator.setFlags(flagsJson);
         return evaluator;
     }

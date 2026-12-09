@@ -20,8 +20,8 @@ var keyModes = []struct {
 	name string
 	opts []Option
 }{
-	{"stateful", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2)}},
-	{"compile-cache", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache()}},
+	{"stateful", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache(false)}},
+	{"compile-cache", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache(true)}},
 }
 
 func newKeyEvaluator(t testing.TB, opts []Option, config string) *FlagEvaluator {

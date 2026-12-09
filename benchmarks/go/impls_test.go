@@ -40,9 +40,9 @@ var implFactories = []implFactory{
 	{name: "flagd-core", new: newFlagdCoreImpl},
 }
 
-// evaluator-cache: same wrapper with the opt-in compile cache (WithCompileCache).
+// evaluator-cache: same wrapper in compile-cache mode (the default).
 func newEvaluatorCacheImpl() (impl, error) {
-	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache())
+	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +50,8 @@ func newEvaluatorCacheImpl() (impl, error) {
 }
 
 // ---------------------------------------------------------------------------
-// evaluator: this repo's wazero-based flagd-evaluator wrapper.
+// evaluator: this repo's wazero-based flagd-evaluator wrapper in stateful mode
+// (WithCompileCache(false)).
 // Production API path: NewFlagEvaluator with default pool size (NumCPU) and
 // permissive validation (matches flagd-core, which only warns on schema
 // errors), then UpdateState + EvaluateFlag. EvaluateFlag is the full-detail
@@ -63,7 +64,7 @@ type evaluatorImpl struct {
 }
 
 func newEvaluatorImpl() (impl, error) {
-	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation())
+	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(false))
 	if err != nil {
 		return nil, err
 	}

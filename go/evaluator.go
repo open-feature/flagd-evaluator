@@ -36,7 +36,7 @@ type wasmInstance struct {
 	stack      [callStackSize]uint64 // CallWithStack params/results
 	ctxScratch []byte                // serialized context
 
-	// Compile-cache mode (spike); nil unless WithCompileCache.
+	// Compile-cache mode; nil with WithCompileCache(false).
 	prepareFn    api.Function
 	clearCacheFn api.Function
 	cacheLenFn   api.Function
@@ -118,7 +118,7 @@ type FlagEvaluator struct {
 // The WASM module is compiled once; the pool starts with WithPoolMin
 // instances. Call Close() when done to release resources.
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
-	cfg := &evaluatorConfig{}
+	cfg := &evaluatorConfig{compileCache: true}
 	for _, opt := range opts {
 		opt(cfg)
 	}
@@ -223,7 +223,9 @@ func (e *FlagEvaluator) GetFlagSetMetadata() map[string]interface{} {
 }
 
 // UpdateState updates the flag configuration across all WASM instances.
-// Returns information about changed flags and populates internal caches.
+// Returns information about changed flags and populates internal caches. A
+// rejected configuration returns a result with Success false and a nil error;
+// the current configuration keeps serving.
 func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, error) {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()

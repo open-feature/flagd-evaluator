@@ -361,8 +361,8 @@ func BenchmarkE12_UnknownFlag(b *testing.B) {
 		name string
 		opts []Option
 	}{
-		{"stateful", []Option{WithPermissiveValidation()}},
-		{"compile-cache", []Option{WithPermissiveValidation(), WithCompileCache()}},
+		{"stateful", []Option{WithPermissiveValidation(), WithCompileCache(false)}},
+		{"compile-cache", []Option{WithPermissiveValidation(), WithCompileCache(true)}},
 	}
 	for _, m := range modes {
 		e, err := NewFlagEvaluator(m.opts...)

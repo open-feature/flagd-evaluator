@@ -18,13 +18,14 @@ public class FlagEvaluatorTests : IDisposable
 
     public void Dispose() => _evaluator.Dispose();
 
-    private static FlagEvaluator CreateEvaluator(int poolSize = 0, bool permissive = true)
+    private static FlagEvaluator CreateEvaluator(int poolSize = 0, bool permissive = true, bool compileCache = true)
     {
         return new FlagEvaluator(new FlagEvaluatorOptions
         {
             PoolMin = poolSize > 0 ? poolSize : 2,
             PoolMax = poolSize > 0 ? poolSize : 4,
             PermissiveValidation = permissive,
+            UseCompileCache = compileCache,
         });
     }
 
@@ -343,7 +344,13 @@ public class FlagEvaluatorTests : IDisposable
         }
         """;
 
-        var result = _evaluator.UpdateState(config);
+        // Flag indices are a stateful-mode result: compile-cache mode keys flags by content hash.
+        using var stateful = new FlagEvaluator(new FlagEvaluatorOptions
+        {
+            PermissiveValidation = true,
+            UseCompileCache = false,
+        });
+        var result = stateful.UpdateState(config);
         result.Success.Should().BeTrue();
         result.FlagIndices.Should().ContainKey("flagA");
         result.FlagIndices.Should().ContainKey("flagB");
@@ -532,8 +539,8 @@ public class FlagEvaluatorTests : IDisposable
     [Fact]
     public void GenerationGuard()
     {
-        // Small pool to increase contention window
-        using var eval = CreateEvaluator(poolSize: 2);
+        // Small pool to increase contention window; flag indices are stateful mode.
+        using var eval = CreateEvaluator(poolSize: 2, compileCache: false);
 
         var configA = """
         {

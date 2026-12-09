@@ -4,10 +4,12 @@ Goal: one table in issue #61 comparing every language. Every language MUST imple
 scenarios, with exactly this flag config and these contexts, so numbers are comparable.
 
 ## Implementations compared (per language)
-- `evaluator` — this repo's flagd-evaluator wrapper for that language (production API path, i.e. the
-  way a flagd provider would call it: pre-evaluated results, context-key filtering, binary results).
-- `evaluator-cache` — the same wrapper with the opt-in compile cache (Go `WithCompileCache()`,
-  .NET `UseCompileCache = true`, Java `FlagEvaluator.builder().compileCache(true)`), in wrappers that have it.
+- `evaluator` — this repo's flagd-evaluator wrapper for that language in stateful mode (production
+  API path, i.e. the way a flagd provider would call it: pre-evaluated results, context-key
+  filtering, binary results). Go, Java and .NET select it explicitly (Go `WithCompileCache(false)`,
+  .NET `UseCompileCache = false`, Java `FlagEvaluator.builder().compileCache(false)`); JS and Python
+  have only this mode.
+- `evaluator-cache` — the same wrapper in compile-cache mode, the default in Go, Java and .NET.
 - `flagd-core` — the PUBLISHED flagd-core library for that language, latest release, used through its
   public API exactly as the flagd in-process provider uses it:
   - Java:   dev.openfeature.contrib.tools:flagd-core (3.0.0)          [repo: ../java-sdk-contrib/tools/flagd-core]

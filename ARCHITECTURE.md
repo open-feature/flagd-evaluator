@@ -44,8 +44,10 @@ src/
 Each WASM instance holds one `FlagEvaluator` (a `RefCell` singleton in `lib.rs`; WASM is
 single-threaded). `update_state` validates and parses the configuration (JSON, or YAML when it
 doesn't start with `{`), replaces the state and reports the changed flags. Concurrency is the
-host's job: the wrappers pool instances (see their READMEs). The compile cache keeps no flag
-state in the instance, only compiled flags (see [Compile-cache path](#compile-cache-path)).
+host's job: the wrappers pool instances (see their READMEs). The compile cache, the default mode
+of the Go, Java and .NET wrappers, keeps no flag state in the instance, only compiled flags (see
+[Compile-cache path](#compile-cache-path)); their stateful mode and the JS and Python wrappers
+use `update_state`.
 
 The `update_state` response:
 
@@ -232,7 +234,8 @@ extra call, for the message. Static and disabled flags are normally answered fro
 
 ### Compile-cache path
 
-In compile-cache mode the host keeps the flag state and the instances only compile. The host
+In compile-cache mode (the default in the Go, Java and .NET wrappers) the host keeps the flag
+state and the instances only compile. The host
 calls `prepare_flags` once per configuration, JSON or YAML detected as in `update_state`: it returns the `update_state` response (without
 `changedFlags` and `flagIndices`) plus `cacheFlags`, `{flagKey: {hash, payload}}` for every
 targeting flag, and `hashes`, a definition hash per flag the host compares to compute

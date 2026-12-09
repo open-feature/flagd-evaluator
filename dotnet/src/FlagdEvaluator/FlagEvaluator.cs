@@ -8,8 +8,9 @@ namespace FlagdEvaluator;
 /// served lock-free via volatile cache. Targeting flags evaluate in parallel
 /// up to the pool's current size, which grows to PoolMax under contention.
 /// <para>
-/// With <see cref="FlagEvaluatorOptions.UseCompileCache"/> the host keeps the flag state
+/// By default (<see cref="FlagEvaluatorOptions.UseCompileCache"/>) the host keeps the flag state
 /// ("cold storage") and WASM instances compile flags on first use; see <c>FlagEvaluator.CompileCache.cs</c>.
+/// With <c>UseCompileCache = false</c> (stateful mode) every instance holds the parsed flag state.
 /// </para>
 /// </summary>
 public sealed partial class FlagEvaluator : IDisposable

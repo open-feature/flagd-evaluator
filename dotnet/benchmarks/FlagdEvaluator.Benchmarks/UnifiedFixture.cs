@@ -125,7 +125,8 @@ public static class UnifiedFixture
     /// <summary>
     /// The evaluator as a provider would construct it: default options (strict validation,
     /// pool size = ProcessorCount), then UpdateState with the synced config.
-    /// <paramref name="compileCache"/> selects the opt-in compile-cache mode ("evaluator-cache").
+    /// <paramref name="compileCache"/> selects compile-cache mode, the default ("evaluator-cache");
+    /// false selects stateful mode ("evaluator").
     /// </summary>
     public static Eval.FlagEvaluator NewEvaluator(string? config = null, bool compileCache = false)
     {

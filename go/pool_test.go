@@ -426,9 +426,10 @@ func TestPoolConcurrentRetiresStayWithinBounds(t *testing.T) {
 }
 
 // Evaluator: instances held across UpdateState are replaced when they are
-// returned, so the pool is back at min without another evaluation.
+// returned, so the pool is back at min without another evaluation (stateful
+// mode: in compile-cache mode instances are kept across updates).
 func TestPoolEvaluatorRefillsAfterUpdate(t *testing.T) {
-	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(4))
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(4), WithCompileCache(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +519,7 @@ func flagConfig(v string) string {
 // configurations: every result belongs to one of the configurations (no
 // instance mixes generations), and the pool stays within its bounds.
 func TestPoolEvaluateDuringUpdateState(t *testing.T) {
-	for _, opts := range [][]Option{{WithPermissiveValidation()}, {WithPermissiveValidation(), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPermissiveValidation(), WithCompileCache(false)}, {WithPermissiveValidation(), WithCompileCache(true)}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -576,10 +577,16 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 	}
 }
 
-// A rejected or failing configuration leaves the current generation serving,
-// on the same instances.
+// A rejected configuration is a result with Success false in both modes, and
+// leaves the current generation serving, on the same instances.
 func TestPoolFailedUpdateKeepsGeneration(t *testing.T) {
-	e, err := NewFlagEvaluator()
+	for name, opts := range map[string][]Option{"stateful": {WithCompileCache(false)}, "compile-cache": nil} {
+		t.Run(name, func(t *testing.T) { testFailedUpdateKeepsGeneration(t, opts) })
+	}
+}
+
+func testFailedUpdateKeepsGeneration(t *testing.T, opts []Option) {
+	e, err := NewFlagEvaluator(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,8 +603,8 @@ func TestPoolFailedUpdateKeepsGeneration(t *testing.T) {
 		`not json`,
 	} {
 		r, err := e.UpdateState(config)
-		if err == nil && r.Success {
-			t.Fatalf("%s: accepted", config)
+		if err != nil || r.Success || r.Error == "" {
+			t.Fatalf("%s: %+v %v, want a rejected result without an error", config, r, err)
 		}
 		if e.cache.Load() != before {
 			t.Fatalf("%s: the generation changed", config)
@@ -630,8 +637,8 @@ func (f trapFn) CallWithStack(ctx context.Context, stack []uint64) error {
 // succeeds on a fresh instance.
 func TestPoolTrapRetiresInstance(t *testing.T) {
 	modes := map[string][]Option{
-		"stateful":      {WithPoolMin(1), WithPoolMax(1)},
-		"compile-cache": {WithPoolMin(1), WithPoolMax(1), WithCompileCache()},
+		"stateful":      {WithPoolMin(1), WithPoolMax(1), WithCompileCache(false)},
+		"compile-cache": {WithPoolMin(1), WithPoolMax(1), WithCompileCache(true)},
 	}
 	for name, opts := range modes {
 		t.Run(name, func(t *testing.T) {
@@ -683,9 +690,10 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 	}
 }
 
-// A trap reported through the flagd-api methods is a GENERAL error.
+// A trap reported through the flagd-api methods is a GENERAL error (stateful
+// mode: the trap is injected into evaluate_by_index_bin).
 func TestPoolTrapIsGeneralError(t *testing.T) {
-	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,10 +712,11 @@ func TestPoolTrapIsGeneralError(t *testing.T) {
 }
 
 // Spawned instances evaluate like the loading instance, and the evaluator
-// shrinks to its minimum when idle.
+// shrinks to its minimum when idle (stateful mode: every instance holds the
+// flag state and evaluates by index).
 func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 	var clock atomic.Int64
-	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(3), WithIdleTimeout(time.Second), withClock(clock.Load))
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(3), WithIdleTimeout(time.Second), withClock(clock.Load), WithCompileCache(false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +755,7 @@ func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 // large configuration's compile cache is kept, and only one above twice that
 // reference is retired.
 func TestPoolCompileCacheRecycleReference(t *testing.T) {
-	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache())
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(true))
 	if err != nil {
 		t.Fatal(err)
 	}

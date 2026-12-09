@@ -183,8 +183,8 @@ var modes = []struct {
 	name string
 	opts []flagdevaluator.Option
 }{
-	{"compile-cache", []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache()}},
-	{"stateful", []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation()}},
+	{"compile-cache", []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true)}},
+	{"stateful", []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(false)}},
 }
 
 // TestDifferentialTestbed loads every testbed flag file into evaluator.NewJSON

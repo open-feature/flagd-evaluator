@@ -25,12 +25,12 @@ const cacheTestConfig = `{
 }`
 
 func TestCompileCacheMatchesStateful(t *testing.T) {
-	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))
+	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache(false))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stateful.Close()
-	cached, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache())
+	cached, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,5 +92,42 @@ func TestCompileCacheMatchesStateful(t *testing.T) {
 	b, _ := cached.EvaluateFlag("targeted", ctxs[0])
 	if !reflect.DeepEqual(a, b) || a.Variant != "denied" {
 		t.Errorf("after update: stateful %+v, cache %+v", a, b)
+	}
+}
+
+// An evaluator built without options is in compile-cache mode: UpdateState
+// parses once and the host keeps the flag payloads, and the instances carry
+// the compile-cache exports. WithCompileCache(false) selects stateful mode.
+func TestDefaultIsCompileCache(t *testing.T) {
+	e, err := NewFlagEvaluator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if !e.compileCache {
+		t.Fatal("default evaluator is not in compile-cache mode")
+	}
+	if _, err := e.UpdateState(flagConfig("A")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.cache.Load().cacheFlags["f"]; !ok {
+		t.Fatal("default evaluator keeps no compile-cache payload for a targeting flag")
+	}
+	for _, inst := range e.pool.instances() {
+		if inst.prepareFn == nil || inst.evalCachedBinFn == nil {
+			t.Fatal("a pooled instance lacks the compile-cache exports")
+		}
+	}
+	if v := e.EvaluateString("f", map[string]interface{}{"tier": "premium"}, "default"); v != "A" {
+		t.Fatalf("got %q, want A", v)
+	}
+
+	stateful, err := NewFlagEvaluator(WithCompileCache(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateful.Close()
+	if stateful.compileCache {
+		t.Fatal("WithCompileCache(false) is in compile-cache mode")
 	}
 }

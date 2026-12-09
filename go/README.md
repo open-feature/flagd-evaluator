@@ -85,7 +85,7 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 | `WithPoolMin(n)` | Instances the pool starts with and shrinks back to (default 2) |
 | `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default 4; at least the minimum) |
 | `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
-| `WithCompileCache()` | Compile-cache mode, see [Modes](#modes) |
+| `WithCompileCache(enabled)` | Compile-cache mode (default `true`); `false` selects stateful mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Compile-cache mode: drop an instance's cache when it would exceed `n` flags (0 = unbounded) |
 
 ## How it works
@@ -125,28 +125,32 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
   WASM call.
 - **Targeting flags.** The context is serialized into a per-instance scratch buffer, filtered to
   the flag's `requiredContextKeys` when the core reports them, and evaluated with
-  `evaluate_by_index_bin` together with the current Unix time. The core adds `$flagd.flagKey`,
+  `eval_cached_bin` / `eval_compile_bin` (compile-cache mode) or `evaluate_by_index_bin`
+  (stateful mode) together with the current Unix time. The core adds `$flagd.flagKey`,
   `$flagd.timestamp` and a default `targetingKey`. The result comes back as a binary code that
-  is rebuilt from the variant table fetched after each `UpdateState`: one WASM call, no result
+  is rebuilt from the flag's variant table (built from its payload in compile-cache mode,
+  fetched after each `UpdateState` in stateful mode): one WASM call, no result
   memory. An error message, or the reason and metadata of a `resolve` rule, takes one more call
   for the message. See [ARCHITECTURE.md](../ARCHITECTURE.md#binary-evaluation-result) for the ABI.
 
 ### Modes
 
-- **Stateful (default).** `UpdateState` loads and validates the configuration in one instance,
-  spawned for it, while the pool keeps serving. A rejected configuration leaves the current
-  generation serving. On success the loading instance's memory becomes the new generation's
-  snapshot and the pool serves only the new generation from then on: instances of the old one
-  are retired when idle or when they are returned, so no instance ever mixes generations.
-  Update time does not grow with the pool size.
-- **Compile cache (`WithCompileCache()`).** `UpdateState` parses the configuration once on one
-  instance (`prepare_flags`) and keeps a self-contained payload and hash per targeting flag on
-  the host. Instances hold no flag state: each compiles a flag on first use
-  (`eval_compile_bin`) and serves later calls from its own cache (`eval_cached_bin`). A new
-  configuration clears an instance's cache on its next use; every generation spawns from the
-  setup snapshot, so instances are kept across updates. `CompileCacheLen()` and
-  `EvaluateOnEveryInstance()` are diagnostics for this mode. A rejected configuration is
-  returned as an error rather than as `UpdateStateResult{Success: false}`.
+- **Compile cache (default).** `UpdateState` parses the configuration once on one instance
+  (`prepare_flags`), spawned for it while the pool keeps serving, and keeps a self-contained
+  payload and hash per targeting flag on the host. Instances hold no flag state: each compiles a
+  flag on first use (`eval_compile_bin`) and serves later calls from its own cache
+  (`eval_cached_bin`). A new configuration clears an instance's cache on its next use; every
+  generation spawns from the setup snapshot, so instances are kept across updates. Memory stays
+  proportional to the flags actually evaluated, and update time does not grow with the pool
+  size. `CompileCacheLen()` and `EvaluateOnEveryInstance()` are diagnostics for this mode.
+- **Stateful (`WithCompileCache(false)`).** `UpdateState` loads and validates the configuration
+  in one instance, spawned for it, while the pool keeps serving. On success the loading
+  instance's memory becomes the new generation's snapshot and the pool serves only the new
+  generation from then on: instances of the old one are retired when idle or when they are
+  returned, so no instance ever mixes generations. Update time does not grow with the pool size.
+
+In both modes a rejected configuration returns `UpdateStateResult{Success: false}` with the
+reason in `Error`, and the current generation keeps serving.
 
 For measurements see [BENCHMARKS.md](../BENCHMARKS.md).
 
@@ -162,7 +166,7 @@ import (
 	flagd "github.com/open-feature/go-sdk-contrib/providers/flagd/pkg"
 )
 
-ev, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithCompileCache())
+ev, err := flagdevaluator.NewFlagEvaluator()
 if err != nil { ... }
 defer ev.Close()
 provider, err := flagd.NewProvider(flagd.WithInProcessResolver(), flagd.WithEvaluator(ev))
@@ -170,8 +174,8 @@ provider, err := flagd.NewProvider(flagd.WithInProcessResolver(), flagd.WithEval
 
 The interface uses only builtin and standard-library types, so `FlagEvaluator` satisfies it
 structurally: this module imports neither the flagd-api module nor `github.com/open-feature/flagd/core`.
-The compile-cache mode suits provider use: the configuration is parsed once instead of once per
-instance.
+The default compile-cache mode suits provider use: the configuration is parsed once instead of
+once per instance.
 
 ```go
 func (e *FlagEvaluator) SetFlags(flagConfigurationJSON string) error

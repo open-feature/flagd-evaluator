@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unified cross-language comparison benchmark — Java (see benchmarks/shared/SPEC.md).
 #
-# Compares this repo's WASM FlagEvaluator (default stateful mode as "evaluator", opt-in compile cache
+# Compares this repo's WASM FlagEvaluator (stateful mode as "evaluator", the default compile cache
 # as "evaluator-cache") against the published flagd-core (dev.openfeature.contrib.tools:flagd-core),
 # all driven through the flagd-api Evaluator interface.
 #
