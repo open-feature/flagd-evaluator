@@ -57,6 +57,14 @@ binary exports (`evaluate_by_index_bin`, `variant_table`, `binary_result_message
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
 `close()` frees its context buffer. It refuses a module that has imports or lacks an export.
 
+The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
+instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
+`update_state` loads and validates a configuration in a fresh instance spawned from the snapshot
+and swaps it in, with its snapshot and the host caches, only on success; evaluations go on with
+the serving instance while it loads. An evaluation that traps returns `ERROR`/`GENERAL` and the
+instance is replaced from the snapshot, as is an instance whose memory grows past twice the
+snapshot.
+
 ## Development
 
 ```bash
