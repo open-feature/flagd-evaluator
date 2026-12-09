@@ -113,16 +113,16 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		}
 	}
 
-	// Serialize the context, enriched with targetingKey and $flagd, into the
-	// instance's reusable scratch buffer: filtered to the flag's required keys
-	// when they are known, else in full. An empty context is sent as none
-	// (the module enriches it).
+	// Serialize the context into the instance's reusable scratch buffer:
+	// filtered to the flag's required keys when they are known, else in full.
+	// An empty context is sent as none. The module adds $flagd (replacing a
+	// caller's) and targetingKey ("" when absent).
 	var contextBytes []byte
 	if len(ctx) > 0 {
 		if plan, filtered := snap.requiredCtxKey[flagKey]; filtered {
 			contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
 		} else {
-			contextBytes = appendFullContext(inst.ctxScratch[:0], ctx, flagKey)
+			contextBytes = appendFullContext(inst.ctxScratch[:0], ctx)
 		}
 		inst.keepScratch(contextBytes)
 	}
@@ -189,7 +189,7 @@ func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint3
 	if err != nil {
 		return err
 	}
-	code, err := inst.call(ctx, inst.evalByIndexBinFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen))
+	code, err := inst.call(ctx, inst.evalByIndexBinFn, uint64(flagIndex), uint64(contextPtr), uint64(contextLen), nowSeconds())
 	if err != nil {
 		return fmt.Errorf("evaluate_by_index_bin call failed: %w", err)
 	}
@@ -197,14 +197,17 @@ func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint3
 	return nil
 }
 
+// nowSeconds is the current Unix time in seconds, the evaluation exports'
+// timestamp argument: the module sets $flagd.timestamp to it.
+func nowSeconds() uint64 {
+	return uint64(time.Now().Unix())
+}
+
 // appendFilteredContext appends a JSON context with only the flag's required
-// keys, plus targetingKey and $flagd enrichment, to b. Keys and the flag key
-// come pre-escaped from the plan.
+// keys to b; keys come pre-escaped from the plan. The module adds $flagd and
+// a default targetingKey.
 func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) []byte {
 	b = append(b, '{')
-
-	// Write required keys from context (targetingKey and $flagd.* are
-	// excluded from the plan).
 	for i, key := range plan.keys {
 		val, exists := ctx[key]
 		if !exists {
@@ -214,30 +217,15 @@ func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPl
 		b = appendJSONValue(b, val)
 		b = append(b, ',')
 	}
-
-	// Always include targetingKey
-	b = append(b, `"targetingKey":`...)
-	if tk, ok := ctx["targetingKey"]; ok {
-		b = appendJSONValue(b, tk)
-	} else {
-		b = append(b, `""`...)
-	}
-
-	// $flagd enrichment
-	b = append(b, plan.flagdPrefix...)
-	b = strconv.AppendInt(b, time.Now().Unix(), 10)
-	b = append(b, '}', '}')
-	return b
+	return closeObject(b)
 }
 
-// appendFullContext appends the whole context, enriched like
-// appendFilteredContext: every key but targetingKey and $flagd (a caller's
-// $flagd is replaced, as the module does), then targetingKey ("" when absent)
-// and $flagd. Used for flags whose required keys are unknown.
-func appendFullContext(b []byte, ctx map[string]interface{}, flagKey string) []byte {
+// appendFullContext appends the whole context but a caller's $flagd (the
+// module replaces it anyway). Used for flags whose required keys are unknown.
+func appendFullContext(b []byte, ctx map[string]interface{}) []byte {
 	b = append(b, '{')
 	for key, val := range ctx {
-		if key == "targetingKey" || key == "$flagd" {
+		if key == "$flagd" {
 			continue
 		}
 		b = append(b, '"')
@@ -246,18 +234,16 @@ func appendFullContext(b []byte, ctx map[string]interface{}, flagKey string) []b
 		b = appendJSONValue(b, val)
 		b = append(b, ',')
 	}
-	b = append(b, `"targetingKey":`...)
-	if tk, ok := ctx["targetingKey"]; ok {
-		b = appendJSONValue(b, tk)
-	} else {
-		b = append(b, `""`...)
+	return closeObject(b)
+}
+
+// closeObject ends an object written as fields that each end with a comma.
+func closeObject(b []byte) []byte {
+	if b[len(b)-1] == ',' {
+		b[len(b)-1] = '}'
+		return b
 	}
-	b = append(b, `,"$flagd":{"flagKey":"`...)
-	b = appendEscapedJSONString(b, flagKey)
-	b = append(b, `","timestamp":`...)
-	b = strconv.AppendInt(b, time.Now().Unix(), 10)
-	b = append(b, '}', '}')
-	return b
+	return append(b, '}')
 }
 
 // appendJSONValue appends a JSON-encoded value to b.

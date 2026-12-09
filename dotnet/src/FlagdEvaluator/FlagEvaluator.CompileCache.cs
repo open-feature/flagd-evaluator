@@ -98,7 +98,7 @@ public sealed partial class FlagEvaluator
             return FlagNotFound(snap, flagKey);
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
-        var contextBytes = SerializeContext(flagKey, filter, context);
+        var contextBytes = SerializeContext(filter, context);
 
         var inst = _pool.Take();
         try
@@ -148,7 +148,7 @@ public sealed partial class FlagEvaluator
                     if (snap.CacheFlags.TryGetValue(key, out var entry))
                     {
                         snap.ContextFilters.TryGetValue(key, out var filter);
-                        inst.CallEvaluateCachedBinary(entry, SerializeContext(key, filter, context), snap.Generation, _compileCacheLimit);
+                        inst.CallEvaluateCachedBinary(entry, SerializeContext(filter, context), snap.Generation, _compileCacheLimit);
                     }
                 }
             }

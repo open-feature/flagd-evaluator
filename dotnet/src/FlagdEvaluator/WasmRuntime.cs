@@ -52,11 +52,7 @@ internal sealed class WasmRuntime : IDisposable
             imports.Add((import.ModuleName, import.Name));
         }
 
-        // Module "host" — required: provides wall-clock time for $flagd.timestamp enrichment
-        var timeFnName = FindImport(imports, "host", "get_current_time_unix_seconds")
-            ?? throw new EvaluatorException("WASM module missing required import: host::get_current_time_unix_seconds");
-        _linker.DefineFunction("host", timeFnName,
-            () => DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        // No "host" module: $flagd.timestamp is an argument of the evaluation exports.
 
         // Module "__wbindgen_placeholder__" — optional, only present in wasm-bindgen builds.
         // Clean builds (getrandom custom backend) have no wasm-bindgen imports at all.

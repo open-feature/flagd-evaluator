@@ -47,13 +47,13 @@ class WasmBoundaryTest {
 
     private static String written(EvaluationContext ctx, Set<String> requiredKeys) {
         ContextWriter w = new ContextWriter(16);
-        int len = w.write(new ContextWriter.Plan("my-flag", requiredKeys), ctx, 1234);
+        int len = w.write(new ContextWriter.Plan(requiredKeys), ctx);
         return new String(w.buffer(), 0, len, StandardCharsets.UTF_8);
     }
 
     private static String jackson(EvaluationContext ctx, Set<String> requiredKeys) throws Exception {
-        return EvaluationContextSerializer.serializeFiltered(ctx, requiredKeys, "my-flag")
-                .replaceFirst("\"timestamp\":\\d+", "\"timestamp\":1234");
+        String json = EvaluationContextSerializer.serializeFiltered(ctx, requiredKeys);
+        return "{}".equals(json) ? "" : json; // the writer sends no document for none
     }
 
     private static Set<String> keys(String... keys) {
@@ -112,14 +112,13 @@ class WasmBoundaryTest {
     }
 
     @Test
-    void escapesTheFlagKeyAndKeyNames() throws Exception {
+    void escapesKeyNames() throws Exception {
         MutableContext ctx = new MutableContext("u");
         ctx.add("we\"ird\\key", "v");
         ContextWriter w = new ContextWriter(16);
-        int len = w.write(new ContextWriter.Plan("fl\"ag", keys("we\"ird\\key")), ctx, 1);
+        int len = w.write(new ContextWriter.Plan(keys("we\"ird\\key")), ctx);
         String json = new String(w.buffer(), 0, len, StandardCharsets.UTF_8);
-        assertThat(json).isEqualTo(EvaluationContextSerializer.serializeFiltered(ctx, keys("we\"ird\\key"), "fl\"ag")
-                .replaceFirst("\"timestamp\":\\d+", "\"timestamp\":1"));
+        assertThat(json).isEqualTo(EvaluationContextSerializer.serializeFiltered(ctx, keys("we\"ird\\key")));
         FlagEvaluator.OBJECT_MAPPER.readTree(json); // valid JSON
     }
 
@@ -136,11 +135,11 @@ class WasmBoundaryTest {
         MutableContext ctx = new MutableContext("u");
         ctx.add("blob", "x".repeat(10_000));
         ContextWriter w = new ContextWriter(16);
-        ContextWriter.Plan plan = new ContextWriter.Plan("f", keys("blob"));
-        int big = w.write(plan, ctx, 1);
+        ContextWriter.Plan plan = new ContextWriter.Plan(keys("blob"));
+        int big = w.write(plan, ctx);
         assertThat(big).isGreaterThan(10_000);
         byte[] grown = w.buffer();
-        int small = w.write(new ContextWriter.Plan("f", keys()), ctx, 1);
+        int small = w.write(new ContextWriter.Plan(keys("targetingKey")), ctx);
         assertThat(small).isLessThan(100);
         assertThat(w.buffer()).isSameAs(grown);
     }

@@ -928,7 +928,7 @@ impl FlagEvaluator {
             }
             Ctx::Data(data, arena) => {
                 let data = if needs_enrichment {
-                    Self::enrich_data(flag_key, data, arena)
+                    Self::enrich_data(flag_key, data, crate::get_current_time() as i64, arena)
                 } else {
                     data
                 };
@@ -1196,6 +1196,7 @@ impl FlagEvaluator {
     fn enrich_data<'a>(
         flag_key: &str,
         context: &'a DataValue<'a>,
+        timestamp: i64,
         arena: &'a Bump,
     ) -> &'a DataValue<'a> {
         let entries = context.as_object().unwrap_or(&[]);
@@ -1210,10 +1211,7 @@ impl FlagEvaluator {
         }
         let flagd = arena.object(&[
             ("flagKey", DataValue::String(arena.alloc_str(flag_key))),
-            (
-                "timestamp",
-                DataValue::from_i64(crate::get_current_time() as i64),
-            ),
+            ("timestamp", DataValue::from_i64(timestamp)),
         ]);
         out.push(("$flagd", *flagd));
         if !has_targeting_key {
@@ -1360,10 +1358,21 @@ impl FlagEvaluator {
     /// (plus the error message, if any) instead of an [`EvaluationResult`].
     /// No value or metadata is cloned.
     ///
+    /// The context is always enriched here: `$flagd.flagKey` from the flag,
+    /// `$flagd.timestamp` = `timestamp` (Unix seconds, given by the caller,
+    /// so the WASM module needs no clock import), a `$flagd` of the caller
+    /// replaced, and `targetingKey: ""` added when absent. Hosts send the
+    /// context without `$flagd`.
+    ///
     /// A host rebuilds the result from the code and [`Self::variant_table`].
-    pub fn evaluate_flag_by_index_bin(&self, index: u32, context: &str) -> BinaryResult {
+    pub fn evaluate_flag_by_index_bin(
+        &self,
+        index: u32,
+        context: &str,
+        timestamp: i64,
+    ) -> BinaryResult {
         let mut message = String::new();
-        let code = self.evaluate_by_index_into(index, context, &mut message);
+        let code = self.evaluate_by_index_into(index, context, timestamp, &mut message);
         BinaryResult {
             code,
             message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
@@ -1376,6 +1385,7 @@ impl FlagEvaluator {
         &self,
         index: u32,
         context: &str,
+        timestamp: i64,
         message: &mut String,
     ) -> u32 {
         // The same checks in the same order as `evaluate_flag_by_index_str`.
@@ -1390,7 +1400,7 @@ impl FlagEvaluator {
         if self.state.is_none() {
             // Unreachable: plans exist only with a state. Parse first, as
             // the JSON path does, so a bad context still reports that.
-            return with_arena(|arena| match parse_context(context, false, arena) {
+            return with_arena(|arena| match parse_context(context, true, arena) {
                 Err(e) => emit(&BinaryResult::from_variantless(e), message),
                 Ok(_) => emit_error(
                     &ResolutionReason::Error,
@@ -1400,21 +1410,22 @@ impl FlagEvaluator {
                 ),
             });
         }
-        self.evaluate_plan_into(plan, context, message)
+        self.evaluate_plan_into(plan, context, timestamp, message)
     }
 
-    /// Evaluates a [`BinaryPlan`] against a context given as JSON text
-    /// (enriched unless it carries `$flagd`): the code, and the message, if
-    /// any, appended to `message`.
+    /// Evaluates a [`BinaryPlan`] against a context given as JSON text,
+    /// always enriched (see [`Self::evaluate_flag_by_index_bin`]): the code,
+    /// and the message, if any, appended to `message`.
     pub(crate) fn evaluate_plan_into(
         &self,
         plan: &BinaryPlan,
         context: &str,
+        timestamp: i64,
         message: &mut String,
     ) -> u32 {
         with_arena(|arena| {
-            let (data, needs_enrichment) = match parse_context(context, false, arena) {
-                Ok(parsed) => parsed,
+            let data = match parse_context(context, true, arena) {
+                Ok((data, _)) => data,
                 Err(e) => return emit(&BinaryResult::from_variantless(e), message),
             };
             let (logic, on_null, on_empty) = match &plan.rule {
@@ -1425,11 +1436,7 @@ impl FlagEvaluator {
                     on_empty,
                 } => (logic, on_null, on_empty),
             };
-            let data = if needs_enrichment {
-                Self::enrich_data(&plan.key, data, arena)
-            } else {
-                data
-            };
+            let data = Self::enrich_data(&plan.key, data, timestamp, arena);
             let selected = match self.logic.engine().evaluate(logic, data, arena) {
                 Ok(selected) => selected,
                 Err(e) => {
@@ -1484,7 +1491,8 @@ impl FlagEvaluator {
     }
 
     /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
-    /// sorted variant names. The compile cache keeps a [`BinaryPlan`] per
+    /// sorted variant names and the `$flagd.timestamp` (the context is always
+    /// enriched, as in [`Self::evaluate_flag_by_index_bin`]). The compile cache keeps a [`BinaryPlan`] per
     /// flag instead, which skips this per-call preparation.
     pub fn evaluate_detached_bin(
         &self,
@@ -1492,11 +1500,12 @@ impl FlagEvaluator {
         flag_key: &str,
         variant_names: &[String],
         context: &str,
+        timestamp: i64,
     ) -> BinaryResult {
         let plan =
             BinaryPlan::with_names(self.logic.engine(), flag, flag_key, variant_names.into());
         let mut message = String::new();
-        let code = self.evaluate_plan_into(&plan, context, &mut message);
+        let code = self.evaluate_plan_into(&plan, context, timestamp, &mut message);
         BinaryResult {
             code,
             message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),

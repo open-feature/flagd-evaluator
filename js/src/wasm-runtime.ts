@@ -13,6 +13,8 @@ export interface WasmExports {
     flagIndex: number,
     contextPtr: number,
     contextLen: number,
+    /** Unix seconds: the core sets `$flagd.timestamp` to it. */
+    timestamp: bigint,
   ) => number;
   variant_table: () => bigint;
   binary_result_message: () => bigint;
@@ -111,10 +113,6 @@ function buildImports(
     string,
     Record<string, (...args: number[]) => number | bigint | void>
   > = {
-    host: {
-      get_current_time_unix_seconds: () =>
-        BigInt(Math.floor(Date.now() / 1000)),
-    },
     __wbindgen_placeholder__: {
       __wbg_getRandomValues_: (
         _self: number,

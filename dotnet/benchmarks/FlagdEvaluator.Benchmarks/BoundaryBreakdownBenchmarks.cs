@@ -24,7 +24,7 @@ public class BoundaryBreakdownBenchmarks
     private Eval.WasmRuntime _runtime = null!;
     private Store _store = null!;
     private Memory _memory = null!;
-    private Func<int, int, int, int> _evaluateByIndexBin = null!;
+    private Func<int, int, int, long, int> _evaluateByIndexBin = null!;
     private Action<int, int> _dealloc = null!;
     private Func<int> _cacheLen = null!;
     private int _ctxPtr;
@@ -50,7 +50,7 @@ public class BoundaryBreakdownBenchmarks
         _memory = instance.GetMemory("memory")!;
         var alloc = instance.GetFunction<int, int>("alloc")!;
         _dealloc = instance.GetAction<int, int>("dealloc")!;
-        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin")!;
+        _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")!;
         var variantTable = instance.GetFunction<long>("variant_table")!;
         _cacheLen = instance.GetFunction<int>("cache_len")!;
         var updateState = instance.GetFunction<int, int, long>("update_state")!;
@@ -61,12 +61,12 @@ public class BoundaryBreakdownBenchmarks
         long packed = updateState(cfgPtr, config.Length);
         var update = JsonSerializer.Deserialize<Eval.UpdateStateResult>(Read(packed))!;
         _flagIndex = (int)update.FlagIndices!["targeted-access"];
-        var required = new Eval.ContextFilter("targeted-access", update.RequiredContextKeys!["targeted-access"]);
+        var required = new Eval.ContextFilter(update.RequiredContextKeys!["targeted-access"]);
 
         _ctxPtr = alloc(1024 * 1024);
         _ctxBytes = SerializeFilteredToArray(_small, required);
         _ctxBytes.CopyTo(_memory.GetSpan(_ctxPtr, _ctxBytes.Length));
-        _code = _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length);
+        _code = _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length, Timestamp);
         long table = variantTable();
         int tablePtr = (int)((ulong)table >> 32);
         int tableLen = (int)((ulong)table & 0xFFFFFFFFL);
@@ -83,6 +83,8 @@ public class BoundaryBreakdownBenchmarks
     }
 
     private Eval.ContextFilter _required = null!;
+
+    private const long Timestamp = 1_765_000_000;
 
     private static byte[] SerializeFilteredToArray(Dictionary<string, object?> ctx, Eval.ContextFilter required) =>
         Eval.ContextSerializer.SerializeFiltered(ctx, required).ToArray();
@@ -117,7 +119,7 @@ public class BoundaryBreakdownBenchmarks
     [Benchmark]
     public int Step1_SerializeFiltered() => Eval.ContextSerializer.SerializeFiltered(_small, _required).Length;
 
-    /// <summary>Part of step 1: the $flagd.timestamp clock read.</summary>
+    /// <summary>Part of step 3: the $flagd.timestamp clock read (an export argument).</summary>
     [Benchmark]
     public long Step1_Timestamp() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -149,12 +151,12 @@ public class BoundaryBreakdownBenchmarks
 
     /// <summary>Step 3: evaluate_by_index_bin (1 crossing, no result memory).</summary>
     [Benchmark]
-    public int Step3_WasmCall() => _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length);
+    public int Step3_WasmCall() => _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length, Timestamp);
 
     /// <summary>Step 3+4 as the wrapper does it: evaluate_by_index_bin, then the result rebuilt from the code.</summary>
     [Benchmark]
     public Eval.EvaluationResult Step4_WasmCall_Decode() =>
-        Eval.BinaryResult.Decode(_evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length), _entry, _noMessage);
+        Eval.BinaryResult.Decode(_evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length, Timestamp), _entry, _noMessage);
 
     /// <summary>Step 4: the result rebuilt from the code and the flag's variant table entry.</summary>
     [Benchmark]

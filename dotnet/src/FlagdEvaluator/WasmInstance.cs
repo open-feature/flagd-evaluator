@@ -22,14 +22,14 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int, long> _updateState;
 
     // Binary result exports (see "Binary Evaluation Result" in ARCHITECTURE.md)
-    private readonly Func<int, int, int, int> _evaluateByIndexBin;
+    private readonly Func<int, int, int, long, int> _evaluateByIndexBin;
     private readonly Func<long> _variantTable;
     private readonly Func<long> _binaryResultMessage;
 
     // Compile-cache exports; null unless compile-cache mode is enabled
     private readonly Func<int, int, long>? _prepareFlags;
-    private readonly Func<long, int, int, int>? _evalCachedBin;
-    private readonly Func<long, int, int, int, int, int>? _evalCompileBin;
+    private readonly Func<long, int, int, long, int>? _evalCachedBin;
+    private readonly Func<long, int, int, int, int, long, int>? _evalCompileBin;
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
 
@@ -59,7 +59,7 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'dealloc' export");
         _updateState = instance.GetFunction<int, int, long>("update_state")
             ?? throw new EvaluatorException("WASM module missing 'update_state' export");
-        _evaluateByIndexBin = instance.GetFunction<int, int, int, int>("evaluate_by_index_bin")
+        _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_bin' export");
         _variantTable = instance.GetFunction<long>("variant_table")
             ?? throw new EvaluatorException("WASM module missing 'variant_table' export");
@@ -71,9 +71,9 @@ internal sealed class WasmInstance : IDisposable
             const string missing = "WASM module missing compile-cache export ";
             _prepareFlags = instance.GetFunction<int, int, long>("prepare_flags")
                 ?? throw new EvaluatorException(missing + "'prepare_flags'");
-            _evalCachedBin = instance.GetFunction<long, int, int, int>("eval_cached_bin")
+            _evalCachedBin = instance.GetFunction<long, int, int, long, int>("eval_cached_bin")
                 ?? throw new EvaluatorException(missing + "'eval_cached_bin'");
-            _evalCompileBin = instance.GetFunction<long, int, int, int, int, int>("eval_compile_bin")
+            _evalCompileBin = instance.GetFunction<long, int, int, int, int, long, int>("eval_compile_bin")
                 ?? throw new EvaluatorException(missing + "'eval_compile_bin'");
             _clearCache = instance.GetFunction<int>("clear_cache")
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
@@ -119,11 +119,14 @@ internal sealed class WasmInstance : IDisposable
     internal EvaluationResult CallEvaluateByIndexBinary(uint flagIndex, ReadOnlySpan<byte> context, FlagTableEntry entry)
     {
         var (contextPtr, contextLen) = WriteContext(context);
-        int code = _evaluateByIndexBin((int)flagIndex, contextPtr, contextLen);
+        int code = _evaluateByIndexBin((int)flagIndex, contextPtr, contextLen, NowSeconds());
         return BinaryResult.Decode(code, entry, _readMessage ??= ReadBinaryMessage);
     }
 
     private Func<string>? _readMessage;
+
+    /// <summary>The current Unix time in seconds: the module sets <c>$flagd.timestamp</c> to it.</summary>
+    private static long NowSeconds() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
     /// <summary>
     /// The error message of the last binary result: a module-owned buffer, not freed, valid until
@@ -199,7 +202,8 @@ internal sealed class WasmInstance : IDisposable
         ClearCacheIfStale(generation, limit);
 
         var (contextPtr, contextLen) = WriteContext(context);
-        int code = _evalCachedBin((long)entry.Hash, contextPtr, contextLen);
+        long now = NowSeconds();
+        int code = _evalCachedBin((long)entry.Hash, contextPtr, contextLen, now);
         if (code != BinaryResult.CacheMiss)
             return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
@@ -207,7 +211,7 @@ internal sealed class WasmInstance : IDisposable
         WriteBytes(flagPtr, entry.Payload);
         try
         {
-            code = _evalCompileBin((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen);
+            code = _evalCompileBin((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen, now);
             _cacheCount++;
         }
         finally

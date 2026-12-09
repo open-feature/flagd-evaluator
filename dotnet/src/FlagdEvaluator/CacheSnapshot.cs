@@ -50,7 +50,7 @@ internal sealed class CacheSnapshot
         {
             foreach (var (flagKey, keys) in result.RequiredContextKeys)
             {
-                filters[flagKey] = new ContextFilter(flagKey, keys);
+                filters[flagKey] = new ContextFilter(keys);
             }
         }
 

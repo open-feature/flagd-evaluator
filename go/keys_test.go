@@ -40,7 +40,7 @@ func newKeyEvaluator(t testing.TB, opts []Option, config string) *FlagEvaluator 
 // weirdKeys need JSON escaping (or are multi-byte UTF-8).
 var weirdKeys = []string{`we"ird`, `back\slash`, "new\nline", "tab\tctl\x01\x1f", "ünï €🚀", `"`, `\`}
 
-// weirdFlagKey needs escaping where the host writes it into the context ($flagd.flagKey).
+// weirdFlagKey needs escaping in the variant table and in $flagd.flagKey (written by the module).
 const weirdFlagKey = "fl\"ag\\ \n ü"
 
 // weirdKeyConfig has one flag per weird context key ("k0", "k1", ...): "on"
@@ -224,7 +224,7 @@ func TestLongFlagKeyEvaluates(t *testing.T) {
 		// computed var path: no required keys, the whole context
 		long + "-computed": map[string]any{"state": "ENABLED", "defaultVariant": "off", "variants": map[string]any{"on": "on", "off": "off"},
 			"targeting": map[string]any{"if": []any{map[string]any{"==": []any{map[string]any{"var": map[string]any{"cat": []any{"ro", "le"}}}, "admin"}}, "on", "off"}}},
-		// $flagd.flagKey written by the host
+		// $flagd.flagKey written by the module
 		long + "-flagkey": map[string]any{"state": "ENABLED", "defaultVariant": "off", "variants": map[string]any{"on": "on", "off": "off"},
 			"targeting": map[string]any{"if": []any{map[string]any{"==": []any{map[string]any{"var": "$flagd.flagKey"}, long + "-flagkey"}}, "on", "off"}}},
 	}

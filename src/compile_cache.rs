@@ -216,21 +216,28 @@ pub fn eval_cached(hash: u64, context: &str) -> Option<EvaluationResult> {
     })
 }
 
-/// [`eval_cached`] as a binary result (see [`crate::binary_result`]).
-pub fn eval_cached_bin(hash: u64, context: &str) -> Option<BinaryResult> {
+/// [`eval_cached`] as a binary result (see [`crate::binary_result`]), the
+/// context always enriched with `$flagd.timestamp` = `timestamp` (see
+/// `FlagEvaluator::evaluate_flag_by_index_bin`).
+pub fn eval_cached_bin(hash: u64, context: &str, timestamp: i64) -> Option<BinaryResult> {
     let mut message = String::new();
-    let code = eval_cached_into(hash, context, &mut message)?;
+    let code = eval_cached_into(hash, context, timestamp, &mut message)?;
     Some(with_message(code, message))
 }
 
 /// [`eval_cached_bin`] writing the message, if any, into `message`.
-pub(crate) fn eval_cached_into(hash: u64, context: &str, message: &mut String) -> Option<u32> {
+pub(crate) fn eval_cached_into(
+    hash: u64,
+    context: &str,
+    timestamp: i64,
+    message: &mut String,
+) -> Option<u32> {
     CACHE.with(|c| {
         let c = c.borrow();
         let cached = c.flags.get(&hash)?;
         Some(
             c.evaluator
-                .evaluate_plan_into(&cached.plan, context, message),
+                .evaluate_plan_into(&cached.plan, context, timestamp, message),
         )
     })
 }
@@ -248,10 +255,11 @@ pub fn eval_compile(hash: u64, payload: &str, context: &str) -> EvaluationResult
     }
 }
 
-/// [`eval_compile`] as a binary result (see [`crate::binary_result`]).
-pub fn eval_compile_bin(hash: u64, payload: &str, context: &str) -> BinaryResult {
+/// [`eval_compile`] as a binary result (see [`crate::binary_result`]), the
+/// context always enriched as in [`eval_cached_bin`].
+pub fn eval_compile_bin(hash: u64, payload: &str, context: &str, timestamp: i64) -> BinaryResult {
     let mut message = String::new();
-    let code = eval_compile_into(hash, payload, context, &mut message);
+    let code = eval_compile_into(hash, payload, context, timestamp, &mut message);
     with_message(code, message)
 }
 
@@ -260,13 +268,14 @@ pub(crate) fn eval_compile_into(
     hash: u64,
     payload: &str,
     context: &str,
+    timestamp: i64,
     message: &mut String,
 ) -> u32 {
     match compile(hash, payload) {
         Ok(cached) => CACHE.with(|c| {
             c.borrow()
                 .evaluator
-                .evaluate_plan_into(&cached.plan, context, message)
+                .evaluate_plan_into(&cached.plan, context, timestamp, message)
         }),
         Err(e) => {
             let result = BinaryResult::from_variantless(e);

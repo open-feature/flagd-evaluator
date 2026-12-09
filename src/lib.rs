@@ -107,20 +107,6 @@ mod wasm_evaluator {
 
 // Import optional host function for getting current time
 // If the host doesn't provide this, we'll fall back to a default value
-#[cfg(target_family = "wasm")]
-#[link(wasm_import_module = "host")]
-extern "C" {
-    /// Gets the current Unix timestamp in seconds from the host environment.
-    ///
-    /// This function should be provided by the host (e.g., Java/Endive) to supply
-    /// the current time for $flagd.timestamp context enrichment.
-    ///
-    /// # Returns
-    /// Unix timestamp in seconds since epoch (1970-01-01 00:00:00 UTC)
-    #[link_name = "get_current_time_unix_seconds"]
-    fn host_get_current_time() -> u64;
-}
-
 /// Initialize panic hook to prevent unreachable instructions in WASM
 fn init_panic_hook() {
     PANIC_HOOK_INIT.call_once(|| {
@@ -161,24 +147,19 @@ pub mod types;
 pub mod validation;
 pub mod yaml;
 
-/// Gets the current Unix timestamp in seconds.
+/// Gets the current Unix timestamp in seconds, for `$flagd.timestamp` on the
+/// Rust API paths that enrich the context themselves (`evaluate_flag`, ...).
 ///
-/// This function attempts to call the host-provided `get_current_time_unix_seconds` function.
-/// If the host doesn't provide this function (linking error), or if calling it fails,
-/// it defaults to returning 0.
-///
-/// # Returns
-/// Unix timestamp in seconds, or 0 if unavailable
+/// The WASM module has no clock: its evaluation exports take the timestamp
+/// from the host as an argument, so this returns 0 in a WASM build (reached
+/// only by `prepare_flags` folding rules that read no data).
 pub fn get_current_time() -> u64 {
     #[cfg(target_family = "wasm")]
     {
-        // In WASM, try to call the host function
-        // If it's not provided, this will cause a link error that we catch
-        std::panic::catch_unwind(|| unsafe { host_get_current_time() }).unwrap_or(0)
+        0
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        // In native code (tests, CLI), use SystemTime
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -415,9 +396,8 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 
 /// Evaluates a feature flag by numeric index and returns a binary result.
 ///
-/// The evaluation of [`FlagEvaluator::evaluate_flag_by_index_str`] (the
-/// context is used as given when it has `$flagd`, else filtered and enriched),
-/// packed into one `i32`: no result memory is allocated and nothing has to be
+/// The evaluation of [`FlagEvaluator::evaluate_flag_by_index_bin`], packed
+/// into one `i32`: no result memory is allocated and nothing has to be
 /// freed. The bit layout is documented in [`binary_result`] and
 /// ARCHITECTURE.md.
 ///
@@ -425,6 +405,11 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 /// [`variant_table`] after each `update_state`. When the code has bit 30
 /// (`HAS_MESSAGE`) set, the host reads the error message with
 /// [`binary_result_message`] before its next evaluation call.
+///
+/// The host sends the context **without** `$flagd` (a caller's `$flagd` is
+/// replaced anyway) and passes the current Unix time in seconds as
+/// `timestamp`: the module adds `$flagd.flagKey`, `$flagd.timestamp` and, if
+/// absent, `targetingKey: ""`. The module has no clock import.
 ///
 /// # Safety
 /// The caller must ensure `context_ptr` points to `context_len` readable bytes
@@ -435,6 +420,7 @@ pub extern "C" fn evaluate_by_index_bin(
     flag_index: u32,
     context_ptr: *const u8,
     context_len: u32,
+    timestamp: i64,
 ) -> u32 {
     run_binary(|message| {
         wasm_evaluator::with_evaluator(|eval| {
@@ -455,7 +441,7 @@ pub extern "C" fn evaluate_by_index_bin(
                     return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
                 }
             };
-            eval.evaluate_by_index_into(flag_index, context, message)
+            eval.evaluate_by_index_into(flag_index, context, timestamp, message)
         })
     })
 }
@@ -539,7 +525,12 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 /// `context_ptr` must point to `context_len` readable bytes (or be null).
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len: u32) -> u32 {
+pub extern "C" fn eval_cached_bin(
+    hash: u64,
+    context_ptr: *const u8,
+    context_len: u32,
+    timestamp: i64,
+) -> u32 {
     run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
         let context = match unsafe { context_from_memory(context_ptr, context_len) } {
@@ -548,7 +539,8 @@ pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len
                 return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
             }
         };
-        compile_cache::eval_cached_into(hash, context, message).unwrap_or(binary_result::CACHE_MISS)
+        compile_cache::eval_cached_into(hash, context, timestamp, message)
+            .unwrap_or(binary_result::CACHE_MISS)
     })
 }
 
@@ -566,6 +558,7 @@ pub extern "C" fn eval_compile_bin(
     flag_len: u32,
     context_ptr: *const u8,
     context_len: u32,
+    timestamp: i64,
 ) -> u32 {
     run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
@@ -589,7 +582,7 @@ pub extern "C" fn eval_compile_bin(
                 return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
             }
         };
-        compile_cache::eval_compile_into(hash, payload, context, message)
+        compile_cache::eval_compile_into(hash, payload, context, timestamp, message)
     })
 }
 
@@ -1349,9 +1342,14 @@ mod wasm_tests {
             serde_json::to_value(eval.variant_table()).unwrap()
         });
         let code = if context.is_empty() {
-            evaluate_by_index_bin(index, std::ptr::null(), 0)
+            evaluate_by_index_bin(index, std::ptr::null(), 0, crate::get_current_time() as i64)
         } else {
-            evaluate_by_index_bin(index, context.as_ptr(), context.len() as u32)
+            evaluate_by_index_bin(
+                index,
+                context.as_ptr(),
+                context.len() as u32,
+                crate::get_current_time() as i64,
+            )
         };
         let message = binary_message();
         let empty = json!({"key": "", "variants": []});
@@ -1544,7 +1542,7 @@ mod wasm_tests {
         };
 
         // Before update_state: an error with a message, and an empty table.
-        let code = evaluate_by_index_bin(0, std::ptr::null(), 0);
+        let code = evaluate_by_index_bin(0, std::ptr::null(), 0, crate::get_current_time() as i64);
         assert_ne!(code & HAS_MESSAGE, 0);
         assert_eq!(
             message(),
@@ -1577,7 +1575,12 @@ mod wasm_tests {
 
         let ctx =
             r#"{"role": "admin", "targetingKey": "", "$flagd": {"flagKey": "f", "timestamp": 1}}"#;
-        let code = evaluate_by_index_bin(index, ctx.as_ptr(), ctx.len() as u32);
+        let code = evaluate_by_index_bin(
+            index,
+            ctx.as_ptr(),
+            ctx.len() as u32,
+            crate::get_current_time() as i64,
+        );
         assert_eq!(
             code,
             1 | (2 << REASON_SHIFT),
@@ -1586,11 +1589,21 @@ mod wasm_tests {
         assert_eq!(message(), "", "no message after a success");
 
         let ctx = r#"{"role": "user"}"#;
-        let code = evaluate_by_index_bin(index, ctx.as_ptr(), ctx.len() as u32);
+        let code = evaluate_by_index_bin(
+            index,
+            ctx.as_ptr(),
+            ctx.len() as u32,
+            crate::get_current_time() as i64,
+        );
         assert_eq!(code, (1 << REASON_SHIFT), "DEFAULT, variant 'off'");
 
         let bad = "{nope";
-        let code = evaluate_by_index_bin(index, bad.as_ptr(), bad.len() as u32);
+        let code = evaluate_by_index_bin(
+            index,
+            bad.as_ptr(),
+            bad.len() as u32,
+            crate::get_current_time() as i64,
+        );
         assert_eq!(code & VARIANT_MASK, NO_VARIANT);
         assert_ne!(code & HAS_MESSAGE, 0);
         let expected =
@@ -2054,7 +2067,12 @@ mod adversarial_wasm_tests {
         let over_limit = (limits::MAX_CONTEXT_BYTES + 1) as u32;
 
         // The only flag has index 0.
-        let code = evaluate_by_index_bin(0, tiny_ctx.as_ptr(), over_limit);
+        let code = evaluate_by_index_bin(
+            0,
+            tiny_ctx.as_ptr(),
+            over_limit,
+            crate::get_current_time() as i64,
+        );
         let message = BINARY_MESSAGE.with(|m| m.borrow().clone());
 
         assert_eq!(

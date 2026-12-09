@@ -187,6 +187,32 @@ public class GoldenResultsTests(ITestOutputHelper output)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void ReplacesACallersFlagdAndSendsKeysThatStartWithFlagd(bool cache)
+    {
+        // Known required keys (the filtered path); "$flagdUser" is a user key.
+        using var ev = New(cache);
+        var update = ev.UpdateState("""
+            {"flags": {"f": {"state": "ENABLED", "defaultVariant": "off",
+              "variants": {"on": "on", "off": "off"},
+              "targeting": {"if": [{"and": [
+                {"==": [{"var": "$flagd.flagKey"}, "f"]},
+                {">": [{"var": "$flagd.timestamp"}, 1700000000]},
+                {"==": [{"var": "targetingKey"}, ""]},
+                {"==": [{"var": "$flagdUser"}, "u"]}]}, "on", "off"]}}}}
+            """);
+        update.Success.Should().BeTrue();
+        var spoofed = new Dictionary<string, object?>
+        {
+            ["$flagd"] = new Dictionary<string, object?> { ["flagKey"] = "spoofed", ["timestamp"] = 1 },
+            ["$flagdUser"] = "u",
+        };
+        ev.EvaluateFlag("f", spoofed).Variant.Should().Be("on");
+        ev.EvaluateFlag("f", new() { ["$flagdUser"] = "v" }).Variant.Should().Be("off");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void BinaryResultMetadataIsACopyPerResult(bool cache)
     {
         using var ev = New(cache);

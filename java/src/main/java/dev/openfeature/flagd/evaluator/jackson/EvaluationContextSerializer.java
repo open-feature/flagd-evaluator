@@ -49,58 +49,35 @@ public class EvaluationContextSerializer extends JsonSerializer<EvaluationContex
         new com.fasterxml.jackson.core.JsonFactory();
 
     /**
-     * Serializes a filtered subset of the evaluation context with $flagd enrichment.
-     *
-     * <p>Only includes the specified required keys from the context, plus the
-     * {@code $flagd} enrichment object and {@code targetingKey}. This dramatically
-     * reduces the serialized size for large contexts where the targeting rule only
-     * references a few fields.
+     * Serializes a filtered subset of the evaluation context: only the specified required keys
+     * (the flag's targeting rule references), in their iteration order; a missing value is left
+     * out. {@code targetingKey} is read from {@link EvaluationContext#getTargetingKey()} when it
+     * is not an attribute. No {@code $flagd} is written and an unset {@code targetingKey} is not
+     * defaulted: the WASM module adds both.
      *
      * @param ctx          the evaluation context to filter and serialize
      * @param requiredKeys the set of context keys that the targeting rule references
-     * @param flagKey      the flag key (for $flagd.flagKey enrichment)
-     * @return the filtered, enriched JSON string
+     * @return the filtered JSON string
      * @throws IOException if serialization fails
      */
-    public static String serializeFiltered(
-            EvaluationContext ctx,
-            Set<String> requiredKeys,
-            String flagKey) throws IOException {
+    public static String serializeFiltered(EvaluationContext ctx, Set<String> requiredKeys) throws IOException {
         ByteArrayOutputStream buffer = FILTERED_BUFFER.get();
         buffer.reset();
 
         try (JsonGenerator gen = SHARED_JSON_FACTORY.createGenerator(buffer)) {
             gen.writeStartObject();
-
-            // Write only the required keys from the context
             for (String key : requiredKeys) {
-                // Skip $flagd — we add it ourselves below
-                if (key.startsWith("$flagd")) {
-                    continue;
+                if ("$flagd".equals(key)) {
+                    continue; // added by the module
                 }
                 Value value = ctx.getValue(key);
                 if (value != null) {
                     gen.writeFieldName(key);
                     writeValue(gen, value);
-                } else if ("targetingKey".equals(key)) {
-                    // targetingKey defaults to empty string if not in context
-                    String tk = ctx.getTargetingKey();
-                    gen.writeStringField("targetingKey", tk != null ? tk : "");
+                } else if ("targetingKey".equals(key) && ctx.getTargetingKey() != null) {
+                    gen.writeStringField("targetingKey", ctx.getTargetingKey());
                 }
             }
-
-            // Ensure targetingKey is always present
-            if (!requiredKeys.contains("targetingKey")) {
-                String tk = ctx.getTargetingKey();
-                gen.writeStringField("targetingKey", tk != null ? tk : "");
-            }
-
-            // Add $flagd enrichment
-            gen.writeObjectFieldStart("$flagd");
-            gen.writeStringField("flagKey", flagKey);
-            gen.writeNumberField("timestamp", System.currentTimeMillis() / 1000);
-            gen.writeEndObject();
-
             gen.writeEndObject();
         }
 

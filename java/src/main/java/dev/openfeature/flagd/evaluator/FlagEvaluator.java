@@ -5,7 +5,6 @@ import run.endive.runtime.Instance;
 import run.endive.runtime.Memory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationContextSerializer;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationResultDeserializer;
@@ -210,7 +209,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 Integer index = flagIndices.get(key);
                 Set<String> required = requiredContextKeys.get(key);
                 plans.put(key, new FlagPlan(index != null ? index : -1,
-                        required != null ? new ContextWriter.Plan(key, required) : null,
+                        required != null ? new ContextWriter.Plan(required) : null,
                         binaryFlags != null ? binaryFlags.get(key) : null));
             }
             return plans;
@@ -630,8 +629,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return (EvaluationResult<T>) (EvaluationResult<?>) cached;
         }
 
-        // The WASM module enriches a context without $flagd itself; a caller's $flagd is dropped,
-        // as the module would replace it.
+        // Sent as given: the WASM module adds $flagd (replacing a caller's) and targetingKey.
         byte[] contextBytes = rawContext(contextJson);
 
         // Compile-cache mode (after the first successful update): host-held state
@@ -674,24 +672,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
-    /**
-     * The UTF-8 bytes of a raw JSON context, without a top-level {@code $flagd} (the module
-     * replaces a caller's {@code $flagd}, and treats a context with one as already enriched).
-     */
-    private static byte[] rawContext(String contextJson) throws EvaluatorException {
+    /** The UTF-8 bytes of a raw JSON context (the module replaces a caller's {@code $flagd}). */
+    private static byte[] rawContext(String contextJson) {
         if (contextJson == null || contextJson.isEmpty()) {
             return EMPTY_BYTES;
-        }
-        if (contextJson.contains("$flagd")) {
-            try {
-                JsonNode node = OBJECT_MAPPER.readTree(contextJson);
-                if (node instanceof ObjectNode && node.has("$flagd")) {
-                    ((ObjectNode) node).remove("$flagd");
-                    return OBJECT_MAPPER.writeValueAsBytes(node);
-                }
-            } catch (java.io.IOException e) {
-                // Malformed JSON: the module reports it as PARSE_ERROR.
-            }
         }
         return contextJson.getBytes(StandardCharsets.UTF_8);
     }
@@ -704,7 +688,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throws EvaluatorException {
         try {
             long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
-            int code = (int) inst.evaluateByIndexBinFunction.apply(plan.index, contextPtr, contextLen)[0];
+            int code = (int) inst.evaluateByIndexBinFunction.apply(
+                    plan.index, contextPtr, contextLen, nowSeconds())[0];
             return binaryResult(inst, code, plan.binary);
         } catch (RuntimeException e) {
             throw new EvaluatorException("Failed to evaluate flag by index: " + plan.index, e);
@@ -740,20 +725,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Writes the flag's enriched context ({@code $flagd} and {@code targetingKey}) into the
-     * instance's host buffer, filtered to the flag's required keys when they are known, else in
-     * full, and copies it into the instance's pre-allocated WASM context buffer with one bulk
+     * Writes the flag's context into the instance's host buffer, filtered to the flag's required
+     * keys when they are known, else in full (the module adds {@code $flagd} and a default
+     * {@code targetingKey}), and copies it into the instance's pre-allocated WASM context buffer with one bulk
      * write.
      *
      * @return the context length in bytes
      */
-    private static int writeContext(WasmInstance inst, String flagKey, FlagPlan plan, EvaluationContext ctx)
+    private static int writeContext(WasmInstance inst, FlagPlan plan, EvaluationContext ctx)
             throws EvaluatorException {
-        long now = System.currentTimeMillis() / 1000;
-        int len = plan != null && plan.context != null
-                ? inst.context.write(plan.context, ctx, now)
-                : inst.context.writeFull(flagKey, ctx, now);
-        return copyContextIn(inst, len);
+        return copyContextIn(inst, plan != null && plan.context != null
+                ? inst.context.write(plan.context, ctx)
+                : inst.context.writeFull(ctx));
+    }
+
+    /** The current Unix time in seconds: {@code $flagd.timestamp}, set by the module. */
+    private static long nowSeconds() {
+        return System.currentTimeMillis() / 1000;
     }
 
     /** Copies the first {@code len} bytes of the instance's context buffer into WASM memory. */
@@ -847,11 +835,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     return flagNotFound(snap, flagKey);
                 }
 
-                // The context is enriched on the host ($flagd.flagKey, $flagd.timestamp,
-                // targetingKey) and filtered to the keys the targeting rule references when they
-                // are known, so the module uses it as given.
+                // The context is filtered to the keys the targeting rule references when they
+                // are known; the module adds $flagd.flagKey, $flagd.timestamp (passed as an
+                // argument) and a default targetingKey.
                 EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
-                return evaluateByIndex(plan, writeContext(inst, flagKey, plan, ctx), inst);
+                return evaluateByIndex(plan, writeContext(inst, plan, ctx), inst);
             } finally {
                 pool.add(inst);
             }
@@ -989,7 +977,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private int fillContext(WasmInstance inst, CacheSnapshot snap, String flagKey, EvaluationContext context)
             throws EvaluatorException {
         EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
-        return writeContext(inst, flagKey, snap.plans.get(flagKey), ctx);
+        return writeContext(inst, snap.plans.get(flagKey), ctx);
     }
 
     /**
@@ -1036,13 +1024,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
-        int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen)[0];
+        long now = nowSeconds();
+        int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen, now)[0];
         if (code == BinaryResult.CACHE_MISS) {
             long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
             try {
                 inst.memory.write((int) flagPtr, entry.payload);
                 code = (int) inst.evalCompileBinFunction.apply(
-                        entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen)[0];
+                        entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen, now)[0];
                 inst.cacheCount++;
             } finally {
                 inst.deallocFunction.apply(flagPtr, entry.payload.length);

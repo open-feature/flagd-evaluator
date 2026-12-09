@@ -172,7 +172,7 @@ public sealed partial class FlagEvaluator : IDisposable
             }
 
             snap.ContextFilters.TryGetValue(flagKey, out var filter);
-            var contextBytes = SerializeContext(flagKey, filter, context);
+            var contextBytes = SerializeContext(filter, context);
 
             var flagIndex = snap.FlagIndices[flagKey];
             var table = snap.VariantTable;
@@ -214,18 +214,17 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// Serializes the context, enriched with targetingKey and <c>$flagd</c> on the host: filtered
-    /// to the flag's required keys when known, else in full. An empty context is sent as none (the
-    /// module enriches it). The span points into a per-thread buffer, valid until the next
+    /// Serializes the context: filtered to the flag's required keys when known, else in full. An
+    /// empty context is sent as none. The module adds <c>$flagd</c> and a default targetingKey. The span points into a per-thread buffer, valid until the next
     /// serialization on this thread.
     /// </summary>
-    private static ReadOnlySpan<byte> SerializeContext(string flagKey, ContextFilter? filter, Dictionary<string, object?>? context)
+    private static ReadOnlySpan<byte> SerializeContext(ContextFilter? filter, Dictionary<string, object?>? context)
     {
         if (context == null || context.Count == 0)
             return ReadOnlySpan<byte>.Empty;
         if (filter != null)
             return ContextSerializer.SerializeFiltered(context, filter);
-        return ContextSerializer.SerializeEnriched(context, flagKey);
+        return ContextSerializer.SerializeFull(context);
     }
 
     /// <summary>Evaluates a boolean flag. Returns defaultValue on error or type mismatch.</summary>

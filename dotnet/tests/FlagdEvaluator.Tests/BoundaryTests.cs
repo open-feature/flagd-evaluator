@@ -58,7 +58,7 @@ public class BoundaryTests
     public void ContextJustBelowTheLimit_Evaluates(bool cache)
     {
         using var ev = New(cache, poolSize: 1);
-        // {"role":"<v>","targetingKey":"","$flagd":{"flagKey":"targeted","timestamp":N}} — leave room for the rest.
+        // {"role":"<v>"} — leave room for the rest.
         var ctx = new Dictionary<string, object?> { ["role"] = new string('x', MaxContextSize - 200) };
         ev.EvaluateFlag("targeted", ctx).Variant.Should().Be("denied");
     }
