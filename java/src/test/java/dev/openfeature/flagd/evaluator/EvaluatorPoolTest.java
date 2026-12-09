@@ -179,6 +179,45 @@ class EvaluatorPoolTest {
         }
     }
 
+    @Test
+    void compileCacheModeRecyclesAgainstWhatPrepareFlagsNeeded() throws Exception {
+        try (FlagEvaluator evaluator = evaluator(true, 1, 1)) {
+            int setup = evaluator.generationPages();
+            assertThat(evaluator.recyclePages()).isEqualTo(setup);
+
+            // A large configuration: prepare_flags needs several times the setup memory.
+            StringBuilder config = new StringBuilder("{\"flags\":{");
+            for (int i = 0; i < 15000; i++) {
+                if (i > 0) {
+                    config.append(',');
+                }
+                config.append("\"flag-").append(i).append("\":{\"state\":\"ENABLED\",\"defaultVariant\":\"a\",")
+                        .append("\"variants\":{\"a\":\"A\",\"b\":\"B\"},")
+                        .append("\"targeting\":{\"if\":[{\"==\":[{\"var\":\"k\"},\"v").append(i)
+                        .append("\"]},\"b\",null]}}");
+            }
+            config.append("}}");
+            evaluator.updateState(config.toString());
+            assertThat(evaluator.generationPages()).as("spawn still starts from the setup memory").isEqualTo(setup);
+            int reference = evaluator.recyclePages();
+            assertThat(reference).as("reference = pages prepare_flags needed").isGreaterThan(setup);
+            assertThat(evaluator.getPoolSize()).as("the loader is kept").isEqualTo(1);
+
+            // 1.5x the setup memory, and past 2x the setup memory but within 2x the reference: kept.
+            evaluator.growOneInstance(setup * 3 / 2);
+            assertThat(evaluator.getPoolSize()).isEqualTo(1);
+            evaluator.growOneInstance(2 * setup + 1);
+            assertThat(evaluator.getPoolSize()).isEqualTo(1);
+            assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
+
+            // Past 2x the reference: recycled on return, replaced on the next demand.
+            evaluator.growOneInstance(2 * reference + 1);
+            assertThat(evaluator.getPoolSize()).isZero();
+            assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
+            assertThat(evaluator.getPoolSize()).isEqualTo(1);
+        }
+    }
+
     // ── update ──────────────────────────────────────────────────────────
 
     @ParameterizedTest(name = "compileCache={0}")

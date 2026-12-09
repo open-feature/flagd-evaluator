@@ -137,7 +137,9 @@ flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's d
     call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods). The next
     caller that needs an instance spawns a replacement.
   - **Recycle.** An instance whose memory has grown past twice its generation's is retired when
-    it is returned (WASM memory never shrinks).
+    it is returned (WASM memory never shrinks). With the compile cache, the reference is the
+    larger of the setup memory and the memory `prepare_flags` needed for the current
+    configuration, so instances that hold a large compile cache are kept.
 - **Host-side answers.** `updateState` publishes an immutable snapshot with one volatile write:
   pre-evaluated results for static and disabled flags, each flag's index and required context
   keys, and the variant table. Static and disabled flags are returned from the snapshot without

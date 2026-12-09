@@ -159,14 +159,25 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final long id;
         final byte[] memory;
         final int pages;
+        /**
+         * The page count an instance is recycled against: {@code pages}, or in compile-cache mode
+         * the larger of {@code pages} and the pages {@code prepare_flags} needed for this
+         * generation, so instances holding a large compile cache are not retired over and over.
+         */
+        final int recyclePages;
         final CacheSnapshot cache;
         /** The update that created this generation (null for generation 0); set before publishing. */
         UpdateStateResult result;
 
         Generation(long id, byte[] memory, int pages, CacheSnapshot cache) {
+            this(id, memory, pages, pages, cache);
+        }
+
+        Generation(long id, byte[] memory, int pages, int recyclePages, CacheSnapshot cache) {
             this.id = id;
             this.memory = memory;
             this.pages = pages;
+            this.recyclePages = recyclePages;
             this.cache = cache;
         }
     }
@@ -547,13 +558,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Whether a free instance may serve again: it is at the current generation and its memory has
-     * not grown past {@value #RECYCLE_FACTOR} times its generation's (WASM memory never shrinks;
-     * retiring is the only way to give it back).
+     * not grown past {@value #RECYCLE_FACTOR} times its generation's recycle reference (WASM memory
+     * never shrinks; retiring is the only way to give it back). The reference is the generation's
+     * page count; in compile-cache mode, the larger of that and the pages {@code prepare_flags}
+     * needed for the generation.
      */
     private boolean reusable(WasmInstance inst) {
         return !inst.trapped
                 && inst.generation == current
-                && inst.memory.pages() <= RECYCLE_FACTOR * inst.generation.pages;
+                && inst.memory.pages() <= RECYCLE_FACTOR * inst.generation.recyclePages;
     }
 
     /** Returns an instance to the pool, or retires it when a call on it trapped. */
@@ -1065,7 +1078,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         CacheSnapshot cache = new CacheSnapshot(gen, base.preEvaluated, base.requiredContextKeys, base.flagIndices,
                 base.flagSetMetadata, Collections.unmodifiableMap(cacheFlags),
                 Collections.unmodifiableMap(new HashMap<>(hashes)), base.notFoundMetadata, binaryFlags);
-        Generation next = new Generation(gen, oldGen.memory, oldGen.pages, cache);
+        // Recycle reference: the setup memory, or what prepare_flags needed for this configuration
+        // (measured on the loader), whichever is larger.
+        Generation next = new Generation(gen, oldGen.memory, oldGen.pages,
+                Math.max(oldGen.pages, inst.memory.pages()), cache);
         next.result = result;
         return next;
     }
@@ -1278,6 +1294,24 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** Pages of linear memory of the current generation (tests). */
     int generationPages() {
         return current.pages;
+    }
+
+    /** The current generation's recycle reference in pages (tests). */
+    int recyclePages() {
+        return current.recyclePages;
+    }
+
+    /**
+     * Grows the memory of one free instance to {@code pages} and returns it to the pool, where it
+     * is recycled if it is now oversized (tests). Blocks evaluations while it runs.
+     */
+    void growOneInstance(int pages) throws EvaluatorException {
+        List<WasmInstance> instances = drainPool();
+        Memory memory = instances.get(0).memory;
+        if (pages > memory.pages()) {
+            memory.grow(pages - memory.pages());
+        }
+        pool.putAll(instances);
     }
 
     /** Retires the free instances; instances in use are retired when they are returned. */
