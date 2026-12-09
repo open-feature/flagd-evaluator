@@ -150,6 +150,7 @@ fn init_panic_hook() {
     });
 }
 
+pub mod binary_context;
 pub mod binary_result;
 pub mod compile_cache;
 pub mod error;
@@ -456,6 +457,50 @@ pub extern "C" fn evaluate_by_index_bin(
                 }
             };
             eval.evaluate_by_index_into(flag_index, context, message)
+        })
+    })
+}
+
+/// [`evaluate_by_index_bin`] with a binary context (prototype, see
+/// [`binary_context`]) instead of JSON, for flags with required context
+/// keys. Flags without (they read the full context) return a GENERAL error:
+/// evaluate them with [`evaluate_by_index_bin`].
+///
+/// # Safety
+/// The caller must ensure `context_ptr` points to `context_len` readable bytes.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn evaluate_by_index_bin_ctx(
+    flag_index: u32,
+    context_ptr: *const u8,
+    context_len: u32,
+) -> u32 {
+    run_binary(|message| {
+        wasm_evaluator::with_evaluator(|eval| {
+            if eval.get_state().is_none() {
+                return emit_binary(
+                    &binary_result::BinaryResult::error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::FlagNotFound,
+                        "Flag state not initialized. Call update_state first.".to_string(),
+                    ),
+                    message,
+                );
+            }
+            if context_ptr.is_null() || context_len as usize > MAX_CONTEXT_BYTES {
+                return emit_binary(
+                    &binary_result::BinaryResult::error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::ParseError,
+                        format!("Invalid binary context ({} bytes)", context_len),
+                    ),
+                    message,
+                );
+            }
+            // SAFETY: the caller guarantees `context_len` readable bytes at
+            // the non-null `context_ptr`; they are only read during this call.
+            let context = unsafe { std::slice::from_raw_parts(context_ptr, context_len as usize) };
+            eval.evaluate_by_index_ctx_into(flag_index, context, message)
         })
     })
 }

@@ -1,6 +1,7 @@
 import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
+import { BinaryContextWriter } from "./binary-context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
 import type {
@@ -16,6 +17,8 @@ const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
 
 export interface FlagEvaluatorOptions {
   permissiveValidation?: boolean;
+  /** Prototype: send binary contexts for flags with required keys (#135). */
+  binaryContext?: boolean;
 }
 
 /** The exports the evaluator calls; a module without one of them is rejected. */
@@ -35,6 +38,10 @@ export class FlagEvaluator {
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
   private contextBuf: WasmBuffer;
+  /** Binary context writer over the same region, when enabled. */
+  private binaryContext: BinaryContextWriter | undefined;
+  /** Sorted required keys per flag, for binary contexts. */
+  private requiredKeyLists = new Map<string, readonly string[]>();
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
   private readonly readBinaryMessage = (): string => {
@@ -77,6 +84,13 @@ export class FlagEvaluator {
       );
     }
     const evaluator = new FlagEvaluator(wasm);
+    if (options?.binaryContext && typeof wasm.evaluate_by_index_bin_ctx === "function") {
+      evaluator.binaryContext = new BinaryContextWriter(
+        wasm.memory,
+        evaluator.contextBuf.ptr,
+        MAX_CONTEXT_SIZE,
+      );
+    }
 
     if (options?.permissiveValidation) {
       const packed = wasm.set_validation_mode(1);
@@ -118,6 +132,9 @@ export class FlagEvaluator {
     // flags in place, so the cache stays too.
     if (result.success) {
       this.cache = buildCacheSnapshot(result);
+      this.requiredKeyLists = new Map(
+        Object.entries(result.requiredContextKeys ?? {}).map(([k, v]) => [k, [...v].sort(byUtf8)]),
+      );
       this.binaryTable = this.fetchBinaryTable();
       this.loaded = true;
     }
@@ -151,6 +168,15 @@ export class FlagEvaluator {
     // The context, enriched with targetingKey and $flagd on the host: filtered
     // to the flag's required keys when they are known, else in full. Both
     // serializers handle an empty or undefined context.
+    const writer = this.binaryContext;
+    if (writer) {
+      const keys = this.requiredKeyLists.get(flagKey);
+      if (keys) {
+        const len = writer.write(context, keys, Math.floor(Date.now() / 1000));
+        const code = this.wasm.evaluate_by_index_bin_ctx!(flagIndex, writer.ptr, len);
+        return this.decode(flagIndex, code);
+      }
+    }
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
     const contextJson = requiredKeys
       ? serializeFilteredContext(context, requiredKeys, flagKey)
@@ -204,6 +230,11 @@ export class FlagEvaluator {
     const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
     const code = this.wasm.evaluate_by_index_bin(flagIndex, contextPtr, contextLen);
+    return this.decode(flagIndex, code);
+  }
+
+  /** The result of a binary code for the flag at `flagIndex`. */
+  private decode(flagIndex: number, code: number): EvaluationResult {
     const flag = this.binaryTable[flagIndex];
     const result =
       flag && decodeBinaryResult(code, flag, this.readBinaryMessage);
@@ -286,4 +317,11 @@ function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
   const visible = Object.entries(flagSetMetadata).filter(([key]) => !key.startsWith("$"));
   const notFoundMetadata = visible.length > 0 ? Object.fromEntries(visible) : undefined;
   return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, notFoundMetadata };
+}
+
+/** Byte-wise UTF-8 order, as the core sorts the required keys. */
+function byUtf8(a: string, b: string): number {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return Buffer.compare(x, y);
 }

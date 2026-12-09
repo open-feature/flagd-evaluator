@@ -98,6 +98,10 @@ pub(crate) struct BinaryPlan {
     /// The flag's variant names, sorted: a variant's position is its index in
     /// the code (see [`FlagEvaluator::variant_table`]).
     variant_names: Box<[String]>,
+    /// The top-level context keys the rule reads, sorted (the
+    /// `requiredContextKeys` of the flag): a binary context names a key by
+    /// its position here. `None` when the rule reads the full context.
+    required_keys: Option<Box<[String]>>,
     rule: PlanRule,
 }
 
@@ -179,6 +183,7 @@ impl BinaryPlan {
         Self {
             key: flag_key.into(),
             variant_names,
+            required_keys: None,
             rule,
         }
     }
@@ -385,7 +390,13 @@ impl FlagEvaluator {
         let engine = self.logic.engine();
         self.binary_plans = index_to_key
             .iter()
-            .map(|key| BinaryPlan::new(engine, &new_parsing_result.flags[key], key))
+            .map(|key| {
+                let mut plan = BinaryPlan::new(engine, &new_parsing_result.flags[key], key);
+                plan.required_keys = required_context_keys
+                    .get(key)
+                    .map(|k| k.clone().into_boxed_slice());
+                plan
+            })
             .collect();
 
         // Store the index-to-key mapping for evaluate_by_index_bin lookups
@@ -1417,6 +1428,65 @@ impl FlagEvaluator {
                 Ok(parsed) => parsed,
                 Err(e) => return emit(&BinaryResult::from_variantless(e), message),
             };
+            self.resolve_plan_into(plan, data, needs_enrichment, arena, message)
+        })
+    }
+
+    /// Evaluates a flag by index against a binary context (see
+    /// [`crate::binary_context`]): the code, and the message, if any,
+    /// appended to `message`. Flags without required context keys need the
+    /// full context and take the JSON path instead.
+    pub(crate) fn evaluate_by_index_ctx_into(
+        &self,
+        index: u32,
+        context: &[u8],
+        message: &mut String,
+    ) -> u32 {
+        let Some(plan) = self.binary_plans.get(index as usize) else {
+            return emit_error(
+                &ResolutionReason::Error,
+                &ErrorCode::FlagNotFound,
+                format_args!("No flag at index {}", index),
+                message,
+            );
+        };
+        let Some(keys) = &plan.required_keys else {
+            return emit_error(
+                &ResolutionReason::Error,
+                &ErrorCode::General,
+                format_args!(
+                    "Flag '{}' reads the full context: evaluate it with a JSON context",
+                    plan.key
+                ),
+                message,
+            );
+        };
+        with_arena(|arena| {
+            let data = match crate::binary_context::decode(context, keys, &plan.key, arena) {
+                Ok(data) => data,
+                Err(e) => {
+                    return emit_error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::ParseError,
+                        format_args!("Failed to read binary context: {}", e),
+                        message,
+                    )
+                }
+            };
+            self.resolve_plan_into(plan, data, false, arena, message)
+        })
+    }
+
+    /// Resolves a [`BinaryPlan`] against a context in the arena.
+    fn resolve_plan_into<'a>(
+        &self,
+        plan: &'a BinaryPlan,
+        data: &'a DataValue<'a>,
+        needs_enrichment: bool,
+        arena: &'a Bump,
+        message: &mut String,
+    ) -> u32 {
+        {
             let (logic, on_null, on_empty) = match &plan.rule {
                 PlanRule::Fixed(result) => return emit(result, message),
                 PlanRule::Targeting {
@@ -1480,7 +1550,7 @@ impl FlagEvaluator {
                     message,
                 ),
             }
-        })
+        }
     }
 
     /// [`Self::evaluate_detached_str`] as a binary result, given the flag's

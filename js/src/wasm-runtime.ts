@@ -14,6 +14,12 @@ export interface WasmExports {
     contextPtr: number,
     contextLen: number,
   ) => number;
+  /** Prototype: binary result with a binary context (see src/binary-context.ts). */
+  evaluate_by_index_bin_ctx?: (
+    flagIndex: number,
+    contextPtr: number,
+    contextLen: number,
+  ) => number;
   variant_table: () => bigint;
   binary_result_message: () => bigint;
 }
