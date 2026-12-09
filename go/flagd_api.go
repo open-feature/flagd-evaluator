@@ -1,12 +1,13 @@
 package evaluator
 
 // The flagd-api method set: FlagEvaluator implements flagdapi.Evaluator from
-// github.com/open-feature/go-sdk-contrib/tools/flagd-api (the Go counterpart
-// of Java's flagd-api Evaluator, which the Java FlagEvaluator implements), so
-// the Go flagd provider (in-process mode) can use it in place of flagd/core's
-// evaluator. The interface uses only builtin and standard-library types, so
-// FlagEvaluator satisfies it structurally; this module does not import
-// go-sdk-contrib.
+// github.com/open-feature/flagd/api (the Go counterpart of Java's flagd-api
+// Evaluator, which the Java FlagEvaluator implements), so the Go flagd provider
+// (in-process mode) can use it in place of flagd/core's evaluator. The
+// interface uses only builtin and standard-library types, so FlagEvaluator
+// satisfies it structurally; this module does not import flagd/api.
+// internal/conformance checks the interface at compile time and runs flagd's
+// api-testkit against it.
 
 import (
 	"context"
