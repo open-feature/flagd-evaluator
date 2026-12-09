@@ -35,7 +35,6 @@ public class BoundaryBreakdownBenchmarks
     private readonly Func<string> _noMessage = () => "";
     private BlockingCollection<object> _pool = null!;
     private Eval.InstancePool _instancePool = null!;
-    private Eval.WasmInstance _poolInstance = null!;
 
     [GlobalSetup]
     public void Setup()
@@ -74,9 +73,9 @@ public class BoundaryBreakdownBenchmarks
         _dealloc(tablePtr, tableLen);
         _required = required;
 
-        _instancePool = new Eval.InstancePool();
-        _poolInstance = new Eval.WasmInstance(_runtime, false);
-        _instancePool.Return(_poolInstance);
+        var first = Eval.WasmInstance.Create(_runtime, false, false);
+        _instancePool = new Eval.InstancePool(first.CaptureSnapshot(0, null),
+            s => Eval.WasmInstance.Spawn(_runtime, s, false), 1, 1, TimeSpan.FromSeconds(60), first);
 
         _pool = new BlockingCollection<object>(4);
         for (int i = 0; i < 4; i++) _pool.Add(new object());
@@ -102,7 +101,7 @@ public class BoundaryBreakdownBenchmarks
     public void Cleanup()
     {
         _evaluator.Dispose();
-        _poolInstance.Dispose();
+        _instancePool.Dispose();
         _store.Dispose();
         _runtime.Dispose();
     }

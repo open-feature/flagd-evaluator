@@ -31,7 +31,7 @@ public class BoundaryTests
 
     private static FlagEvaluator New(bool cache, int poolSize = 2)
     {
-        var ev = new FlagEvaluator(new FlagEvaluatorOptions { PoolSize = poolSize, UseCompileCache = cache });
+        var ev = new FlagEvaluator(new FlagEvaluatorOptions { PoolMin = poolSize, PoolMax = poolSize, UseCompileCache = cache });
         ev.UpdateState(Config).Success.Should().BeTrue();
         return ev;
     }

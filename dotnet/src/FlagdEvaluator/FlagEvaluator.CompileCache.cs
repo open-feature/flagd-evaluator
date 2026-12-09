@@ -14,8 +14,15 @@ namespace FlagdEvaluator;
 // Thread safety: evaluations read the snapshot once (lock-free) and use only that snapshot;
 // cache entries are keyed by content hash, so an evaluation racing with an update yields the old
 // or the new result, never a mix. Per-instance cache bookkeeping is touched only by the thread
-// that has checked the instance out of the pool. Updates are serialized by _updateLock and borrow
-// a single instance, so evaluations keep running on the others during an update.
+// that has checked the instance out of the pool. Updates are serialized by _updateLock and run on
+// a spawned loader instance outside the pool, which is retired afterwards, so evaluations keep
+// running on the pool during an update.
+//
+// Pool generation: instances hold no flag state, so the pool's snapshot is the one taken after
+// setup and an update does not replace it; instances keep their caches across updates (cleared
+// lazily, as above). Recycling compares an instance's memory with twice the larger of that
+// snapshot and the memory prepare_flags needed for the configuration, so a cache holding every
+// flag of the configuration is not recycled.
 public sealed partial class FlagEvaluator
 {
     private UpdateStateResult UpdateStateCached(string configJson)
@@ -23,14 +30,20 @@ public sealed partial class FlagEvaluator
         lock (_updateLock)
         {
             string resultJson;
-            var inst = _pool.Take();
+            long loaderPages;
+            var loader = Spawn(_pool.Current);
             try
             {
-                resultJson = inst.CallPrepareFlags(configJson);
+                resultJson = loader.CallPrepareFlags(configJson);
+                loaderPages = loader.MemoryPages;
+            }
+            catch (Wasmtime.WasmtimeException e)
+            {
+                return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
             }
             finally
             {
-                _pool.Return(inst);
+                loader.Dispose();
             }
 
             var prepared = JsonSerializer.Deserialize<PrepareResult>(resultJson)
@@ -74,6 +87,7 @@ public sealed partial class FlagEvaluator
                 }
             }
 
+            _pool.RecycleAbovePages = 2 * Math.Max(_pool.Current.Pages, loaderPages);
             _generation++;
             var baseSnap = CacheSnapshot.Build(result, _generation);
             _cache = new CacheSnapshot
@@ -100,20 +114,29 @@ public sealed partial class FlagEvaluator
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
         var contextBytes = SerializeContext(filter, context);
 
-        var inst = _pool.Take();
+        WasmInstance? inst = _pool.Take();
         try
         {
+            BeforeEvaluate?.Invoke(inst);
             return Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit));
+        }
+        catch (Wasmtime.WasmtimeException e)
+        {
+            // A trap may leave the memory mid-operation: never pool the instance again.
+            _pool.Retire(inst);
+            inst = null;
+            return Trapped(e);
         }
         finally
         {
-            _pool.Return(inst);
+            if (inst != null)
+                _pool.Return(inst);
         }
     }
 
     /// <summary>
-    /// Total number of flags compiled across all pool instances (compile-cache mode diagnostics).
-    /// Blocks evaluations while it runs.
+    /// Total number of flags compiled across the free pool instances (compile-cache mode
+    /// diagnostics; all of them when no evaluation runs).
     /// </summary>
     internal int CompileCacheCount()
     {
@@ -129,8 +152,8 @@ public sealed partial class FlagEvaluator
     }
 
     /// <summary>
-    /// Evaluates each flag once on every pool instance: the worst-case compile-cache fill
-    /// (diagnostics and benchmarks). Blocks evaluations while it runs.
+    /// Evaluates each flag once on every free pool instance: the worst-case compile-cache fill
+    /// (diagnostics and benchmarks).
     /// </summary>
     internal void EvaluateOnEveryInstance(IEnumerable<string> flagKeys, Dictionary<string, object?>? context)
     {
@@ -159,11 +182,5 @@ public sealed partial class FlagEvaluator
         }
     }
 
-    private WasmInstance[] DrainPool()
-    {
-        var instances = new WasmInstance[_poolSize];
-        for (int i = 0; i < _poolSize; i++)
-            instances[i] = _pool.Take();
-        return instances;
-    }
+    private List<WasmInstance> DrainPool() => _pool.TakeAllFree();
 }

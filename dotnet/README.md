@@ -55,14 +55,15 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 | `EvaluateFlag(string flagKey, Dictionary<string, object?>?)` | Evaluate a flag, returns the full `EvaluationResult` |
 | `EvaluateBool` / `EvaluateString` / `EvaluateInt` / `EvaluateDouble` `(flagKey, context, defaultValue)` | Typed evaluation, `defaultValue` on error or type mismatch |
 | `GetFlagSetMetadata()` | Flag-set metadata of the current configuration |
-| `PoolSize` | Number of WASM instances |
 | `Dispose()` | Release all resources |
 
 ### `FlagEvaluatorOptions`
 
 | Property | Default | Description |
 |----------|---------|-------------|
-| `PoolSize` | `Environment.ProcessorCount` | Number of WASM instances for parallel evaluation |
+| `PoolMin` | `2` | WASM instances the pool starts with (spawned eagerly) and never shrinks below |
+| `PoolMax` | `4` | Most WASM instances the pool grows to under sustained contention |
+| `IdleTimeout` | `60 s` | Instances above `PoolMin` unused for this long are retired |
 | `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting them |
 | `UseCompileCache` | `false` | Compile-cache mode: the host holds the flag state, instances compile flags on first use (see below) |
 | `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; its whole cache is dropped when exceeded (0 = unbounded) |
@@ -97,9 +98,25 @@ Flagd.Core does:
 The WASM ABI (exports, binary result, variant table, context contract) is described in
 [ARCHITECTURE.md](../ARCHITECTURE.md).
 
-- **Instance pool**: `PoolSize` instances in a lock-free queue (`InstancePool`). An evaluation
-  takes any free instance and returns it afterwards; a thread that finds the pool empty spins
-  briefly, then waits on a monitor.
+- **Instance pool**: an elastic set of instances in a lock-free queue (`InstancePool`), built from
+  two operations. **Spawn** instantiates the compiled module, grows its memory to the current
+  generation's snapshot and copies the snapshot in (`Memory.Grow`, `Memory.GetSpan`): no parse,
+  no validation. **Retire** disposes the instance's store. A generation is one loaded and
+  validated configuration plus its snapshot: the linear memory of an idle instance right after
+  `update_state` (compile-cache mode: after setup). The module's only mutable global,
+  `__stack_pointer`, is back at its initial value between calls, so the memory is the whole state.
+  - *initial*: `PoolMin` instances.
+  - *grow*: a thread that finds no free instance spins briefly, then waits on a monitor; if it
+    still has none 50 µs after it started looking (checked each time it wakes, at least every
+    millisecond), it spawns one for itself while the pool is below `PoolMax`.
+  - *shrink*: per `IdleTimeout` window the pool records the fewest instances free at any take;
+    those were not needed all window, and the first return after it retires them, down to
+    `PoolMin`. Checked lazily, without a timer.
+  - *recycle*: an instance whose memory grew past twice the snapshot's pages is retired when
+    returned.
+  - *recovery*: an instance whose call traps is retired, never pooled again; the call returns
+    reason `ERROR`, error code `GENERAL`. While the pool is below `PoolMin`, the next evaluation
+    spawns the replacement.
 - **Host-side answers**: static and disabled flags come from the `preEvaluated` results, unknown
   flags get reason `ERROR`, error code `FLAG_NOT_FOUND` with the flag-set metadata. Both are served from an immutable
   `CacheSnapshot` read with one volatile load, without taking an instance.
@@ -114,8 +131,8 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
 
 ### Compile-cache mode
 
-By default every pool instance holds a full parsed copy of the flag state, so memory and update
-time grow with the pool size. With `UseCompileCache = true`, `UpdateState` validates and parses
+By default every pool instance holds a full copy of the flag state, so memory grows with the
+pool size. With `UseCompileCache = true`, `UpdateState` validates and parses
 the configuration once, on one instance (`prepare_flags`), and the host keeps each targeting flag
 as a self-contained payload plus a content hash. Instances hold no flag state: each compiles a
 flag on its first evaluation (`eval_compile_bin`) and serves later ones from its own cache
@@ -129,15 +146,19 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
 
 `FlagEvaluator` is thread-safe:
 
-- `UpdateState()` is serialized by a lock. In the default mode it takes every instance from the
-  pool, updates them (in parallel), and publishes a new snapshot; evaluations wait meanwhile. A
-  generation stamp on each instance lets an evaluation that read the old snapshot switch to the
-  new one.
-- In compile-cache mode `UpdateState()` borrows a single instance, so evaluations continue on the
-  others. Each instance clears its compile cache lazily the next time it is used with a newer
-  snapshot; entries are keyed by content hash, so an evaluation racing with an update sees the
-  old or the new flag, never a mix.
-- `EvaluateFlag()` runs concurrently up to `PoolSize` targeting evaluations; host-side answers
+- `UpdateState()` is serialized by a lock and runs on one instance spawned for it, outside the
+  pool, so evaluations continue meanwhile. In the default mode that instance loads and validates
+  the configuration; on failure the current generation keeps serving. On success its memory
+  becomes the new generation's snapshot and the pool switches to it at once: free instances of
+  the old generation are replaced, checked-out ones are retired when returned. An evaluation uses
+  the host state of its instance's generation, so it sees the old or the new configuration, never
+  a mix.
+- In compile-cache mode instances hold no flag state, so they stay across updates. Each clears
+  its compile cache lazily the next time it is used with a newer snapshot; entries are keyed by
+  content hash, so an evaluation racing with an update sees the old or the new flag, never a mix.
+  Recycling compares with twice the memory `prepare_flags` needed, so a cache holding every flag
+  is kept.
+- `EvaluateFlag()` runs concurrently up to `PoolMax` targeting evaluations; host-side answers
   never wait for an instance.
 
 ## Build & Test

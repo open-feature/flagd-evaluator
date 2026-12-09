@@ -6,7 +6,7 @@ namespace FlagdEvaluator;
 /// Evaluates feature flags using a pool of flagd-evaluator WASM instances.
 /// Thread-safe for concurrent use. Pre-evaluated (static/disabled) flags are
 /// served lock-free via volatile cache. Targeting flags evaluate in parallel
-/// up to the pool size.
+/// up to the pool's current size, which grows to PoolMax under contention.
 /// <para>
 /// With <see cref="FlagEvaluatorOptions.UseCompileCache"/> the host keeps the flag state
 /// ("cold storage") and WASM instances compile flags on first use; see <c>FlagEvaluator.CompileCache.cs</c>.
@@ -16,10 +16,10 @@ public sealed partial class FlagEvaluator : IDisposable
 {
     private readonly WasmRuntime _runtime;
     private readonly InstancePool _pool;
-    private readonly int _poolSize;
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
     private readonly int _compileCacheLimit;
+    private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
 
     // Host-side caches — swapped atomically on UpdateState
@@ -28,13 +28,17 @@ public sealed partial class FlagEvaluator : IDisposable
     // Generation counter — incremented on each UpdateState
     private ulong _generation;
 
-    /// <summary>
-    /// Number of WASM instances in the evaluation pool.
-    /// </summary>
-    public int PoolSize => _poolSize;
+    /// <summary>Live WASM instances in the pool (between <see cref="FlagEvaluatorOptions.PoolMin"/> and <see cref="FlagEvaluatorOptions.PoolMax"/>).</summary>
+    internal int PoolCount => _pool.Count;
+
+    /// <summary>Tests only: the pool.</summary>
+    internal InstancePool Pool => _pool;
 
     /// <summary>Tests only: called with every result rebuilt from a binary result code.</summary>
     internal Action<EvaluationResult>? BinaryResultObserver { get; set; }
+
+    /// <summary>Tests only: called with the instance just before a targeting evaluation calls into it.</summary>
+    internal Action<WasmInstance>? BeforeEvaluate { get; set; }
 
     private EvaluationResult Observed(EvaluationResult result)
     {
@@ -48,24 +52,41 @@ public sealed partial class FlagEvaluator : IDisposable
     public FlagEvaluator(FlagEvaluatorOptions? options = null)
     {
         var opts = options ?? new FlagEvaluatorOptions();
-        _poolSize = Math.Max(1, opts.PoolSize);
         _permissiveValidation = opts.PermissiveValidation;
         _compileCache = opts.UseCompileCache;
         _compileCacheLimit = Math.Max(0, opts.CompileCacheLimit);
+        _spawnedOnly = opts.SpawnedInstancesOnly;
 
         _runtime = new WasmRuntime();
-        _pool = new InstancePool();
         _cache = new CacheSnapshot();
 
-        for (int i = 0; i < _poolSize; i++)
+        // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
+        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache);
+        var snapshot = first.CaptureSnapshot(0, _cache);
+        if (_spawnedOnly)
         {
-            _pool.Return(new WasmInstance(_runtime, _permissiveValidation, _compileCache));
+            first.Dispose();
+            first = null;
         }
+        _pool = new InstancePool(snapshot, Spawn, opts.PoolMin, opts.PoolMax, opts.IdleTimeout,
+            first, opts.GrowAfter, opts.Clock);
     }
 
+    private WasmInstance Spawn(Snapshot snapshot) => WasmInstance.Spawn(_runtime, snapshot, _compileCache);
+
+    /// <summary>The result of a call whose instance trapped: the instance is retired.</summary>
+    private static EvaluationResult Trapped(Exception e) => new()
+    {
+        Reason = "ERROR",
+        ErrorCode = "GENERAL",
+        ErrorMessage = $"WASM instance trapped: {e.Message}",
+    };
+
     /// <summary>
-    /// Updates the flag configuration across all WASM instances.
-    /// Returns information about changed flags and populates internal caches.
+    /// Loads a new flag configuration. One instance, spawned from the current generation, loads
+    /// and validates it; on success its memory becomes the snapshot of a new generation, which
+    /// the pool serves from then on, and instances of the old one are retired. On failure the
+    /// current generation keeps serving. Returns information about changed flags.
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
@@ -74,57 +95,43 @@ public sealed partial class FlagEvaluator : IDisposable
 
         lock (_updateLock)
         {
-            // Drain all instances from pool
-            var instances = new WasmInstance[_poolSize];
-            for (int i = 0; i < _poolSize; i++)
-            {
-                instances[i] = _pool.Take();
-            }
-
+            var loader = Spawn(_pool.Current);
             try
             {
-                // Update first instance and capture result
-                var resultJson = instances[0].CallUpdateState(configJson);
-                var result = JsonSerializer.Deserialize<UpdateStateResult>(resultJson)
-                    ?? throw new EvaluatorException("Failed to deserialize update_state result");
-
-                if (!result.Success)
+                UpdateStateResult result;
+                FlagTableEntry[] table;
+                try
                 {
-                    return result;
+                    var resultJson = loader.CallUpdateState(configJson);
+                    result = JsonSerializer.Deserialize<UpdateStateResult>(resultJson)
+                        ?? throw new EvaluatorException("Failed to deserialize update_state result");
+                    if (!result.Success)
+                        return result;
+                    table = loader.CallVariantTable();
+                }
+                catch (Wasmtime.WasmtimeException e)
+                {
+                    return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
                 }
 
-                // Update remaining instances in parallel
-                if (instances.Length > 1)
+                var gen = ++_generation;
+                var cache = CacheSnapshot.Build(result, gen, table);
+                var snapshot = loader.CaptureSnapshot(gen, cache);
+                var joining = _spawnedOnly ? null : loader;
+                loader = null;
+                try
                 {
-                    Parallel.For(1, instances.Length, i =>
-                    {
-                        instances[i].CallUpdateState(configJson);
-                    });
+                    _pool.Publish(snapshot, joining);
                 }
-
-                // Increment generation and stamp all instances
-                _generation++;
-                var gen = _generation;
-
-                foreach (var inst in instances)
+                finally
                 {
-                    inst.Generation = gen;
+                    _cache = cache;
                 }
-
-                // Build and atomically swap cache. Every instance holds the same state, so one
-                // instance's variant table serves all.
-                var table = instances[0].CallVariantTable();
-                _cache = CacheSnapshot.Build(result, gen, table);
-
                 return result;
             }
             finally
             {
-                // Return all instances to pool
-                foreach (var inst in instances)
-                {
-                    _pool.Return(inst);
-                }
+                loader?.Dispose();
             }
         }
     }
@@ -155,15 +162,16 @@ public sealed partial class FlagEvaluator : IDisposable
         if (!snap.FlagIndices.ContainsKey(flagKey))
             return FlagNotFound(snap, flagKey);
 
-        // Acquire an instance from the pool
-        var inst = _pool.Take();
+        WasmInstance? inst = _pool.Take();
         try
         {
-            // Generation guard: if an UpdateState completed between cache read and pool acquire,
-            // the snap has stale indices. Reload to match the instance's generation.
-            if (snap.Generation != inst.Generation)
+            // Evaluate with the host state of the instance's own generation: when an UpdateState
+            // completed between the cache read and the take, that is the newer one (or, for an
+            // instance taken just before, the older one), never a mix.
+            var own = (CacheSnapshot)inst.Origin!.State!;
+            if (own != snap)
             {
-                snap = _cache;
+                snap = own;
                 // Re-check pre-eval cache — flag may now be static, or gone
                 if (snap.PreEvaluated.TryGetValue(flagKey, out cached))
                     return cached;
@@ -178,11 +186,20 @@ public sealed partial class FlagEvaluator : IDisposable
             var table = snap.VariantTable;
             if (flagIndex >= table.Length)
                 throw new EvaluatorException($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
+            BeforeEvaluate?.Invoke(inst);
             return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
+        }
+        catch (Wasmtime.WasmtimeException e)
+        {
+            // A trap may leave the memory mid-operation: never pool the instance again.
+            _pool.Retire(inst);
+            inst = null;
+            return Trapped(e);
         }
         finally
         {
-            _pool.Return(inst);
+            if (inst != null)
+                _pool.Return(inst);
         }
     }
 
@@ -280,14 +297,7 @@ public sealed partial class FlagEvaluator : IDisposable
 
     public void Dispose()
     {
-        // Drain and dispose all instances
-        for (int i = 0; i < _poolSize; i++)
-        {
-            if (_pool.TryTake(out var inst, TimeSpan.FromSeconds(5)))
-            {
-                inst.Dispose();
-            }
-        }
+        _pool.Dispose();
         _runtime.Dispose();
     }
 }

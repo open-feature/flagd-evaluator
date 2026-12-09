@@ -16,6 +16,9 @@ internal sealed class WasmRuntime : IDisposable
 
     internal Engine Engine => _engine;
 
+    /// <summary>The size of a freshly instantiated module's memory, in bytes.</summary>
+    internal long InitialMemoryBytes { get; }
+
     internal WasmRuntime()
     {
         _engine = new Engine();
@@ -27,6 +30,8 @@ internal sealed class WasmRuntime : IDisposable
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
         _module = Wasmtime.Module.FromBytes(_engine, "flagd_evaluator", ms.ToArray());
+
+        InitialMemoryBytes = _module.Exports.OfType<MemoryExport>().FirstOrDefault()?.Minimum * 65536 ?? 0;
 
         _linker = new Linker(_engine);
         RegisterHostFunctions();
