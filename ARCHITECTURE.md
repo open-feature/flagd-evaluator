@@ -78,6 +78,14 @@ crossing per evaluation. The host rebuilds the result from the code and a **vari
 fetches once per configuration. The code is implemented in `src/binary_result.rs`;
 `tests/binary_result_tests.rs` checks that it rebuilds the core's JSON result.
 
+The core computes only the code: at `update_state` (or when the compile cache compiles a flag)
+it prepares a plan per flag (`BinaryPlan` in `src/evaluator.rs`) with the sorted variant names
+and every outcome that doesn't depend on the context (disabled, static, the default variant,
+an empty variant name). An evaluation then parses the context, runs the rule and looks the
+selected name up in the sorted names: no flag lookup by key, no value, variant or metadata
+copies, and an error message only when the code has one (written straight into the
+`binary_result_message` buffer).
+
 ### Bit layout
 
 ```
