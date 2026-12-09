@@ -62,7 +62,7 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 | Property | Default | Description |
 |----------|---------|-------------|
 | `PoolMin` | `2` | WASM instances the pool starts with (spawned eagerly) and never shrinks below |
-| `PoolMax` | `4` | Most WASM instances the pool grows to under sustained contention |
+| `PoolMax` | `Environment.ProcessorCount` | Most WASM instances the pool grows to under sustained contention (at least `PoolMin`); honours container CPU limits and `DOTNET_PROCESSOR_COUNT` |
 | `IdleTimeout` | `60 s` | Instances above `PoolMin` unused for this long are retired |
 | `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting them |
 | `UseCompileCache` | `false` | Compile-cache mode: the host holds the flag state, instances compile flags on first use (see below) |
