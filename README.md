@@ -7,16 +7,16 @@ A single Rust-based feature flag evaluation engine that replaces per-language JS
 
 ## Language Packages
 
-Thin wrapper libraries expose the evaluator via WASM runtimes or native bindings. Each package bundles the evaluator and handles all memory management internally.
+Thin wrapper libraries expose the evaluator through WASM runtimes or native bindings. Each one bundles or loads the evaluator and handles all memory management internally. No package is published to a registry yet: build from source (see each README); Go can fetch the module with `go get`.
 
-| Language | Runtime | Install | Docs |
+| Language | Runtime | Package | Docs |
 |----------|---------|---------|------|
-| **Java** | Endive (pure JVM) | `dev.openfeature:flagd-evaluator-java` | [java/README.md](java/README.md) |
-| **Go** | wazero (pure Go) | `go get github.com/open-feature/flagd-evaluator/go` | [go/README.md](go/README.md) |
-| **.NET** | Wasmtime | NuGet (coming soon) | [dotnet/README.md](dotnet/README.md) |
-| **Python** | PyO3 (native) | `pip install openfeature-flagd-evaluator` | [python/README.md](python/README.md) |
-| **JavaScript** | Node.js WASM | npm (coming soon) | [js/](js/) |
-| **Rust** | Native library | `flagd-evaluator` crate | [crates.io](https://crates.io/crates/flagd-evaluator) |
+| **Java** | [Endive](https://github.com/bytecodealliance/endive) (pure JVM, Redline native code where available) | `dev.openfeature:flagd-evaluator-java` | [java/README.md](java/README.md) |
+| **Go** | [wazero](https://wazero.io/) (pure Go) | `github.com/open-feature/flagd-evaluator/go` | [go/README.md](go/README.md) |
+| **.NET** | [Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet) | `FlagdEvaluator` | [dotnet/README.md](dotnet/README.md) |
+| **Python** | PyO3 (native) | `openfeature-flagd-evaluator` | [python/README.md](python/README.md) |
+| **JavaScript** | Node.js `WebAssembly` | `@openfeature/flagd-wasm-evaluator` | [below](#javascript) |
+| **Rust** | Native library | `flagd-evaluator` crate | [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ## Quick Start
 
@@ -57,18 +57,24 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 from flagd_evaluator import FlagEvaluator
 
 evaluator = FlagEvaluator()
-evaluator.update_state(config)
+evaluator.update_state(config_json)
 value = evaluator.evaluate_bool("my-flag", {}, False)
 ```
 
 ### JavaScript
 
 ```typescript
-const evaluator = await FlagEvaluator.create("flagd_evaluator.wasm");
+const evaluator = await FlagEvaluator.create("flagd_evaluator.wasm", { permissiveValidation: false });
 evaluator.updateState(configJson);
 
 const result = evaluator.evaluateFlag("my-flag", context);
+evaluator.dispose();
 ```
+
+The TypeScript wrapper lives in `js/` (Node.js 22.12+, entry `src/evaluator.ts`); it uses one WASM
+instance per `FlagEvaluator` and has no compile-cache mode. `cd js && make test` builds the module
+and runs the tests (including the golden results); `make bench` runs the
+[unified benchmark](benchmarks/shared/SPEC.md).
 
 ### Rust
 
@@ -102,38 +108,34 @@ All wrappers accept a [flagd flag definition](https://flagd.dev/reference/flag-d
 
 ## How It Works
 
-The Rust core compiles to a ~2.4MB WASM module (or native bindings for Python). Each language wrapper loads the module once and reuses it for all evaluations.
-
-### Evaluation Flow
+The Rust core compiles to one WASM module with no imports (or native bindings for Python). The
+Java, Go and .NET wrappers run a pool of WASM instances for concurrent evaluation.
 
 ```
 updateState(config)                          evaluateFlag(key, context)
        |                                              |
        v                                              v
-  Parse & validate config                   Check pre-evaluated cache
-  Detect changed flags             ------>  (static/disabled flags: ~0.02 us)
+  Parse & validate config                   Static, disabled or unknown flag?
+  Detect changed flags             ------>    answer on the host, no WASM call
   Pre-evaluate static flags                         |
-  Extract required context keys              Filter context keys
-  Assign flag indices                        Serialize only needed fields
-       |                                     Call WASM evaluate_by_index_bin
+  Extract required context keys              Serialize only the required keys
+  Assign flag indices                        Call evaluate_by_index_bin(index,
+       |                                       context, timestamp) -> i32
        v                                              |
-  Return: changedFlags,                               v
-    preEvaluated,                            Return: value, variant, reason
-    requiredContextKeys,
-    flagIndices
+  Return: changedFlags, preEvaluated,                 v
+    requiredContextKeys, flagIndices,        Rebuild value, variant, reason
+    flagSetMetadata                            from the variant table
 ```
 
-### Host-Side Optimizations
+The `updateState` response carries what the wrappers use to keep boundary crossings few:
 
-The `updateState` response includes metadata that wrappers use automatically:
+1. **Pre-evaluated results**: static and disabled flags are resolved at load time and answered on the host; so are unknown flags.
+2. **Required context keys**: the core extracts the context keys each targeting rule reads (e.g. `{"var": "email"}` -> `email`), so the host serializes only those instead of the whole context.
+3. **Flag indices and binary results**: the host evaluates by index and gets one `i32` code back, which it rebuilds with the variant table: no result JSON to allocate, read or parse. The core adds `$flagd.flagKey`, `$flagd.timestamp` (passed as an argument) and a default `targetingKey`.
 
-1. **Pre-evaluated cache** — Static flags (no targeting) and disabled flags are fully resolved at config-load time and cached on the host side. Evaluation returns instantly without crossing the WASM boundary (~0.02 us).
-
-2. **Context key filtering** — The WASM module walks each flag's targeting rule tree to extract which context fields it references (e.g., `{"var": "email"}` -> `email`). When evaluating, only those fields are serialized instead of the entire context. A 1000-attribute context where the rule uses 2 fields shrinks from ~50KB to ~200 bytes.
-
-3. **Index-based evaluation with binary results** — Each flag gets a stable numeric index during `updateState`. The WASM `evaluate_by_index_bin(u32, ...)` export avoids flag key string serialization, uses O(1) Vec lookup on the Rust side and returns the result as one `i32` code that the wrapper rebuilds from the variant table: no result JSON to allocate, read or parse. Unknown flags are answered on the host.
-
-With a 1000+ attribute context, these optimizations deliver a **32-34x speedup** over native JSON Logic implementations. See [BENCHMARKS.md](BENCHMARKS.md) for the full comparison matrix.
+The Java, Go and .NET wrappers also offer a compile-cache mode in which the host keeps the flag
+state and each instance compiles flags on first use. [ARCHITECTURE.md](ARCHITECTURE.md) describes
+the exports and the result encoding; [BENCHMARKS.md](BENCHMARKS.md) the measurements.
 
 ## Custom Operators
 
@@ -182,18 +184,13 @@ operator return `null`.
 ## Building from Source
 
 ```bash
-# Dev build + tests
-cargo build
-cargo test
-
-# WASM build (remaps local paths, so the binary is reproducible)
-./scripts/build-wasm.sh
-
-# Lint (required before commit)
-cargo fmt && cargo clippy -- -D warnings
+cargo build && cargo test                      # dev build + tests
+./scripts/build-wasm.sh                        # WASM build (reproducible, remaps local paths)
+cargo fmt && cargo clippy -- -D warnings       # lint (required before commit)
 ```
 
-The WASM file is output to `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
+The WASM file is written to `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the wrappers' tests.
 
 ## Documentation
 
@@ -220,7 +217,8 @@ Apache License, Version 2.0 — see [LICENSE](LICENSE).
 ## Acknowledgments
 
 - [datalogic-rs](https://github.com/cozylogic/datalogic-rs) — JSON Logic engine
-- [Endive](https://github.com/bytecodealliance/endive) — Pure Java WASM runtime (formerly Chicory)
+- [Endive](https://github.com/bytecodealliance/endive) — Pure Java WASM runtime
 - [wazero](https://wazero.io/) — Pure Go WASM runtime
+- [Wasmtime](https://wasmtime.dev/) — WASM runtime for .NET
 - [PyO3](https://pyo3.rs/) — Rust-Python bindings
 - [OpenFeature](https://openfeature.dev/) — Open standard for feature flag management
