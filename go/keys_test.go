@@ -120,7 +120,7 @@ const notFoundConfig = `{
 }`
 
 // coreResult is the core's result for a flag key the configuration doesn't
-// have (see the FLAG_NOT_FOUND results in tests/fixtures/evaluation-golden.json):
+// have (see the FLAG_NOT_FOUND results in tests/fixtures/evaluation-golden.jsonl):
 // the flag-set metadata without $ keys and the core's message.
 func coreResult(t *testing.T, config, flagKey string) *EvaluationResult {
 	t.Helper()

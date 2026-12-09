@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,25 +14,57 @@ import (
 // of every testbed flag file, the evaluator testkit flags and the shared
 // edge-case flags, plus an unknown flag key, against no context and every
 // context of the shared fixture, evaluated in both modes, must give the
-// result the Rust core gives (tests/fixtures/evaluation-golden.json, generated
+// result the Rust core gives (tests/fixtures/evaluation-golden.jsonl, generated
 // by tests/golden_results_tests.rs), field for field.
 
-type goldenFile struct {
-	Contexts []map[string]interface{} `json:"contexts"`
-	Configs  []struct {
-		Path    string                         `json:"path"`
-		Results map[string][]*EvaluationResult `json:"results"`
-	} `json:"configs"`
+type goldenConfig struct {
+	Path    string
+	Results map[string][]*EvaluationResult // per flag, per context
 }
 
+type goldenFile struct {
+	Contexts []map[string]interface{}
+	Configs  []goldenConfig
+}
+
+// loadGolden reads the JSON Lines file: a header with the contexts, then one
+// result per line, in configuration order, then by flag, then by context.
 func loadGolden(t *testing.T) goldenFile {
 	t.Helper()
-	b, err := os.ReadFile("../tests/fixtures/evaluation-golden.json")
+	f, err := os.Open("../tests/fixtures/evaluation-golden.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 	var g goldenFile
-	if err := json.Unmarshal(b, &g); err != nil {
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, 1<<20)
+	for n := 0; scanner.Scan(); n++ {
+		if n == 0 {
+			var header struct {
+				Contexts []map[string]interface{} `json:"contexts"`
+			}
+			if err := json.Unmarshal(scanner.Bytes(), &header); err != nil {
+				t.Fatal(err)
+			}
+			g.Contexts = header.Contexts
+			continue
+		}
+		var line struct {
+			Path   string            `json:"path"`
+			Flag   string            `json:"flag"`
+			Result *EvaluationResult `json:"result"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			t.Fatalf("line %d: %v", n+1, err)
+		}
+		if len(g.Configs) == 0 || g.Configs[len(g.Configs)-1].Path != line.Path {
+			g.Configs = append(g.Configs, goldenConfig{line.Path, map[string][]*EvaluationResult{}})
+		}
+		results := g.Configs[len(g.Configs)-1].Results
+		results[line.Flag] = append(results[line.Flag], line.Result)
+	}
+	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
 	return g

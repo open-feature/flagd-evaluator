@@ -3,6 +3,8 @@ package dev.openfeature.flagd.evaluator;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.ImmutableMetadata;
 import dev.openfeature.sdk.MutableContext;
@@ -34,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Evaluation results against the golden results of the Rust core (see "Golden results, per
  * wrapper" in ARCHITECTURE.md), and the binary result decoder.
  *
- * <p>Every flag of every configuration in {@code tests/fixtures/evaluation-golden.json} (testbed
+ * <p>Every flag of every configuration in {@code tests/fixtures/evaluation-golden.jsonl} (testbed
  * flag files, the evaluator testkit flags, {@code tests/fixtures/binary-result-edge-flags.json},
  * plus an unknown key) is evaluated against no context and every context of the golden file, in
  * both evaluation modes (index and compile cache) and on both backends (Redline native code and
@@ -52,7 +54,7 @@ class GoldenResultsTest {
     @CsvSource({"false, false", "true, false", "false, true", "true, true"})
     void matchesTheGoldenResultForEveryFlagAndContext(boolean compileCache, boolean bytecode)
             throws Exception {
-        JsonNode golden = MAPPER.readTree(ROOT.resolve("tests/fixtures/evaluation-golden.json").toFile());
+        JsonNode golden = loadGolden();
         List<Map<String, Object>> contexts = MAPPER.convertValue(golden.get("contexts"),
                 new TypeReference<List<Map<String, Object>>>() { });
         Set<String> outcomes = new TreeSet<>();
@@ -102,6 +104,36 @@ class GoldenResultsTest {
                 "ERROR/GENERAL/false",
                 "FLAG_NOT_FOUND/FLAG_NOT_FOUND/false");
         assertThat(checked).isGreaterThan(skipped ? 100 : 1000);
+    }
+
+    /**
+     * Reads the JSON Lines golden file (a header with the contexts, then one result per line, in
+     * configuration order) into {@code {"contexts": [...], "configs": [{"path", "results": {flag:
+     * [result per context]}}]}}.
+     */
+    private static JsonNode loadGolden() throws IOException {
+        List<String> lines = Files.readAllLines(ROOT.resolve("tests/fixtures/evaluation-golden.jsonl"),
+                StandardCharsets.UTF_8);
+        ObjectNode golden = MAPPER.createObjectNode();
+        golden.set("contexts", MAPPER.readTree(lines.get(0)).get("contexts"));
+        ArrayNode configs = golden.putArray("configs");
+        ObjectNode results = null;
+        String path = null;
+        for (String text : lines.subList(1, lines.size())) {
+            JsonNode line = MAPPER.readTree(text);
+            if (!line.get("path").asText().equals(path)) {
+                path = line.get("path").asText();
+                ObjectNode config = configs.addObject();
+                config.put("path", path);
+                results = config.putObject("results");
+            }
+            String flag = line.get("flag").asText();
+            if (!results.has(flag)) {
+                results.putArray(flag);
+            }
+            ((ArrayNode) results.get(flag)).add(line.get("result"));
+        }
+        return golden;
     }
 
     @ParameterizedTest(name = "compileCache={0}")

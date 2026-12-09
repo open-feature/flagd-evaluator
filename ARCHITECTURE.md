@@ -166,12 +166,14 @@ order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wis
 
 ### Golden results, per wrapper
 
-`tests/fixtures/evaluation-golden.json` holds the core's results (`FlagEvaluator::evaluate_flag`)
+`tests/fixtures/evaluation-golden.jsonl` holds the core's results (`FlagEvaluator::evaluate_flag`)
 for every flag of `testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
 `tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
 unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
 against no context and every context in `tests/fixtures/binary-result-contexts.json`, plus one flag
-key that isn't in the configuration. `tests/golden_results_tests.rs` fails when the file is out
+key that isn't in the configuration. It is JSON Lines: a header line with the contexts, then one
+result per line (`{"path", "flag", "context", "result"}`, `context` indexing the header's
+`contexts`), in configuration order, then by flag key, then by context. `tests/golden_results_tests.rs` fails when the file is out
 of date; regenerate it with `UPDATE_GOLDEN=1 cargo test --test golden_results_tests` (also after
 a testbed bump).
 

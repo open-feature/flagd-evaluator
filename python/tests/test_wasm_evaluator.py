@@ -685,7 +685,21 @@ class TestHostFunctions:
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-_GOLDEN = json.loads((_ROOT / "tests" / "fixtures" / "evaluation-golden.json").read_text())
+def _load_golden() -> dict:
+    """Read the JSON Lines golden file (a header with the contexts, then one
+    result per line, in configuration order, then by flag, then by context) into
+    {"contexts": [...], "configs": [{"path", "results": {flag: [result per context]}}]}."""
+    header, *lines = (_ROOT / "tests" / "fixtures" / "evaluation-golden.jsonl").read_text().splitlines()
+    golden = {**json.loads(header), "configs": []}
+    for text in lines:
+        line = json.loads(text)
+        if not golden["configs"] or golden["configs"][-1]["path"] != line["path"]:
+            golden["configs"].append({"path": line["path"], "results": {}})
+        golden["configs"][-1]["results"].setdefault(line["flag"], []).append(line["result"])
+    return golden
+
+
+_GOLDEN = _load_golden()
 
 
 def _canonical(result: dict) -> str:
@@ -706,7 +720,7 @@ def _outcome(result: dict) -> str:
 
 def _golden_mismatches(evaluator: WasmFlagEvaluator):
     """Evaluate every flag of every golden config against every golden context
-    and compare with tests/fixtures/evaluation-golden.json (generated from the
+    and compare with tests/fixtures/evaluation-golden.jsonl (generated from the
     core by tests/golden_results_tests.rs). Configs of a testbed that isn't
     checked out are skipped. Returns (mismatches, number of checks, outcomes
     decoded from binary results)."""
