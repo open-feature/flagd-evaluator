@@ -174,9 +174,9 @@ public class PoolTests
         inst.GrowMemoryForTest(1); // past twice: retired
         p.Pool.Return(inst);
         inst.Disposed.Should().BeTrue();
-        p.Pool.Count.Should().Be(0);
+        // The returning thread spawned the replacement, at the snapshot's size.
+        p.Pool.Count.Should().Be(1);
 
-        // The next caller spawns a replacement, at the snapshot's size.
         var fresh = p.Pool.Take();
         fresh.Should().NotBeSameAs(inst);
         fresh.MemoryPages.Should().Be(pages);
@@ -284,7 +284,10 @@ public class PoolTests
         r.ErrorMessage.Should().StartWith("WASM instance trapped");
         trapped.Should().NotBeNull();
         trapped!.Disposed.Should().BeTrue();
-        ev.PoolCount.Should().Be(min - 1);
+        ev.PoolCount.Should().Be(min, "the evaluation that trapped spawned the replacement");
+        var free = ev.Pool.TakeAllFree();
+        free.Should().HaveCount(min).And.NotContain(trapped);
+        foreach (var i in free) ev.Pool.Return(i);
 
         var used = new List<WasmInstance>();
         ev.BeforeEvaluate = used.Add;
@@ -294,5 +297,63 @@ public class PoolTests
         ev.PoolCount.Should().Be(min);
         if (min == 1)
             used.Should().OnlyContain(i => i.Spawned, "the replacement is spawned from the snapshot");
+    }
+
+    /// Checks out <paramref name="n"/> instances, growing the pool as sustained contention would.
+    private static List<WasmInstance> CheckOut(FlagEvaluator ev, int n) =>
+        Enumerable.Range(0, n).Select(_ => ev.Pool.Take()).ToList();
+
+    [Fact]
+    public void InstancesReturnedAfterAnUpdateAreReplacedUpToMinWithoutAnotherEvaluation()
+    {
+        using var ev = New(cache: false, min: 2, max: 4);
+        ev.UpdateState(ConfigA).Success.Should().BeTrue();
+        var held = CheckOut(ev, 4);
+        ev.PoolCount.Should().Be(4);
+        ev.UpdateState(ConfigB).Success.Should().BeTrue();
+        ev.PoolCount.Should().Be(4, "full: the loader is not kept");
+
+        foreach (var inst in held)
+        {
+            ev.Pool.Return(inst);
+            inst.Disposed.Should().BeTrue();
+            ev.PoolCount.Should().BeInRange(2, 4);
+        }
+        ev.PoolCount.Should().Be(2);
+        var all = ev.Pool.TakeAllFree();
+        all.Should().HaveCount(2).And.OnlyContain(i => i.Generation == 2 && !i.Disposed);
+        foreach (var i in all) ev.Pool.Return(i);
+        ev.EvaluateFlag("probe", Premium).Variant.Should().Be("b-on");
+    }
+
+    [Fact]
+    public void ConcurrentRetiresRefillToMinAndNeverPassMax()
+    {
+        for (int round = 0; round < 20; round++)
+        {
+            using var ev = New(cache: false, min: 2, max: 4);
+            ev.UpdateState(ConfigA).Success.Should().BeTrue();
+            var held = CheckOut(ev, 4);
+            ev.UpdateState(ConfigB).Success.Should().BeTrue();
+
+            using var go = new ManualResetEventSlim();
+            var threads = held.Select((inst, i) => new Thread(() =>
+            {
+                go.Wait();
+                if (i % 2 == 0)
+                    ev.Pool.Retire(inst); // as after a trap
+                else
+                    ev.Pool.Return(inst); // old generation
+            })).ToList();
+            threads.ForEach(t => t.Start());
+            go.Set();
+            threads.ForEach(t => t.Join());
+
+            ev.Pool.Peak.Should().Be(4, "replacements never take the pool past max");
+            ev.PoolCount.Should().Be(2);
+            var all = ev.Pool.TakeAllFree();
+            all.Should().HaveCount(2).And.OnlyContain(i => i.Generation == 2 && !i.Disposed);
+            foreach (var i in all) ev.Pool.Return(i);
+        }
     }
 }

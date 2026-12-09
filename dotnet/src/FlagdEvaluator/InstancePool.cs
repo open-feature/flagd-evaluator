@@ -24,9 +24,17 @@ namespace FlagdEvaluator;
 /// older generation are retired and replaced right away; checked-out ones are retired when
 /// returned. A take never hands out an older generation.</item>
 /// <item><b>recovery</b>: the caller retires (<see cref="Retire"/>) an instance that trapped
-/// instead of returning it. While the pool is below <c>min</c>, the next caller spawns the
-/// replacement.</item>
+/// instead of returning it.</item>
+/// <item><b>refill</b>: the thread that retires an instance (recycle, update, recovery) spawns
+/// replacements from the current snapshot while the pool is below <c>min</c>. Each spawn reserves
+/// its slot first, so concurrent retires never take the pool past <c>min</c>. A replacement that
+/// fails to spawn gives its slot back; then the next caller that finds the pool below <c>min</c>
+/// spawns one.</item>
 /// </list>
+/// <para>
+/// So <see cref="Count"/> stays between <c>min</c> and <c>max</c>, except while a replacement is
+/// being spawned and after a replacement failed to spawn.
+/// </para>
 /// <para>
 /// The free path stays one lock-free dequeue and one enqueue (plus the idle counter). Only a
 /// thread that finds the pool empty takes the monitor and waits. No lost wake-up: a taker
@@ -104,7 +112,10 @@ internal sealed class InstancePool : IDisposable
     /// <summary>The current generation's snapshot.</summary>
     internal Snapshot Current => _current;
 
-    /// <summary>Live instances, free and checked out.</summary>
+    /// <summary>
+    /// Live instances, free and checked out: between <c>min</c> and <c>max</c>, except while a
+    /// replacement is being spawned and after a replacement failed to spawn.
+    /// </summary>
     internal int Count => Volatile.Read(ref _size);
 
     /// <summary>The most live instances there ever were.</summary>
@@ -128,7 +139,7 @@ internal sealed class InstancePool : IDisposable
     /// <summary>Takes an instance of the current generation, waiting or spawning as needed.</summary>
     internal WasmInstance Take()
     {
-        // Below min (after a trap or a recycle): the next caller spawns the replacement.
+        // Below min (a replacement failed to spawn): the next caller spawns one.
         if (Volatile.Read(ref _size) < _min && TryReserve(_min))
             return SpawnReserved();
         if (TryDequeue(out var inst))
@@ -223,11 +234,46 @@ internal sealed class InstancePool : IDisposable
         MaybeShrink();
     }
 
-    /// <summary>Retires a checked-out instance (it trapped, or is no longer wanted) and frees its slot.</summary>
+    /// <summary>
+    /// Retires a checked-out instance (it trapped, or is no longer wanted), frees its slot and
+    /// refills the pool to <c>min</c> on this thread.
+    /// </summary>
     internal void Retire(WasmInstance inst)
     {
         inst.Dispose();
         ReleaseSlot();
+        Refill();
+    }
+
+    /// <summary>
+    /// Spawns from the current snapshot while the pool is below <c>min</c>. A failed spawn gives
+    /// its slot back and is left to the next <see cref="Take"/>.
+    /// </summary>
+    private void Refill()
+    {
+        while (Volatile.Read(ref _disposed) == 0 && TryReserve(_min))
+        {
+            var snapshot = _current;
+            WasmInstance fresh;
+            try
+            {
+                fresh = _spawn(snapshot);
+            }
+            catch
+            {
+                ReleaseSlot();
+                return;
+            }
+            if (Volatile.Read(ref _disposed) != 0 || fresh.Generation != _current.Generation)
+            {
+                // Disposed meanwhile, or an update published while it spawned: drop it; the loop
+                // spawns again from the new snapshot.
+                fresh.Dispose();
+                ReleaseSlot();
+                continue;
+            }
+            Enqueue(fresh);
+        }
     }
 
     /// <summary>
@@ -372,7 +418,7 @@ internal sealed class InstancePool : IDisposable
         for (int i = 0; i < excess && _free.TryDequeue(out var inst); i++)
         {
             Interlocked.Decrement(ref _idle);
-            Retire(inst);
+            Retire(inst); // never below min: no refill
         }
         Volatile.Write(ref _lowWater, Volatile.Read(ref _idle));
     }

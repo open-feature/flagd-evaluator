@@ -71,7 +71,7 @@ func withClock(now func() int64) Option {
 func retireAll(t testing.TB, e *FlagEvaluator) {
 	t.Helper()
 	for _, inst := range e.pool.takeIdle() {
-		e.pool.drop(inst)
+		e.pool.discard(inst)
 	}
 	if n := e.pool.len(); n != 0 {
 		t.Fatalf("%d instances left after retiring all", n)
@@ -293,21 +293,174 @@ func TestPoolShrinksToMinAfterIdle(t *testing.T) {
 	}
 }
 
-// An instance whose memory grew past the recycle limit is retired on return;
-// the next get spawns a replacement.
+// An instance whose memory grew past the recycle limit is retired on return,
+// and the returning goroutine spawns its replacement.
 func TestPoolRecyclesOversizedInstance(t *testing.T) {
 	p, src := newFakePool(1, 1, time.Minute, nil)
 	inst := mustGet(t, p)
 	src.oversized.Store(inst, true)
 	p.put(inst)
-	if src.retired.Load() != 1 || p.len() != 0 {
-		t.Fatalf("oversized instance not retired: %d retired, size %d", src.retired.Load(), p.len())
+	if src.retired.Load() != 1 || p.len() != 1 || src.spawned.Load() != 2 {
+		t.Fatalf("oversized instance not replaced: %d retired, %d spawned, size %d",
+			src.retired.Load(), src.spawned.Load(), p.len())
 	}
 	if next := mustGet(t, p); next == inst {
 		t.Fatal("got the retired instance back")
 	}
-	if p.len() != 1 {
-		t.Fatalf("pool size %d after the replacement", p.len())
+	if s := src.spawned.Load(); s != 2 {
+		t.Fatalf("%d spawned, want 2: the get spawned again", s)
+	}
+}
+
+// assertFull checks that the pool holds exactly n idle instances, all of the
+// current generation.
+func assertFull(t *testing.T, p *instancePool, src instanceSource, n int) {
+	t.Helper()
+	list := p.instances()
+	if len(list) != n || int(p.size.Load()) != n {
+		t.Fatalf("pool size %d (counted %d), want %d", len(list), p.size.Load(), n)
+	}
+	for _, i := range list {
+		if !i.idle.Load() || !src.current(i) {
+			t.Fatalf("instance %p: idle %v, current %v", i, i.idle.Load(), src.current(i))
+		}
+	}
+}
+
+// Instances checked out across an update are retired when they come back,
+// and the pool is back at min without another get.
+func TestPoolRefillsToMinAfterUpdate(t *testing.T) {
+	p, src := newFakePool(2, 4, time.Minute, nil)
+	busy := []*wasmInstance{mustGet(t, p), mustGet(t, p)}
+	// An update: new generation, the loader adopted, the pool filled.
+	src.img.Store(&image{})
+	p.retireStale()
+	loader, _ := src.spawn()
+	if p.adopt(loader) {
+		p.put(loader)
+	}
+	if err := p.fill(); err != nil {
+		t.Fatal(err)
+	}
+	if n := p.len(); n != 3 {
+		t.Fatalf("pool size %d, want 3 (two old ones checked out)", n)
+	}
+	for _, inst := range busy {
+		p.put(inst)
+	}
+	assertFull(t, p, src, 2)
+	if r := src.retired.Load(); r != 2 {
+		t.Fatalf("%d retired, want 2", r)
+	}
+}
+
+// A trapped instance is replaced by the goroutine that returns it.
+func TestPoolRefillsToMinAfterTrap(t *testing.T) {
+	p, src := newFakePool(2, 4, time.Minute, nil)
+	inst := mustGet(t, p)
+	inst.trapped = true
+	p.put(inst)
+	assertFull(t, p, src, 2)
+	if s := src.spawned.Load(); s != 3 {
+		t.Fatalf("%d spawned, want 3", s)
+	}
+}
+
+// sizeAtSpawn records the pool's size (including the spawn's own slot) at
+// every spawn.
+type sizeAtSpawn struct {
+	*fakeSource
+	pool atomic.Pointer[instancePool]
+	max  atomic.Int32
+}
+
+func (s *sizeAtSpawn) spawn() (*wasmInstance, error) {
+	if p := s.pool.Load(); p != nil {
+		n := p.size.Load()
+		for m := s.max.Load(); n > m && !s.max.CompareAndSwap(m, n); m = s.max.Load() {
+		}
+	}
+	return s.fakeSource.spawn()
+}
+
+// Many instances retired at once (old generation and traps) refill the pool
+// to min, and the replacements never take it past min, let alone max.
+func TestPoolConcurrentRetiresStayWithinBounds(t *testing.T) {
+	const min, max = 2, 4
+	for round := 0; round < 50; round++ {
+		src := &sizeAtSpawn{fakeSource: newFakeSource()}
+		insts := make([]*wasmInstance, max)
+		for i := range insts {
+			insts[i], _ = src.spawn()
+		}
+		// Start full, every instance checked out.
+		p := newInstancePool(src, poolConfig{min: min, max: max, idleTimeout: time.Minute}, insts)
+		for range insts {
+			if p.tryGet() == nil {
+				t.Fatal("tryGet found no idle instance")
+			}
+		}
+		src.pool.Store(p)
+		src.img.Store(&image{})
+		var start, done sync.WaitGroup
+		start.Add(1)
+		for i, inst := range insts {
+			inst.trapped = i%2 == 0
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				start.Wait()
+				p.put(inst)
+			}()
+		}
+		start.Done()
+		done.Wait()
+		if m := src.max.Load(); m > min {
+			t.Fatalf("round %d: a replacement spawned at size %d, above min %d", round, m, min)
+		}
+		assertFull(t, p, src, min)
+		if r := src.retired.Load(); r != max {
+			t.Fatalf("round %d: %d retired, want %d", round, r, max)
+		}
+	}
+}
+
+// Evaluator: instances held across UpdateState are replaced when they are
+// returned, so the pool is back at min without another evaluation.
+func TestPoolEvaluatorRefillsAfterUpdate(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, err)
+	}
+	held := make([]*wasmInstance, 4) // grows to max
+	for i := range held {
+		held[i] = mustGet(t, e.pool)
+	}
+	if r, err := e.UpdateState(flagConfig("B")); err != nil || !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, err)
+	}
+	for _, inst := range held {
+		e.pool.put(inst)
+		if n := e.pool.len(); n < 2 || n > 4 {
+			t.Fatalf("pool size %d outside [2, 4]", n)
+		}
+	}
+	gen := e.cache.Load().image
+	list := e.pool.instances()
+	if len(list) != 2 {
+		t.Fatalf("pool size %d after the returns, want 2", len(list))
+	}
+	for _, i := range list {
+		if i.image != gen || !i.idle.Load() {
+			t.Fatal("a pooled instance is busy or of an old generation")
+		}
+	}
+	if v := e.EvaluateString("f", map[string]interface{}{"tier": "premium"}, "default"); v != "B" {
+		t.Fatalf("got %q, want B", v)
 	}
 }
 
@@ -511,10 +664,9 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 			if e.retired.Load() != retired+1 {
 				t.Fatal("the trapped instance was not retired")
 			}
-			for _, i := range e.pool.instances() {
-				if i == inst {
-					t.Fatal("the trapped instance is still pooled")
-				}
+			// Replaced by the evaluation that trapped, before any other.
+			if list := e.pool.instances(); len(list) != 1 || list[0] == inst || !list[0].idle.Load() {
+				t.Fatal("the trapped instance was not replaced at once")
 			}
 			_, _, reason, _, apiErr := e.ResolveStringValue(context.Background(), "f", premium)
 			if apiErr != nil || reason != ReasonTargetingMatch {

@@ -28,7 +28,11 @@ public sealed partial class FlagEvaluator : IDisposable
     // Generation counter — incremented on each UpdateState
     private ulong _generation;
 
-    /// <summary>Live WASM instances in the pool (between <see cref="FlagEvaluatorOptions.PoolMin"/> and <see cref="FlagEvaluatorOptions.PoolMax"/>).</summary>
+    /// <summary>
+    /// Live WASM instances in the pool, checked out ones included: between
+    /// <see cref="FlagEvaluatorOptions.PoolMin"/> and <see cref="FlagEvaluatorOptions.PoolMax"/>,
+    /// except while a replacement is being spawned and after a replacement failed to spawn.
+    /// </summary>
     internal int PoolCount => _pool.Count;
 
     /// <summary>Tests only: the pool.</summary>

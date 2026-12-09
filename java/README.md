@@ -139,12 +139,16 @@ selected value. The rule's metadata is merged over the flag set and flag metadat
     oldest first. The check runs when an instance is taken or returned; there is no background
     thread.
   - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
-    call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods). The next
-    caller that needs an instance spawns a replacement.
+    call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods).
   - **Recycle.** An instance whose memory has grown past twice its generation's is retired when
     it is returned (WASM memory never shrinks). With the compile cache, the reference is the
     larger of the setup memory and the memory `prepare_flags` needed for the current
     configuration, so instances that hold a large compile cache are kept.
+  - **Refill.** The thread that retires an instance (trap, recycle, previous generation) spawns
+    its replacement from the current generation while the pool is below `poolMin`, so evaluations
+    do not pay for it. A replacement that fails to spawn is left to the next caller. The pool size
+    (`getPoolSize()`) stays between `poolMin` and `poolMax`, except while a replacement is being
+    spawned and after one failed to spawn.
 - **Host-side answers.** `updateState` publishes an immutable snapshot with one volatile write:
   pre-evaluated results for static and disabled flags, each flag's index and required context
   keys, and the variant table. Static and disabled flags are returned from the snapshot without

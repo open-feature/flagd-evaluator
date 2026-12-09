@@ -17,16 +17,23 @@ import java.util.function.LongSupplier;
  *   <li><b>Grow:</b> a caller that finds no free instance waits; if it has waited
  *       {@code growAfter} (default 50 µs) and still none is free while fewer than {@code max}
  *       instances exist, it spawns one for itself. A single collision costs about one evaluation
- *       (under 1 µs), so only sustained contention grows the pool. Below {@code min} (after a
- *       retirement) a caller spawns at once.
+ *       (under 1 µs), so only sustained contention grows the pool. Below {@code min} (a
+ *       replacement spawn failed) a caller spawns at once.
  *   <li><b>Shrink:</b> on every take and return, free instances idle longer than
  *       {@code idleTimeout} are retired, oldest first, down to {@code min}. No background thread.
  *   <li><b>Recycle and update:</b> an instance that is no longer {@link Lifecycle#reusable
  *       reusable} (an older generation, or memory grown too far) is retired when it is returned,
  *       and when it is found free after an update.
  *   <li><b>Recovery:</b> an instance that trapped is {@link #retire(Object) retired} by its caller
- *       instead of being returned; the next caller that needs one spawns a replacement.
+ *       instead of being returned.
+ *   <li><b>Refill:</b> whichever thread retires an instance and leaves fewer than {@code min}
+ *       spawns the replacements before it returns, from the current generation; after an update
+ *       the updater does. A replacement that fails to spawn gives its slot back, and the next
+ *       caller that finds the pool below {@code min} spawns one.
  * </ul>
+ *
+ * <p>So {@link #size()} stays between {@code min} and {@code max}, except while a replacement
+ * is being spawned and after a replacement failed to spawn.
  *
  * <p>Last-in-first-out: a thread that evaluates repeatedly keeps getting the same instance back,
  * with its native code and linear memory still hot in the CPU caches. With the Redline backend each
@@ -96,7 +103,10 @@ final class InstancePool<T> {
         this.freeSince = new long[max];
     }
 
-    /** Spawns instances until {@code min} exist. */
+    /**
+     * Spawns instances until {@code min} exist; throws when a spawn fails. Each spawn reserves its
+     * slot under the lock first, so concurrent fills never pass {@code min}.
+     */
     void fill() {
         while (true) {
             lock.lock();
@@ -109,7 +119,19 @@ final class InstancePool<T> {
                 lock.unlock();
             }
             T item = spawnReserved();
-            put(item);
+            // A spawn that raced with an update comes out stale: it is retired, and the loop
+            // spawns again from the new generation.
+            putInternal(item);
+        }
+    }
+
+    /** {@link #fill()} after a retirement; a failed spawn is left to the next demand. */
+    private void refill() {
+        try {
+            fill();
+        } catch (RuntimeException e) {
+            // The slot is given back; the next take() below min spawns, where a persistent
+            // failure surfaces.
         }
     }
 
@@ -163,7 +185,13 @@ final class InstancePool<T> {
             lock.unlock();
             retireAll(retired);
         }
-        return spawn ? spawnReserved() : item;
+        if (spawn) {
+            return spawnReserved();
+        }
+        if (retired != null) {
+            refill();
+        }
+        return item;
     }
 
     /**
@@ -188,8 +216,18 @@ final class InstancePool<T> {
         }
     }
 
-    /** Returns an instance; it is retired instead when it is no longer reusable. */
+    /**
+     * Returns an instance; it is retired instead when it is no longer reusable, and the pool is
+     * refilled to {@code min} on this thread.
+     */
     void put(T item) {
+        if (putInternal(item)) {
+            refill();
+        }
+    }
+
+    /** {@link #put(Object)} without the refill; whether an instance was retired. */
+    private boolean putInternal(T item) {
         List<T> retired = null;
         lock.lock();
         try {
@@ -208,9 +246,13 @@ final class InstancePool<T> {
             lock.unlock();
             retireAll(retired);
         }
+        return retired != null;
     }
 
-    /** Retires an instance that must not serve again (it trapped). */
+    /**
+     * Retires an instance that must not serve again (it trapped) and refills the pool to
+     * {@code min} on this thread.
+     */
     void retire(T item) {
         lock.lock();
         try {
@@ -220,9 +262,13 @@ final class InstancePool<T> {
             lock.unlock();
         }
         lifecycle.retire(item);
+        refill();
     }
 
-    /** Retires every free instance that is no longer reusable (called after an update). */
+    /**
+     * Retires every free instance that is no longer reusable (called after an update). It does
+     * not refill: the updater adopts its loader instance and then calls {@link #fill()}.
+     */
     @SuppressWarnings("unchecked")
     void retireStale() {
         List<T> retired = null;
@@ -279,6 +325,9 @@ final class InstancePool<T> {
             lock.unlock();
             retireAll(retired);
         }
+        if (retired != null) {
+            refill();
+        }
         return all;
     }
 
@@ -289,7 +338,10 @@ final class InstancePool<T> {
         }
     }
 
-    /** Number of live instances: free, checked out, or being spawned. */
+    /**
+     * Number of live instances: free, checked out, or being spawned. Between {@code min} and
+     * {@code max}, except while a replacement is being spawned and after one failed to spawn.
+     */
     int size() {
         lock.lock();
         try {
