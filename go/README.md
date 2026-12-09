@@ -106,8 +106,11 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
   - an instance whose call failed (a trap) is retired, never pooled; that call returns an error
     (`GENERAL` in the flagd-api methods), and the next evaluation spawns a replacement if the
     pool is below its minimum;
-  - an instance returned with more than twice its snapshot's memory is retired (WASM memory
-    never shrinks).
+  - an instance returned with more than twice the generation's recycle reference in memory is
+    retired (WASM memory never shrinks). The reference is the snapshot's size in stateful mode;
+    in compile-cache mode it is the larger of the setup snapshot and the memory `prepare_flags`
+    needed for the current configuration, so instances holding a large compile cache are not
+    retired over and over.
 
   Each instance serves one goroutine at a time. The pool prefers the instance last returned on
   the caller's P (per-P `sync.Pool` hints over an idle flag per instance), so an evaluation

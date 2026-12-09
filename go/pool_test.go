@@ -589,6 +589,65 @@ func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 	}
 }
 
+// Compile-cache mode: the recycle reference is the larger of the setup
+// snapshot and the memory prepare_flags needed, so an instance holding a
+// large configuration's compile cache is kept, and only one above twice that
+// reference is retired.
+func TestPoolCompileCacheRecycleReference(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	setup := e.cache.Load().recyclePages
+
+	var b strings.Builder
+	b.WriteString(`{"flags":{`)
+	for i := 0; i < 2000; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"off","variants":{"on":"on-%d","off":"off"},"targeting":{"if":[{"==":[{"var":"tier"},"premium-%d"]},"on",null]}}`, i, i, i)
+	}
+	b.WriteString(`}}`)
+	if r, err := e.UpdateState(b.String()); err != nil || !r.Success {
+		t.Fatalf("UpdateState: %v", err)
+	}
+	ref := e.cache.Load().recyclePages
+	t.Logf("setup %d pages, prepare_flags %d pages", setup, ref)
+	if ref <= setup {
+		t.Fatalf("recycle reference %d pages, want more than the setup's %d", ref, setup)
+	}
+
+	// putAt grows the pool's instance to pages and returns it; it reports
+	// whether the pool kept it.
+	putAt := func(pages uint32) bool {
+		t.Helper()
+		inst := mustGet(t, e.pool)
+		mem := inst.module.Memory()
+		if have := mem.Size() / wasmPageSize; have < pages {
+			if _, ok := mem.Grow(pages - have); !ok {
+				t.Fatalf("grow to %d pages failed", pages)
+			}
+		}
+		retired := e.retired.Load()
+		e.pool.put(inst)
+		return e.retired.Load() == retired
+	}
+	if !putAt(setup * 3 / 2) {
+		t.Fatal("an instance at 1.5x the setup size was recycled")
+	}
+	if !putAt(2*setup + 1) {
+		t.Fatal("an instance above 2x the setup size but within 2x the prepare_flags size was recycled")
+	}
+	if putAt(2*ref + 1) {
+		t.Fatal("an instance above 2x the recycle reference was kept")
+	}
+	if v := e.EvaluateString("flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
+		t.Fatalf("after the recycle: got %q", v)
+	}
+}
+
 // Close does not wait for instances that are checked out.
 func TestPoolCloseWithInstanceInUse(t *testing.T) {
 	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))

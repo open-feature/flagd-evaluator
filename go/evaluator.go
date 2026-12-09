@@ -58,6 +58,10 @@ type cacheSnapshot struct {
 	notFoundMeta    map[string]interface{} // flag-set metadata without $ keys, for FLAG_NOT_FOUND
 	loaded          bool                   // built from a successful configuration: unknown flags are answered on the host
 	image           *image                 // the instances' snapshot for this generation
+	// recyclePages is the recycle reference in pages: the image's pages
+	// (stateful), or the larger of the setup image's pages and the pages
+	// prepare_flags needed for this generation (compile cache).
+	recyclePages uint32
 }
 
 // contextPlan is the precomputed, per-configuration part of a flag's filtered
@@ -176,6 +180,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
 		image:          img,
+		recyclePages:   img.pages,
 	})
 
 	insts := []*wasmInstance{first}
@@ -277,6 +282,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	snap.generation = e.generation.Add(1)
 	snap.binTable = binTable
 	snap.image = img
+	snap.recyclePages = img.pages
 
 	// The pool serves the new generation from here: it only hands out
 	// instances of the current image and retires the others when they are

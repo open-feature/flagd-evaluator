@@ -46,18 +46,24 @@ func WithCompileCacheLimit(n int) Option {
 }
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
-	// One instance does the parsing; the others are untouched.
-	inst, err := e.pool.get()
-	if err != nil {
-		return nil, err
-	}
-	res, err := prepareInstance(e.ctx, inst, configBytes)
-	e.pool.put(inst)
-	if err != nil {
-		return nil, err
-	}
-	// changedFlags: added + removed + definition hash differs.
+	// One instance does the parsing: a fresh copy of the setup image, so
+	// its memory afterwards is what prepare_flags needed for this
+	// configuration, not what an earlier compile cache left.
 	old := e.cache.Load()
+	loader, err := e.spawnFrom(old.image)
+	if err != nil {
+		return nil, err
+	}
+	res, err := prepareInstance(e.ctx, loader, configBytes)
+	if err != nil {
+		evaluatorSource{e}.retire(loader)
+		return nil, err
+	}
+	// Instances holding a compile cache of this configuration may grow as
+	// large: the recycle reference is at least this size.
+	preparedPages := loader.module.Memory().Size() / wasmPageSize
+
+	// changedFlags: added + removed + definition hash differs.
 	changed := []string{}
 	for k, h := range res.Hashes {
 		if prev, ok := old.hashes[k]; !ok || prev != h {
@@ -80,6 +86,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	// this mode spawns from the setup image, and instances clear their
 	// compile cache lazily on the new generation.
 	snap.image = old.image
+	snap.recyclePages = max(old.image.pages, preparedPages)
 	snap.cacheFlags = make(map[string]cacheEntry, len(res.CacheFlags))
 	for k, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
@@ -89,6 +96,10 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		snap.cacheFlags[k] = entry
 	}
 	e.cache.Store(snap)
+	// The loader is at the setup image: it joins the pool if there is room.
+	if e.pool.adopt(loader) {
+		e.pool.put(loader)
+	}
 	return &res.UpdateStateResult, nil
 }
 

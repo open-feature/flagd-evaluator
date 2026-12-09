@@ -10,9 +10,10 @@ import (
 // wasmPageSize is the WebAssembly page size in bytes.
 const wasmPageSize = 65536
 
-// recycleFactor: an instance returned with more than recycleFactor times its
-// image's memory pages is retired instead of pooled (WASM memory never
-// shrinks; retiring is the only way to give it back).
+// recycleFactor: an instance returned with more than recycleFactor times the
+// generation's recycle reference (cacheSnapshot.recyclePages) in memory pages
+// is retired instead of pooled (WASM memory never shrinks; retiring is the
+// only way to give it back).
 const recycleFactor = 2
 
 // image is the memory snapshot instances of a generation are spawned from:
@@ -163,8 +164,9 @@ func (s evaluatorSource) current(inst *wasmInstance) bool {
 }
 
 func (s evaluatorSource) reusable(inst *wasmInstance) bool {
-	if inst.trapped || inst.image != s.e.cache.Load().image {
+	snap := s.e.cache.Load()
+	if inst.trapped || inst.image != snap.image {
 		return false
 	}
-	return uint64(inst.module.Memory().Size()) <= recycleFactor*wasmPageSize*uint64(inst.image.pages)
+	return uint64(inst.module.Memory().Size()) <= recycleFactor*wasmPageSize*uint64(snap.recyclePages)
 }
