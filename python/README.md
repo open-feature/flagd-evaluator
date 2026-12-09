@@ -1,248 +1,95 @@
-# flagd-evaluator Python Bindings
+# flagd-evaluator for Python
 
-Native Python bindings for the [flagd-evaluator](https://github.com/open-feature/flagd-evaluator) library, providing high-performance feature flag evaluation with JSON Logic support.
+Python bindings for [flagd-evaluator](../README.md). The package `openfeature-flagd-evaluator`
+provides the module `flagd_evaluator`, a native extension built with [PyO3](https://pyo3.rs) and
+[maturin](https://www.maturin.rs) (abi3, Python 3.10 or later). It calls the Rust core directly:
+no WASM runtime.
 
-## Features
+The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same API that
+runs the shared `flagd_evaluator.wasm` on [wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
+It is not part of the package: it exists for the WASM tests and the benchmark comparison.
 
-- **Native Performance**: Direct Rust-to-Python compilation using PyO3
-- **Pythonic API**: Natural Python dictionaries and types
-- **Full JSON Logic Support**: All standard operators plus custom operators
-- **Custom Operators**: `fractional` (A/B testing), `sem_ver`, `starts_with`, `ends_with`
-- **Type Hints**: Complete type stubs for IDE support
-- **Zero Configuration**: No WASM runtime required
-
-## Installation
-
-```bash
-pip install openfeature-flagd-evaluator
-```
-
-## Quick Start
-
-### Stateful Flag Evaluation
+## Usage
 
 ```python
+import json
 from flagd_evaluator import FlagEvaluator
 
-# Create evaluator
-evaluator = FlagEvaluator()
-
-# Load flag configuration
-evaluator.update_state({
+evaluator = FlagEvaluator()              # FlagEvaluator(permissive=True) accepts invalid configs
+evaluator.update_state(json.dumps({
     "flags": {
         "myFlag": {
             "state": "ENABLED",
             "variants": {"on": True, "off": False},
-            "defaultVariant": "on"
+            "defaultVariant": "on",
         }
     }
-})
+}))
 
-# Evaluate flag
-result = evaluator.evaluate_bool("myFlag", {}, False)
-print(result)  # True
+evaluator.evaluate_bool("myFlag", {}, False)  # True
+evaluator.evaluate("myFlag", {"targetingKey": "user-1"})
+# {'value': True, 'variant': 'on', 'reason': 'STATIC', ...}
 ```
 
-## API Reference
+## API
 
-### FlagEvaluator
+`FlagEvaluator(permissive=False)`: strict validation rejects configurations that fail the flagd
+schema; permissive validation accepts them.
 
-Stateful feature flag evaluator class.
+| Method | Returns |
+|--------|---------|
+| `update_state(config: str)` | The `update_state` response as a dict (`changedFlags`, `preEvaluated`, `requiredContextKeys`, `flagIndices`, `flagSetMetadata`). `config` is JSON or YAML text (JSON when it starts with `{`). Raises `ValueError` for an invalid configuration. |
+| `evaluate(flag_key, context: dict)` | The result dict: `value`, `reason` and, when set, `variant`, `errorCode`, `errorMessage`, `flagMetadata`. Errors (unknown flag, rule errors) are results, not exceptions. |
+| `evaluate_bool` / `evaluate_string` / `evaluate_int` / `evaluate_float` `(flag_key, context, default_value)` | The value, or `default_value` when the result has an error or a value of another type. |
+| `get_flag_set_metadata()` | The flag-set metadata of the last `update_state`. |
 
-#### Methods
+The module function `evaluate_targeting(targeting: dict, context: dict)` evaluates a JSON Logic
+rule with the flagd operators and returns `{"success", "result", "error"}`.
 
-##### `__init__()`
-Create a new FlagEvaluator instance.
+`FlagEvaluator` answers static and disabled flags from the `preEvaluated` results of
+`update_state`, converts only a flag's `requiredContextKeys` from the context dict, and adds
+`$flagd` and `targetingKey` itself (see [Context](../ARCHITECTURE.md#wasm-exports) in
+ARCHITECTURE.md).
 
-##### `update_state(config: dict) -> dict`
-Update the flag configuration state.
-
-**Parameters:**
-- `config` (dict): Flag configuration in flagd format
-
-**Returns:**
-- dict with `success` status
-
-##### `evaluate(flag_key: str, context: dict) -> dict`
-Evaluate a feature flag and return full result.
-
-**Parameters:**
-- `flag_key` (str): The flag key to evaluate
-- `context` (dict): Evaluation context
-
-**Returns:**
-- dict with keys: `value`, `variant`, `reason`, `flagMetadata`
-
-##### `evaluate_bool(flag_key: str, context: dict, default_value: bool) -> bool`
-Evaluate a boolean flag.
-
-##### `evaluate_string(flag_key: str, context: dict, default_value: str) -> str`
-Evaluate a string flag.
-
-##### `evaluate_int(flag_key: str, context: dict, default_value: int) -> int`
-Evaluate an integer flag.
-
-##### `evaluate_float(flag_key: str, context: dict, default_value: float) -> float`
-Evaluate a float flag.
-
-## Custom Operators
-
-### fractional - A/B Testing
-
-Consistently bucket users into variants based on a hash:
-
-```python
-from flagd_evaluator import evaluate_logic
-
-result = evaluate_logic(
-    {"fractional": [{"var": "userId"}, ["A", 50], ["B", 50]]},
-    {"userId": "user123"}
-)
-print(result["result"])  # "A" or "B" (consistent for same userId)
-```
-
-### sem_ver - Semantic Version Comparison
-
-Compare semantic versions:
-
-```python
-result = evaluate_logic(
-    {"sem_ver": [">=", "2.1.0", "2.0.0"]},
-    {}
-)
-print(result["result"])  # True
-
-# Caret range (compatible versions)
-result = evaluate_logic(
-    {"sem_ver": ["^", "1.5.0", "1.0.0"]},
-    {}
-)
-print(result["result"])  # True (1.5.0 matches ^1.0.0)
-```
-
-### String Operators
-
-```python
-# starts_with
-result = evaluate_logic(
-    {"starts_with": [{"var": "email"}, "admin@"]},
-    {"email": "admin@example.com"}
-)
-print(result["result"])  # True
-
-# ends_with
-result = evaluate_logic(
-    {"ends_with": [{"var": "domain"}, ".com"]},
-    {"domain": "example.com"}
-)
-print(result["result"])  # True
-```
-
-## Examples
-
-See the [examples/](examples/) directory for more examples:
-- `flag_evaluation.py` - Stateful flag evaluation with various scenarios
-
-## Performance
-
-Native Python bindings offer significant performance improvements over WASM-based approaches:
-
-- **5-10x faster** evaluation
-- **No WASM overhead**
-- **Direct memory sharing** between Rust and Python
-- **Native Python exceptions** with full stack traces
-
-See [benchmarks/](benchmarks/) for detailed comparisons. The unified cross-language
-comparison against the published `openfeature-flagd-core` (and the wasmtime-py variant),
-following [benchmarks/shared/SPEC.md](../benchmarks/shared/SPEC.md), lives in
-[benchmarks/unified/](benchmarks/unified/) and is run from the repo root with:
-
-```bash
-benchmarks/run-python.sh [variant]          # writes benchmarks/results/python-<variant>.json
-BENCH_SMOKE=1 benchmarks/run-python.sh smoke   # quick sanity run, not for published numbers
-```
+`WasmFlagEvaluator(permissive=False)` takes the configuration as a dict, evaluates through the
+binary exports (`evaluate_by_index_bin`, `variant_table`, `binary_result_message`, see
+[Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
+time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
+`close()` frees its context buffer. It refuses a module that has imports or lacks an export.
 
 ## Development
 
-### Building from Source
-
-#### Recommended: Using uv (faster)
-
-[uv](https://github.com/astral-sh/uv) is a fast Python package installer and resolver written in Rust.
-
 ```bash
-# Install uv (if not already installed)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Install dependencies (creates venv automatically)
 cd python
-uv sync --group dev
-
-# Activate virtual environment
-source .venv/bin/activate  # On Unix/macOS
-# .venv\Scripts\activate   # On Windows
-
-# Build and install the package in development mode
-maturin develop
-
-# Run tests
-pytest tests/ -v
+uv sync --group dev                  # creates .venv with maturin, pytest, wasmtime, openfeature-flagd-core
+source .venv/bin/activate
+maturin develop                      # build and install the extension
+pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 ```
 
-#### Alternative: Using pip
+The WASM tests need the module next to the wrapper:
 
 ```bash
-# Create virtual environment
-cd python
-python -m venv .venv
-
-# Activate virtual environment
-source .venv/bin/activate  # On Unix/macOS
-# .venv\Scripts\activate   # On Windows
-
-# Install dependencies
-pip install maturin pytest
-
-# Build and install locally
-maturin develop
-
-# Run tests
-pytest tests/ -v
+../scripts/build-wasm.sh
+cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm flagd_evaluator_wasm/
+pytest tests/test_wasm_evaluator.py -v
 ```
 
-### Running Tests
+`tests/test_wasm_evaluator.py` compares `WasmFlagEvaluator` with the golden results
+(`tests/fixtures/evaluation-golden.jsonl`, see
+[Golden results](../ARCHITECTURE.md#golden-results-per-wrapper)) and checks that the module has
+no imports. CI (`.github/workflows/ci.yml`) runs the native and the WASM tests as separate jobs;
+`python-wheels.yml` builds the wheels and the sdist.
+
+## Benchmarks
+
+`benchmarks/unified/` implements the cross-language comparison of
+[benchmarks/shared/SPEC.md](../benchmarks/shared/SPEC.md): the PyO3 bindings, the WASM wrapper
+and the published `openfeature-flagd-core`. Run it from the repository root:
 
 ```bash
-# With uv (from python directory)
-uv pip install pytest
-pytest tests/ -v
-
-# With pip (from repository root)
-pip install pytest
-pytest python/tests/ -v
+benchmarks/run-python.sh [variant]             # writes benchmarks/results/python-<variant>.json
+BENCH_SMOKE=1 benchmarks/run-python.sh smoke   # quick sanity run, not for published numbers
 ```
 
-## Comparison: Native vs WASM
-
-| Feature | Native (PyO3) | WASM |
-|---------|---------------|------|
-| Performance | ⚡ 5-10x faster | Slower |
-| Installation | `pip install` | Manual setup |
-| API | Pythonic dicts | JSON strings |
-| Memory | Shared | Separate |
-| Error handling | Python exceptions | JSON errors |
-| Dependencies | None | `wasmtime-py` |
-
-## License
-
-Apache-2.0
-
-## Contributing
-
-Contributions are welcome! Please see the main repository's [CONTRIBUTING.md](../CONTRIBUTING.md) for guidelines.
-
-## Related
-
-- [Main flagd-evaluator repository](https://github.com/open-feature/flagd-evaluator)
-- [PyO3 Documentation](https://pyo3.rs)
-- [JSON Logic](https://jsonlogic.com/)
+Results are in [BENCHMARKS.md](../BENCHMARKS.md).
