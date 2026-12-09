@@ -414,6 +414,94 @@ class TestOptimizations:
         # Double-close should also be safe
         evaluator.close()
 
+    def test_rejects_use_after_close(self):
+        evaluator = WasmFlagEvaluator()
+        evaluator.update_state(_lifecycle_config("on"))
+        assert evaluator.evaluate("s", {})["value"] == "on"
+        evaluator.close()
+        assert evaluator._inst is None and evaluator._snapshot is None
+        assert evaluator._pre_evaluated == {} and evaluator._binary_table == []
+        # Cached, WASM-evaluated and unknown flags alike.
+        for key in ("s", "t", "missing"):
+            with pytest.raises(RuntimeError, match="evaluator is closed"):
+                evaluator.evaluate(key, {"x": True})
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            evaluator.evaluate_bool("s", {}, False)
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            evaluator.evaluate_string("t", {}, "x")
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            evaluator.evaluate_int("s", {}, 0)
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            evaluator.evaluate_float("s", {}, 0.0)
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            evaluator.update_state(_lifecycle_config("on"))
+        evaluator.close()
+
+    def test_close_during_evaluations(self):
+        evaluator = WasmFlagEvaluator()
+        evaluator.update_state(_lifecycle_config("on"))
+        errors = []
+        start = threading.Barrier(5)
+
+        def evaluate():
+            start.wait()
+            for _ in range(2000):
+                try:
+                    result = evaluator.evaluate("t", {"x": True})
+                except RuntimeError as e:
+                    assert str(e) == "evaluator is closed"
+                    return
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+                    return
+                if result.get("reason") == "ERROR":
+                    errors.append(result)
+                    return
+
+        threads = [threading.Thread(target=evaluate) for _ in range(4)]
+        for t in threads:
+            t.start()
+        start.wait()
+        evaluator.close()
+        for t in threads:
+            t.join()
+        assert errors == []
+
+    def test_cached_results_are_fresh_per_call(self):
+        evaluator = WasmFlagEvaluator()
+        evaluator.update_state({
+            "flags": {
+                "staticObject": {
+                    "state": "ENABLED",
+                    "variants": {"obj": {"nested": {"list": [1, 2]}}, "other": {}},
+                    "defaultVariant": "obj",
+                    "metadata": {"owner": "a"},
+                },
+                "disabledFlag": {
+                    "state": "DISABLED",
+                    "variants": {"on": True, "off": False},
+                    "defaultVariant": "on",
+                    "metadata": {"owner": "b"},
+                },
+            }
+        })
+        assert "staticObject" in evaluator._pre_evaluated
+        assert "disabledFlag" in evaluator._pre_evaluated
+
+        first = evaluator.evaluate("staticObject", {})
+        expected = json.loads(json.dumps(first))
+        first["value"]["nested"]["list"].append(3)
+        first["flagMetadata"]["owner"] = "mutated"
+        first["reason"] = "mutated"
+        assert evaluator.evaluate("staticObject", {}) == expected
+
+        disabled = evaluator.evaluate("disabledFlag", {})
+        expected = json.loads(json.dumps(disabled))
+        disabled["flagMetadata"]["owner"] = "mutated"
+        disabled["value"] = "mutated"
+        assert evaluator.evaluate("disabledFlag", {}) == expected
+        evaluator.close()
+
 
 # ---------------------------------------------------------------------------
 # Pre-allocated buffer bounds (see #133 / #135)

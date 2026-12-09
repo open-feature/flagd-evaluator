@@ -55,7 +55,8 @@ ARCHITECTURE.md).
 binary exports (`evaluate_by_index_bin`, `variant_table`, `binary_result_message`, see
 [Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
-`close()` frees its context buffer. It refuses a module that has imports or lacks an export.
+`close()` drops the instance, the snapshot and the host-side caches; evaluations and updates
+after it raise `RuntimeError("evaluator is closed")`. It refuses a module that has imports or lacks an export.
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
