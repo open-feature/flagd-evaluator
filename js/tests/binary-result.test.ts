@@ -20,6 +20,7 @@ import {
   buildBinaryTable,
   HAS_MESSAGE,
   NO_VARIANT,
+  publicReason,
 } from "../src/binary-result.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -103,8 +104,10 @@ describe("binary evaluation result", () => {
       for (const [key, expected] of Object.entries(results)) {
         GOLDEN.contexts.forEach((context, i) => {
           const got = binary.evaluateFlag(key, context ?? undefined);
+          // The wrapper reports the core's FALLBACK as DEFAULT.
+          const want = { ...expected[i], reason: publicReason(expected[i].reason) };
           expect(normalized(got), `${path} ${key} ${JSON.stringify(context)}`).toEqual(
-            normalized(expected[i]),
+            normalized(want),
           );
           checked++;
         });
@@ -185,7 +188,7 @@ describe("binary evaluation result", () => {
       reason: "TARGETING_MATCH",
       flagMetadata: { team: "x" },
     });
-    expect(decodeBinaryResult(NO_VARIANT | (1 << 24), table[0], message)).toEqual({
+    expect(decodeBinaryResult(NO_VARIANT | (5 << 24), table[0], message)).toEqual({
       value: null,
       reason: "DEFAULT",
       flagMetadata: { team: "x" },

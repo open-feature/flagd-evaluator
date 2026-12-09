@@ -16,11 +16,6 @@ import (
 	"math"
 )
 
-// ReasonFallback is returned for a flag without a default variant when
-// targeting selects no variant: the caller's default value applies (the
-// flagd provider then reports reason DEFAULT).
-const ReasonFallback = "FALLBACK"
-
 // ResolutionError is the error the Resolve*Value methods return. ErrorCode is
 // a flagd error code: FLAG_NOT_FOUND, PARSE_ERROR, TYPE_MISMATCH, GENERAL, or
 // another code the core reports.
@@ -108,10 +103,9 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		}
 		return nil, "", ReasonError, ownMetadata(md, fresh), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 	case res.Variant == "":
-		// No default variant and no targeting match. The core reports DEFAULT
-		// without a value; FALLBACK makes the provider use the caller's
-		// default and report DEFAULT (DEFAULT with an empty variant would hand
-		// out the zero value).
+		// No variant (the core's FALLBACK, which the evaluator's results
+		// report as DEFAULT): the flagd-api contract uses ReasonFallback for
+		// "no value, the caller's default applies", so the adapter returns it.
 		return nil, "", ReasonFallback, ownMetadata(res.FlagMetadata, fresh), false, nil
 	}
 	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, fresh), true, nil

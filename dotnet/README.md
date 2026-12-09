@@ -73,11 +73,24 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 |----------|------|-------------|
 | `Value` | `JsonElement?` | The resolved flag value |
 | `Variant` | `string` | The variant name |
-| `Reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, `FLAG_NOT_FOUND` |
+| `Reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR` (see below) |
 | `ErrorCode` | `string?` | Error code if evaluation failed |
 | `ErrorMessage` | `string?` | Error description |
 | `FlagMetadata` | `Dictionary<string, JsonElement>?` | Flag metadata |
 | `IsError` | `bool` | True if `ErrorCode` is set |
+
+The core reports the flagd-api reasons (`github.com/open-feature/flagd/api`), including `FALLBACK`
+when no variant can be determined. The .NET wrapper reports `FALLBACK` as `DEFAULT`, as .NET
+Flagd.Core does:
+
+| Reason | When | `Value` / `Variant` |
+|--------|------|---------------------|
+| `STATIC` | no targeting, the default variant is used | the default variant |
+| `TARGETING_MATCH` | targeting selected a variant | the selected variant |
+| `DEFAULT` | targeting returned `null`, the default variant is used | the default variant |
+| `DEFAULT` (core: `FALLBACK`) | no default variant, and no targeting or no match | `null` / empty; the typed `Evaluate*` methods return the caller's `defaultValue` |
+| `DISABLED` | the flag is disabled | `null` |
+| `ERROR` | flag not found (`FLAG_NOT_FOUND`), variant not in `variants`, type mismatch, targeting error | `null` |
 
 ## How it works
 
@@ -88,7 +101,7 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   takes any free instance and returns it afterwards; a thread that finds the pool empty spins
   briefly, then waits on a monitor.
 - **Host-side answers**: static and disabled flags come from the `preEvaluated` results, unknown
-  flags get `FLAG_NOT_FOUND` with the flag-set metadata. Both are served from an immutable
+  flags get reason `ERROR`, error code `FLAG_NOT_FOUND` with the flag-set metadata. Both are served from an immutable
   `CacheSnapshot` read with one volatile load, without taking an instance.
 - **Binary results**: targeting flags are evaluated with `evaluate_by_index_bin` and rebuilt from
   the returned `i32` code and the variant table fetched after each `UpdateState`. Only error

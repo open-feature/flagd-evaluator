@@ -96,7 +96,7 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
   get/put take no shared lock. When every instance is busy, waiting goroutines are served in
   arrival order.
 - **Host-side answers.** Static and disabled flags come from the pre-evaluated results of the
-  last `UpdateState` and unknown flags get the core's `FLAG_NOT_FOUND` result, both without a
+  last `UpdateState` and unknown flags get the core's `ERROR`/`FLAG_NOT_FOUND` result, both without a
   WASM call.
 - **Targeting flags.** The context is serialized into a per-instance scratch buffer, filtered to
   the flag's `requiredContextKeys` when the core reports them, and evaluated with
@@ -160,8 +160,8 @@ const ReasonFallback = "FALLBACK"
   leaves the previous one in effect: flags, results and flag-set metadata. Changed keys (added,
   modified or removed) and the flag-set metadata come from the core, so the provider needs no
   store of its own.
-- **Results** follow the flagd-api conventions. The provider substitutes the caller's default
-  value on errors and for `DISABLED` and `FALLBACK`, and reports `FALLBACK` as `DEFAULT`.
+- **Results** follow the flagd-api conventions (`github.com/open-feature/flagd/api`). The
+  provider substitutes the caller's default value on errors and for `DISABLED` and `FALLBACK`.
 
   | Case | value | variant | reason | err (`ErrorCode()`) |
   |------|-------|---------|--------|-----|
@@ -172,9 +172,11 @@ const ReasonFallback = "FALLBACK"
   | wrong type (a string for `ResolveBooleanValue`, a fraction for `ResolveIntValue`, an array for `ResolveObjectValue`, ...) | zero | the variant | `ERROR` | `TYPE_MISMATCH` |
   | targeting error / unknown variant | zero | `""` | `ERROR` | `PARSE_ERROR` / `GENERAL` |
 
-- **No default variant.** The core reports `DEFAULT` with no value and no variant. `FALLBACK`
-  is returned instead because the provider would hand out the zero value for `DEFAULT` with an
-  empty variant; `FALLBACK` gives the spec result (the caller's default, reason `DEFAULT`).
+- **No default variant.** A flag without a default variant whose targeting (if any) selects no
+  variant has no value and no variant: the caller's default applies. The core reports `FALLBACK`;
+  the flagd-api methods return `ReasonFallback`, the flagd-api's reason for this case, and
+  `EvaluateFlag`, the typed `Evaluate*` methods and `UpdateState`'s pre-evaluated results report
+  `DEFAULT`.
 - **Numbers.** As in flagd/core, `ResolveIntValue` accepts any number without a fractional part
   that fits in an int64.
 - **Metadata.** The flag-set metadata merged with the flag metadata. For missing and erroneous

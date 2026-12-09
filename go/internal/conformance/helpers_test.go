@@ -160,7 +160,9 @@ func resolveAdapter(p *pair, kind, key string, evalCtx map[string]any) outcome {
 // providerView applies what the in-process provider does with a resolution
 // (go-sdk-contrib providers/flagd/pkg/service/in_process/service.go): the
 // code default on errors, DISABLED and FALLBACK (reported as DEFAULT, no
-// variant).
+// variant). It deliberately mirrors the provider, for both flagd/core and the
+// evaluator, so the comparison is like for like; the evaluator itself reports
+// FALLBACK.
 func providerView(o outcome, kind string) outcome {
 	switch {
 	case o.Code != "":

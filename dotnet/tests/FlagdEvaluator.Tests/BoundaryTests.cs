@@ -73,7 +73,7 @@ public class BoundaryTests
         foreach (var key in new[] { new string('k', 256), new string('€', 86), new string('k', 10_000) })
         {
             var r = ev.EvaluateFlag(key);
-            r.Reason.Should().Be("FLAG_NOT_FOUND");
+            r.Reason.Should().Be("ERROR");
             r.ErrorCode.Should().Be("FLAG_NOT_FOUND");
             r.ErrorMessage.Should().Be($"Flag '{key}' not found in configuration");
             r.FlagMetadata!["flagSetId"].GetString().Should().Be("set-1");

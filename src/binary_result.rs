@@ -19,7 +19,7 @@
 //! - bits 0–23: index of the variant in the flag's variant table, or
 //!   [`NO_VARIANT`] (`0xFFFFFF`) when the result has no variant and no value.
 //! - bits 24–26: the reason ([`reason_code`]): 0 STATIC, 1 DEFAULT,
-//!   2 TARGETING_MATCH, 3 DISABLED, 4 ERROR, 5 FLAG_NOT_FOUND, 6 FALLBACK.
+//!   2 TARGETING_MATCH, 3 DISABLED, 4 ERROR, 5 FALLBACK. 6 is unassigned;
 //!   7 is not a reason: [`CACHE_MISS`] uses it.
 //! - bits 27–29: the error code ([`error_code`]): 0 none, 1 FLAG_NOT_FOUND,
 //!   2 PARSE_ERROR, 3 TYPE_MISMATCH, 4 GENERAL.
@@ -28,7 +28,8 @@
 //! - bit 31: always 0, so the code is a non-negative `i32` everywhere.
 //!
 //! The result's `flagMetadata` is the table entry's metadata when the reason
-//! is STATIC, DEFAULT, TARGETING_MATCH or DISABLED, and absent otherwise.
+//! is STATIC, DEFAULT, TARGETING_MATCH, DISABLED or FALLBACK, and absent
+//! otherwise.
 //!
 //! 24 bits of variant index cover every flag a WASM host can load: 2^24
 //! distinct variant names take more than the 100 MB configuration limit.
@@ -63,12 +64,12 @@ pub fn reason_code(reason: &ResolutionReason) -> u32 {
         ResolutionReason::TargetingMatch => 2,
         ResolutionReason::Disabled => 3,
         ResolutionReason::Error => 4,
-        ResolutionReason::FlagNotFound => 5,
-        ResolutionReason::Fallback => 6,
+        ResolutionReason::Fallback => 5,
     }
 }
 
-/// The reason for a code in bits 24–26, or `None` for 7 (not a reason).
+/// The reason for a code in bits 24–26, or `None` for 6 (unassigned) and 7
+/// (not a reason).
 pub fn reason_from_code(code: u32) -> Option<ResolutionReason> {
     Some(match code {
         0 => ResolutionReason::Static,
@@ -76,8 +77,7 @@ pub fn reason_from_code(code: u32) -> Option<ResolutionReason> {
         2 => ResolutionReason::TargetingMatch,
         3 => ResolutionReason::Disabled,
         4 => ResolutionReason::Error,
-        5 => ResolutionReason::FlagNotFound,
-        6 => ResolutionReason::Fallback,
+        5 => ResolutionReason::Fallback,
         _ => return None,
     })
 }
@@ -114,6 +114,7 @@ pub fn reason_has_metadata(reason: &ResolutionReason) -> bool {
             | ResolutionReason::Default
             | ResolutionReason::TargetingMatch
             | ResolutionReason::Disabled
+            | ResolutionReason::Fallback
     )
 }
 
@@ -245,13 +246,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const REASONS: [ResolutionReason; 7] = [
+    const REASONS: [ResolutionReason; 6] = [
         ResolutionReason::Static,
         ResolutionReason::Default,
         ResolutionReason::TargetingMatch,
         ResolutionReason::Disabled,
         ResolutionReason::Error,
-        ResolutionReason::FlagNotFound,
         ResolutionReason::Fallback,
     ];
 
@@ -286,6 +286,7 @@ mod tests {
             let code = BinaryResult::variant(reason, Some(3)).code;
             assert_eq!((code >> REASON_SHIFT) & FIELD_MASK, i as u32);
         }
+        assert_eq!(reason_from_code(6), None);
         assert_eq!(reason_from_code(CACHE_MISS_REASON), None);
     }
 
@@ -320,7 +321,7 @@ mod tests {
 
     #[test]
     fn no_variant_uses_the_sentinel() {
-        let code = BinaryResult::variant(&ResolutionReason::Default, None).code;
+        let code = BinaryResult::variant(&ResolutionReason::Fallback, None).code;
         assert_eq!(code & VARIANT_MASK, NO_VARIANT);
         assert_eq!(code & HAS_MESSAGE, 0);
         assert_eq!(code >> ERROR_SHIFT, 0);
@@ -338,7 +339,7 @@ mod tests {
         );
         assert_eq!(r.message.as_deref(), Some("bad context"));
         let none = BinaryResult::from_variantless(EvaluationResult::no_variant());
-        assert_eq!(none.code, NO_VARIANT | (1 << REASON_SHIFT));
+        assert_eq!(none.code, NO_VARIANT | (5 << REASON_SHIFT));
         assert_eq!(none.message, None);
     }
 
@@ -367,8 +368,9 @@ mod tests {
         assert_eq!(r.reason, ResolutionReason::TargetingMatch);
         assert_eq!(r.flag_metadata, Some(metadata.clone()));
 
-        let code = BinaryResult::variant(&ResolutionReason::Default, None).code;
+        let code = BinaryResult::variant(&ResolutionReason::Fallback, None).code;
         let none = decode(code, None, &entry).unwrap();
+        assert_eq!(none.reason, ResolutionReason::Fallback);
         assert_eq!(none.value, Value::Null);
         assert_eq!(none.variant, None);
         assert_eq!(none.flag_metadata, Some(metadata.clone()));

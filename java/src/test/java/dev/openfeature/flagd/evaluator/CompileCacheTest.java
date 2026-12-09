@@ -211,7 +211,7 @@ class CompileCacheTest {
         EvaluationResult<Object> a = stateful.evaluateFlag(Object.class, "missing", CONTEXTS[0]);
         EvaluationResult<Object> b = cached.evaluateFlag(Object.class, "missing", CONTEXTS[0]);
 
-        assertThat(b.getReason()).isEqualTo("FLAG_NOT_FOUND");
+        assertThat(b.getReason()).isEqualTo("ERROR");
         assertThat(b.getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
         assertThat(b.getErrorMessage()).isEqualTo("Flag 'missing' not found in configuration");
         assertThat(b.getFlagMetadata().getString("flagSetId")).isEqualTo("set-1");
@@ -336,7 +336,8 @@ class CompileCacheTest {
                                         ok = "FLAG_NOT_FOUND".equals(r.getErrorCode());
                                         break;
                                     case "off": // removed by NEXT_CONFIG: either still there or not found
-                                        ok = "DISABLED".equals(r.getReason()) || "FLAG_NOT_FOUND".equals(r.getReason());
+                                        ok = "DISABLED".equals(r.getReason())
+                                                || ("ERROR".equals(r.getReason()) && "FLAG_NOT_FOUND".equals(r.getErrorCode()));
                                         break;
                                     case "targeted": // either definition, but never a mix
                                         ok = ("granted".equals(r.getVariant()) && Boolean.TRUE.equals(r.getValue()))

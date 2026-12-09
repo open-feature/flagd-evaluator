@@ -508,7 +508,7 @@ class TestBufferBounds:
         """Unknown flags are answered on the host: no flag key buffer, no limit."""
         assert bounded_evaluator.evaluate(key, {"email": "x"}) == {
             "value": None,
-            "reason": "FLAG_NOT_FOUND",
+            "reason": "ERROR",
             "errorCode": "FLAG_NOT_FOUND",
             "errorMessage": f"Flag '{key}' not found in configuration",
         }
@@ -731,6 +731,9 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator):
             assert state["success"], f"{config['path']}: {state.get('error')}"
             for key, expected in config["results"].items():
                 for context, want in zip(_GOLDEN["contexts"], expected):
+                    # The wrapper reports the core's FALLBACK as DEFAULT.
+                    if want["reason"] == "FALLBACK":
+                        want = {**want, "reason": "DEFAULT"}
                     got = evaluator.evaluate(key, context or {})
                     if _canonical(got) != _canonical(want):
                         mismatches.append((config["path"], key, context, got, want))
@@ -757,7 +760,7 @@ class TestBinaryResult:
         # so the binary path sees the outcomes of flags with targeting.
         for expected in (
             "DEFAULT/None/True",
-            "DEFAULT/None/False",
+            "FALLBACK/None/False",
             "TARGETING_MATCH/None/True",
             "ERROR/PARSE_ERROR/False",
             "ERROR/GENERAL/False",
@@ -791,6 +794,29 @@ class TestBinaryResult:
         monkeypatch.setattr(flagd_evaluator_wasm, "_decode_binary_result", broken_decode)
         mismatches, _, _ = _golden_mismatches(golden_evaluator)
         assert mismatches
+
+    def test_reports_fallback_as_default(self, golden_evaluator):
+        """The core's FALLBACK (no variant, no value) is reported as DEFAULT,
+        from the host cache and from a binary result."""
+        response = golden_evaluator.update_state({
+            "flags": {
+                "static": {"state": "ENABLED", "variants": {"on": True}, "metadata": {"team": "a"}},
+                "targeted": {
+                    "state": "ENABLED",
+                    "variants": {"on": True, "off": False},
+                    "metadata": {"team": "b"},
+                    "targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", None]},
+                },
+            }
+        })
+        assert response["preEvaluated"]["static"]["reason"] == "DEFAULT"
+        assert golden_evaluator.evaluate("static", {}) == {
+            "value": None, "reason": "DEFAULT", "flagMetadata": {"team": "a"},
+        }
+        assert golden_evaluator.evaluate("targeted", {"x": 2}) == {
+            "value": None, "reason": "DEFAULT", "flagMetadata": {"team": "b"},
+        }
+        assert golden_evaluator.evaluate_bool("targeted", {"x": 2}, True) is True
 
     def test_answers_every_flag_before_the_first_update_with_the_cores_error(self):
         evaluator = WasmFlagEvaluator()
@@ -856,9 +882,9 @@ class TestBinaryResult:
             "flagMetadata": {"team": "x"},
         }
         assert decode(0 | (0 << 24), flag, message)["reason"] == "STATIC"
-        assert decode(0xFFFFFF | (1 << 24), flag, message) == {
+        assert decode(0xFFFFFF | (5 << 24), flag, message) == {
             "value": None,
-            "reason": "DEFAULT",
+            "reason": "FALLBACK",
             "flagMetadata": {"team": "x"},
         }
         assert decode(0xFFFFFF | (3 << 24) | (1 << 27) | (1 << 30), flag, message) == {
@@ -875,5 +901,6 @@ class TestBinaryResult:
             "errorMessage": "boom",
         }
         assert decode(0x07FFFFFF, flag, message) is None  # CACHE_MISS
+        assert decode(0xFFFFFF | (6 << 24), flag, message) is None  # unassigned reason
         assert decode(5, flag, message) is None  # index past the table
         assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code

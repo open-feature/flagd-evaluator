@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 const GOLDEN: &str = "tests/fixtures/evaluation-golden.jsonl";
 
-/// A flag key no configuration has: its result is `FLAG_NOT_FOUND`, answered
+/// A flag key no configuration has: its result is `ERROR`/`FLAG_NOT_FOUND`, answered
 /// by the wrappers on the host.
 const MISSING_FLAG: &str = "golden-missing-flag";
 
@@ -165,13 +165,13 @@ fn golden_results_cover_every_outcome() {
     for expected in [
         "STATIC/-/variant/metadata",
         "DEFAULT/-/variant/-",
-        "DEFAULT/-/none/-",
+        "FALLBACK/-/none/-",
         "TARGETING_MATCH/-/variant/-",
         "TARGETING_MATCH/-/variant/metadata",
         "DISABLED/FLAG_NOT_FOUND/none/metadata",
         "ERROR/PARSE_ERROR/none/-",
         "ERROR/GENERAL/none/-",
-        "FLAG_NOT_FOUND/FLAG_NOT_FOUND/none/metadata",
+        "ERROR/FLAG_NOT_FOUND/none/metadata",
     ] {
         assert!(
             outcomes.contains(expected),

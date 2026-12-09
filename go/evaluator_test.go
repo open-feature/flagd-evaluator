@@ -152,7 +152,44 @@ func TestFlagNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvaluateFlag failed: %v", err)
 	}
-	assertEqual(t, "FLAG_NOT_FOUND", result.Reason)
+	assertEqual(t, "ERROR", result.Reason)
+}
+
+// A flag without a variant reports DEFAULT, no value and no variant: in the
+// evaluation result and in the UpdateStateResult's pre-evaluated results, in
+// both modes. The flagd-api methods report it as FALLBACK.
+func TestNoVariantReportsDefault(t *testing.T) {
+	config := `{"flags": {
+		"static-nodef": {"state": "ENABLED", "variants": {"on": true, "off": false}},
+		"targeted-nodef": {"state": "ENABLED", "variants": {"on": true, "off": false},
+			"targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", null]}}
+	}}`
+	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := e.UpdateState(config)
+		if err != nil || !r.Success {
+			t.Fatalf("UpdateState: %+v %v", r, err)
+		}
+		assertEqual(t, ReasonDefault, r.PreEvaluated["static-nodef"].Reason)
+		for key, ctx := range map[string]map[string]interface{}{"static-nodef": {}, "targeted-nodef": {"x": 2.0}} {
+			res, err := e.EvaluateFlag(key, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Reason != ReasonDefault || res.Value != nil || res.Variant != "" || res.ErrorCode != "" {
+				t.Errorf("%s: %+v", key, res)
+			}
+			assertEqual(t, true, e.EvaluateBool(key, ctx, true))
+			_, _, reason, _, ok, apiErr := e.resolveAPI(key, ctx)
+			if reason != ReasonFallback || ok || apiErr != nil {
+				t.Errorf("%s: flagd-api reason %q ok %v err %v", key, reason, ok, apiErr)
+			}
+		}
+		e.Close()
+	}
 }
 
 func TestDisabledFlag(t *testing.T) {

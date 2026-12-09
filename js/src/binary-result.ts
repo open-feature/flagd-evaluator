@@ -19,15 +19,15 @@ export const FIELD_MASK = 0x7;
 /** Bit 30: the result has an error message (`binary_result_message`). */
 export const HAS_MESSAGE = 1 << 30;
 
-/** Reason codes 0–6; 7 is not a reason (CACHE_MISS). */
+/** Reason codes 0–5; 6 is unassigned, 7 is not a reason (CACHE_MISS). */
 export const REASONS: readonly (string | undefined)[] = [
   "STATIC",
   "DEFAULT",
   "TARGETING_MATCH",
   "DISABLED",
   "ERROR",
-  "FLAG_NOT_FOUND",
   "FALLBACK",
+  undefined,
   undefined,
 ];
 
@@ -44,7 +44,16 @@ export const ERROR_CODES: readonly (string | undefined)[] = [
 ];
 
 /** Reasons whose results carry the flag's table metadata. */
-const METADATA_REASONS = new Set(["STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED"]);
+const METADATA_REASONS = new Set(["STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "FALLBACK"]);
+
+/**
+ * The reason the wrapper reports for a core reason: the core's FALLBACK (no
+ * variant, the caller's code default applies) is reported as DEFAULT, as the
+ * JS flagd providers report it; every other reason as is.
+ */
+export function publicReason(reason: string): string {
+  return reason === "FALLBACK" ? "DEFAULT" : reason;
+}
 
 /** One entry of the `variant_table` export's JSON array. */
 export interface VariantTableEntry {
@@ -111,11 +120,11 @@ export function decodeBinaryResult(
   // Properties in the order of the JSON result.
   let result: EvaluationResult;
   if (index === NO_VARIANT) {
-    result = { value: null, reason };
+    result = { value: null, reason: publicReason(reason) };
   } else {
     if (index >= flag.names.length) return undefined;
     const value = flag.copy[index] ? cloneJson(flag.values[index]) : flag.values[index];
-    result = { value, variant: flag.names[index], reason };
+    result = { value, variant: flag.names[index], reason: publicReason(reason) };
   }
   if (errorCode !== undefined) result.errorCode = errorCode;
   if ((code & HAS_MESSAGE) !== 0) result.errorMessage = readMessage();

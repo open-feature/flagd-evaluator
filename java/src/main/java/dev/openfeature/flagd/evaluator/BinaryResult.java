@@ -29,9 +29,9 @@ final class BinaryResult {
     /** {@code eval_cached_bin}: the hash is not cached (reason field 7, no variant). */
     static final int CACHE_MISS = 0x07FFFFFF;
 
-    /** Reason codes 0–6; 7 is not a reason. */
+    /** Reason codes 0–5; 6 is unassigned, 7 is not a reason. */
     private static final String[] REASONS = {
-        "STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FLAG_NOT_FOUND", "FALLBACK", null};
+        "STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK", null, null};
     /** Error codes 1–4; 0 is "no error", 5–7 are unassigned. */
     private static final String[] ERROR_CODES = {
         null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", null, null, null};
@@ -154,7 +154,8 @@ final class BinaryResult {
 
     private static boolean carriesMetadata(String reason) {
         // Identity comparison: reason is one of the REASONS constants.
-        return reason == REASONS[0] || reason == REASONS[1] || reason == REASONS[2] || reason == REASONS[3];
+        return reason == REASONS[0] || reason == REASONS[1] || reason == REASONS[2] || reason == REASONS[3]
+                || reason == REASONS[5];
     }
 
     /** Deep copy of a JSON value as Jackson binds it (maps, lists, immutable scalars). */

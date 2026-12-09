@@ -156,7 +156,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	return out, true, nil
 }
 
-// flagNotFound is the FLAG_NOT_FOUND result of the core for a flag that is
+// flagNotFound is the ERROR/FLAG_NOT_FOUND result of the core for a flag that is
 // not in the configuration, written to out (allocated when nil). Its
 // FlagMetadata is the snapshot's shared map. Before the first configuration
 // it is the core's error for an evaluation without state.
@@ -169,7 +169,7 @@ func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *E
 			ErrorMessage: "Flag state not initialized. Call update_state first."}
 		return out
 	}
-	*out = EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
+	*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,
 		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
 		FlagMetadata: snap.notFoundMeta}
 	return out

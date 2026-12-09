@@ -74,8 +74,22 @@ const (
 	ReasonTargetingMatch = "TARGETING_MATCH"
 	ReasonDisabled       = "DISABLED"
 	ReasonError          = "ERROR"
-	ReasonFlagNotFound   = "FLAG_NOT_FOUND"
+	// ReasonFallback is the core's reason when no variant could be determined
+	// (no default variant, and targeting, if any, selected none): no value, no
+	// variant, the caller's default applies. The evaluator's results report it
+	// as ReasonDefault (publicReason); only the flagd-api methods return it, as
+	// the flagd-api's ReasonFallback (github.com/open-feature/flagd/api).
+	ReasonFallback = "FALLBACK"
 )
+
+// publicReason is the reason the evaluator's results report for a core
+// reason: FALLBACK as DEFAULT (no value, no variant), every other as is.
+func publicReason(reason string) string {
+	if reason == ReasonFallback {
+		return ReasonDefault
+	}
+	return reason
+}
 
 // Error codes
 const (

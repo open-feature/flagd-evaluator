@@ -45,21 +45,29 @@ _FIELD_MASK = 0x7
 # Bit 30: the result has an error message (binary_result_message).
 _HAS_MESSAGE = 1 << 30
 
-# Reason codes 0-6; 7 is not a reason (CACHE_MISS).
+# Reason codes 0-5; 6 is unassigned, 7 is not a reason (CACHE_MISS).
 _REASONS = (
     "STATIC",
     "DEFAULT",
     "TARGETING_MATCH",
     "DISABLED",
     "ERROR",
-    "FLAG_NOT_FOUND",
     "FALLBACK",
+    None,
     None,
 )
 # Error codes 1-4; 0 is "no error", 5-7 are unassigned.
 _ERROR_CODES = (None, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", None, None, None)
 # Reasons whose results carry the flag's table metadata.
-_METADATA_REASONS = frozenset(("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED"))
+_METADATA_REASONS = frozenset(("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "FALLBACK"))
+
+
+def _report_fallback_as_default(result: dict) -> dict:
+    """The wrapper reports the core's FALLBACK (no variant, no value: the
+    caller's default applies) as DEFAULT, the reason flagd providers report."""
+    if result.get("reason") == "FALLBACK":
+        result["reason"] = "DEFAULT"
+    return result
 
 
 def _clone_json(value):
@@ -189,7 +197,7 @@ class WasmFlagEvaluator:
         self._pre_evaluated: dict = {}
         self._required_context_keys: dict = {}
         self._flag_indices: dict = {}
-        # Metadata of a FLAG_NOT_FOUND result: flag-set metadata without $ keys.
+        # Metadata of an ERROR/FLAG_NOT_FOUND result: flag-set metadata without $ keys.
         self._not_found_metadata = None
         # Whether a configuration was loaded: before, no flag has an index.
         self._loaded = False
@@ -278,7 +286,10 @@ class WasmFlagEvaluator:
                 return result
 
             # Populate pre-evaluated cache
-            self._pre_evaluated = result.get("preEvaluated") or {}
+            self._pre_evaluated = {
+                k: _report_fallback_as_default(v)
+                for k, v in (result.get("preEvaluated") or {}).items()
+            }
 
             # Populate required context keys cache (list -> set)
             raw_keys = result.get("requiredContextKeys") or {}
@@ -390,7 +401,7 @@ class WasmFlagEvaluator:
 
     def _flag_not_found(self, flag_key: str) -> dict:
         """The core's result for a flag the configuration doesn't have:
-        FLAG_NOT_FOUND with the flag-set metadata (without $ keys), or, before
+        ERROR/FLAG_NOT_FOUND with the flag-set metadata (without $ keys), or, before
         the first configuration, its error for an evaluation without state."""
         if not self._loaded:
             return {
@@ -401,7 +412,7 @@ class WasmFlagEvaluator:
             }
         result = {
             "value": None,
-            "reason": "FLAG_NOT_FOUND",
+            "reason": "ERROR",
             "errorCode": "FLAG_NOT_FOUND",
             "errorMessage": f"Flag '{flag_key}' not found in configuration",
         }
@@ -446,7 +457,7 @@ class WasmFlagEvaluator:
                 code, table[flag_index], self._read_binary_message
             )
             if result is not None:
-                return result
+                return _report_fallback_as_default(result)
         return {
             "value": None,
             "reason": "ERROR",

@@ -2,6 +2,12 @@
 export interface EvaluationResult {
   value: unknown;
   variant?: string;
+  /**
+   * STATIC, DEFAULT, TARGETING_MATCH, DISABLED or ERROR (with `errorCode`,
+   * e.g. FLAG_NOT_FOUND for an unknown flag). A flag without a default
+   * variant whose targeting (if any) selects none resolves with DEFAULT,
+   * value `null` and no variant: the caller's code default applies.
+   */
   reason: string;
   errorCode?: string;
   errorMessage?: string;
@@ -25,6 +31,6 @@ export interface CacheSnapshot {
   requiredContextKeys: Map<string, Set<string>>;
   flagIndices: Map<string, number>;
   flagSetMetadata: Record<string, unknown>;
-  /** The metadata of a FLAG_NOT_FOUND result: flagSetMetadata without `$` keys. */
+  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata without `$` keys. */
   notFoundMetadata: Record<string, unknown> | undefined;
 }

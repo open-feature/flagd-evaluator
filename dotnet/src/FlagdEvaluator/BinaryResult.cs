@@ -34,8 +34,17 @@ internal static class BinaryResult
     internal const int HasMessage = 1 << 30;
     internal const int CacheMiss = (7 << 24) | NoVariant;
 
+    // Code 5 is the core's FALLBACK (no variant determined), reported as DEFAULT (see
+    // ReportedReason).
     private static readonly string[] Reasons =
-        ["STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FLAG_NOT_FOUND", "FALLBACK"];
+        ["STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "DEFAULT"];
+
+    /// <summary>
+    /// The reason the wrapper reports for a reason of the core: FALLBACK (no variant determined,
+    /// no value, the caller's default applies) is reported as DEFAULT, as .NET Flagd.Core does;
+    /// every other reason as is.
+    /// </summary>
+    internal static string ReportedReason(string reason) => reason == "FALLBACK" ? "DEFAULT" : reason;
 
     private static readonly string?[] ErrorCodes =
         [null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL"];
@@ -68,9 +77,10 @@ internal static class BinaryResult
         }
         if ((code & HasMessage) != 0)
             result.ErrorMessage = message();
-        // STATIC, DEFAULT, TARGETING_MATCH, DISABLED carry the metadata. A copy per result: the
-        // caller may mutate the dictionary, as it could the one the JSON path returned.
-        if (reason <= 3 && entry.Metadata != null)
+        // STATIC, DEFAULT, TARGETING_MATCH, DISABLED and FALLBACK carry the metadata (ERROR does
+        // not). A copy per result: the caller may mutate the dictionary, as it could the one the
+        // JSON path returned.
+        if (reason != 4 && entry.Metadata != null)
             result.FlagMetadata = new Dictionary<string, JsonElement>(entry.Metadata);
         return result;
     }

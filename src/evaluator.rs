@@ -76,7 +76,7 @@ enum Resolution<'f> {
     /// The flag is disabled.
     Disabled,
     /// No variant: the flag has no default variant and none was selected
-    /// (reason DEFAULT, no value).
+    /// (reason FALLBACK, no value).
     NoVariant,
     /// A variant of the flag, with reason STATIC, DEFAULT or TARGETING_MATCH.
     Variant {
@@ -672,7 +672,7 @@ impl FlagEvaluator {
                 return EvaluationResult {
                     value: JsonValue::Null,
                     variant: None,
-                    reason: ResolutionReason::FlagNotFound,
+                    reason: ResolutionReason::Error,
                     error_code: Some(ErrorCode::FlagNotFound),
                     error_message: Some(format!("Flag '{}' not found in configuration", flag_key)),
                     flag_metadata: flag_set_metadata,
@@ -760,7 +760,7 @@ impl FlagEvaluator {
                 &ErrorCode::FlagNotFound,
                 format!("flag: {} is disabled", flag_key),
             ),
-            Resolution::NoVariant => BinaryResult::variant(&ResolutionReason::Default, None),
+            Resolution::NoVariant => BinaryResult::variant(&ResolutionReason::Fallback, None),
             Resolution::Variant { reason, name, .. } => {
                 // The name comes from the flag's variants, so it is in the
                 // list, and 24 bits cover every list a WASM host can load
@@ -877,8 +877,8 @@ impl FlagEvaluator {
     }
 
     /// The result of a flag without a default variant when no variant was
-    /// selected: reason DEFAULT, no value (the caller's code default), no
-    /// error, with the flag's metadata (flagd `core/pkg/evaluator/json.go`).
+    /// selected: reason FALLBACK, no value (the caller's code default), no
+    /// error, with the flag's metadata.
     fn no_variant(
         flag_set_metadata: &HashMap<String, JsonValue>,
         flag: &FeatureFlag,
@@ -948,7 +948,6 @@ impl FlagEvaluator {
     ) -> EvaluationResult {
         // If there's already an error or special status, return it as-is
         if result.reason == ResolutionReason::Error
-            || result.reason == ResolutionReason::FlagNotFound
             || result.reason == ResolutionReason::Fallback
             || result.reason == ResolutionReason::Disabled
             // No variant, no value: the caller's code default applies.

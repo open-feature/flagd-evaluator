@@ -180,7 +180,8 @@ public class FlagEvaluatorTests : IDisposable
         _evaluator.UpdateState("""{"flags": {}}""");
 
         var eval = _evaluator.EvaluateFlag("nonexistent-flag", new Dictionary<string, object?>());
-        eval.Reason.Should().Be("FLAG_NOT_FOUND");
+        eval.Reason.Should().Be("ERROR");
+        eval.ErrorCode.Should().Be("FLAG_NOT_FOUND");
     }
 
     [Fact]

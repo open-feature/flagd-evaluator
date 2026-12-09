@@ -56,11 +56,14 @@ public class EvaluationResult<T> {
      *
      * <p>Possible values:
      * <ul>
-     *   <li>STATIC - Resolved to the default variant
-     *   <li>TARGETING_MATCH - Resolved via targeting rules
+     *   <li>STATIC - The default variant of a flag without targeting
+     *   <li>TARGETING_MATCH - Targeting selected a variant
+     *   <li>DEFAULT - Targeting returned null and the default variant is used; or no variant
+     *       could be determined (the flag has no default variant, targeting selected none): then
+     *       no value and no variant, the caller's default applies (the core's FALLBACK)
      *   <li>DISABLED - Flag is disabled
-     *   <li>ERROR - An error occurred
-     *   <li>FLAG_NOT_FOUND - Flag key not found
+     *   <li>ERROR - An error occurred; the error code says which (an unknown flag is
+     *       FLAG_NOT_FOUND)
      * </ul>
      *
      * @return the resolution reason

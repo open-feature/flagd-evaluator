@@ -106,8 +106,11 @@ func TestGoldenResults(t *testing.T) {
 						if err != nil {
 							t.Fatalf("%s/%s ctx %d: %v", cfg.Path, key, i, err)
 						}
-						want := cfg.Results[key][i]
-						if !reflect.DeepEqual(normalized(got), normalized(want)) {
+						// The golden file holds the core's reasons; the
+						// evaluator reports FALLBACK as DEFAULT.
+						want := normalized(cfg.Results[key][i])
+						want.Reason = publicReason(want.Reason)
+						if !reflect.DeepEqual(normalized(got), want) {
 							t.Errorf("%s/%s ctx %d:\n got  %+v\n want %+v", cfg.Path, key, i, got, want)
 						}
 						compared++

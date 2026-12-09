@@ -375,6 +375,10 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	}
 
 	if result.PreEvaluated != nil {
+		// In place: the returned UpdateStateResult reports the same reasons.
+		for _, r := range result.PreEvaluated {
+			r.Reason = publicReason(r.Reason)
+		}
 		snap.preEvaluated = result.PreEvaluated
 	}
 

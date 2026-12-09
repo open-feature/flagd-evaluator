@@ -140,6 +140,7 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
                     r.reason,
                     crate::types::ResolutionReason::TargetingMatch
                         | crate::types::ResolutionReason::Default
+                        | crate::types::ResolutionReason::Fallback
                 )
             {
                 pre.insert(key.clone(), r);

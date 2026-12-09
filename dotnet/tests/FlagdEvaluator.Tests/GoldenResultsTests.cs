@@ -124,8 +124,10 @@ public class GoldenResultsTests(ITestOutputHelper output)
 
             foreach (var (flagName, expectedJson) in results)
             {
+                // The core's FALLBACK is reported as DEFAULT by the wrapper (as .NET Flagd.Core does).
                 var expected = expectedJson
                     .Select(r => JsonSerializer.Deserialize<EvaluationResult>(r.GetRawText())!)
+                    .Select(r => { r.Reason = r.Reason == "FALLBACK" ? "DEFAULT" : r.Reason; return r; })
                     .ToList();
                 for (int c = 0; c < contexts.Count; c++)
                 {

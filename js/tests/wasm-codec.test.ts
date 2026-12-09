@@ -78,7 +78,7 @@ function legacyEvaluate(
   if (flagIndex === undefined) {
     return {
       value: null,
-      reason: "FLAG_NOT_FOUND",
+      reason: "ERROR",
       errorCode: "FLAG_NOT_FOUND",
       errorMessage: `Flag '${flagKey}' not found in configuration`,
     };
