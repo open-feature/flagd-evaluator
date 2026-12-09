@@ -40,8 +40,9 @@ jobs:
     steps:
       - name: Get PR branch
         id: pr-info
+        env:
+          PR_JSON: ${{ needs.release-please.outputs.pr }}
         run: |
-          PR_JSON='${{ needs.release-please.outputs.pr }}'
           BRANCH=$(echo "$PR_JSON" | jq -r '.headBranchName')
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
 
