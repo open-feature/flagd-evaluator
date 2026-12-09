@@ -231,7 +231,7 @@ order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wis
 ### Golden results, per wrapper
 
 `tests/fixtures/evaluation-golden.jsonl` holds the core's results (`FlagEvaluator::evaluate_flag`)
-for every flag of `testbed/flags/*.json`, `testbed/evaluator/flags/testkit-flags.json` and
+for every flag of `testbed/flags/*.json`, `testbed/evaluator/flags/*.json` and
 `tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
 unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
 against no context and every context in `tests/fixtures/binary-result-contexts.json`, plus one flag

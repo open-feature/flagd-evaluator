@@ -11,7 +11,7 @@ import (
 )
 
 // Golden results (ARCHITECTURE.md, "Golden results, per wrapper"): every flag
-// of every testbed flag file, the evaluator testkit flags and the shared
+// of every testbed flag file, the evaluator flag files and the shared
 // edge-case flags, plus an unknown flag key, against no context and every
 // context of the shared fixture, evaluated in both modes, must give the
 // result the Rust core gives (tests/fixtures/evaluation-golden.jsonl, generated

@@ -43,16 +43,19 @@ fn testbed(relative: &str) -> PathBuf {
     path
 }
 
-/// Flag configurations: every testbed flag file, the evaluator testkit flags,
+/// Flag configurations: every testbed flag file, the evaluator flag files,
 /// and the edge cases below.
 fn configs() -> Vec<(String, String)> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(testbed("flags"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    paths.sort();
-    paths.push(testbed("evaluator/flags/testkit-flags.json"));
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in [testbed("flags"), testbed("evaluator/flags")] {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        paths.extend(files);
+    }
     let mut configs: Vec<(String, String)> = paths
         .into_iter()
         .map(|p| (p.display().to_string(), fs::read_to_string(&p).unwrap()))

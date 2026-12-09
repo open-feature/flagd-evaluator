@@ -12,11 +12,15 @@ evaluator. The submodule is required: a missing `testbed` fails the tests.
 
 | Test | Feature files | Flags |
 |------|---------------|-------|
-| `run_evaluator_tests` | `testbed/evaluator/gherkin/*.feature` (the testbed's evaluator suite) | `testbed/evaluator/flags/testkit-flags.json` |
-| `run_evaluation_tests` | `testbed/gherkin/evaluation.feature` | all of `testbed/flags/` except `selector*` (like flagd's `allFlags.json`) |
-| `run_targeting_tests` | `testbed/gherkin/targeting.feature` | as above |
-| `run_context_enrichment_tests` | `testbed/gherkin/contextEnrichment.feature` (`@in-process` scenarios) | as above, plus the launchpad's `context-value` |
-| `run_metadata_tests` | `testbed/gherkin/metadata.feature` | as above, or the `selector` source |
+| `run_evaluator_tests` | `testbed/evaluator/gherkin/*.feature` (the testbed's evaluator suite) | `testbed/evaluator/flags/<name>-flags.json` for `<name>.feature` where the testbed has one, otherwise `testkit-flags.json` |
+| `run_evaluation_tests` | `testbed/tck-extensions/evaluation.feature` | all of `testbed/flags/` except `selector*` (like flagd's `allFlags.json`), plus the launchpad's `context-value` |
+| `run_targeting_tests` | `testbed/tck-extensions/targeting.feature` | as above |
+| `run_fractional_tests` | `testbed/tck-extensions/fractional.feature` | as above |
+| `run_context_enrichment_tests` | `testbed/tck-extensions/context-enrichment.feature` (`@in-process` scenarios) | as above |
+| `run_metadata_tests` | `testbed/tck-extensions/metadata.feature` | as above, or the `selector` source |
+
+The `tck-extensions/` features are flagd's extensions for the OpenFeature Provider TCK, written in
+the TCK's step vocabulary (`a stable provider`, `a context with the following keys:`).
 
 ## Failures
 
@@ -28,10 +32,11 @@ Each suite runs with `filter_run_and_exit` and `fail_on_skipped`: a failed step,
 Scenarios are excluded by tag only. `EXCLUDED_TAGS` in `gherkin_tests.rs` lists each excluded tag
 with its reason:
 
-- `@grace`, `@reconnect`, `@events`, `@caching`: provider lifecycle and RPC caching, not evaluation
+- `@grace`, `@metadata-change`: provider lifecycle (connection loss, change events), not evaluation
+- `@resolve`: the `resolve` operator (a variant with a custom reason and rule metadata) is not
+  implemented in the core
 - `@fractional-v1`, `@fractional-v2`: bucketing vectors of superseded fractional algorithms; the
   evaluator implements v3 (deterministic CBOR, flagd#2011), whose `@fractional-v3` vectors run
-- `@deprecated` (`@no-default`): superseded by `@no-default-variant`, which expects the opposite
 
 ## Running the Tests
 

@@ -4,10 +4,11 @@
 //! (open-feature/flagd-testbed) against the evaluator:
 //!
 //! - `testbed/evaluator/gherkin/*.feature`: the suite the testbed ships for
-//!   evaluators (flags in `testbed/evaluator/flags/testkit-flags.json`)
-//! - `testbed/gherkin/{evaluation,targeting,contextEnrichment,metadata}.feature`:
-//!   the provider suites, as far as they exercise evaluation (flags in
-//!   `testbed/flags/`, loaded the way the testbed's flagd loads them)
+//!   evaluators (flags in `testbed/evaluator/flags/<feature>-flags.json` where
+//!   the testbed has one, otherwise `testkit-flags.json`)
+//! - `testbed/tck-extensions/{evaluation,targeting,fractional,context-enrichment,metadata}.feature`:
+//!   flagd's Provider TCK extensions, as far as they exercise evaluation
+//!   (flags in `testbed/flags/`, loaded the way the testbed's flagd loads them)
 //!
 //! Every suite fails the test on a failed step, on a skipped step (an
 //! unmatched step definition is reported as skipped) and on a parsing error.
@@ -28,13 +29,21 @@ use std::path::{Path, PathBuf};
 /// A scenario carrying any of these tags is not run; everything else is, and
 /// must pass.
 const EXCLUDED_TAGS: &[(&str, &str)] = &[
-    // Provider lifecycle: connection loss, reconnects and stale/ready events
-    // are provider features; the evaluator has no connection.
+    // Provider lifecycle: connection loss and stale/ready events are provider
+    // features; the evaluator has no connection.
     ("grace", "connection grace period (provider lifecycle)"),
-    ("reconnect", "reconnection (provider lifecycle)"),
-    ("events", "provider events (provider lifecycle)"),
-    // The RPC provider caches resolved values; the evaluator does not cache.
-    ("caching", "RPC provider cache"),
+    // Change events for a flag set metadata change are provider features.
+    (
+        "metadata-change",
+        "flag set metadata change events (provider lifecycle)",
+    ),
+    // The `resolve` operator (flagd's targeting-variant-metadata ADR: a
+    // variant with a custom reason and rule metadata) is not implemented in
+    // the core.
+    (
+        "resolve",
+        "the resolve operator is not implemented in the core",
+    ),
     // Bucketing vectors of the superseded fractional algorithms: v1 (float)
     // and v2 (hash of the raw string bytes). The evaluator implements v3,
     // the deterministic CBOR encoding of open-feature/flagd#2011, whose
@@ -46,13 +55,6 @@ const EXCLUDED_TAGS: &[(&str, &str)] = &[
     (
         "fractional-v2",
         "superseded fractional bucketing algorithm (v2)",
-    ),
-    // The deprecated suite expects FLAG_NOT_FOUND for flags without a
-    // default variant; @no-default-variant, which replaces it, expects the
-    // code default without an error. Both cannot pass.
-    (
-        "deprecated",
-        "deprecated suite, superseded by @no-default-variant",
     ),
 ];
 
@@ -91,6 +93,8 @@ pub struct FlagdWorld {
     code_default: Option<Value>,
     /// The flag source chosen with the `selector` option.
     selector: Option<String>,
+    /// The running scenario's feature file.
+    feature: Option<PathBuf>,
 }
 
 impl Default for FlagdWorld {
@@ -104,6 +108,7 @@ impl Default for FlagdWorld {
             flag_type: None,
             code_default: None,
             selector: None,
+            feature: None,
         }
     }
 }
@@ -124,13 +129,17 @@ impl FlagdWorld {
         self.context = json!({});
     }
 
-    /// The flag source a launchpad configuration names, e.g.
-    /// `rawflags/selector-flags.json`, as a path into `testbed/flags`.
-    fn source_path(source: &str) -> PathBuf {
+    /// The flags of a source a launchpad configuration names: `flags/allFlags.json`
+    /// (the merged flags, see [`Self::all_flags`]) or a raw file such as
+    /// `rawflags/selector-flags.json`, read from `testbed/flags`.
+    fn source(source: &str) -> Value {
+        if source == "flags/allFlags.json" {
+            return Self::all_flags();
+        }
         let name = source
             .strip_prefix("rawflags/")
             .unwrap_or_else(|| panic!("unsupported flag source {:?}", source));
-        testbed("flags").join(name)
+        read_json(&testbed("flags").join(name))
     }
 
     /// All flag files merged as the testbed's flagd does for `allFlags.json`:
@@ -198,43 +207,60 @@ fn parse_typed(value_type: &str, value: &str) -> Value {
 // Given Steps
 // ============================================================================
 
-/// The testbed evaluator suite's flags.
+/// The testbed evaluator suite's flags: `evaluator/flags/<name>-flags.json`
+/// for `<name>.feature` where the testbed has that file, otherwise
+/// `testkit-flags.json`. The files are not merged: a flag key may exist in one
+/// and be expected to be missing in another.
 #[given("an evaluator")]
 async fn given_evaluator(world: &mut FlagdWorld) {
-    let config = read_json(&testbed("evaluator/flags/testkit-flags.json"));
-    world.load(&config);
+    let own = world
+        .feature
+        .as_deref()
+        .and_then(Path::file_stem)
+        .and_then(|stem| stem.to_str())
+        .map(|stem| Path::new("testbed/evaluator/flags").join(format!("{stem}-flags.json")))
+        .filter(|path| path.exists());
+    let path = own.unwrap_or_else(|| testbed("evaluator/flags/testkit-flags.json"));
+    world.load(&read_json(&path));
 }
 
-/// flagd as the launchpad's `default` configuration starts it: all flags,
-/// plus the configuration's static context values. A `selector` option
-/// limits the flags to that source, as an in-process provider's selector does.
-#[given("a stable flagd provider")]
+/// flagd as the launchpad's `default` configuration starts it.
+#[given("a stable provider")]
 async fn given_stable_provider(world: &mut FlagdWorld) {
-    let launchpad = read_json(&testbed("launchpad/configs/default.json"));
-    let config = match &world.selector {
-        Some(source) => read_json(&FlagdWorld::source_path(source)),
-        None => FlagdWorld::all_flags(),
-    };
-    world.load(&config);
-    world.provider_context = launchpad
-        .get("context-value")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    start_provider(world, "default");
 }
 
-/// flagd as the launchpad's `metadata` configuration starts it, or the
-/// source chosen with the `selector` option.
-#[given("a metadata flagd provider")]
-async fn given_metadata_provider(world: &mut FlagdWorld) {
-    let launchpad = read_json(&testbed("launchpad/configs/metadata.json"));
+/// flagd as the named launchpad configuration starts it.
+#[given(regex = r#"^a stable provider with "([^"]+)" configuration$"#)]
+async fn given_configured_provider(world: &mut FlagdWorld, configuration: String) {
+    start_provider(world, &configuration);
+}
+
+/// Loads the flags flagd serves with the launchpad configuration `name`,
+/// plus the configuration's static context values. A `selector` option
+/// limits the flags to that source, as an in-process provider's selector
+/// does. Without one, the `default` configuration serves all flags, and any
+/// other configuration must name a single source.
+fn start_provider(world: &mut FlagdWorld, name: &str) {
+    let launchpad = read_json(&testbed(&format!("launchpad/configs/{name}.json")));
     let source = match &world.selector {
         Some(source) => source.clone(),
-        None => launchpad["sources"][0]["uri"]
-            .as_str()
-            .expect("metadata configuration names a source")
-            .to_string(),
+        None if name == "default" => "flags/allFlags.json".to_string(),
+        None => {
+            let sources = launchpad["sources"]
+                .as_array()
+                .unwrap_or_else(|| panic!("configuration {name:?} names no sources"));
+            assert!(
+                sources.len() == 1,
+                "configuration {name:?} serves several sources; the scenario needs a selector"
+            );
+            sources[0]["uri"]
+                .as_str()
+                .expect("a source has a uri")
+                .to_string()
+        }
     };
-    let config = read_json(&FlagdWorld::source_path(&source));
+    let config = FlagdWorld::source(&source);
     world.load(&config);
     world.provider_context = launchpad
         .get("context-value")
@@ -282,6 +308,18 @@ async fn given_context_nested(world: &mut FlagdWorld, outer: String, inner: Stri
         .as_object_mut()
         .expect("context is an object")
         .insert(outer, json!({ inner: value }));
+}
+
+/// Context keys from a `| key | type | value |` table, typed like the
+/// single-key step (Integer takes 64 bits, Object takes JSON).
+#[given("a context with the following keys:")]
+async fn given_context_table(world: &mut FlagdWorld, step: &cucumber::gherkin::Step) {
+    let table = step.table.as_ref().expect("step has no table");
+    let context = world.context.as_object_mut().expect("context is an object");
+    for row in table.rows.iter().skip(1) {
+        let (key, value_type, value) = (&row[0], &row[1], &row[2]);
+        context.insert(key.clone(), parse_typed(value_type, value));
+    }
 }
 
 #[given(regex = r#"^a context containing a targeting key with value "([^"]*)"$"#)]
@@ -475,6 +513,10 @@ async fn run_feature(feature: PathBuf, required_tag: Option<&'static str>) {
         .with_cli(cucumber::cli::Opts::<_, _, _, cucumber::cli::Empty>::default())
         // Unmatched steps are reported as skipped; treat them as failures.
         .fail_on_skipped()
+        .before(|feature, _rule, _scenario, world| {
+            world.feature = feature.path.clone();
+            Box::pin(async {})
+        })
         .filter_run_and_exit(feature, move |feature, _rule, scenario| {
             runs(feature, scenario, required_tag)
         })
@@ -488,7 +530,7 @@ async fn run_evaluator_tests() {
 
 #[tokio::test]
 async fn run_evaluation_tests() {
-    run_feature(escaped_features("gherkin/evaluation.feature"), None).await;
+    run_feature(escaped_features("tck-extensions/evaluation.feature"), None).await;
 }
 
 /// Copies a feature file, or a directory of feature files, to the target
@@ -529,7 +571,12 @@ fn escaped_features(relative: &str) -> PathBuf {
 
 #[tokio::test]
 async fn run_targeting_tests() {
-    run_feature(escaped_features("gherkin/targeting.feature"), None).await;
+    run_feature(escaped_features("tck-extensions/targeting.feature"), None).await;
+}
+
+#[tokio::test]
+async fn run_fractional_tests() {
+    run_feature(escaped_features("tck-extensions/fractional.feature"), None).await;
 }
 
 /// Context enrichment is evaluated by the evaluator only for in-process
@@ -537,7 +584,7 @@ async fn run_targeting_tests() {
 #[tokio::test]
 async fn run_context_enrichment_tests() {
     run_feature(
-        testbed("gherkin/contextEnrichment.feature"),
+        escaped_features("tck-extensions/context-enrichment.feature"),
         Some("in-process"),
     )
     .await;
@@ -545,5 +592,5 @@ async fn run_context_enrichment_tests() {
 
 #[tokio::test]
 async fn run_metadata_tests() {
-    run_feature(testbed("gherkin/metadata.feature"), None).await;
+    run_feature(escaped_features("tck-extensions/metadata.feature"), None).await;
 }

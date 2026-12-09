@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * wrapper" in ARCHITECTURE.md), and the binary result decoder.
  *
  * <p>Every flag of every configuration in {@code tests/fixtures/evaluation-golden.jsonl} (testbed
- * flag files, the evaluator testkit flags, {@code tests/fixtures/binary-result-edge-flags.json},
+ * flag files, the evaluator flag files, {@code tests/fixtures/binary-result-edge-flags.json},
  * plus an unknown key) is evaluated against no context and every context of the golden file, in
  * both evaluation modes (index and compile cache) and on both backends (Redline native code and
  * the bytecode fallback), through the {@link EvaluationContext} and the raw-JSON entry points. The

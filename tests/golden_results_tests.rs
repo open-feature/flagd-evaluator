@@ -4,7 +4,7 @@
 //! them with a JSON result of the same module. They compare with
 //! `tests/fixtures/evaluation-golden.jsonl` instead: the results of the core's
 //! JSON path ([`FlagEvaluator::evaluate_flag`]) for every flag of every testbed
-//! flag file, the evaluator testkit flags and the edge-case flags, against no
+//! flag file, the evaluator flag files and the edge-case flags, against no
 //! context and every context of `tests/fixtures/binary-result-contexts.json`,
 //! plus one flag key that is not in the configuration.
 //!
@@ -43,13 +43,16 @@ fn testbed(relative: &str) -> PathBuf {
 
 /// The configuration files, as paths relative to the repository root.
 fn config_paths() -> Vec<String> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(testbed("flags"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    paths.sort();
-    paths.push(testbed("evaluator/flags/testkit-flags.json"));
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in [testbed("flags"), testbed("evaluator/flags")] {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        paths.extend(files);
+    }
     paths.push(PathBuf::from(
         "tests/fixtures/binary-result-edge-flags.json",
     ));
