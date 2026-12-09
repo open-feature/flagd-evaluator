@@ -1,4 +1,4 @@
-//! Spike: "v5 + cold storage + per-instance compile cache".
+//! Per-instance compile cache: the host keeps the flag state, instances compile.
 //!
 //! The host keeps, per flag, a self-contained payload (variants, default
 //! variant, merged metadata and the canonical targeting rule, i.e.

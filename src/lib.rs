@@ -105,8 +105,6 @@ mod wasm_evaluator {
     }
 }
 
-// Import optional host function for getting current time
-// If the host doesn't provide this, we'll fall back to a default value
 /// Initialize panic hook to prevent unreachable instructions in WASM
 fn init_panic_hook() {
     PANIC_HOOK_INIT.call_once(|| {
@@ -258,8 +256,9 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u64 {
 
 /// Updates the feature flag state with a new configuration.
 ///
-/// This function parses the provided JSON configuration and stores it in
-/// thread-local storage for later evaluation. It also detects which flags
+/// This function parses the provided configuration (JSON, or YAML when it does
+/// not start with `{`) and stores it in this instance's evaluator for later
+/// evaluation. It also detects which flags
 /// have changed by comparing the new configuration with the previous state.
 ///
 /// # Arguments
@@ -488,7 +487,7 @@ pub extern "C" fn variant_table() -> u64 {
 }
 
 // ============================================================================
-// Spike: per-instance compile cache (see `compile_cache`)
+// Per-instance compile cache (see `compile_cache`)
 // ============================================================================
 
 /// Validates and parses a configuration once, returning the update_state

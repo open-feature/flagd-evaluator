@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Endive, Go/wazero, JS, .NET) or native bindings (Python/PyO3). The best integration strategy is chosen per language based on benchmarks — e.g., Python benchmarks showed PyO3 native bindings outperform WASM (wasmtime-py), while Go and Java perform well with their WASM runtimes. See [BENCHMARKS.md](BENCHMARKS.md) for the full comparison matrix.
+flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces per-language JSON Logic implementations (json-logic-java, json-logic-utils, etc.) with a single core — one implementation, one test suite, consistent behavior everywhere. Thin wrapper libraries expose it via WASM runtimes (Java/Endive, Go/wazero, .NET/Wasmtime, JS/Node.js) or native bindings (Python/PyO3). The integration is chosen per language by benchmark — e.g., PyO3 native bindings beat WASM through wasmtime-py. See [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Quick Reference
 
@@ -13,28 +13,32 @@ cargo build                                                              # dev b
 ./scripts/build-wasm.sh                                                  # WASM build (reproducible, remaps local paths)
 cargo test                                                               # all tests
 cargo fmt && cargo clippy -- -D warnings                                 # lint (required before commit)
-cd python && uv sync --group dev && maturin develop && pytest tests/ -v  # python bindings
+cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py  # python bindings
 ```
 
 ## Architecture at a Glance
 
 ```
 src/
-├── lib.rs          # WASM exports (update_state, evaluate_by_index_bin, variant_table, alloc, dealloc)
-├── evaluation.rs   # Flag evaluation logic, context enrichment ($flagd properties)
-├── memory.rs       # WASM memory management, pointer packing
-├── storage/        # Thread-local flag state storage
-├── operators/      # Custom operators: fractional, sem_ver, starts_with, ends_with
-├── model/          # Flag configuration data structures
-└── validation.rs   # JSON Schema validation (boon crate)
+├── lib.rs              # WASM exports, per-instance FlagEvaluator singleton
+├── evaluator.rs        # FlagEvaluator: state, update_state, evaluation, BinaryPlan, context filtering
+├── binary_result.rs    # Binary result code (i32) and variant table
+├── compile_cache.rs    # Compile cache (prepare_flags, eval_cached_bin / eval_compile_bin)
+├── memory.rs           # alloc/dealloc, ptr/len packing, string reading
+├── limits.rs           # Size and depth limits
+├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with
+├── model/              # Flag configuration data structures
+└── validation.rs       # JSON Schema validation (boon crate)
 ```
 
 **Key concepts:**
-- **Packed u64 returns** — All WASM exports return upper 32 bits = pointer, lower 32 bits = length
-- **Thread-local storage** — Flag state stored per-thread; `update_state` detects changed flags
-- **Context enrichment** — `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey` auto-injected
+- **No imports** — The module imports no host functions; the host passes the Unix time as the `timestamp` argument of the evaluation exports
+- **Binary results** — Evaluation exports return one `i32` code that the host rebuilds with the variant table; JSON-returning exports return a packed u64 (pointer upper 32 bits, length lower 32 bits)
+- **Host-side answers** — Static, disabled and unknown flags are answered by the wrappers without WASM; the host sends only each flag's `requiredContextKeys`
+- **Context enrichment** — The core adds `$flagd.flagKey`, `$flagd.timestamp` and a default `targetingKey`; hosts never send `$flagd`
+- **Golden results** — `tests/fixtures/evaluation-golden.jsonl` holds the core's results; every wrapper compares against it (regenerate with `UPDATE_GOLDEN=1 cargo test --test golden_results_tests`)
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, memory model, error handling, and cross-language integration patterns.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory model and compile cache.
 
 ## Development Workflow
 
@@ -95,15 +99,15 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 ## Key Rules
 
 **Memory safety (WASM exports):**
-- Never panic — return JSON error responses
-- Always validate UTF-8 via `string_from_memory()`
+- Never panic — return JSON error responses or binary error codes
+- Always validate UTF-8 via `string_from_memory()` / `str_from_memory()`
 - All `unsafe` blocks require `// SAFETY:` comments
-- Build WASM with `--no-default-features`
+- Build WASM with `./scripts/build-wasm.sh`; after Rust changes, copy the result to `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (CI checks both)
 
 **Testing:**
 - Run tests after behavior changes and before PRs
 - Don't run tests during exploration or documentation reading
-- Integration tests: `tests/integration_tests.rs`; Gherkin tests: `tests/gherkin_tests.rs`
+- Integration tests: `tests/integration_tests.rs`; Gherkin tests: `tests/gherkin_tests.rs` (see [tests/GHERKIN_TESTS.md](tests/GHERKIN_TESTS.md)); golden results: `tests/golden_results_tests.rs`
 
 **Commits:**
 - Follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <description>`
@@ -117,10 +121,11 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 | Architecture, memory model, cross-language integration | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Build commands, code style, commit conventions, PR process | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Benchmark matrix, performance expectations, scale testing | [BENCHMARKS.md](BENCHMARKS.md) |
-| Python bindings (PyO3), building, testing, CI/CD | [python/README.md](python/README.md) |
-| Java library, Endive integration | [java/README.md](java/README.md) |
-| API reference, usage examples, custom operators | [README.md](README.md) |
-| Host function requirements (timestamp, random) | [HOST_FUNCTIONS.md](HOST_FUNCTIONS.md) |
+| Java library (Endive) | [java/README.md](java/README.md) |
+| Go package (wazero) | [go/README.md](go/README.md) |
+| .NET library (Wasmtime) | [dotnet/README.md](dotnet/README.md) |
+| Python bindings (PyO3) | [python/README.md](python/README.md) |
+| Usage examples, JS wrapper, custom operators | [README.md](README.md) |
 
 ## External Specifications
 
@@ -129,4 +134,4 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 - [Flag Definitions Schema](https://flagd.dev/reference/flag-definitions/)
 - [JSON Logic](https://jsonlogic.com/)
 - [datalogic-rs](https://github.com/cozylogic/datalogic-rs)
-- [Endive WASM Runtime](https://github.com/bytecodealliance/endive) (formerly Chicory)
+- [Endive WASM Runtime](https://github.com/bytecodealliance/endive)
