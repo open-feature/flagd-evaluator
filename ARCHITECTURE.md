@@ -1,59 +1,86 @@
 # Architecture
 
-flagd-evaluator is a Rust-based feature flag evaluation engine designed to replace per-language JSON Logic implementations with a single core — one implementation to maintain, one test suite, consistent behavior across all languages. Thin wrapper libraries keep language-specific code minimal. It ships as:
+flagd-evaluator is a Rust feature flag evaluation engine that replaces per-language JSON Logic implementations with a single core: one implementation, one test suite, the same behavior in every language. It ships as:
 
-- **WASM module** (~2.4MB) — for Java (Endive), Go (wazero), JavaScript, .NET, and other WASM runtimes
-- **Native bindings** — Python (PyO3), with more planned
-- **Rust library** — direct API for Rust consumers
+- **WASM module** (`flagd_evaluator.wasm`): for Java ([Endive](https://github.com/bytecodealliance/endive)), Go ([wazero](https://wazero.io/)), .NET ([Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet)) and JavaScript (Node.js `WebAssembly`)
+- **Native bindings**: Python (PyO3)
+- **Rust library**: `FlagEvaluator`, for Rust consumers
 
-The best integration strategy is chosen per language based on benchmarks. For example, Python benchmarks showed PyO3 native bindings outperform WASM via wasmtime-py, while Go (wazero) and Java (Endive) perform well with embedded WASM. Each wrapper must meet or exceed the performance of the language-native approach it replaces. Cross-language [benchmarks](BENCHMARKS.md) validate this.
+The integration per language is chosen by benchmark (see [BENCHMARKS.md](BENCHMARKS.md)); Python uses native bindings because they beat WASM through wasmtime-py by a wide margin.
 
 ## Design Principles
 
-1. **WASM-First** — Compiled to WebAssembly for cross-language portability
-2. **No External Dependencies** — Single WASM file, no JNI, no JavaScript bindings
-3. **Endive Compatible** — Works with pure Java WASM runtimes (no native code)
-4. **Memory Safe** — Explicit alloc/dealloc, no panics, all errors returned as JSON
-5. **Size Optimized** — Aggressive compilation flags (`opt-level = "z"`, LTO, `panic = "abort"`)
+1. **One WASM file, no imports**: the module imports no host functions, so every runtime instantiates it with an empty import object. No JNI, no wasm-bindgen.
+2. **Pure runtimes**: works with pure-Java (Endive) and pure-Go (wazero) runtimes; no SIMD instructions (`-simd128` in `.cargo/config.toml`).
+3. **Few boundary crossings**: the host answers static, disabled and unknown flags itself and sends only the context keys a flag reads; a targeting evaluation is one call returning one `i32`.
+4. **Errors as values**: exports return JSON error responses or binary error codes; `unsafe` blocks carry `// SAFETY:` comments.
+5. **Reproducible builds**: `scripts/build-wasm.sh` and the pinned toolchain in `rust-toolchain.toml` produce a byte-identical module on every machine; CI checks the committed copies against it.
 
 ## Module Organization
 
 ```
 src/
-├── lib.rs              # Main entry point, WASM exports (update_state, evaluate)
-├── evaluation.rs       # Core flag evaluation logic, context enrichment ($flagd properties)
-├── memory.rs           # WASM memory management (alloc/dealloc, pointer packing)
-├── storage/            # Thread-local flag state storage
-├── operators/          # Custom JSON Logic operators (registered via datalogic_rs::Operator)
+├── lib.rs              # WASM exports, the per-instance FlagEvaluator, context reading
+├── evaluator.rs        # FlagEvaluator: state, update_state, evaluation, BinaryPlan, context filtering
+├── binary_result.rs    # Binary result code layout and variant table entries
+├── compile_cache.rs    # Compile cache: prepare_flags, eval_cached / eval_compile, per-instance cache
+├── memory.rs           # alloc/dealloc, pointer/length packing, reading strings from memory
+├── limits.rs           # Size and depth limits
+├── model/              # Flag configuration (FeatureFlag, $ref resolution, UpdateStateResponse)
+├── operators/          # Custom operators (registered via datalogic_rs::Operator)
 │   ├── cbor.rs         # Deterministic CBOR encoding of fractional bucketing inputs
-│   ├── fractional.rs   # MurmurHash3-over-CBOR consistent bucketing for A/B testing
+│   ├── common.rs       # starts_with, ends_with
+│   ├── fractional.rs   # MurmurHash3-over-CBOR consistent bucketing
 │   └── sem_ver.rs      # Semantic version comparison (=, !=, <, <=, >, >=, ^, ~)
-├── model/              # Flag configuration data structures
-└── validation.rs       # JSON Schema validation against flagd schemas
+├── types.rs            # EvaluationResult, ResolutionReason, ErrorCode
+├── validation.rs       # JSON Schema validation against the flagd schemas (boon)
+├── yaml.rs             # YAML configuration support
+└── error.rs            # Error types
 ```
+
+## Flag State
+
+Each WASM instance holds one `FlagEvaluator` (a `RefCell` singleton in `lib.rs`; WASM is
+single-threaded). `update_state` validates and parses the configuration (JSON, or YAML when it
+doesn't start with `{`), replaces the state and reports the changed flags. Concurrency is the
+host's job: the wrappers pool instances (see their READMEs). The compile cache keeps no flag
+state in the instance, only compiled flags (see [Compile-cache path](#compile-cache-path)).
+
+The `update_state` response:
+
+| Field | Content |
+|-------|---------|
+| `success`, `error` | Outcome |
+| `changedFlags` | Keys added, removed or changed since the last state |
+| `preEvaluated` | Results of static and disabled flags, for the host to answer without WASM |
+| `requiredContextKeys` | Per targeting flag, the context keys its rule reads (absent: send the full context) |
+| `flagIndices` | Flag key → index for `evaluate_by_index_bin` |
+| `flagSetMetadata` | The configuration's top-level `metadata` |
 
 ## WASM Exports
 
-Unless noted otherwise, WASM export functions return a **packed u64**: upper 32 bits = pointer, lower 32 bits = length. The binary result exports return an `i32` code instead (see [Binary Evaluation Result](#binary-evaluation-result)).
+Exports returning `u64` return a packed pointer (upper 32 bits) and length (lower 32 bits) of a
+UTF-8 JSON string the caller frees with `dealloc`, except `binary_result_message`. The
+evaluation exports return a binary result code (see [Binary Evaluation Result](#binary-evaluation-result)).
 
 | Export | Signature | Description |
 |--------|-----------|-------------|
-| `update_state` | `(config_ptr, config_len) -> u64` | Store flag configuration, returns changed flags |
-| `alloc` | `(len) -> *mut u8` | Allocate WASM memory |
+| `alloc` | `(len) -> ptr` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
-| `set_validation_mode` | `(mode) -> u64` | Set strict (0) or permissive (1) validation |
-| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices`, binary result code (no result memory) |
-| `variant_table` | `() -> u64` | Variant table of the current state, for binary results (caller `dealloc`s) |
+| `update_state` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
+| `set_validation_mode` | `(mode) -> u64` | Strict (0, default) or permissive (1) validation |
+| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices` |
+| `variant_table` | `() -> u64` | Variant table of the current state |
 | `binary_result_message` | `() -> u64` | Error message of the last binary result (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse once, return per-flag payloads and hashes |
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
 | `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
-| `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag |
+| `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
 | `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
 
-Evaluation goes through the binary result only (#136): every wrapper evaluates through the
-exports above. The Rust API (`FlagEvaluator::evaluate_flag`, used by the Python native bindings)
-still returns the JSON result and is the oracle for the golden results below.
+Wrappers evaluate only through these exports. The Rust API (`FlagEvaluator::evaluate_flag` and
+the typed variants, used by the Python bindings) returns an `EvaluationResult` and is the oracle
+for the golden results below.
 
 **Unknown flags.** Every flag of the configuration has an index in `flagIndices`, so a key without
 one isn't in the configuration. Wrappers answer it on the host, without WASM, with the core's
@@ -65,22 +92,28 @@ message `Flag state not initialized. Call update_state first.`
 **Context.** The host sends the caller's context as JSON, filtered to the flag's
 `requiredContextKeys` when the flag has them and in full otherwise, **without** `$flagd`; an
 empty context may be sent as none (pointer and length 0). It passes the current Unix time in
-seconds as the `timestamp` argument. The module always enriches the context: it adds
-`$flagd.flagKey` and `$flagd.timestamp` (= `timestamp`), replacing a `$flagd` of the caller, and
-`targetingKey: ""` when the context has no `targetingKey`. `requiredContextKeys` never lists
-`$flagd` (keys that merely start with `$flagd`, such as `$flagdUser`, are user keys and are
-sent). The module imports no host functions, so every runtime instantiates it with an empty
-import object: it has no clock of its own, randomness for `ahash` seeding comes from a custom
-getrandom backend (`getrandom_backend="custom"`), and `datalogic-rs` is built without its
-`wasm` feature, so no wasm-bindgen shims are imported. The Python WASM tests check that the
-module has no imports.
+seconds as the `timestamp` argument. The module enriches the context as the
+[flagd provider spec](https://flagd.dev/reference/specifications/providers/#in-process-resolver)
+requires: it adds `$flagd.flagKey` and `$flagd.timestamp` (= `timestamp`), replacing a `$flagd`
+of the caller, and `targetingKey: ""` when the context has no `targetingKey`.
+`requiredContextKeys` never lists `$flagd` (keys that merely start with `$flagd`, such as
+`$flagdUser`, are user keys and are sent).
+
+**Required context keys.** `update_state` derives each targeting flag's keys from its compiled
+rule (`extract_required_context_keys` in `src/evaluator.rs`). A flag gets no key list, and is
+evaluated against the full context, when its keys can't be determined statically: whole-context
+reads (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`), non-literal
+`missing`/`missing_some` key lists, or unknown operators. The Rust API applies the same filter.
+
+**No imports.** The module has no clock (the host passes the timestamp); `ahash` seeding uses a
+custom getrandom backend that fills zeros (`getrandom_backend="custom"`, `__getrandom_v03_custom`
+in `lib.rs`); `datalogic-rs` is built without default features, so no wasm-bindgen shims are
+imported. The Python WASM tests check that the module has no imports.
 
 ## Binary Evaluation Result
 
-`evaluate_by_index_bin` evaluates the flag with the given index (the context contract is above:
-the host filters the context and passes the timestamp; the module adds `$flagd` and
-`targetingKey`) and returns the outcome as one
-non-negative `i32`. Nothing is allocated for the result and nothing has to be freed: one boundary
+`evaluate_by_index_bin` evaluates the flag with the given index (context contract
+[above](#wasm-exports)) and returns the outcome as one non-negative `i32`. Nothing is allocated for the result and nothing has to be freed: one boundary
 crossing per evaluation. The host rebuilds the result from the code and a **variant table** it
 fetches once per configuration. The code is implemented in `src/binary_result.rs`;
 `tests/binary_result_tests.rs` checks that it rebuilds the core's JSON result.
@@ -93,7 +126,7 @@ selected name up in the sorted names: no flag lookup by key, no value, variant o
 copies, and an error message only when the code has one (written straight into the
 `binary_result_message` buffer).
 
-The three evaluation exports take `$flagd.timestamp` as their last argument (#135). The core
+The three evaluation exports take `$flagd.timestamp` as their last argument. The core
 writes `$flagd` itself, so the host never serializes it: the context stays small (`$flagd` alone
 is about the size of a small filtered context), the module needs no clock import, and the
 enrichment lives in one place. A wrapper and its `.wasm` go together: each wrapper embeds or
@@ -142,9 +175,9 @@ order (the `flagIndices` of the `update_state` response):
   metadata, flag keys winning. Absent when empty.
 - Before the first successful `update_state` the table is `[]`.
 
-The table is a separate export rather than a field of the `update_state` response: hosts that
-don't use binary results pay nothing, and wrappers that parse the response strictly (Java's
-default `ObjectMapper` fails on unknown properties) keep working.
+The table is a separate export rather than a field of the `update_state` response, so hosts
+that parse the response strictly (Java's default `ObjectMapper` fails on unknown properties)
+need no changes for it.
 
 ### Rebuilding the result
 
@@ -177,9 +210,19 @@ No outcome needs a JSON result: only error results need one extra call, for the 
 
 ### Compile-cache path
 
+In compile-cache mode the host keeps the flag state and the instances only compile. The host
+calls `prepare_flags` once per configuration: it returns the `update_state` response (without
+`changedFlags` and `flagIndices`) plus `cacheFlags`, `{flagKey: {hash, payload}}` for every
+targeting flag, and `hashes`, a definition hash per flag the host compares to compute
+`changedFlags`. A payload is self-contained (variants, default variant, merged metadata, the
+targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a stale hit is
+impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
+filled on first use; the wrappers clear it with `clear_cache` after a configuration change and
+bound its size.
+
 `eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` return the same code
-layout and use the same message export. `eval_cached_bin` returns `CACHE_MISS` when `hash` isn't cached; the host then calls
-`eval_compile_bin`. The table entry of a cached flag comes from its `prepare_flags` payload, which
+layout and use the same message export. `eval_cached_bin` returns `CACHE_MISS` when `hash` isn't
+cached; the host then calls `eval_compile_bin`. The table entry of a cached flag comes from its `prepare_flags` payload, which
 the host already holds: `variants` in the order of the payload's `variants` object (the core
 writes it sorted byte-wise over UTF-8; Go can also sort with `sort.Strings`, which compares bytes),
 and `flagMetadata` = the payload's `metadata` (absent when `{}`). Parse the payload with an
@@ -208,14 +251,17 @@ outcomes of the table above occurred on the binary path, so the test can't pass 
 
 ## Memory Model
 
-Caller allocates input buffers, callee allocates result buffers. Caller must free all allocations. UTF-8 JSON strings for all inputs/outputs.
+The host allocates input buffers with `alloc`, writes UTF-8 JSON into them and frees them with
+`dealloc` after the call (it may keep and reuse them across calls). Exports that return JSON
+allocate the result; the host frees it with `dealloc`. The one exception is
+`binary_result_message`, which points into a module-owned buffer. WASM memory may grow between
+calls, so the host re-reads the memory view after every call that can allocate.
 
-### Memory Safety Rules
+Rules for exports:
 
-1. **Never panic in WASM exports** — All errors must be returned as JSON error responses
-2. **Always validate UTF-8** — Use `string_from_memory()` which returns `Result`
-3. **Pointer lifetime** — WASM memory is stable within a single function call but may be reallocated between calls
-4. **Safety comments required** — All `unsafe` blocks must have `// SAFETY:` comments
+1. **Never panic**: return a JSON error response or a binary error code.
+2. **Validate UTF-8**: read inputs with `string_from_memory()` / `str_from_memory()`, which return `Result`.
+3. **Safety comments**: every `unsafe` block has a `// SAFETY:` comment.
 
 ## Resource Limits
 
@@ -238,144 +284,89 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 ### Behavior when limits are exceeded
 
 All limit violations return deterministic errors — no panics, no crashes:
-- Config/context size violations → `{"success": false, "error": "... exceeds maximum ..."}`
+- Config size violation → `{"success": false, "error": "Config size (...) exceeds the maximum allowed size ..."}`
 - JSON depth violation → `{"success": false, "error": "JSON nesting depth exceeds ..."}`
 - `$ref` depth violation → `{"success": false, "error": "$ref resolution depth limit of 64 exceeded ..."}`
 - Evaluation with oversized context → reason `ERROR`, error code `PARSE_ERROR`, with a message
 
-### WASM Build Flags
+## WASM Build
 
-From `Cargo.toml` release profile:
-
-```toml
-[profile.release]
-opt-level = "z"      # Optimize for size
-lto = true           # Link-time optimization
-codegen-units = 1    # Single codegen unit for better optimization
-strip = true         # Strip symbols
-panic = "abort"      # Remove panic unwinding infrastructure
+```bash
+./scripts/build-wasm.sh   # -> target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
 ```
 
-Always build WASM with `--no-default-features` to exclude unnecessary dependencies.
+The script runs `cargo build --target wasm32-unknown-unknown --no-default-features --release --lib`
+and remaps the checkout and `$CARGO_HOME` paths, so every machine builds the same bytes with the
+toolchain pinned in `rust-toolchain.toml`. The release profile in `Cargo.toml` uses `opt-level = 3`,
+`lto = true`, `codegen-units = 1`, `strip = true` and `panic = "abort"`; releases ship this output
+without `wasm-opt`. `.cargo/config.toml` disables SIMD and selects the custom getrandom backend
+for the WASM target.
 
-## Context Enrichment
-
-The evaluator automatically injects standard `$flagd` properties into the evaluation context (see [flagd provider spec](https://flagd.dev/reference/specifications/providers/#in-process-resolver)):
-
-| Property | Description |
-|----------|-------------|
-| `$flagd.flagKey` | The flag being evaluated |
-| `$flagd.timestamp` | Unix timestamp (seconds) at evaluation time |
-| `targetingKey` | Defaults to empty string if not provided |
-
-### Context Filtering
-
-On `update_state`, the evaluator derives each targeting flag's required context keys from
-its compiled rule (`extract_required_context_keys` in `src/evaluator.rs`) and returns them as
-`requiredContextKeys`. WASM hosts serialize only those keys; the native Rust API
-(`evaluate_flag`, `evaluate_flag_ref`, typed variants) applies the same filter before
-enrichment. A flag gets no key list, and is evaluated against the full context, when its keys
-cannot be determined statically: whole-context reads (`{"var": ""}`), paths computed at runtime
-(`{"var": {"var": "which"}}`), non-literal `missing`/`missing_some` key lists, or unknown custom
-operators.
+`flagd_evaluator.wasm` (repository root) and `go/flagd_evaluator.wasm` are committed; the
+`wasm-staleness` workflow checks that they match a fresh build. Rebuild and copy both whenever
+the Rust code changes. The other wrappers build or copy the module themselves (see their READMEs).
 
 ## Custom Operators
 
-Two custom operators are implemented in `src/operators/` and registered via `datalogic_rs::Operator` in `src/operators/mod.rs`. See the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/) for full details.
-
-The `starts_with` and `ends_with` string-matching operators are **built into `datalogic-rs`** and require no custom implementation in this repository.
+`fractional`, `sem_ver`, `starts_with` and `ends_with` are implemented in `src/operators/` and
+registered in `create_evaluator()` (`src/operators/mod.rs`). The [README](README.md#custom-operators)
+describes their behavior; the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/)
+defines them.
 
 ## Validation
 
-Uses the `boon` crate to validate flag configs against [flagd-schemas](https://github.com/open-feature/flagd-schemas):
-- **Strict** (default): Reject invalid configs
-- **Permissive**: Accept with warnings (for legacy compatibility)
+`boon` validates configurations against the [flagd schemas](https://github.com/open-feature/flagd-schemas):
 
-## Flag State Management
+- **Strict** (default): reject an invalid configuration
+- **Permissive**: accept it with warnings
 
-Thread-local storage for flag configurations (`src/storage/mod.rs`). `update_state` detects and reports changed flags (added, removed, or mutated).
+## Results
 
-## Error Handling
+`EvaluationResult` (`src/types.rs`) follows the flagd provider spec.
 
-**JSON Logic evaluation** (lib.rs):
-```rust
-match logic.evaluate_json(&rule_str, &data_str) {
-    Ok(result) => EvaluationResponse::success(result),
-    Err(e) => EvaluationResponse::error(format!("{}", e)),
-}
-```
-
-**Flag evaluation** returns `EvaluationResult` with standardized error codes:
-
-| Error Code | Meaning |
+| Error code | Meaning |
 |------------|---------|
-| `FLAG_NOT_FOUND` | Flag key not in configuration |
-| `PARSE_ERROR` | JSON parsing or rule evaluation error |
-| `TYPE_MISMATCH` | Resolved value doesn't match expected type |
+| `FLAG_NOT_FOUND` | Flag key not in the configuration, flag disabled, or no state loaded |
+| `PARSE_ERROR` | Invalid context JSON or a rule evaluation error |
+| `TYPE_MISMATCH` | Value doesn't match the requested type (checked by the typed Rust API and the wrappers) |
 | `GENERAL` | Other errors |
 
-Resolution reasons: `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, `FLAG_NOT_FOUND`
+Reasons: `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, `FLAG_NOT_FOUND`. A flag
+without a default variant and without a selected variant resolves with `DEFAULT` and no value.
 
 ## Common Workflows
 
-### Adding a New Custom Operator
+### Adding a custom operator
 
-1. Create new file in `src/operators/` (e.g., `my_operator.rs`)
-2. Implement `datalogic_rs::Operator` trait
-3. Register in `src/operators/mod.rs` via `create_evaluator()`
-4. Add tests in both unit tests and `tests/integration_tests.rs`
-5. Document in README.md under "Custom Operators"
+1. Add a file in `src/operators/` implementing `datalogic_rs::Operator`
+2. Register it in `create_evaluator()` in `src/operators/mod.rs`
+3. Add unit tests and tests in `tests/integration_tests.rs`
+4. Document it in README.md under "Custom Operators"
 
-### Modifying Flag Evaluation Logic
+### Changing evaluation
 
-1. Primary logic is in `src/evaluation.rs`
-2. Context filtering (to the flag's required keys) and enrichment happen in `build_eval_context()` in `src/evaluator.rs`
-3. State retrieval uses thread-local storage via `get_flag_state()`
-4. Always maintain backward compatibility with the flagd provider specification
-5. Test with targeting rules, disabled flags, and missing flags
+1. Evaluation lives in `src/evaluator.rs` (`FlagEvaluator`, `BinaryPlan`); the compile-cache path in `src/compile_cache.rs`
+2. Context filtering and enrichment for the Rust API happen in `build_eval_context()`
+3. Regenerate the golden results (`UPDATE_GOLDEN=1 cargo test --test golden_results_tests`) and run every wrapper's golden test
+4. Rebuild and commit the WASM (`./scripts/build-wasm.sh`)
 
-### Memory Management Changes
+### Changing an export
 
-1. All WASM-facing functions must use packed u64 returns
-2. Use `string_to_memory()` to allocate and pack results
-3. Use `string_from_memory()` to read inputs (handles UTF-8 validation)
-4. Document caller responsibilities in function doc comments
-5. Test with the Java example in `examples/java/`
-
-## Cross-Language Integration
-
-This WASM module is embedded in multiple language providers. The general integration pattern:
-
-1. Load WASM module
-2. Get function exports (`alloc`, `dealloc`, `update_state`, `evaluate_by_index_bin`, `variant_table`, `binary_result_message`)
-3. For each call that passes JSON (`update_state`, `variant_table`, the context):
-   - Allocate memory for inputs using `alloc()`
-   - Write UTF-8 encoded JSON strings to WASM memory
-   - Call evaluation function with pointers and lengths
-   - Unpack returned u64 (`ptr = upper 32 bits`, `len = lower 32 bits`)
-   - Read result JSON from WASM memory
-   - Free all allocations using `dealloc()`
-
-**Memory lifecycle**: Host application owns all memory allocation/deallocation decisions. WASM module only allocates result memory internally.
-
-See `examples/java/FlagdEvaluatorExample.java` for a complete Java (Endive) integration example. See `python/README.md` for native Python bindings via PyO3.
+1. Keep the [WASM Exports](#wasm-exports) table and the wrappers in step: every wrapper checks the exports it needs when it loads the module
+2. Read inputs with `string_from_memory()` / `str_from_memory()`, return JSON with `string_to_memory()`
+3. Document caller responsibilities in the export's doc comment
 
 ## Dependencies
 
-### Production
-
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `datalogic-rs` | 4.0 | JSON Logic implementation |
-| `serde`, `serde_json` | — | JSON serialization (no_std compatible with alloc) |
-| `boon` | 0.6 | JSON Schema validation |
-| `murmurhash3` | — | Hash function for fractional operator |
-| `ahash` | — | Hash table implementation (SIMD disabled for the WASM build, see `.cargo/config.toml`) |
-| `getrandom` | — | Random number generation for WASM |
-
-### Dev
-
 | Crate | Purpose |
 |-------|---------|
-| `cucumber` | Gherkin/BDD testing |
-| `tokio` | Async runtime for tests |
+| `datalogic-rs` (pinned, `=5.9.0`) | JSON Logic engine |
+| `serde`, `serde_json` | JSON |
+| `serde_yaml` | YAML configurations |
+| `boon` | JSON Schema validation |
+| `murmurhash3` | Hash for `fractional` |
+| `ahash` | Hash maps, without AES-NI (`compile-time-rng`) |
+| `getrandom` (wasm32 only) | Custom backend for `ahash` seeding |
+| `thiserror` | Error types |
+
+Dev: `cucumber` and `tokio` (Gherkin tests, see [tests/GHERKIN_TESTS.md](tests/GHERKIN_TESTS.md)), `criterion` (benchmarks), `glob`.
