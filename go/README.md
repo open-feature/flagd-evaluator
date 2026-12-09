@@ -230,9 +230,6 @@ Notable tests:
 - `golden_results_test.go` compares every result, in both modes, with the core's golden results
   (`../tests/fixtures/evaluation-golden.jsonl`, see
   [ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)).
-- `flagd_api_testbed_test.go` runs the testbed's evaluator suite (`testbed/evaluator/gherkin`,
-  the flagd-api-testkit scenarios) with a small built-in Gherkin runner, so this module needs
-  no test dependencies.
 - `internal/conformance/testkit_test.go` runs flagd's api-testkit
   (`github.com/open-feature/flagd/api-testkit`, the testbed's evaluator features from the
   `flagd-testbed/v4` Go module) against `FlagEvaluator` in both modes, and asserts
