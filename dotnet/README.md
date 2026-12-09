@@ -119,8 +119,12 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   - *recycle*: an instance whose memory grew past twice the snapshot's pages is retired when
     returned.
   - *recovery*: an instance whose call traps is retired, never pooled again; the call returns
-    reason `ERROR`, error code `GENERAL`. While the pool is below `PoolMin`, the next evaluation
-    spawns the replacement.
+    reason `ERROR`, error code `GENERAL`.
+  - *refill*: the thread that retires an instance (recycle, update, recovery) spawns its
+    replacement from the current snapshot while the pool is below `PoolMin`, so evaluations do
+    not pay for it. A replacement that fails to spawn is left to the next evaluation. The pool
+    size stays between `PoolMin` and `PoolMax`, except while a replacement is being spawned and
+    after one failed to spawn.
 - **Host-side answers**: static and disabled flags come from the `preEvaluated` results, unknown
   flags get reason `ERROR`, error code `FLAG_NOT_FOUND` with the flag-set metadata. Both are served from an immutable
   `CacheSnapshot` read with one volatile load, without taking an instance.

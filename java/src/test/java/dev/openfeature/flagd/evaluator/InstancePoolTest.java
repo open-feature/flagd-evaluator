@@ -12,6 +12,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -247,10 +248,11 @@ class InstancePoolTest {
         item.oversized = true;
         pool.put(item);
         assertThat(life.retired).hasValue(1);
-        assertThat(pool.size()).isZero();
-        Item next = pool.take(); // below min: spawned at once
+        assertThat(pool.size()).as("refilled on return").isEqualTo(1);
+        assertThat(life.spawned).hasValue(2);
+        Item next = pool.take();
         assertThat(next).isNotSameAs(item);
-        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.spawned).hasValue(2);
     }
 
     @Test
@@ -262,10 +264,10 @@ class InstancePoolTest {
         pool.retireStale(); // the free one goes now
         assertThat(pool.size()).isEqualTo(1);
         assertThat(life.retired).hasValue(1);
-        pool.put(busy); // the busy one when it comes back
-        assertThat(pool.size()).isZero();
+        pool.put(busy); // the busy one when it comes back, replaced at once
         assertThat(life.retired).hasValue(2);
-        pool.fill();
+        assertThat(pool.size()).isEqualTo(2);
+        assertThat(pool.freeCount()).isEqualTo(2);
         Item fresh = pool.take();
         assertThat(fresh.generation).isEqualTo(1);
         // a free instance that went stale without retireStale is retired on take
@@ -275,25 +277,153 @@ class InstancePoolTest {
     }
 
     @Test
-    void aRetiredInstanceIsReplacedOnNextDemand() throws Exception {
+    void aRetiredInstanceIsReplacedByTheRetiringThread() throws Exception {
         Life life = new Life();
         InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
         Item trapped = pool.take();
         pool.retire(trapped);
-        assertThat(pool.size()).isZero();
-        assertThat(life.spawned).hasValue(1); // lazily: nothing spawned yet
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(pool.freeCount()).isEqualTo(1);
+        assertThat(life.spawned).hasValue(2);
         Item replacement = pool.take();
         assertThat(replacement).isNotSameAs(trapped);
         assertThat(life.spawned).hasValue(2);
+    }
+
+    @Test
+    void afterAnUpdateTheReturnedInstancesAreReplacedUpToMin() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 2, 4, new FakeClock());
+        Item a = pool.take();
+        Item b = pool.take();
+        // An update: the new generation is published, the loader adopted, the pool filled.
+        life.generation = 1;
+        pool.retireStale();
+        pool.adopt(new Item(99, 1));
+        pool.fill();
+        assertThat(pool.size()).isEqualTo(3); // the two old ones still count
+        pool.put(a);
+        assertThat(pool.size()).isEqualTo(2);
+        pool.put(b);
+        assertThat(pool.size()).as("replaced without a take").isEqualTo(2);
+        assertThat(pool.freeCount()).isEqualTo(2);
+        assertThat(life.spawned).hasValue(3);
+        // From the current generation: both free ones serve without a further spawn.
+        assertThat(pool.take().generation).isEqualTo(1);
+        assertThat(pool.take().generation).isEqualTo(1);
+        assertThat(life.spawned).hasValue(3);
+    }
+
+    @Test
+    void aReplacementSpawnedDuringAnUpdateIsReplacedAgain() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = new InstancePool<>(new InstancePool.Lifecycle<Item>() {
+            @Override
+            public Item spawn() {
+                Item item = life.spawn();
+                if (life.spawned.get() == 2) {
+                    life.generation = 1; // an update publishes while the replacement spawns
+                }
+                return item;
+            }
+
+            @Override
+            public boolean reusable(Item item) {
+                return life.reusable(item);
+            }
+
+            @Override
+            public void retire(Item item) {
+                life.retire(item);
+            }
+        }, 1, 1, IDLE, GROW_AFTER, new FakeClock()::get);
+        pool.fill();
+        pool.retire(pool.take());
         assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.spawned).hasValue(3);
+        assertThat(pool.take().generation).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentRetirementsRefillToMinAndNeverPassMax() throws Exception {
+        int threads = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            for (int round = 0; round < 50; round++) {
+                Life life = new Life();
+                AtomicInteger maxSize = new AtomicInteger();
+                AtomicReference<InstancePool<Item>> ref = new AtomicReference<>();
+                InstancePool<Item> pool = new InstancePool<>(new InstancePool.Lifecycle<Item>() {
+                    @Override
+                    public Item spawn() {
+                        InstancePool<Item> p = ref.get();
+                        if (p != null) {
+                            maxSize.accumulateAndGet(p.size(), Math::max); // includes this spawn
+                        }
+                        return life.spawn();
+                    }
+
+                    @Override
+                    public boolean reusable(Item item) {
+                        return life.reusable(item);
+                    }
+
+                    @Override
+                    public void retire(Item item) {
+                        life.retire(item);
+                    }
+                }, 2, 4, IDLE, GROW_AFTER, new FakeClock()::get);
+                pool.fill();
+                ref.set(pool);
+                List<Item> held = new ArrayList<>();
+                for (int i = 0; i < 2; i++) {
+                    held.add(pool.take());
+                }
+                for (int i = 0; i < 2; i++) {
+                    pool.adopt(new Item(100 + i, 0));
+                }
+                for (int i = 0; i < 2; i++) {
+                    held.add(pool.take());
+                }
+                assertThat(pool.size()).isEqualTo(4);
+                life.generation = 1;
+                CountDownLatch go = new CountDownLatch(1);
+                List<Future<?>> futures = new ArrayList<>();
+                for (int i = 0; i < held.size(); i++) {
+                    Item item = held.get(i);
+                    boolean trapped = i % 2 == 0;
+                    futures.add(executor.submit(() -> {
+                        go.await();
+                        if (trapped) {
+                            pool.retire(item);
+                        } else {
+                            pool.put(item);
+                        }
+                        return null;
+                    }));
+                }
+                go.countDown();
+                for (Future<?> f : futures) {
+                    f.get(5, TimeUnit.SECONDS);
+                }
+                assertThat(maxSize.get()).isBetween(1, 2); // a replacement spawns only below min
+                assertThat(pool.size()).isEqualTo(2);
+                assertThat(pool.freeCount()).isEqualTo(2);
+                assertThat(life.spawned).hasValue(4);
+                assertThat(life.retired).hasValue(4);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
     void aFailedSpawnGivesItsSlotBack() throws Exception {
         Life life = new Life();
         InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
-        pool.retire(pool.take());
         life.failSpawn = true;
+        pool.retire(pool.take()); // the replacement fails: left to the next demand
+        assertThat(pool.size()).isZero();
         assertThatThrownBy(pool::take).isInstanceOf(IllegalStateException.class);
         assertThat(pool.size()).isZero();
         life.failSpawn = false;

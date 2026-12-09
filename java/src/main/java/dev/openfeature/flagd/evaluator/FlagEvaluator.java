@@ -43,7 +43,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * configuration plus a copy of the linear memory of the instance that loaded it. New instances are
  * spawned from that copy, without parsing or validating again; instances of an older generation
  * are retired when they are returned, so no instance ever serves a mix of two configurations. An
- * instance whose call traps is retired, never returned to the pool.
+ * instance whose call traps is retired, never returned to the pool. The thread that retires an
+ * instance spawns its replacement from the current generation when the pool would otherwise drop
+ * below {@code poolMin}, so evaluations do not pay for it.
  *
  * <p>Returns {@link EvaluationResult} objects that contain the resolved value,
  * variant, reason, error information, and metadata.
@@ -1294,7 +1296,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Returns the number of live WASM instances: between {@code poolMin} and {@code poolMax}.
+     * Returns the number of live WASM instances, checked out ones included: between
+     * {@code poolMin} and {@code poolMax}, except while a replacement instance is being spawned
+     * and after a replacement failed to spawn (the next evaluation then spawns one).
      *
      * @return the current pool size
      */
@@ -1308,6 +1312,20 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             pool.retire(inst);
         }
         pool.fill();
+    }
+
+    /** Takes {@code n} instances out of the pool, as evaluations in flight hold them (tests). */
+    List<?> checkOut(int n) throws EvaluatorException {
+        List<WasmInstance> instances = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            instances.add(takeInstance());
+        }
+        return instances;
+    }
+
+    /** Returns one instance taken with {@link #checkOut(int)}, as an evaluation does (tests). */
+    void checkIn(Object instance) {
+        release((WasmInstance) instance);
     }
 
     /** Number of free instances in the pool (tests). */

@@ -37,13 +37,20 @@ type instanceSource interface {
 //
 //   - initial: min instances, created by the caller of newInstancePool;
 //   - grow: a getter that waited growAfter while size < max spawns one;
-//   - lazy replacement: a getter that finds no idle instance while
-//     size < min (after a trap or an update) spawns one without waiting;
 //   - shrink: on put, at most every idleTimeout/2, instances idle longer
 //     than idleTimeout are retired, down to min;
 //   - recovery, recycle, update: put retires an instance the source does not
 //     find reusable (trapped, oversized, or of an old generation), and get
-//     retires an idle one that is no longer current.
+//     retires an idle one that is no longer current;
+//   - refill: the goroutine that retires an instance spawns replacements, at
+//     the current generation, while size < min (after an update, the updater
+//     does); a slot is reserved before each spawn, so concurrent retires
+//     never pass min;
+//   - lazy replacement: a getter that finds no idle instance while size < min
+//     (a replacement failed to spawn) spawns one without waiting.
+//
+// So size stays between min and max, except while a replacement is being
+// spawned and after a replacement failed to spawn.
 //
 // The pool prefers the instance last returned on the caller's P (sync.Pool
 // keeps per-P lists), so an evaluation usually runs on an instance whose
@@ -255,9 +262,16 @@ func (p *instancePool) adopt(inst *wasmInstance) bool {
 	return true
 }
 
-// drop retires a checked-out instance. If getters are blocked, it spawns a
-// replacement for them: they may be waiting for exactly this instance.
+// drop retires a checked-out instance (see discard) and refills the pool to
+// min.
 func (p *instancePool) drop(inst *wasmInstance) {
+	p.discard(inst)
+	_ = p.fill() // a failed spawn is left to the next get below min
+}
+
+// discard retires a checked-out instance. If getters are blocked, it spawns
+// a replacement for them: they may be waiting for exactly this instance.
+func (p *instancePool) discard(inst *wasmInstance) {
 	p.mu.Lock()
 	cur := p.instances()
 	list := make([]*wasmInstance, 0, len(cur))
@@ -332,20 +346,22 @@ func (p *instancePool) sweep(t int64) {
 }
 
 // retireStale retires the idle instances of old generations. Busy ones are
-// retired when they are returned.
+// retired when they are returned. It does not refill to min: the updater
+// adopts its loader and then calls fill.
 func (p *instancePool) retireStale() {
 	for _, inst := range p.instances() {
 		if claim(inst) {
 			if p.src.current(inst) {
 				p.release(inst)
 			} else {
-				p.drop(inst)
+				p.discard(inst)
 			}
 		}
 	}
 }
 
-// fill spawns instances up to min.
+// fill spawns instances up to min. A spawn that raced with an update comes
+// out stale: put retires it, and its own refill spawns at the new generation.
 func (p *instancePool) fill() error {
 	for p.reserve(p.min) {
 		inst, err := p.spawn()

@@ -144,9 +144,10 @@ class EvaluatorPoolTest {
                     .isInstanceOf(EvaluatorException.class)
                     .hasMessageContaining("retired")
                     .hasRootCauseMessage("out of bounds memory access");
-            assertThat(evaluator.getPoolSize()).as("trapped instance retired, not returned").isZero();
-
-            // A replacement is spawned on demand, at the current generation.
+            // The trapped instance is retired, not returned; the retiring thread spawned its
+            // replacement, at the current generation.
+            assertThat(evaluator.getPoolSize()).isEqualTo(1);
+            assertThat(evaluator.freeInstances()).isEqualTo(1);
             EvaluationResult<String> r = evaluator.evaluateFlag(String.class, "f", ctx());
             assertThat(r.getValue()).isEqualTo("A");
             assertThat(r.getReason()).isEqualTo("DEFAULT");
@@ -181,8 +182,8 @@ class EvaluatorPoolTest {
             }
             json.append("7]}");
             assertThat(evaluator.evaluateFlag(String.class, "list", json.toString()).getValue()).isEqualTo("L");
-            assertThat(evaluator.getPoolSize()).as("grown instance retired on return (generation: %d pages)", pages)
-                    .isZero();
+            assertThat(evaluator.getPoolSize()).as("grown instance retired on return and replaced (generation: %d pages)",
+                    pages).isEqualTo(1);
 
             assertThat(evaluator.evaluateFlag(String.class, "list", "{\"items\":[1]}").getValue()).isEqualTo("S");
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
@@ -224,9 +225,10 @@ class EvaluatorPoolTest {
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
             assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
 
-            // Past 2x the reference: recycled on return, replaced on the next demand.
+            // Past 2x the reference: recycled on return and replaced at once.
             evaluator.growOneInstance(2 * reference + 1);
-            assertThat(evaluator.getPoolSize()).isZero();
+            assertThat(evaluator.getPoolSize()).isEqualTo(1);
+            assertThat(evaluator.freeInstances()).isEqualTo(1);
             assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
         }
@@ -318,7 +320,68 @@ class EvaluatorPoolTest {
             assertThat(errors).isEmpty();
             assertThat(seenA.get()).isPositive();
             assertThat(seenB.get()).isPositive();
+            // Every old instance was replaced by the thread that returned it.
             assertThat(evaluator.getPoolSize()).isBetween(2, 4);
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @ValueSource(booleans = {false, true})
+    void instancesReturnedAfterAnUpdateAreReplacedUpToMinWithoutAnotherEvaluation(boolean compileCache)
+            throws Exception {
+        try (FlagEvaluator evaluator = evaluator(compileCache, 2, 4)) {
+            evaluator.updateState(CONFIG_A);
+            List<?> held = evaluator.checkOut(4); // grows to max
+            assertThat(evaluator.getPoolSize()).isEqualTo(4);
+            evaluator.updateState(CONFIG_B);
+            assertThat(evaluator.getPoolSize()).as("full: the loader is not kept").isEqualTo(4);
+            for (Object instance : held) {
+                evaluator.checkIn(instance);
+                assertThat(evaluator.getPoolSize()).isBetween(2, 4);
+            }
+            assertThat(evaluator.getPoolSize()).isEqualTo(2);
+            assertThat(evaluator.freeInstances()).isEqualTo(2);
+            assertThat(evaluator.evaluateFlag(String.class, "f", ctx()).getValue()).isEqualTo("B");
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @ValueSource(booleans = {false, true})
+    void concurrentTrapsAndReturnsKeepThePoolWithinBounds(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = evaluator(compileCache, 2, 4)) {
+            evaluator.updateState(CONFIG_A);
+            List<?> held = evaluator.checkOut(4);
+            evaluator.updateState(CONFIG_B);
+            int threads = 8;
+            ExecutorService executor = Executors.newFixedThreadPool(threads);
+            try {
+                CountDownLatch go = new CountDownLatch(1);
+                List<Future<?>> futures = new ArrayList<>();
+                for (Object instance : held) {
+                    futures.add(executor.submit(() -> {
+                        go.await();
+                        evaluator.checkIn(instance);
+                        return null;
+                    }));
+                }
+                for (int t = held.size(); t < threads; t++) {
+                    futures.add(executor.submit(() -> {
+                        go.await();
+                        assertThatThrownBy(() -> evaluator.evaluateOutOfBounds("f"))
+                                .isInstanceOf(EvaluatorException.class);
+                        return null;
+                    }));
+                }
+                go.countDown();
+                for (Future<?> f : futures) {
+                    f.get(60, TimeUnit.SECONDS);
+                }
+            } finally {
+                executor.shutdown();
+            }
+            assertThat(evaluator.getPoolSize()).isBetween(2, 4);
+            assertThat(evaluator.freeInstances()).isEqualTo(evaluator.getPoolSize());
+            assertThat(evaluator.evaluateFlag(String.class, "f", ctx()).getValue()).isEqualTo("B");
         }
     }
 
