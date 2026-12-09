@@ -63,11 +63,13 @@ public class GoldenResultsTests(ITestOutputHelper output)
     private static string Outcome(EvaluationResult r) =>
         $"{r.Reason}/{r.ErrorCode ?? "-"}/{(r.Variant.Length > 0 ? "variant" : "no variant")}";
 
-    private static FlagEvaluator New(bool cache) => new(new FlagEvaluatorOptions
+    private static FlagEvaluator New(bool cache, bool spawnedOnly = false) => new(new FlagEvaluatorOptions
     {
-        PoolSize = 2,
+        PoolMin = 2,
+        PoolMax = 2,
         PermissiveValidation = true,
         UseCompileCache = cache,
+        SpawnedInstancesOnly = spawnedOnly,
     });
 
     /// Reads the JSON Lines golden file: a header with the contexts, then one result per line, in
@@ -94,18 +96,24 @@ public class GoldenResultsTests(ITestOutputHelper output)
         return (contexts, configs);
     }
 
+    /// With <paramref name="spawnedOnly"/>, every evaluation runs on an instance spawned from a
+    /// snapshot copy: the instances that ran setup or an update never join the pool.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void MatchesTheGoldenResultForEveryFlagAndContext(bool cache)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void MatchesTheGoldenResultForEveryFlagAndContext(bool cache, bool spawnedOnly)
     {
         var root = RepoRoot();
         var (goldenContexts, configs) = LoadGolden(root);
         var contexts = goldenContexts.Select(Context).ToList();
 
-        using var ev = New(cache);
+        using var ev = New(cache, spawnedOnly);
         var decoded = new HashSet<string>();
         ev.BinaryResultObserver = r => decoded.Add(Outcome(r));
+        int onSpawned = 0, notSpawned = 0;
+        ev.BeforeEvaluate = inst => { if (inst.Spawned) onSpawned++; else notSpawned++; };
 
         int compared = 0;
         var used = new List<string>();
@@ -142,7 +150,8 @@ public class GoldenResultsTests(ITestOutputHelper output)
             }
         }
 
-        output.WriteLine($"mode: {(cache ? "compile cache" : "stateful")}");
+        output.WriteLine($"mode: {(cache ? "compile cache" : "stateful")}, spawned instances only: {spawnedOnly}");
+        output.WriteLine($"WASM evaluations on spawned instances: {onSpawned}, on others: {notSpawned}");
         output.WriteLine($"flag files ({used.Count}): {string.Join(", ", used)}");
         output.WriteLine($"skipped, testbed not checked out ({skipped.Count}): {string.Join(", ", skipped)}");
         output.WriteLine($"comparisons: {compared}");
@@ -150,6 +159,11 @@ public class GoldenResultsTests(ITestOutputHelper output)
 
         compared.Should().BeGreaterThan(skipped.Count == 0 ? 1000 : 50);
         ExpectedOutcomes.Except(decoded).Should().BeEmpty("every outcome class must come through the binary path");
+        if (spawnedOnly)
+        {
+            notSpawned.Should().Be(0);
+            onSpawned.Should().BeGreaterThan(50);
+        }
     }
 
     [Theory]

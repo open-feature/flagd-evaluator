@@ -22,7 +22,8 @@ public class FlagEvaluatorTests : IDisposable
     {
         return new FlagEvaluator(new FlagEvaluatorOptions
         {
-            PoolSize = poolSize > 0 ? poolSize : Environment.ProcessorCount,
+            PoolMin = poolSize > 0 ? poolSize : 2,
+            PoolMax = poolSize > 0 ? poolSize : 4,
             PermissiveValidation = permissive,
         });
     }

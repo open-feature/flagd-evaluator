@@ -6,10 +6,22 @@ namespace FlagdEvaluator;
 public sealed class FlagEvaluatorOptions
 {
     /// <summary>
-    /// Number of WASM instances in the evaluation pool.
-    /// Defaults to <see cref="Environment.ProcessorCount"/>.
+    /// WASM instances the pool starts with and never shrinks below. Defaults to 2. They are
+    /// spawned eagerly, so the first evaluations never wait for an instantiation.
     /// </summary>
-    public int PoolSize { get; set; } = Environment.ProcessorCount;
+    public int PoolMin { get; set; } = 2;
+
+    /// <summary>
+    /// Most WASM instances the pool grows to under sustained contention. Defaults to 4; raised
+    /// to <see cref="PoolMin"/> if lower.
+    /// </summary>
+    public int PoolMax { get; set; } = 4;
+
+    /// <summary>
+    /// How long instances above <see cref="PoolMin"/> may stay unused before they are retired.
+    /// Defaults to 60 seconds.
+    /// </summary>
+    public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// When true, accept invalid flag configurations with warnings instead of rejecting them.
@@ -32,4 +44,12 @@ public sealed class FlagEvaluatorOptions
     /// </summary>
     public int CompileCacheLimit { get; set; }
 
+    /// <summary>Tests only: never pool the instance that ran setup or an update, only spawned copies.</summary>
+    internal bool SpawnedInstancesOnly { get; set; }
+
+    /// <summary>Tests only: the clock of the pool's idle windows, in milliseconds.</summary>
+    internal Func<long>? Clock { get; set; }
+
+    /// <summary>Tests only: the grow rule's wait (default <see cref="InstancePool.DefaultGrowAfter"/>).</summary>
+    internal TimeSpan? GrowAfter { get; set; }
 }

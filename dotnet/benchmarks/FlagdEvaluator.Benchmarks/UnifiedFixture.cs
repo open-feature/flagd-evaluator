@@ -307,7 +307,7 @@ public static class UnifiedFixture
         GC.KeepAlive(instance);
         GC.KeepAlive(config);
 
-        var poolSize = instance is Eval.FlagEvaluator fe ? fe.PoolSize : (int?)null;
+        var poolSize = instance is Eval.FlagEvaluator fe ? fe.PoolCount : (int?)null;
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             impl,
@@ -331,7 +331,7 @@ public static class UnifiedFixture
         var config = GenerateFlags(n);
         var ctx = EvaluatorContext(Ctx.Small);
         var keys = Enumerable.Range(0, n).Where(i => i % 2 == 1).Select(i => $"flag-{i}").ToArray();
-        using var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolSize = 1, UseCompileCache = true });
+        using var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, UseCompileCache = true });
 
         double bestMiss = double.MaxValue, bestHit = double.MaxValue;
         for (int r = 0; r < rounds; r++)

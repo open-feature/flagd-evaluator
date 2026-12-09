@@ -6,6 +6,9 @@ namespace FlagdEvaluator;
 /// <summary>
 /// A single WASM module instance with pre-allocated buffers for evaluation.
 /// Not thread-safe — each instance is used by one thread at a time via the pool.
+/// <para>
+/// Created with <see cref="Create"/> (setup) or <see cref="Spawn"/> (a copy of a snapshot).
+/// </para>
 /// </summary>
 internal sealed class WasmInstance : IDisposable
 {
@@ -33,22 +36,104 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
 
-    // Pre-allocated context buffer in WASM linear memory
-    internal int ContextBufferPtr { get; }
-
-    // Generation stamp — set during UpdateState, checked during evaluation
-    internal ulong Generation { get; set; }
+    // Pre-allocated context buffer in WASM linear memory (part of every snapshot)
+    internal int ContextBufferPtr { get; private set; }
 
     // Compile-cache mode: the snapshot generation this instance's cache belongs to, and how many
     // flags it has compiled since its last clear. Only touched while the instance is checked out.
     private ulong _cacheGeneration;
     private int _cacheCount;
 
-    internal WasmInstance(WasmRuntime runtime, bool permissiveValidation, bool compileCache = false)
+    /// <summary>
+    /// Creates an instance by running the module's setup: allocates the context buffer and sets
+    /// the validation mode. Its memory, captured with <see cref="CaptureSnapshot"/>, is the base
+    /// every other instance is spawned from.
+    /// </summary>
+    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache)
+    {
+        var inst = new WasmInstance(runtime, compileCache);
+        inst.ContextBufferPtr = inst._alloc(MaxContextSize);
+        var setValidationFn = inst._instance.GetFunction<int, long>("set_validation_mode");
+        if (setValidationFn != null)
+            setValidationFn(permissiveValidation ? 1 : 0);
+        return inst;
+    }
+
+    /// <summary>
+    /// Spawns an instance at the snapshot's generation: instantiates the module, grows its memory
+    /// to the snapshot's page count and copies the snapshot bytes in. No parse, no validation.
+    /// The module's only mutable global, <c>__stack_pointer</c>, is back at its initial value
+    /// whenever an instance is idle, so the memory is the whole state.
+    /// </summary>
+    internal static WasmInstance Spawn(WasmRuntime runtime, Snapshot snapshot, bool compileCache)
+    {
+        var inst = new WasmInstance(runtime, compileCache);
+        try
+        {
+            long pages = inst._memory.GetSize();
+            if (snapshot.Pages > pages)
+                inst._memory.Grow(snapshot.Pages - pages);
+            var bytes = snapshot.Bytes;
+            for (int offset = 0; offset < bytes.Length; offset += CopyChunk)
+            {
+                int len = Math.Min(CopyChunk, bytes.Length - offset);
+                bytes.AsSpan(offset, len).CopyTo(inst._memory.GetSpan(offset, len));
+            }
+        }
+        catch
+        {
+            inst.Dispose();
+            throw;
+        }
+        inst.ContextBufferPtr = snapshot.ContextBufferPtr;
+        inst.Origin = snapshot;
+        inst.Spawned = true;
+        return inst;
+    }
+
+    private const int CopyChunk = 1 << 30;
+
+    /// <summary>
+    /// Captures this idle instance's memory as the snapshot of generation
+    /// <paramref name="generation"/>, and makes it this instance's origin. Trailing zero bytes are
+    /// not kept (a spawned instance's memory is zero there already), but the module's initial
+    /// memory always is, so data segments the instance has zeroed are restored as well.
+    /// </summary>
+    internal Snapshot CaptureSnapshot(ulong generation, object? state)
+    {
+        long length = _memory.GetLength();
+        if (length > Array.MaxLength)
+            throw new EvaluatorException($"WASM memory of {length} bytes is too large to snapshot");
+        var span = _memory.GetSpan(0, (int)length);
+        int used = Math.Max(span.LastIndexOfAnyExcept((byte)0) + 1, (int)Math.Min(length, _initialMemoryBytes));
+        var snapshot = new Snapshot(generation, span[..used].ToArray(), _memory.GetSize(), ContextBufferPtr, state);
+        Origin = snapshot;
+        Spawned = false; // its state is its own now, not a copy
+        return snapshot;
+    }
+
+    /// <summary>The snapshot this instance was spawned from or captured; its generation is the instance's.</summary>
+    internal Snapshot? Origin { get; set; }
+
+    internal ulong Generation => Origin?.Generation ?? 0;
+
+    /// <summary>True when this instance's state is a snapshot copy (not set up or loaded by itself).</summary>
+    internal bool Spawned { get; private set; }
+
+    /// <summary>True once the instance has been retired (its store disposed).</summary>
+    internal bool Disposed { get; private set; }
+
+    /// <summary>Current size of the instance's linear memory, in 64 KiB pages.</summary>
+    internal long MemoryPages => _memory.GetSize();
+
+    private readonly long _initialMemoryBytes;
+
+    private WasmInstance(WasmRuntime runtime, bool compileCache)
     {
         var (store, instance) = runtime.CreateInstance();
         _store = store;
         _instance = instance;
+        _initialMemoryBytes = runtime.InitialMemoryBytes;
 
         _memory = instance.GetMemory("memory")
             ?? throw new EvaluatorException("WASM module missing 'memory' export");
@@ -80,17 +165,24 @@ internal sealed class WasmInstance : IDisposable
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
         }
+    }
 
-        // Pre-allocate the context buffer
-        ContextBufferPtr = _alloc(MaxContextSize);
+    /// <summary>Tests only: grows the memory by <paramref name="pages"/>, as a large call would.</summary>
+    internal void GrowMemoryForTest(long pages) => _memory.Grow(pages);
 
-        // Set validation mode
-        var setValidationFn = instance.GetFunction<int, long>("set_validation_mode");
-        if (setValidationFn != null)
-        {
-            int mode = permissiveValidation ? 1 : 0;
-            setValidationFn(mode);
-        }
+    /// <summary>
+    /// Tests only: calls an evaluation export with a context pointer far outside the linear
+    /// memory, which makes the guest trap (out-of-bounds memory access): eval_cached_bin in
+    /// compile-cache mode, else evaluate_by_index_bin (which reads the context once a state is
+    /// loaded).
+    /// </summary>
+    internal void TrapForTest()
+    {
+        const int outOfBounds = 0x7FFF_0000;
+        if (_evalCachedBin != null)
+            _evalCachedBin(0, outOfBounds, 64, NowSeconds());
+        else
+            _evaluateByIndexBin(0, outOfBounds, 64, NowSeconds());
     }
 
     /// <summary>
@@ -272,9 +364,15 @@ internal sealed class WasmInstance : IDisposable
         return result;
     }
 
+    /// <summary>
+    /// Drops the instance with its store and memory. Nothing is called in the guest, so this is
+    /// safe after a trap.
+    /// </summary>
     public void Dispose()
     {
-        _dealloc(ContextBufferPtr, MaxContextSize);
+        if (Disposed)
+            return;
+        Disposed = true;
         _store.Dispose();
     }
 }

@@ -62,7 +62,8 @@ public class CompileCacheTests : IDisposable
     private static FlagEvaluator New(bool cache, int poolSize = 2, int limit = 0, bool permissive = true) =>
         new(new FlagEvaluatorOptions
         {
-            PoolSize = poolSize,
+            PoolMin = poolSize,
+            PoolMax = poolSize,
             PermissiveValidation = permissive,
             UseCompileCache = cache,
             CompileCacheLimit = limit,
@@ -171,7 +172,7 @@ public class CompileCacheTests : IDisposable
     {
         _stateful.UpdateState(Config);
         _cached.UpdateState(Config);
-        _cached.PoolSize.Should().Be(2);
+        _cached.PoolCount.Should().Be(2);
 
         // Each of the 2 instances misses once per targeting flag and compiles it.
         _cached.EvaluateOnEveryInstance(TargetingKeys, Contexts[0]);
