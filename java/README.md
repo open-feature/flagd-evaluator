@@ -96,6 +96,19 @@ The constructors `FlagEvaluator()`, `FlagEvaluator(ValidationMode)` and
 `EvaluationResult<T>`: `getValue()`, `getVariant()`, `getReason()`, `getErrorCode()`,
 `getErrorMessage()`, `getFlagMetadata()`, `isError()`.
 
+| Reason | When |
+|---|---|
+| `STATIC` | no targeting, the default variant is used |
+| `TARGETING_MATCH` | targeting selected a variant |
+| `DEFAULT` | targeting returned `null`, the default variant is used; or no variant could be determined (see below) |
+| `DISABLED` | the flag is disabled |
+| `ERROR` | an error, named by the error code: `FLAG_NOT_FOUND` (unknown flag), `PARSE_ERROR`, `TYPE_MISMATCH`, `GENERAL` |
+
+When no variant can be determined (the flag has no default variant and targeting, if any,
+selected none), the core reports `FALLBACK` with no value and no variant. The Java wrapper reports
+it as `DEFAULT`, as Java's flagd-core does; the result has no value and no variant, and the
+flagd-api `Evaluator` methods (`resolveBooleanValue` etc.) return the caller's default.
+
 `UpdateStateResult`: `isSuccess()`, `getError()`, `getChangedFlags()`, `getPreEvaluated()`,
 `getRequiredContextKeys()`, `getFlagIndices()`, `getFlagSetMetadata()`.
 
@@ -108,7 +121,8 @@ The constructors `FlagEvaluator()`, `FlagEvaluator(ValidationMode)` and
 - **Host-side answers.** `updateState` publishes an immutable snapshot with one volatile write:
   pre-evaluated results for static and disabled flags, each flag's index and required context
   keys, and the variant table. Static and disabled flags are returned from the snapshot without
-  WASM; unknown flags get `FLAG_NOT_FOUND` with the flag-set metadata on the host.
+  WASM; unknown flags get reason `ERROR` with error code `FLAG_NOT_FOUND` and the flag-set
+  metadata on the host.
 - **Evaluation.** The context is written as UTF-8 JSON straight into the instance's buffer,
   filtered to the flag's `requiredContextKeys` when they are known. The host passes the current
   Unix time as the `timestamp` argument of `evaluate_by_index_bin`; the module adds `$flagd` and a

@@ -124,7 +124,7 @@ const notFoundConfig = `{
 // the flag-set metadata without $ keys and the core's message.
 func coreResult(t *testing.T, config, flagKey string) *EvaluationResult {
 	t.Helper()
-	return &EvaluationResult{Reason: ReasonFlagNotFound, ErrorCode: ErrorFlagNotFound,
+	return &EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,
 		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
 		FlagMetadata: map[string]interface{}{"flagSetId": "set", "version": "1"}}
 }
@@ -155,7 +155,7 @@ func TestUnknownFlagKeyAnsweredOnHost(t *testing.T) {
 	long := strings.Repeat("k", 300) // > the 256-byte flag key buffer
 	for _, key := range []string{"missing", `mi"ss\ing`, long} {
 		want := coreResult(t, notFoundConfig, key)
-		if want.ErrorCode != ErrorFlagNotFound || want.Reason != ReasonFlagNotFound {
+		if want.ErrorCode != ErrorFlagNotFound || want.Reason != ReasonError {
 			t.Fatalf("core result for %q: %+v", key, want)
 		}
 		for _, m := range keyModes {

@@ -2,6 +2,7 @@ package dev.openfeature.flagd.evaluator;
 
 import dev.openfeature.contrib.tools.flagd.api.Evaluator;
 import dev.openfeature.contrib.tools.flagd.api.FlagStoreException;
+import dev.openfeature.sdk.ErrorCode;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.MutableContext;
 import dev.openfeature.sdk.ProviderEvaluation;
@@ -20,7 +21,8 @@ class EvaluatorInterfaceTest {
             + "\"bool-flag\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"on\"},"
             + "\"string-flag\":{\"state\":\"ENABLED\",\"variants\":{\"v1\":\"hello\",\"v2\":\"world\"},\"defaultVariant\":\"v1\"},"
             + "\"int-flag\":{\"state\":\"ENABLED\",\"variants\":{\"v1\":42,\"v2\":0},\"defaultVariant\":\"v1\"},"
-            + "\"double-flag\":{\"state\":\"ENABLED\",\"variants\":{\"v1\":3.14,\"v2\":0.0},\"defaultVariant\":\"v1\"}"
+            + "\"double-flag\":{\"state\":\"ENABLED\",\"variants\":{\"v1\":3.14,\"v2\":0.0},\"defaultVariant\":\"v1\"},"
+            + "\"no-default-flag\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false}}"
             + "}}";
 
     private FlagEvaluator evaluator;
@@ -104,5 +106,22 @@ class EvaluatorInterfaceTest {
         ProviderEvaluation<Boolean> result = evaluator.resolveBooleanValue("nonexistent", false, ctx);
         assertThat(result.getValue()).isEqualTo(false);
         assertThat(result.getErrorCode()).isNotNull();
+    }
+
+    @Test
+    void resolveFlagNotFoundReportsErrorFlagNotFound() {
+        ProviderEvaluation<Boolean> result = evaluator.resolveBooleanValue("nonexistent", true, new MutableContext());
+        assertThat(result.getValue()).isTrue();
+        assertThat(result.getReason()).isEqualTo("ERROR");
+        assertThat(result.getErrorCode()).isEqualTo(ErrorCode.FLAG_NOT_FOUND);
+    }
+
+    @Test
+    void resolveWithoutDefaultVariantReportsDefaultWithCallerDefault() {
+        ProviderEvaluation<Boolean> result = evaluator.resolveBooleanValue("no-default-flag", true, new MutableContext());
+        assertThat(result.getValue()).isTrue();
+        assertThat(result.getVariant()).isNull();
+        assertThat(result.getReason()).isEqualTo("DEFAULT");
+        assertThat(result.getErrorCode()).isNull();
     }
 }

@@ -187,7 +187,8 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// The core's result for a flag the configuration doesn't have: FLAG_NOT_FOUND with the
+    /// The core's result for a flag the configuration doesn't have: reason ERROR, error code
+    /// FLAG_NOT_FOUND, with the
     /// flag-set metadata (without <c>$</c> keys), or, before the first configuration, its error for
     /// an evaluation without state.
     /// </summary>
@@ -204,7 +205,7 @@ public sealed partial class FlagEvaluator : IDisposable
         }
         return new EvaluationResult
         {
-            Reason = "FLAG_NOT_FOUND",
+            Reason = "ERROR",
             ErrorCode = "FLAG_NOT_FOUND",
             ErrorMessage = $"Flag '{flagKey}' not found in configuration",
             FlagMetadata = snap.NotFoundMetadata != null

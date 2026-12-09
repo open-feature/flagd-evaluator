@@ -44,6 +44,9 @@ internal sealed class CacheSnapshot
         var preEvaluated = result.PreEvaluated != null
             ? new Dictionary<string, EvaluationResult>(result.PreEvaluated)
             : new Dictionary<string, EvaluationResult>();
+        // In place, so the UpdateStateResult's preEvaluated reports the same reasons.
+        foreach (var r in preEvaluated.Values)
+            r.Reason = BinaryResult.ReportedReason(r.Reason);
 
         var filters = new Dictionary<string, ContextFilter>();
         if (result.RequiredContextKeys != null)

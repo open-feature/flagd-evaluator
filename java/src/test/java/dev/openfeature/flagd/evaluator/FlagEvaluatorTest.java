@@ -144,7 +144,8 @@ class FlagEvaluatorTest {
         evaluator.updateState(config);
 
         EvaluationResult<Boolean> result = evaluator.evaluateFlag(Boolean.class, "nonexistent-flag", "{}");
-        assertThat(result.getReason()).isEqualTo("FLAG_NOT_FOUND");
+        assertThat(result.getReason()).isEqualTo("ERROR");
+        assertThat(result.getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
     }
 
     @Test

@@ -1,7 +1,7 @@
 import { loadWasm, unpackPtrLen, readString, WasmBuffer } from "./wasm-runtime.js";
 import type { WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
-import { buildBinaryTable, cloneJson, decodeBinaryResult } from "./binary-result.js";
+import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
 import type {
   EvaluationResult,
@@ -116,6 +116,10 @@ export class FlagEvaluator {
     wasm.dealloc(configPtr, configBytes.byteLength);
 
     const result: UpdateStateResult = JSON.parse(resultJson);
+    // The returned preEvaluated reports the same reasons as evaluations.
+    for (const pre of Object.values(result.preEvaluated ?? {})) {
+      pre.reason = publicReason(pre.reason);
+    }
 
     // Build host-side cache. A rejected configuration leaves the module's
     // flags in place, so the cache stays too.
@@ -162,8 +166,8 @@ export class FlagEvaluator {
   }
 
   /**
-   * The core's result for a flag the configuration doesn't have: FLAG_NOT_FOUND
-   * with the flag-set metadata (without `$` keys), or, before the first
+   * The core's result for a flag the configuration doesn't have: ERROR with
+   * error code FLAG_NOT_FOUND and the flag-set metadata (without `$` keys), or, before the first
    * configuration, its error for an evaluation without state.
    */
   private flagNotFound(flagKey: string): EvaluationResult {
@@ -177,7 +181,7 @@ export class FlagEvaluator {
     }
     const result: EvaluationResult = {
       value: null,
-      reason: "FLAG_NOT_FOUND",
+      reason: "ERROR",
       errorCode: "FLAG_NOT_FOUND",
       errorMessage: `Flag '${flagKey}' not found in configuration`,
     };

@@ -84,7 +84,7 @@ for the golden results below.
 
 **Unknown flags.** Every flag of the configuration has an index in `flagIndices`, so a key without
 one isn't in the configuration. Wrappers answer it on the host, without WASM, with the core's
-result: reason and error code `FLAG_NOT_FOUND`, message `Flag '<key>' not found in configuration`
+result: reason `ERROR`, error code `FLAG_NOT_FOUND`, message `Flag '<key>' not found in configuration`
 and the flag-set metadata without `$`-prefixed keys (absent when empty). Before the first
 successful `update_state`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
 message `Flag state not initialized. Call update_state first.`
@@ -144,7 +144,7 @@ ships the module it was built with.
 | Bits | Field | Values |
 |------|-------|--------|
 | 0–23 | variant index | index into the flag's `variants` in the variant table; `0xFFFFFF` = no variant (and no value) |
-| 24–26 | reason | 0 `STATIC`, 1 `DEFAULT`, 2 `TARGETING_MATCH`, 3 `DISABLED`, 4 `ERROR`, 5 `FLAG_NOT_FOUND`, 6 `FALLBACK`; 7 is not a reason (`CACHE_MISS`) |
+| 24–26 | reason | 0 `STATIC`, 1 `DEFAULT`, 2 `TARGETING_MATCH`, 3 `DISABLED`, 4 `ERROR`, 5 `FALLBACK`; 6 is unassigned; 7 is not a reason (`CACHE_MISS`) |
 | 27–29 | error code | 0 none, 1 `FLAG_NOT_FOUND`, 2 `PARSE_ERROR`, 3 `TYPE_MISMATCH`, 4 `GENERAL` |
 | 30 | `M` (has message) | 1: the result has an `errorMessage`; read it with `binary_result_message` |
 | 31 | – | always 0 |
@@ -190,7 +190,7 @@ Given `code` and the flag's table entry `t`:
    pointer/length into a module-owned buffer: **don't `dealloc`**; valid until the next binary
    evaluation call on the instance). Otherwise no `errorMessage`.
 4. `flagMetadata` = `t.flagMetadata` when the reason is `STATIC`, `DEFAULT`,
-   `TARGETING_MATCH` or `DISABLED`; none otherwise.
+   `TARGETING_MATCH`, `DISABLED` or `FALLBACK`; none otherwise.
 
 The result equals the core's JSON result of the same evaluation field for field. Hosts must hand
 out fresh values: if a caller could mutate an object value or the metadata,
@@ -201,7 +201,7 @@ copy them (or make the table immutable) so callers can't corrupt the table.
 | Outcome | Code | Extra call |
 |---------|------|------------|
 | `STATIC` / `DEFAULT` / `TARGETING_MATCH` with a variant | reason + index | none |
-| No default variant and none selected (`DEFAULT`, `value: null`) | reason + `0xFFFFFF` | none |
+| No default variant and none selected (`FALLBACK`, `value: null`) | reason + `0xFFFFFF` | none |
 | `DISABLED` (error `FLAG_NOT_FOUND`, message, metadata) | reason + error + M | `binary_result_message` |
 | `ERROR`: `PARSE_ERROR` (bad context, rule error), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
 | `TYPE_MISMATCH` | never returned: type checks happen in the host | – |
@@ -331,8 +331,23 @@ defines them.
 | `TYPE_MISMATCH` | Value doesn't match the requested type (checked by the typed Rust API and the wrappers) |
 | `GENERAL` | Other errors |
 
-Reasons: `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, `FLAG_NOT_FOUND`. A flag
-without a default variant and without a selected variant resolves with `DEFAULT` and no value.
+The core reports the reasons of the flagd-api (`github.com/open-feature/flagd/api`):
+
+| Reason | When |
+|--------|------|
+| `STATIC` | No targeting; the default variant is used |
+| `TARGETING_MATCH` | Targeting selected a variant |
+| `DEFAULT` | Targeting returned `null`; the default variant is used |
+| `FALLBACK` | No variant: the flag has no default variant, and no targeting or targeting selected none. No value and no variant; the caller's code default applies |
+| `DISABLED` | The flag is disabled |
+| `ERROR` | An error, named by the error code: an unknown flag (`FLAG_NOT_FOUND`), a variant name that isn't in `variants`, a type mismatch, a rule or context error. Never `FALLBACK` |
+
+These are the core's reasons; the golden results hold them. Every wrapper (Go, Java, .NET,
+JavaScript, Python WASM and native) reports `FALLBACK` as `DEFAULT` at its whole public surface
+(evaluation results, typed methods, pre-evaluated results), with no value and no variant; the
+typed methods return the caller's default. The one exception is the Go wrapper's flagd-api
+adapter (`go/flagd_api.go`), which returns the flagd-api's `ReasonFallback`, the reason that
+contract uses for "no value, the caller's default applies".
 
 ## Common Workflows
 

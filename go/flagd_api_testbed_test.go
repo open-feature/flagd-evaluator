@@ -74,6 +74,7 @@ func runEvaluatorSuite(t *testing.T, factory func(t *testing.T, flagsJSON string
 	if err != nil {
 		t.Fatalf("testbed submodule missing (git submodule update --init testbed): %v", err)
 	}
+	noDefault := flagsWithoutDefaultVariant(t, flags)
 	features, _ := filepath.Glob(filepath.Join(testbedDir, "gherkin", "*.feature"))
 	if len(features) == 0 {
 		t.Fatal("no evaluator features in the testbed")
@@ -93,7 +94,7 @@ func runEvaluatorSuite(t *testing.T, factory func(t *testing.T, flagsJSON string
 				}
 				ran++
 				t.Run(sc.name, func(t *testing.T) {
-					w := &world{e: factory(t, string(flags))}
+					w := &world{e: factory(t, string(flags)), noDefault: noDefault}
 					for _, st := range append(slices.Clone(feature.background), sc.steps...) {
 						w.step(t, st)
 					}
@@ -102,6 +103,26 @@ func runEvaluatorSuite(t *testing.T, factory func(t *testing.T, flagsJSON string
 		})
 	}
 	t.Logf("%d scenarios run", ran)
+}
+
+// flagsWithoutDefaultVariant returns the keys of the flags that have no (or
+// an empty) defaultVariant.
+func flagsWithoutDefaultVariant(t *testing.T, flagsJSON []byte) map[string]bool {
+	var config struct {
+		Flags map[string]struct {
+			DefaultVariant *string `json:"defaultVariant"`
+		} `json:"flags"`
+	}
+	if err := json.Unmarshal(flagsJSON, &config); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]bool{}
+	for key, flag := range config.Flags {
+		if flag.DefaultVariant == nil || *flag.DefaultVariant == "" {
+			keys[key] = true
+		}
+	}
+	return keys
 }
 
 func excluded(tags []string) (string, bool) {
@@ -259,8 +280,10 @@ type world struct {
 	flagType string
 	flagKey  string
 	fallback string
-	evalCtx  map[string]any
-	res      *result
+	// noDefault: the keys of the flags without a default variant.
+	noDefault map[string]bool
+	evalCtx   map[string]any
+	res       *result
 }
 
 var (
@@ -301,8 +324,16 @@ func (w *world) step(t *testing.T, st step) {
 			t.Fatalf("value: got %#v, want %#v (result %+v)", w.res.value, want, *w.res)
 		}
 	case func() bool { m = reReason.FindStringSubmatch(st.text); return m != nil }():
-		if w.res.reason != m[1] {
-			t.Fatalf("reason: got %q, want %q (result %+v)", w.res.reason, m[1], *w.res)
+		want := m[1]
+		// Temporary, until the testbed changes: its no-default-variant
+		// scenarios expect DEFAULT where the flagd-api reports FALLBACK. Only
+		// for flags without a default variant, as the Go, Java and .NET
+		// flagd-api testkits do.
+		if want == evaluator.ReasonDefault && w.noDefault[w.flagKey] {
+			want = evaluator.ReasonFallback
+		}
+		if w.res.reason != want {
+			t.Fatalf("reason: got %q, want %q (result %+v)", w.res.reason, want, *w.res)
 		}
 	case func() bool { m = reErrCode.FindStringSubmatch(st.text); return m != nil }():
 		var code string
@@ -334,7 +365,7 @@ func (w *world) step(t *testing.T, st step) {
 
 // evaluate resolves the flag and applies what the flagd provider (and the
 // flagd-api-testkit) does with the result: the fallback value on errors and
-// for DISABLED and FALLBACK, FALLBACK reported as DEFAULT.
+// for DISABLED and FALLBACK.
 func (w *world) evaluate(t *testing.T) *result {
 	ctx := context.Background()
 	r := &result{}
@@ -353,10 +384,8 @@ func (w *world) evaluate(t *testing.T) *result {
 		t.Fatalf("unknown flag type %q", w.flagType)
 	}
 	switch {
-	case r.err != nil, r.reason == evaluator.ReasonDisabled:
+	case r.err != nil, r.reason == evaluator.ReasonDisabled, r.reason == evaluator.ReasonFallback:
 		r.value = typedValue(t, w.flagType, w.fallback)
-	case r.reason == evaluator.ReasonFallback:
-		r.value, r.reason = typedValue(t, w.flagType, w.fallback), evaluator.ReasonDefault
 	}
 	return r
 }

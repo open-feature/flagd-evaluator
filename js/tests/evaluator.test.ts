@@ -122,7 +122,7 @@ describe("FlagEvaluator", () => {
   it("should return error for flag not found", () => {
     evaluator.updateState(simpleFlagConfig);
     const result = evaluator.evaluateFlag("nonexistent-flag");
-    expect(result.reason).toBe("FLAG_NOT_FOUND");
+    expect(result.reason).toBe("ERROR");
     expect(result.errorCode).toBe("FLAG_NOT_FOUND");
   });
 
@@ -137,6 +137,28 @@ describe("FlagEvaluator", () => {
     const stateResult = evaluator.updateState(mixedConfig);
     expect(stateResult.preEvaluated!["disabled-flag"]).toBeDefined();
     expect(stateResult.preEvaluated!["disabled-flag"].reason).toBe("DISABLED");
+  });
+
+  it("reports a flag without a variant as DEFAULT everywhere", () => {
+    const config = JSON.stringify({
+      flags: {
+        "static-nodef": { state: "ENABLED", variants: { on: true, off: false } },
+        "targeted-nodef": {
+          state: "ENABLED",
+          variants: { on: true, off: false },
+          targeting: { if: [{ "==": [{ var: "x" }, 1] }, "on", null] },
+        },
+      },
+    });
+    const stateResult = evaluator.updateState(config);
+    expect(stateResult.preEvaluated!["static-nodef"].reason).toBe("DEFAULT");
+    for (const [key, ctx] of [["static-nodef", {}], ["targeted-nodef", { x: 2 }]] as const) {
+      const result = evaluator.evaluateFlag(key, ctx);
+      expect(result.reason, key).toBe("DEFAULT");
+      expect(result.value, key).toBeNull();
+      expect(result.variant, key).toBeUndefined();
+      expect(result.errorCode, key).toBeUndefined();
+    }
   });
 
   it("should evaluate string flags", () => {

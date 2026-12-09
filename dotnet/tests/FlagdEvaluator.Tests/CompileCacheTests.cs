@@ -151,7 +151,7 @@ public class CompileCacheTests : IDisposable
         var a = _stateful.EvaluateFlag("missing", Contexts[0]);
         var b = _cached.EvaluateFlag("missing", Contexts[0]);
 
-        b.Reason.Should().Be("FLAG_NOT_FOUND");
+        b.Reason.Should().Be("ERROR");
         b.ErrorCode.Should().Be("FLAG_NOT_FOUND");
         b.ErrorMessage.Should().Be("Flag 'missing' not found in configuration");
         b.FlagMetadata!["flagSetId"].GetString().Should().Be("set-1");
@@ -265,7 +265,7 @@ public class CompileCacheTests : IDisposable
                     {
                         "missing" => r.ErrorCode == "FLAG_NOT_FOUND",
                         // removed by NextConfig: either still there or not found
-                        "off" => r.Reason is "DISABLED" or "FLAG_NOT_FOUND",
+                        "off" => r.Reason == "DISABLED" || r.ErrorCode == "FLAG_NOT_FOUND",
                         // either definition, but never a mix: value must match the variant
                         "targeted" => (r.Variant == "granted" && r.Value!.Value.GetBoolean())
                             || (r.Variant == "denied" && !r.Value!.Value.GetBoolean()),

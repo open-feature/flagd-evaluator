@@ -27,8 +27,7 @@ public class EvaluationResultDeserializer<T> extends JsonDeserializer<Evaluation
         "DEFAULT",
         "DISABLED",
         "ERROR",
-        "FLAG_NOT_FOUND",
-        "PARSE_ERROR"
+        "FALLBACK"
     );
 
     // Interned error codes
@@ -98,7 +97,10 @@ public class EvaluationResultDeserializer<T> extends JsonDeserializer<Evaluation
 
         // Deserialize and intern reason
         if (node.has("reason") && !node.get("reason").isNull()) {
-            result.setReason(intern(node.get("reason").asText()));
+            // The core's FALLBACK is reported as DEFAULT, as Java's flagd-core does
+            // (FlagEvaluator.normalizeReason): pre-evaluated and JSON results alike.
+            String reason = node.get("reason").asText();
+            result.setReason(intern("FALLBACK".equals(reason) ? "DEFAULT" : reason));
         }
 
         // Deserialize and intern error code

@@ -713,6 +713,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         if (BinaryResult.hasMessage(code)) {
             result.setErrorMessage(readBinaryMessage(inst));
         }
+        result.setReason(normalizeReason(result.getReason()));
         return result;
     }
 
@@ -950,7 +951,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * FLAG_NOT_FOUND answered by the host, without WASM, with the flag-set metadata; before the
+     * ERROR/FLAG_NOT_FOUND answered by the host, without WASM, with the flag-set metadata; before the
      * first configuration, the module's error for an evaluation without state.
      */
     private static <T> EvaluationResult<T> flagNotFound(CacheSnapshot snap, String flagKey) {
@@ -961,7 +962,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             r.setErrorMessage("Flag state not initialized. Call update_state first.");
             return r;
         }
-        r.setReason("FLAG_NOT_FOUND");
+        r.setReason("ERROR");
         r.setErrorCode("FLAG_NOT_FOUND");
         r.setErrorMessage("Flag '" + flagKey + "' not found in configuration");
         r.setFlagMetadata(snap.notFoundMetadata);
@@ -1286,8 +1287,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return (T) raw;
     }
 
-    /** Maps the engine's non-standard {@code FALLBACK} reason to the OpenFeature {@code DEFAULT}. */
-    private static String normalizeReason(String reason) {
+    /**
+     * The reason this wrapper reports: the core's {@code FALLBACK} (no variant, the caller's
+     * default applies) as {@code DEFAULT}, as Java's flagd-core does; every other reason as is.
+     */
+    static String normalizeReason(String reason) {
         return "FALLBACK".equals(reason) ? "DEFAULT" : reason;
     }
 

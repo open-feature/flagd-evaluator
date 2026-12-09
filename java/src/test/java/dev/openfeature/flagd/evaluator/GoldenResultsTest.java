@@ -9,6 +9,7 @@ import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.ImmutableMetadata;
 import dev.openfeature.sdk.MutableContext;
 import dev.openfeature.sdk.MutableStructure;
+import dev.openfeature.sdk.ProviderEvaluation;
 import dev.openfeature.sdk.Value;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -102,7 +103,7 @@ class GoldenResultsTest {
                 "DISABLED/FLAG_NOT_FOUND/false",
                 "ERROR/PARSE_ERROR/false",
                 "ERROR/GENERAL/false",
-                "FLAG_NOT_FOUND/FLAG_NOT_FOUND/false");
+                "ERROR/FLAG_NOT_FOUND/false");
         assertThat(checked).isGreaterThan(skipped ? 100 : 1000);
     }
 
@@ -134,6 +135,33 @@ class GoldenResultsTest {
             ((ArrayNode) results.get(flag)).add(line.get("result"));
         }
         return golden;
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void reportsAStaticFlagWithoutDefaultVariantAsDefault(boolean compileCache) throws Exception {
+        String config = "{\"flags\": {\"nodef\": {\"state\": \"ENABLED\","
+                + " \"variants\": {\"on\": true, \"off\": false}}}}";
+        try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
+            UpdateStateResult update = evaluator.updateState(config);
+            // The core reports FALLBACK; the wrapper reports DEFAULT on its whole public surface.
+            EvaluationResult<Object> pre = update.getPreEvaluated().get("nodef");
+            assertThat(pre.getReason()).isEqualTo("DEFAULT");
+            assertThat(pre.getValue()).isNull();
+            for (EvaluationResult<Boolean> r : List.of(
+                    evaluator.evaluateFlag(Boolean.class, "nodef", "{}"),
+                    evaluator.evaluateFlag(Boolean.class, "nodef", new MutableContext()))) {
+                assertThat(r.getReason()).isEqualTo("DEFAULT");
+                assertThat(r.getValue()).isNull();
+                assertThat(r.getVariant()).isNull();
+                assertThat(r.getErrorCode()).isNull();
+            }
+            ProviderEvaluation<Boolean> resolved = evaluator.resolveBooleanValue("nodef", true, new MutableContext());
+            assertThat(resolved.getReason()).isEqualTo("DEFAULT");
+            assertThat(resolved.getValue()).isTrue();
+            assertThat(resolved.getVariant()).isNull();
+            assertThat(resolved.getErrorCode()).isNull();
+        }
     }
 
     @ParameterizedTest(name = "compileCache={0}")
@@ -229,10 +257,10 @@ class GoldenResultsTest {
         assertThat(match.getErrorCode()).isNull();
         assertThat(match.getFlagMetadata().getString("team")).isEqualTo("x");
 
-        EvaluationResult<Object> noVariant = BinaryResult.decode(BinaryResult.NO_VARIANT | (1 << 24), flag);
+        EvaluationResult<Object> noVariant = BinaryResult.decode(BinaryResult.NO_VARIANT | (5 << 24), flag);
         assertThat(noVariant.getValue()).isNull();
         assertThat(noVariant.getVariant()).isNull();
-        assertThat(noVariant.getReason()).isEqualTo("DEFAULT");
+        assertThat(noVariant.getReason()).isEqualTo("FALLBACK");
         assertThat(noVariant.getFlagMetadata()).isNotNull();
 
         int error = BinaryResult.NO_VARIANT | (4 << 24) | (2 << 27) | BinaryResult.HAS_MESSAGE;
@@ -284,6 +312,10 @@ class GoldenResultsTest {
         Map<String, Object> m = new LinkedHashMap<>();
         for (String field : List.of("value", "variant", "reason", "errorCode", "errorMessage", "flagMetadata")) {
             m.put(field, result.get(field));
+        }
+        // The wrapper reports the core's FALLBACK as DEFAULT (FlagEvaluator.normalizeReason).
+        if ("FALLBACK".equals(m.get("reason"))) {
+            m.put("reason", "DEFAULT");
         }
         try {
             return MAPPER.readValue(MAPPER.writeValueAsString(m), new TypeReference<LinkedHashMap<String, Object>>() { });

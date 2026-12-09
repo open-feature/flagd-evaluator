@@ -2,11 +2,20 @@
 // which clippy flags as "useless conversion" when used with the ? operator.
 #![allow(clippy::useless_conversion)]
 
-use ::flagd_evaluator::{EvaluationResult, ValidationMode};
+use ::flagd_evaluator::{EvaluationResult, ResolutionReason, ValidationMode};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+
+/// The binding reports the core's FALLBACK (no variant, no value: the
+/// caller's default applies) as DEFAULT, the reason flagd providers report.
+fn report_fallback_as_default(mut result: EvaluationResult) -> EvaluationResult {
+    if result.reason == ResolutionReason::Fallback {
+        result.reason = ResolutionReason::Default;
+    }
+    result
+}
 
 /// FlagEvaluator - Stateful feature flag evaluator with host-side optimizations
 ///
@@ -148,7 +157,7 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
     ) -> PyResult<EvaluationResult> {
         let prepared = self.prepare(flag_key, context)?;
-        Ok(self.run(flag_key, prepared))
+        Ok(report_fallback_as_default(self.run(flag_key, prepared)))
     }
 
     /// Updates the host-side caches from an `UpdateStateResponse`.
@@ -207,7 +216,7 @@ impl FlagEvaluator {
     ///     ValueError: If parsing fails or the configuration is invalid
     fn update_state(&mut self, py: Python, config: &str) -> PyResult<Py<PyAny>> {
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
-        let response = if config.trim_start().starts_with('{') {
+        let mut response = if config.trim_start().starts_with('{') {
             self.inner.update_state(config)
         } else {
             self.inner.update_state_from_yaml(config)
@@ -218,6 +227,15 @@ impl FlagEvaluator {
                 e
             ))
         })?;
+
+        if let Some(pre_evaluated) = response.pre_evaluated.take() {
+            response.pre_evaluated = Some(
+                pre_evaluated
+                    .into_iter()
+                    .map(|(key, result)| (key, report_fallback_as_default(result)))
+                    .collect(),
+            );
+        }
 
         // Update host-side caches
         self.update_caches_from_response(&response);

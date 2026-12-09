@@ -226,3 +226,39 @@ def test_complex_targeting_rule():
         "email": "premium@example.com"
     })
     assert result3["value"] == "basic-feature"
+
+
+def test_no_default_variant_reports_default_without_value():
+    """The core's FALLBACK (no variant, no value) is reported as DEFAULT;
+    an unknown flag is ERROR with FLAG_NOT_FOUND."""
+    from flagd_evaluator import FlagEvaluator
+
+    evaluator = FlagEvaluator(permissive=True)
+    response = evaluator.update_state(json.dumps({
+        "flags": {
+            "static": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "metadata": {"team": "a"},
+            },
+            "targeted": {
+                "state": "ENABLED",
+                "variants": {"on": True, "off": False},
+                "targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", None]},
+            },
+        }
+    }))
+    assert response["preEvaluated"]["static"]["reason"] == "DEFAULT"
+    static = evaluator.evaluate("static", {})
+    assert static["reason"] == "DEFAULT"
+    assert static["value"] is None
+    assert "variant" not in static and "errorCode" not in static
+    assert static["flagMetadata"] == {"team": "a"}
+    targeted = evaluator.evaluate("targeted", {"x": 2})
+    assert targeted["reason"] == "DEFAULT"
+    assert targeted["value"] is None
+    assert evaluator.evaluate_bool("targeted", {"x": 2}, True) is True
+    assert evaluator.evaluate("targeted", {"x": 1})["reason"] == "TARGETING_MATCH"
+    missing = evaluator.evaluate("missing", {})
+    assert missing["reason"] == "ERROR"
+    assert missing["errorCode"] == "FLAG_NOT_FOUND"

@@ -28,10 +28,11 @@ const (
 	binCacheMiss   = 0x07FFFFFF // eval_cached_bin: hash not cached
 )
 
-// binReasons maps reason codes 0-6; 7 is not a reason (CACHE_MISS).
+// binReasons maps reason codes 0-5; 6 is unassigned, 7 is not a reason
+// (CACHE_MISS).
 var binReasons = [8]string{
 	ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled,
-	ReasonError, ReasonFlagNotFound, ReasonFallback, "",
+	ReasonError, ReasonFallback, "", "",
 }
 
 // binErrorCodes maps error codes 1-4; 0 is "no error", 5-7 are unassigned.
@@ -164,10 +165,11 @@ func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binar
 	}
 	if f.metadata != nil {
 		switch reason {
-		case ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled:
+		case ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled, ReasonFallback:
 			out.FlagMetadata = maps.Clone(f.metadata) // flat: string, number, bool
 		}
 	}
+	out.Reason = publicReason(reason)
 	return true
 }
 
