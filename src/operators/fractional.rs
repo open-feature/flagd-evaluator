@@ -104,7 +104,8 @@ impl CustomOperator for FractionalOperator {
 trait BucketValue {
     /// Whether the value can name a bucket: a string, boolean, number or
     /// null (the targeting result then selects a variant like any other
-    /// targeting result does).
+    /// targeting result does), or a `resolve` result. Names are never
+    /// hashed, so wrapping one in `resolve` doesn't change the bucket.
     fn is_bucket_name(&self) -> bool;
     /// `None` for null; otherwise a number, or `Err` for any other value.
     fn bucket_weight(&self) -> Result<Option<f64>, ()>;
@@ -128,7 +129,7 @@ impl BucketValue for DataValue<'_> {
         matches!(
             self,
             DataValue::Null | DataValue::Bool(_) | DataValue::Number(_) | DataValue::String(_)
-        )
+        ) || super::resolve::resolve_payload(self).is_some()
     }
     fn bucket_weight(&self) -> Result<Option<f64>, ()> {
         match self {

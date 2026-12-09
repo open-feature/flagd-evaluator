@@ -4,8 +4,9 @@
 //! `eval_compile_bin` for the compile cache) returns this code instead of a
 //! JSON [`EvaluationResult`]. The host rebuilds the result from the code and a
 //! variant table it holds per flag (see [`VariantTableEntry`]). No result
-//! memory is allocated and nothing has to be freed. An error message, the one
-//! part the code cannot carry, is read with the `binary_result_message` export.
+//! memory is allocated and nothing has to be freed. An error message, or the
+//! reason and metadata of a `resolve` targeting result, the parts the code
+//! cannot carry, are read with the `binary_result_message` export.
 //!
 //! # Bit layout
 //!
@@ -23,13 +24,24 @@
 //!   7 is not a reason: [`CACHE_MISS`] uses it.
 //! - bits 27–29: the error code ([`error_code`]): 0 none, 1 FLAG_NOT_FOUND,
 //!   2 PARSE_ERROR, 3 TYPE_MISMATCH, 4 GENERAL.
-//! - bit 30 ([`HAS_MESSAGE`]): the result has an error message; read it with
-//!   `binary_result_message` before the next evaluation call.
+//! - bit 30 ([`HAS_MESSAGE`]): the result has a message; read it with
+//!   `binary_result_message` before the next evaluation call. With an error
+//!   code, it is the error message. Without one, the result came from a
+//!   `resolve` with a reason and/or metadata, and the message is the
+//!   **extras** JSON: `{"reason":"ALLOWLIST","metadata":{"details":"x"}}`,
+//!   both members optional, at least one present.
 //! - bit 31: always 0, so the code is a non-negative `i32` everywhere.
 //!
 //! The result's `flagMetadata` is the table entry's metadata when the reason
 //! is STATIC, DEFAULT, TARGETING_MATCH, DISABLED or FALLBACK, and absent
 //! otherwise.
+//!
+//! With extras, the reason field keeps the **base** reason (TARGETING_MATCH
+//! for a variant; DEFAULT or FALLBACK for a `null` variant) and decides the
+//! table metadata as above. The extras' `reason`, if present, then replaces
+//! the reported reason as is (a host's FALLBACK→DEFAULT mapping applies to
+//! the base reason only), and the extras' `metadata`, if present, is merged
+//! over a copy of the table entry's metadata.
 //!
 //! 24 bits of variant index cover every flag a WASM host can load: 2^24
 //! distinct variant names take more than the 100 MB configuration limit.
@@ -57,6 +69,10 @@ pub const CACHE_MISS_REASON: u32 = 7;
 pub const CACHE_MISS: u32 = (CACHE_MISS_REASON << REASON_SHIFT) | NO_VARIANT;
 
 /// The reason's code in bits 24–26.
+///
+/// A custom reason has no code: it travels in the extras, with its base
+/// reason in the code (see the module documentation), so it never gets here.
+/// It is given TARGETING_MATCH's code.
 pub fn reason_code(reason: &ResolutionReason) -> u32 {
     match reason {
         ResolutionReason::Static => 0,
@@ -65,6 +81,10 @@ pub fn reason_code(reason: &ResolutionReason) -> u32 {
         ResolutionReason::Disabled => 3,
         ResolutionReason::Error => 4,
         ResolutionReason::Fallback => 5,
+        ResolutionReason::Custom(_) => {
+            debug_assert!(false, "a custom reason has no binary reason code");
+            2
+        }
     }
 }
 
@@ -115,16 +135,18 @@ pub fn reason_has_metadata(reason: &ResolutionReason) -> bool {
             | ResolutionReason::TargetingMatch
             | ResolutionReason::Disabled
             | ResolutionReason::Fallback
+            | ResolutionReason::Custom(_)
     )
 }
 
-/// A binary result: the code, plus the error message the host reads with
-/// `binary_result_message` when [`HAS_MESSAGE`] is set.
+/// A binary result: the code, plus the message (an error message, or the
+/// extras of a `resolve` result) the host reads with `binary_result_message`
+/// when [`HAS_MESSAGE`] is set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinaryResult {
     /// The packed code.
     pub code: u32,
-    /// The error message, if any.
+    /// The message, if any.
     pub message: Option<String>,
 }
 
@@ -137,6 +159,19 @@ impl BinaryResult {
             code: (index & VARIANT_MASK) | (reason_code(reason) << REASON_SHIFT),
             message: None,
         }
+    }
+
+    /// A result without an error that carries `resolve` extras (see the
+    /// module documentation): `reason` is the base reason.
+    pub fn variant_with_extras(
+        reason: &ResolutionReason,
+        index: Option<u32>,
+        extras_json: String,
+    ) -> Self {
+        let mut result = Self::variant(reason, index);
+        result.code |= HAS_MESSAGE;
+        result.message = Some(extras_json);
+        result
     }
 
     /// An error result with a message and no variant.
@@ -179,7 +214,8 @@ pub fn variant_index(variant_names: &[String], name: &str) -> Option<usize> {
 /// Rebuilds the [`EvaluationResult`] a code stands for, from the flag's
 /// variant table entry and the message (read when [`HAS_MESSAGE`] is set):
 /// the steps every host follows. Returns `None` for [`CACHE_MISS`], a code
-/// with bits outside the layout, or an index past the entry.
+/// with bits outside the layout, an index past the entry, or extras that
+/// aren't the documented JSON.
 pub fn decode(
     code: u32,
     message: Option<&str>,
@@ -197,16 +233,27 @@ pub fn decode(
         let (name, value) = entry.variants.get(index as usize)?;
         ((*value).clone(), Some((*name).to_string()))
     };
-    let error_message = if code & HAS_MESSAGE != 0 {
+    let has_message = code & HAS_MESSAGE != 0;
+    let error_message = if has_message && error_code.is_some() {
         Some(message?.to_string())
     } else {
         None
     };
-    let flag_metadata = if reason_has_metadata(&reason) {
+    let mut flag_metadata = if reason_has_metadata(&reason) {
         entry.flag_metadata.clone()
     } else {
         None
     };
+    let mut reason = reason;
+    if has_message && error_code.is_none() {
+        let extras: Extras = serde_json::from_str(message?).ok()?;
+        if let Some(custom) = extras.reason {
+            reason = ResolutionReason::Custom(custom);
+        }
+        if let Some(rule) = extras.metadata {
+            flag_metadata.get_or_insert_with(HashMap::new).extend(rule);
+        }
+    }
     Some(EvaluationResult {
         value,
         variant,
@@ -215,6 +262,14 @@ pub fn decode(
         error_message,
         flag_metadata,
     })
+}
+
+/// The extras of a `resolve` result (see the module documentation).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extras {
+    reason: Option<String>,
+    metadata: Option<HashMap<String, Value>>,
 }
 
 /// One flag of a variant table. The `variant_table` export returns a JSON
@@ -394,6 +449,84 @@ mod tests {
         assert!(decode(CACHE_MISS, None, &entry).is_none());
         assert!(decode(5, None, &entry).is_none(), "index past the table");
         assert!(decode(1 << 31, None, &entry).is_none());
+    }
+
+    #[test]
+    fn extras_set_the_message_bit_without_an_error() {
+        let plain = BinaryResult::variant(&ResolutionReason::TargetingMatch, Some(1));
+        let r = BinaryResult::variant_with_extras(
+            &ResolutionReason::TargetingMatch,
+            Some(1),
+            r#"{"reason":"ALLOWLIST"}"#.into(),
+        );
+        assert_eq!(r.code, plain.code | HAS_MESSAGE);
+        assert_eq!((r.code >> ERROR_SHIFT) & FIELD_MASK, 0);
+        assert_eq!((r.code >> REASON_SHIFT) & FIELD_MASK, 2, "base reason kept");
+        assert!((r.code as i32) >= 0);
+    }
+
+    #[test]
+    fn decode_applies_the_extras() {
+        let on = json!("on");
+        let off = json!("off");
+        let mut metadata = HashMap::new();
+        metadata.insert("team".to_string(), json!("a"));
+        metadata.insert("details".to_string(), json!("flag"));
+        let entry = VariantTableEntry {
+            key: "f",
+            variants: vec![("off", &off), ("on", &on)],
+            flag_metadata: Some(metadata.clone()),
+        };
+        let r = BinaryResult::variant_with_extras(
+            &ResolutionReason::TargetingMatch,
+            Some(1),
+            r#"{"reason":"FALLBACK","metadata":{"details":"rule","n":0.25}}"#.into(),
+        );
+        let d = decode(r.code, r.message.as_deref(), &entry).unwrap();
+        assert_eq!(d.value, on);
+        assert_eq!(d.reason, ResolutionReason::Custom("FALLBACK".into()));
+        assert_eq!(d.error_code, None);
+        assert_eq!(d.error_message, None);
+        let md = d.flag_metadata.unwrap();
+        assert_eq!(md["details"], json!("rule"), "rule metadata wins");
+        assert_eq!(md["team"], json!("a"));
+        assert_eq!(md["n"], json!(0.25));
+        assert_eq!(
+            entry.flag_metadata,
+            Some(metadata),
+            "the table is unchanged"
+        );
+
+        // A null variant without a default: base FALLBACK, custom reason.
+        let r = BinaryResult::variant_with_extras(
+            &ResolutionReason::Fallback,
+            None,
+            r#"{"reason":"OFF_BY_POLICY"}"#.into(),
+        );
+        let d = decode(r.code, r.message.as_deref(), &entry).unwrap();
+        assert_eq!(d.variant, None);
+        assert_eq!(d.reason, ResolutionReason::Custom("OFF_BY_POLICY".into()));
+
+        // Metadata only: the base reason stays.
+        let r = BinaryResult::variant_with_extras(
+            &ResolutionReason::TargetingMatch,
+            Some(0),
+            r#"{"metadata":{"details":"x"}}"#.into(),
+        );
+        let d = decode(r.code, r.message.as_deref(), &entry).unwrap();
+        assert_eq!(d.reason, ResolutionReason::TargetingMatch);
+        assert_eq!(d.flag_metadata.unwrap()["details"], json!("x"));
+
+        let bare = VariantTableEntry {
+            key: "f",
+            variants: vec![("off", &off), ("on", &on)],
+            flag_metadata: None,
+        };
+        let d = decode(r.code, r.message.as_deref(), &bare).unwrap();
+        assert_eq!(d.flag_metadata.unwrap().len(), 1);
+
+        assert!(decode(r.code, None, &entry).is_none(), "extras missing");
+        assert!(decode(r.code, Some("not json"), &entry).is_none());
     }
 
     #[test]

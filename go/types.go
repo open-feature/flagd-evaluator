@@ -10,6 +10,11 @@ type EvaluationResult struct {
 	ErrorCode    string                 `json:"errorCode,omitempty"`
 	ErrorMessage string                 `json:"errorMessage,omitempty"`
 	FlagMetadata map[string]interface{} `json:"flagMetadata,omitempty"`
+
+	// ruleReason is set when Reason is a targeting rule's own reason (the
+	// resolve operator), passed through as is: a reason that never changes
+	// the outcome, even when spelled like a standard one.
+	ruleReason bool
 }
 
 // IsError returns true if the evaluation resulted in an error.

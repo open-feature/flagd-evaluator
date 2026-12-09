@@ -7,6 +7,7 @@
 use crate::binary_result::{self, BinaryResult, VariantTableEntry};
 use crate::limits::check_json_depth;
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
+use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
 use crate::types::{ErrorCode, EvaluationResult, ResolutionReason};
 use crate::validation::validate_flags_config;
@@ -67,6 +68,12 @@ enum Selected {
     Null,
     /// A variant name.
     Variant(String),
+    /// A `resolve` result: a variant name, or `None` to use the default
+    /// variant, with the rule's reason and metadata, if any.
+    Resolve {
+        variant: Option<String>,
+        extras: Option<Box<ResolveExtras>>,
+    },
 }
 
 /// What a flag evaluation resolved to, before the result is built: shared by
@@ -77,15 +84,58 @@ enum Resolution<'f> {
     Disabled,
     /// No variant: the flag has no default variant and none was selected
     /// (reason FALLBACK, no value).
-    NoVariant,
+    NoVariant {
+        /// The reason and metadata of a `resolve` result.
+        extras: Option<Box<ResolveExtras>>,
+    },
     /// A variant of the flag, with reason STATIC, DEFAULT or TARGETING_MATCH.
     Variant {
         reason: ResolutionReason,
         name: Cow<'f, str>,
         value: &'f JsonValue,
+        /// The reason and metadata of a `resolve` result: the reason
+        /// replaces `reason`, the metadata is merged over the flag's.
+        extras: Option<Box<ResolveExtras>>,
     },
     /// An error (no metadata).
     Error(ErrorCode, String),
+}
+
+impl Resolution<'_> {
+    /// Attaches a `resolve` result's extras; an error drops them.
+    fn with_extras(self, extras: Option<Box<ResolveExtras>>) -> Self {
+        match self {
+            Resolution::NoVariant { .. } => Resolution::NoVariant { extras },
+            Resolution::Variant {
+                reason,
+                name,
+                value,
+                ..
+            } => Resolution::Variant {
+                reason,
+                name,
+                value,
+                extras,
+            },
+            other => other,
+        }
+    }
+}
+
+/// The message of a targeting result that names the empty variant.
+fn empty_variant_message(flag_key: &str) -> String {
+    format!(
+        "Targeting rule returned empty variant name for flag '{}'",
+        flag_key
+    )
+}
+
+/// The message of a targeting result that names a variant the flag lacks.
+fn missing_variant_message(name: &str) -> String {
+    format!(
+        "Targeting rule returned variant '{}' which is not defined in flag variants",
+        name
+    )
 }
 
 /// What a flag's binary result needs, prepared when the flag is loaded
@@ -158,13 +208,10 @@ impl BinaryPlan {
                                 ResolutionReason::Default,
                             )),
                             on_empty: match flag.default_variant.as_deref() {
-                                None | Some("") => encode(Resolution::NoVariant),
+                                None | Some("") => encode(Resolution::NoVariant { extras: None }),
                                 Some(_) => encode(Resolution::Error(
                                     ErrorCode::General,
-                                    format!(
-                                        "Targeting rule returned empty variant name for flag '{}'",
-                                        flag_key
-                                    ),
+                                    empty_variant_message(flag_key),
                                 )),
                             },
                         },
@@ -726,11 +773,14 @@ impl FlagEvaluator {
                 error_message: Some(format!("flag: {} is disabled", flag_key)),
                 flag_metadata: Self::merge_metadata(flag_set_metadata, &flag.metadata),
             },
-            Resolution::NoVariant => Self::no_variant(flag_set_metadata, flag),
+            Resolution::NoVariant { extras } => {
+                Self::apply_extras(Self::no_variant(flag_set_metadata, flag), extras)
+            }
             Resolution::Variant {
                 reason,
                 name,
                 value,
+                extras,
             } => {
                 let result = EvaluationResult {
                     value: value.clone(),
@@ -741,10 +791,34 @@ impl FlagEvaluator {
                     flag_metadata: None,
                 };
                 // Lazy metadata: only merge if there's actually metadata
-                Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result)
+                Self::apply_extras(
+                    Self::with_lazy_metadata(flag_set_metadata, &flag.metadata, result),
+                    extras,
+                )
             }
             Resolution::Error(code, message) => EvaluationResult::error(code, message),
         }
+    }
+
+    /// Applies a `resolve` result's extras: its reason replaces the result's,
+    /// its metadata is merged over the flag set and flag metadata.
+    fn apply_extras(
+        mut result: EvaluationResult,
+        extras: Option<Box<ResolveExtras>>,
+    ) -> EvaluationResult {
+        if let Some(extras) = extras {
+            let ResolveExtras { reason, metadata } = *extras;
+            if let Some(reason) = reason {
+                result.reason = ResolutionReason::Custom(reason);
+            }
+            if !metadata.is_empty() {
+                result
+                    .flag_metadata
+                    .get_or_insert_with(HashMap::new)
+                    .extend(metadata);
+            }
+        }
+        result
     }
 
     /// Packs a [`Resolution`] into a binary result (see [`crate::binary_result`]),
@@ -760,15 +834,34 @@ impl FlagEvaluator {
                 &ErrorCode::FlagNotFound,
                 format!("flag: {} is disabled", flag_key),
             ),
-            Resolution::NoVariant => BinaryResult::variant(&ResolutionReason::Fallback, None),
-            Resolution::Variant { reason, name, .. } => {
+            Resolution::NoVariant { extras: None } => {
+                BinaryResult::variant(&ResolutionReason::Fallback, None)
+            }
+            Resolution::NoVariant {
+                extras: Some(extras),
+            } => BinaryResult::variant_with_extras(
+                &ResolutionReason::Fallback,
+                None,
+                extras.to_json(),
+            ),
+            Resolution::Variant {
+                reason,
+                name,
+                extras,
+                ..
+            } => {
                 // The name comes from the flag's variants, so it is in the
                 // list, and 24 bits cover every list a WASM host can load
                 // (2^24 names exceed the configuration size limit).
                 match binary_result::variant_index(variant_names, &name) {
-                    Some(i) if (i as u32) < binary_result::NO_VARIANT => {
-                        BinaryResult::variant(&reason, Some(i as u32))
-                    }
+                    Some(i) if (i as u32) < binary_result::NO_VARIANT => match extras {
+                        None => BinaryResult::variant(&reason, Some(i as u32)),
+                        Some(extras) => BinaryResult::variant_with_extras(
+                            &reason,
+                            Some(i as u32),
+                            extras.to_json(),
+                        ),
+                    },
                     _ => BinaryResult::error(
                         &ResolutionReason::Error,
                         &ErrorCode::General,
@@ -818,22 +911,32 @@ impl FlagEvaluator {
         };
 
         // Targeting returned null: use the default variant
-        let variant_name = match selected {
+        let (variant_name, extras) = match selected {
             Selected::Null => return Self::resolve_default(flag, ResolutionReason::Default),
-            Selected::Variant(name) => name,
+            Selected::Variant(name) => (name, None),
+            Selected::Resolve {
+                variant: None,
+                extras,
+            } => return Self::resolve_default(flag, ResolutionReason::Default).with_extras(extras),
+            // Variant keys are never empty: `resolve("")` names a missing
+            // variant, whether or not the flag has a default variant.
+            Selected::Resolve {
+                variant: Some(name),
+                ..
+            } if name.is_empty() => {
+                return Resolution::Error(ErrorCode::General, empty_variant_message(flag_key))
+            }
+            Selected::Resolve {
+                variant: Some(name),
+                extras,
+            } => (name, extras),
         };
 
         // Check for empty variant name
         if variant_name.is_empty() {
             return match flag.default_variant.as_deref() {
-                None | Some("") => Resolution::NoVariant,
-                Some(_) => Resolution::Error(
-                    ErrorCode::General,
-                    format!(
-                        "Targeting rule returned empty variant name for flag '{}'",
-                        flag_key
-                    ),
-                ),
+                None | Some("") => Resolution::NoVariant { extras: None },
+                Some(_) => Resolution::Error(ErrorCode::General, empty_variant_message(flag_key)),
             };
         }
 
@@ -843,14 +946,9 @@ impl FlagEvaluator {
                 reason: ResolutionReason::TargetingMatch,
                 name: Cow::Owned(variant_name),
                 value,
+                extras,
             },
-            None => Resolution::Error(
-                ErrorCode::General,
-                format!(
-                    "Targeting rule returned variant '{}' which is not defined in flag variants",
-                    variant_name
-                ),
-            ),
+            None => Resolution::Error(ErrorCode::General, missing_variant_message(&variant_name)),
         }
     }
 
@@ -858,12 +956,13 @@ impl FlagEvaluator {
     /// variant when the flag has none.
     fn resolve_default(flag: &FeatureFlag, reason: ResolutionReason) -> Resolution<'_> {
         match flag.default_variant.as_deref() {
-            None | Some("") => Resolution::NoVariant,
+            None | Some("") => Resolution::NoVariant { extras: None },
             Some(default_variant) => match flag.variants.get_key_value(default_variant) {
                 Some((name, value)) => Resolution::Variant {
                     reason,
                     name: Cow::Borrowed(name),
                     value,
+                    extras: None,
                 },
                 None => Resolution::Error(
                     ErrorCode::General,
@@ -1453,40 +1552,74 @@ impl FlagEvaluator {
             let name: &str = match selected {
                 DataValue::Null => return emit(on_null, message),
                 DataValue::String(s) => s,
-                other => {
-                    owned = other.to_string();
-                    owned.trim_matches('"')
-                }
+                other => match resolve_payload(other) {
+                    Some(payload) => return Self::emit_resolve(plan, on_null, payload, message),
+                    None => {
+                        owned = other.to_string();
+                        owned.trim_matches('"')
+                    }
+                },
             };
             if name.is_empty() {
                 return emit(on_empty, message);
             }
-            match binary_result::variant_index(&plan.variant_names, name) {
-                Some(i) if (i as u32) < binary_result::NO_VARIANT => {
-                    (i as u32)
-                        | (binary_result::reason_code(&ResolutionReason::TargetingMatch)
-                            << binary_result::REASON_SHIFT)
-                }
-                Some(_) => emit_error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::General,
-                    format_args!(
-                        "Variant '{}' of flag '{}' has no binary result index",
-                        name, plan.key
-                    ),
-                    message,
-                ),
-                None => emit_error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::General,
-                    format_args!(
-                        "Targeting rule returned variant '{}' which is not defined in flag variants",
-                        name
-                    ),
-                    message,
-                ),
-            }
+            Self::emit_variant(plan, name, message)
         })
+    }
+
+    /// The code of a targeting result naming the variant `name` (not empty).
+    fn emit_variant(plan: &BinaryPlan, name: &str, message: &mut String) -> u32 {
+        match binary_result::variant_index(&plan.variant_names, name) {
+            Some(i) if (i as u32) < binary_result::NO_VARIANT => {
+                (i as u32)
+                    | (binary_result::reason_code(&ResolutionReason::TargetingMatch)
+                        << binary_result::REASON_SHIFT)
+            }
+            Some(_) => emit_error(
+                &ResolutionReason::Error,
+                &ErrorCode::General,
+                format_args!(
+                    "Variant '{}' of flag '{}' has no binary result index",
+                    name, plan.key
+                ),
+                message,
+            ),
+            None => emit_error(
+                &ResolutionReason::Error,
+                &ErrorCode::General,
+                format_args!("{}", missing_variant_message(name)),
+                message,
+            ),
+        }
+    }
+
+    /// The code of a `resolve` targeting result: the code of the equivalent
+    /// plain result and, when it has no error and the rule gave a reason or
+    /// metadata, the extras in `message` (see [`crate::binary_result`]).
+    fn emit_resolve(
+        plan: &BinaryPlan,
+        on_null: &BinaryResult,
+        payload: ResolvePayload<'_>,
+        message: &mut String,
+    ) -> u32 {
+        let code = match payload.variant {
+            None => emit(on_null, message),
+            Some("") => {
+                return emit_error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::General,
+                    format_args!("{}", empty_variant_message(&plan.key)),
+                    message,
+                )
+            }
+            Some(name) => Self::emit_variant(plan, name, message),
+        };
+        let error = (code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK;
+        if error != 0 || !payload.has_extras() {
+            return code;
+        }
+        payload.write_extras(message);
+        code | binary_result::HAS_MESSAGE
     }
 
     /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
@@ -1680,7 +1813,13 @@ fn selected_of(result: &DataValue<'_>) -> Selected {
     match result {
         DataValue::Null => Selected::Null,
         DataValue::String(s) => Selected::Variant((*s).to_string()),
-        other => Selected::Variant(other.to_string().trim_matches('"').to_string()),
+        other => match resolve_payload(other) {
+            Some(payload) => Selected::Resolve {
+                variant: payload.variant.map(str::to_string),
+                extras: payload.extras(),
+            },
+            None => Selected::Variant(other.to_string().trim_matches('"').to_string()),
+        },
     }
 }
 
@@ -1729,9 +1868,15 @@ pub fn extract_required_context_keys(compiled: &Logic) -> Option<HashSet<String>
 /// `fractional` also reads `targetingKey` and `$flagd.flagKey` from the root
 /// context when no bucketing key is given; both are always part of the
 /// filtered context. `sem_ver`, `starts_with` and `ends_with` only read their
-/// (evaluated) arguments, whose var reads datalogic reports like any other.
-const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] =
-    &["fractional", "sem_ver", "starts_with", "ends_with"];
+/// (evaluated) arguments, whose var reads datalogic reports like any other;
+/// so does `resolve`.
+const CONTEXT_SAFE_CUSTOM_OPERATORS: &[&str] = &[
+    "fractional",
+    "sem_ver",
+    "starts_with",
+    "ends_with",
+    "resolve",
+];
 
 /// Records a top-level context key as required.
 ///
@@ -1899,6 +2044,30 @@ mod tests {
         assert_eq!(
             required_keys(json!({"sem_ver": [{"var": "app.version"}, ">=", "1.0.0"]})),
             keys(&["app", "targetingKey"])
+        );
+    }
+
+    #[test]
+    fn resolve_keeps_filtering_and_reports_its_arguments_reads() {
+        assert_eq!(
+            required_keys(json!({"resolve": ["on", "R", [["details", "x"]]]})),
+            keys(&["targetingKey"])
+        );
+        assert_eq!(
+            required_keys(json!({"resolve": [
+                {"var": "v"},
+                {"cat": ["R_", {"var": "r"}]},
+                [[{"var": "k"}, 1]]
+            ]})),
+            keys(&["k", "r", "targetingKey", "v"])
+        );
+        assert_eq!(
+            required_keys(json!({"if": [
+                {"==": [{"var": "tier"}, "gold"]},
+                {"resolve": ["on", "ALLOWLIST"]},
+                {"fractional": [[{"resolve": ["off", "SPLIT"]}, 1]]}
+            ]})),
+            keys(&["targetingKey", "tier"])
         );
     }
 

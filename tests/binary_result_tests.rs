@@ -9,7 +9,7 @@
 
 use flagd_evaluator::binary_result::{self, VariantTableEntry};
 use flagd_evaluator::compile_cache;
-use flagd_evaluator::{EvaluationResult, FlagEvaluator, ValidationMode};
+use flagd_evaluator::{EvaluationResult, FlagEvaluator, ResolutionReason, ValidationMode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -142,10 +142,14 @@ fn indexed_binary_results_match_json_results() {
                 );
                 *reasons
                     .entry(format!(
-                        "{:?}/{:?}/{}",
-                        json_result.reason,
+                        "{:?}/{:?}/{}/{}",
+                        match &json_result.reason {
+                            ResolutionReason::Custom(_) => ResolutionReason::Custom("…".into()),
+                            other => other.clone(),
+                        },
                         json_result.error_code,
-                        json_result.variant.is_some()
+                        json_result.variant.is_some(),
+                        bin.code & binary_result::HAS_MESSAGE != 0
                     ))
                     .or_insert(0) += 1;
                 checked += 1;
@@ -164,13 +168,20 @@ fn indexed_binary_results_match_json_results() {
     }
     // Every outcome the binary result must carry was exercised.
     for expected in [
-        "Static/None/true",
-        "Default/None/true",
-        "Fallback/None/false",
-        "TargetingMatch/None/true",
-        "Disabled/Some(FlagNotFound)/false",
-        "Error/Some(ParseError)/false",
-        "Error/Some(General)/false",
+        "Static/None/true/false",
+        "Default/None/true/false",
+        "Fallback/None/false/false",
+        "TargetingMatch/None/true/false",
+        "Disabled/Some(FlagNotFound)/false/true",
+        "Error/Some(ParseError)/false/true",
+        "Error/Some(General)/false/true",
+        // `resolve` extras: a rule reason, rule metadata, a rule reason
+        // spelled like a standard one, with and without a variant.
+        "Custom(\"…\")/None/true/true",
+        "Custom(\"…\")/None/false/true",
+        "TargetingMatch/None/true/true",
+        "Default/None/true/true",
+        "Fallback/None/false/true",
     ] {
         assert!(
             reasons.contains_key(expected),

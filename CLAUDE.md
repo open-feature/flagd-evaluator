@@ -26,7 +26,7 @@ src/
 ├── compile_cache.rs    # Compile cache (prepare_flags, eval_cached_bin / eval_compile_bin)
 ├── memory.rs           # alloc/dealloc, ptr/len packing, string reading
 ├── limits.rs           # Size and depth limits
-├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with
+├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with, resolve
 ├── model/              # Flag configuration data structures
 └── validation.rs       # JSON Schema validation (boon crate)
 ```

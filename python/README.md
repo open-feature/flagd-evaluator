@@ -43,6 +43,11 @@ schema; permissive validation accepts them.
 | `evaluate_bool` / `evaluate_string` / `evaluate_int` / `evaluate_float` `(flag_key, context, default_value)` | The value, or `default_value` when the result has an error or a value of another type. |
 | `get_flag_set_metadata()` | The flag-set metadata of the last `update_state`. |
 
+`reason` is the core's reason, except that the core's `FALLBACK` (no variant, no value) is
+reported as `DEFAULT`. A `resolve` rule's reason is passed through as is, even when spelled like
+a standard one, and its metadata is merged into `flagMetadata`. Whether a result is an error
+depends only on `errorCode`.
+
 The module function `evaluate_targeting(targeting: dict, context: dict)` evaluates a JSON Logic
 rule with the flagd operators and returns `{"success", "result", "error"}`.
 

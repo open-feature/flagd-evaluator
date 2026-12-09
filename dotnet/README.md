@@ -74,7 +74,7 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 |----------|------|-------------|
 | `Value` | `JsonElement?` | The resolved flag value |
 | `Variant` | `string` | The variant name |
-| `Reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR` (see below) |
+| `Reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, or a `resolve` rule's reason (see below) |
 | `ErrorCode` | `string?` | Error code if evaluation failed |
 | `ErrorMessage` | `string?` | Error description |
 | `FlagMetadata` | `Dictionary<string, JsonElement>?` | Flag metadata |
@@ -92,6 +92,10 @@ Flagd.Core does:
 | `DEFAULT` (core: `FALLBACK`) | no default variant, and no targeting or no match | `null` / empty; the typed `Evaluate*` methods return the caller's `defaultValue` |
 | `DISABLED` | the flag is disabled | `null` |
 | `ERROR` | flag not found (`FLAG_NOT_FOUND`), variant not in `variants`, type mismatch, targeting error | `null` |
+
+A `resolve` targeting result may give its own reason, which replaces the reason above and is
+reported as is (a rule's `FALLBACK` stays `FALLBACK`), and its own metadata, merged over the flag
+metadata. A rule reason never signals an error: check `ErrorCode` (`IsError`), not `Reason`.
 
 ## How it works
 
@@ -122,7 +126,8 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   `CacheSnapshot` read with one volatile load, without taking an instance.
 - **Binary results**: targeting flags are evaluated with `evaluate_by_index_bin` and rebuilt from
   the returned `i32` code and the variant table fetched after each `UpdateState`. Only error
-  results cost a second call (`binary_result_message`).
+  results and `resolve` results with a rule reason or metadata cost a second call
+  (`binary_result_message`).
 - **Context**: serialized with a per-thread `Utf8JsonWriter`, filtered to the flag's
   `requiredContextKeys` when it has them, and copied into a 1 MB buffer pre-allocated in each
   instance. The context never contains `$flagd`: the module adds `$flagd.flagKey`,

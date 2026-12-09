@@ -262,3 +262,46 @@ def test_no_default_variant_reports_default_without_value():
     missing = evaluator.evaluate("missing", {})
     assert missing["reason"] == "ERROR"
     assert missing["errorCode"] == "FLAG_NOT_FOUND"
+
+
+def test_resolve_rule_reasons_and_metadata_pass_through():
+    """A `resolve` rule's reason is passed through as is (a rule's FALLBACK
+    stays FALLBACK, only the core's own FALLBACK becomes DEFAULT) and never
+    decides the outcome; its metadata is merged over the flag's."""
+    from flagd_evaluator import FlagEvaluator
+
+    evaluator = FlagEvaluator()
+    response = evaluator.update_state(json.dumps({
+        "metadata": {"flagSetId": "set", "team": "set"},
+        "flags": {
+            "f": {
+                "state": "ENABLED",
+                "variants": {"true": True, "false": False},
+                "defaultVariant": "false",
+                "metadata": {"owner": "flag"},
+                "targeting": {"resolve": [True, {"var": "r"}, [["details", "rule"], ["owner", "rule"]]]},
+            },
+            "no-default": {
+                "state": "ENABLED",
+                "variants": {"on": True},
+                "targeting": {"resolve": [None, "FALLBACK", [["details", "none"]]]},
+            },
+        },
+    }))
+    assert response["success"], response
+    for reason in ("FALLBACK", "DISABLED", "ERROR", "ALLOWLIST"):
+        result = evaluator.evaluate("f", {"r": reason})
+        assert result["reason"] == reason
+        assert result["value"] is True
+        assert result["variant"] == "true"
+        assert "errorCode" not in result
+        assert result["flagMetadata"] == {
+            "flagSetId": "set", "team": "set", "owner": "rule", "details": "rule",
+        }
+        assert evaluator.evaluate_bool("f", {"r": reason}, False) is True
+    assert evaluator.evaluate("f", {})["reason"] == "TARGETING_MATCH"
+    result = evaluator.evaluate("no-default", {})
+    assert result["reason"] == "FALLBACK"
+    assert result["value"] is None
+    assert "variant" not in result and "errorCode" not in result
+    assert result["flagMetadata"]["details"] == "none"

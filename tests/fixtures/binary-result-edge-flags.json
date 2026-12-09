@@ -242,9 +242,9 @@
     "unicode-variants": {
       "state": "ENABLED",
       "variants": {
-        "é": 1,
-        "😀": 2,
-        "Ａ": 3,
+        "\u00e9": 1,
+        "\ud83d\ude00": 2,
+        "\uff21": 3,
         "Z": 4
       },
       "defaultVariant": "Z",
@@ -258,7 +258,7 @@
               "premium"
             ]
           },
-          "😀",
+          "\ud83d\ude00",
           {
             "if": [
               {
@@ -269,8 +269,8 @@
                   "basic"
                 ]
               },
-              "Ａ",
-              "é"
+              "\uff21",
+              "\u00e9"
             ]
           }
         ]
@@ -327,6 +327,336 @@
       "defaultVariant": "off",
       "targeting": {
         "throw": "boom"
+      }
+    },
+    "resolve-error-reason": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          "ERROR",
+          [
+            [
+              "details",
+              "rule"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-static-reason": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          "STATIC"
+        ]
+      }
+    },
+    "resolve-empty-variant-no-default": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "targeting": {
+        "resolve": [
+          "",
+          "EMPTY"
+        ]
+      }
+    },
+    "resolve-null-variant-no-default-metadata": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "targeting": {
+        "resolve": [
+          null,
+          "OFF_BY_POLICY",
+          [
+            [
+              "details",
+              "policy"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-reserved-key-non-finite": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          "R",
+          [
+            [
+              {
+                "cat": [
+                  "flagSet",
+                  "Id"
+                ]
+              },
+              "rule"
+            ],
+            [
+              "big",
+              {
+                "*": [
+                  1e+308,
+                  10
+                ]
+              }
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-reserved-keys": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "metadata": {
+        "owner": "flag"
+      },
+      "targeting": {
+        "resolve": [
+          "on",
+          null,
+          [
+            [
+              {
+                "cat": [
+                  "flagSet",
+                  "Id"
+                ]
+              },
+              "rule"
+            ],
+            [
+              "version",
+              "rule"
+            ],
+            [
+              "owner",
+              "rule"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-duplicate-keys": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          null,
+          [
+            [
+              "details",
+              "first"
+            ],
+            [
+              "other",
+              1
+            ],
+            [
+              "details",
+              "last"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-non-string-reason": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          {
+            "var": "hits"
+          }
+        ]
+      }
+    },
+    "resolve-object-variant": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          {
+            "var": "user"
+          },
+          "R"
+        ]
+      }
+    },
+    "resolve-number-variant": {
+      "state": "ENABLED",
+      "variants": {
+        "1": "one",
+        "2.5": "two and a half"
+      },
+      "defaultVariant": "1",
+      "targeting": {
+        "resolve": [
+          2.5,
+          "NUMBER",
+          [
+            [
+              "n",
+              2.5
+            ],
+            [
+              "i",
+              -3
+            ],
+            [
+              "b",
+              false
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-flat-fractional": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "fractional": [
+          {
+            "var": "targetingKey"
+          },
+          [
+            {
+              "resolve": [
+                "on",
+                "SPLIT",
+                [
+                  [
+                    "details",
+                    "on bucket"
+                  ]
+                ]
+              ]
+            },
+            50,
+            {
+              "resolve": [
+                "off",
+                "SPLIT",
+                [
+                  [
+                    "details",
+                    "off bucket"
+                  ]
+                ]
+              ]
+            },
+            50
+          ]
+        ]
+      }
+    },
+    "resolve-escaped-extras": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          "on",
+          "r\u00e9son \"quoted\" \\ \n\u0001",
+          [
+            [
+              "k\u00e9y \"\ud83d\ude00\"",
+              "v\t\u00e9"
+            ],
+            [
+              "\u0000nul",
+              "x"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-null-variant-metadata": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "defaultVariant": "off",
+      "targeting": {
+        "resolve": [
+          null,
+          null,
+          [
+            [
+              "details",
+              "fell back"
+            ]
+          ]
+        ]
+      }
+    },
+    "resolve-null-variant-no-default-metadata-only": {
+      "state": "ENABLED",
+      "variants": {
+        "on": "on",
+        "off": "off"
+      },
+      "targeting": {
+        "resolve": [
+          null,
+          "",
+          [
+            [
+              "details",
+              "no default"
+            ]
+          ]
+        ]
       }
     }
   }

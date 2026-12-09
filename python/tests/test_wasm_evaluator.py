@@ -796,8 +796,15 @@ def _canonical(result: dict) -> str:
     return json.dumps(result, sort_keys=True)
 
 
+_STANDARD_REASONS = frozenset(
+    ("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK")
+)
+
+
 def _outcome(result: dict) -> str:
-    return f"{result['reason']}/{result.get('errorCode')}/{'variant' in result}"
+    # A `resolve` rule's own reason counts as CUSTOM.
+    reason = result["reason"] if result["reason"] in _STANDARD_REASONS else "CUSTOM"
+    return f"{reason}/{result.get('errorCode')}/{'variant' in result}"
 
 
 def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
@@ -814,7 +821,11 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
     def recording_decode(code, flag, read_message):
         result = decode(code, flag, read_message)
         if result is not None:
-            decoded.add(_outcome(result))
+            outcome = _outcome(result)
+            # A message without an error code: `resolve` extras.
+            if code & flagd_evaluator_wasm._HAS_MESSAGE and not result.get("errorCode"):
+                outcome += "/extras"
+            decoded.add(outcome)
         return result
 
     mismatches = []
@@ -834,8 +845,10 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
                 assert evaluator._inst is not loader
             for key, expected in config["results"].items():
                 for context, want in zip(_GOLDEN["contexts"], expected):
-                    # The wrapper reports the core's FALLBACK as DEFAULT.
-                    if want["reason"] == "FALLBACK":
+                    # The wrapper reports the core's FALLBACK as DEFAULT. The
+                    # core's own FALLBACK never has a variant; a FALLBACK with
+                    # one is a `resolve` rule's reason, passed through.
+                    if want["reason"] == "FALLBACK" and "variant" not in want:
                         want = {**want, "reason": "DEFAULT"}
                     got = evaluator.evaluate(key, context or {})
                     if _canonical(got) != _canonical(want):
@@ -864,10 +877,20 @@ class TestBinaryResult:
         # so the binary path sees the outcomes of flags with targeting.
         for expected in (
             "DEFAULT/None/True",
-            "FALLBACK/None/False",
+            "DEFAULT/None/False",
             "TARGETING_MATCH/None/True",
             "ERROR/PARSE_ERROR/False",
             "ERROR/GENERAL/False",
+            # `resolve` extras: rule reasons (custom, and spelled like
+            # standard ones) and rule metadata, with and without a variant.
+            "CUSTOM/None/True/extras",
+            "CUSTOM/None/False/extras",
+            "ERROR/None/True/extras",
+            "TARGETING_MATCH/None/True/extras",
+            "DEFAULT/None/True/extras",
+            "DEFAULT/None/False/extras",
+            # Only testbed flags give these rule reasons.
+            *(("FALLBACK/None/True/extras", "DISABLED/None/True/extras") if testbed else ()),
         ):
             assert expected in decoded, (expected, decoded)
 
@@ -883,6 +906,14 @@ class TestBinaryResult:
             pytest.param(
                 lambda r: r.update(value=not r["value"]) if isinstance(r.get("value"), bool) else None,
                 id="wrong-value",
+            ),
+            pytest.param(
+                lambda r: r.update(reason="TARGETING_MATCH") if r["reason"] not in _STANDARD_REASONS else None,
+                id="drops-rule-reason",
+            ),
+            pytest.param(
+                lambda r: r.get("flagMetadata", {}).pop("details", None),
+                id="drops-rule-metadata",
             ),
         ],
     )
@@ -986,9 +1017,10 @@ class TestBinaryResult:
             "flagMetadata": {"team": "x"},
         }
         assert decode(0 | (0 << 24), flag, message)["reason"] == "STATIC"
+        # The core's FALLBACK is reported as DEFAULT.
         assert decode(0xFFFFFF | (5 << 24), flag, message) == {
             "value": None,
-            "reason": "FALLBACK",
+            "reason": "DEFAULT",
             "flagMetadata": {"team": "x"},
         }
         assert decode(0xFFFFFF | (3 << 24) | (1 << 27) | (1 << 30), flag, message) == {
@@ -1009,6 +1041,74 @@ class TestBinaryResult:
         assert decode(5, flag, message) is None  # index past the table
         assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code
 
+    def test_decodes_resolve_extras(self):
+        """A message without an error code is a `resolve` result's extras:
+        the rule's reason replaces the reported one as is (a rule's FALLBACK
+        stays FALLBACK), its metadata is merged over a copy of the table's."""
+        decode = flagd_evaluator_wasm._decode_binary_result
+        flag = flagd_evaluator_wasm._BinaryFlag({
+            "key": "f",
+            "variants": [["off", "off"], ["on", "on"]],
+            "flagMetadata": {"team": "a", "details": "flag"},
+        })
+        has_message = flagd_evaluator_wasm._HAS_MESSAGE
+        targeting_match = 2 << flagd_evaluator_wasm._REASON_SHIFT
+        fallback = 5 << flagd_evaluator_wasm._REASON_SHIFT
+        no_variant = flagd_evaluator_wasm._NO_VARIANT
+
+        def message(text):
+            return lambda: text
+
+        result = decode(
+            targeting_match | 1 | has_message,
+            flag,
+            message('{"reason":"FALLBACK","metadata":{"details":"rule","n":0.25}}'),
+        )
+        assert result == {
+            "value": "on",
+            "variant": "on",
+            "reason": "FALLBACK",
+            "flagMetadata": {"team": "a", "details": "rule", "n": 0.25},
+        }
+        assert flag.metadata == {"team": "a", "details": "flag"}, "the table is unchanged"
+
+        # A null variant without a default: base FALLBACK, rule reason kept.
+        result = decode(fallback | no_variant | has_message, flag, message('{"reason":"OFF"}'))
+        assert result == {
+            "value": None,
+            "reason": "OFF",
+            "flagMetadata": {"team": "a", "details": "flag"},
+        }
+
+        # Metadata only: the base reason, mapped as the wrapper reports it.
+        result = decode(fallback | no_variant | has_message, flag, message('{"metadata":{"k":true}}'))
+        assert result["reason"] == "DEFAULT"
+        assert result["flagMetadata"] == {"team": "a", "details": "flag", "k": True}
+        assert "errorMessage" not in result
+
+        assert decode(targeting_match | 1 | has_message, flag, message("not json")) is None
+
+    def test_a_rule_reason_never_decides_the_outcome(self, golden_evaluator):
+        response = golden_evaluator.update_state({
+            "flags": {
+                "f": {
+                    "state": "ENABLED",
+                    "variants": {"true": True, "false": False},
+                    "defaultVariant": "false",
+                    "targeting": {"resolve": [True, {"var": "r"}, [["details", "rule"]]]},
+                },
+            }
+        })
+        assert response["success"], response
+        for reason in ("ERROR", "DISABLED", "FALLBACK", "DEFAULT", "UNKNOWN"):
+            result = golden_evaluator.evaluate("f", {"r": reason})
+            assert result == {
+                "value": True,
+                "variant": "true",
+                "reason": reason,
+                "flagMetadata": {"details": "rule"},
+            }
+            assert golden_evaluator.evaluate_bool("f", {"r": reason}, False) is True
 
 # ---------------------------------------------------------------------------
 # Instance lifecycle: spawn from a snapshot, replace on update, recovery from

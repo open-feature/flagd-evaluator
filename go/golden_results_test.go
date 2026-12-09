@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -92,7 +93,7 @@ func TestGoldenResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer e.Close()
-			compared := 0
+			compared, ruleReasons, ruleMetadataOnly := 0, 0, 0
 			for _, cfg := range golden.Configs {
 				b, err := os.ReadFile(filepath.Join("..", cfg.Path))
 				if err != nil {
@@ -116,11 +117,23 @@ func TestGoldenResults(t *testing.T) {
 							t.Fatalf("%s/%s ctx %d: %v", cfg.Path, key, i, err)
 						}
 						// The golden file holds the core's reasons; the
-						// evaluator reports FALLBACK as DEFAULT.
+						// evaluator reports the core's FALLBACK as DEFAULT.
+						// The core's own FALLBACK never has a variant: a
+						// FALLBACK with one is a resolve rule's reason,
+						// passed through as is.
 						want := normalized(cfg.Results[key][i])
-						want.Reason = publicReason(want.Reason)
+						if want.Variant == "" {
+							want.Reason = publicReason(want.Reason)
+						}
 						if !reflect.DeepEqual(normalized(got), want) {
 							t.Errorf("%s/%s ctx %d:\n got  %+v\n want %+v", cfg.Path, key, i, got, want)
+						}
+						// Extras decoded on the binary path: a rule reason,
+						// or rule metadata alone.
+						if got.ruleReason {
+							ruleReasons++
+						} else if strings.HasPrefix(key, "resolve-") && got.FlagMetadata["details"] != nil {
+							ruleMetadataOnly++
 						}
 						compared++
 					}
@@ -129,14 +142,19 @@ func TestGoldenResults(t *testing.T) {
 			if compared < 1000 {
 				t.Fatalf("only %d evaluations compared", compared)
 			}
+			if ruleReasons == 0 || ruleMetadataOnly == 0 {
+				t.Fatalf("resolve extras not decoded: %d rule reasons, %d metadata-only", ruleReasons, ruleMetadataOnly)
+			}
 			t.Logf("%d evaluations compared", compared)
 		})
 	}
 }
 
-// normalized treats empty and absent metadata alike.
+// normalized treats empty and absent metadata alike, and compares a rule
+// reason as the string it is.
 func normalized(r *EvaluationResult) EvaluationResult {
 	c := *r
+	c.ruleReason = false
 	if len(c.FlagMetadata) == 0 {
 		c.FlagMetadata = nil
 	}
@@ -247,5 +265,57 @@ func TestBinaryResultCallerOwned(t *testing.T) {
 		if r2.Value.(map[string]interface{})["k"].([]interface{})[1].(map[string]interface{})["x"] != "y" || r2.FlagMetadata["owner"] != "team" {
 			t.Fatalf("table shared with callers: %+v", r2)
 		}
+	}
+}
+
+// A result without an error that has bit M set carries resolve extras: the
+// rule's reason replaces the reported one as is (no FALLBACK to DEFAULT),
+// and the rule's metadata is merged over a copy of the table metadata.
+func TestDecodeResolveExtras(t *testing.T) {
+	f := newBinaryFlag([]string{"off", "on"}, []interface{}{"off", "on"},
+		map[string]interface{}{"team": "a", "details": "flag"})
+	const targetingMatch, fallback = 2 << binReasonShift, 5 << binReasonShift
+
+	var r EvaluationResult
+	if !decodeCode(targetingMatch|1|binHasMessage, `{"reason":"FALLBACK","metadata":{"details":"rule","n":0.25}}`, f, &r) {
+		t.Fatal("extras rejected")
+	}
+	want := EvaluationResult{Value: "on", Variant: "on", Reason: "FALLBACK",
+		FlagMetadata: map[string]interface{}{"team": "a", "details": "rule", "n": 0.25}, ruleReason: true}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("got %+v, want %+v", r, want)
+	}
+	if f.metadata["details"] != "flag" {
+		t.Fatal("the table metadata changed")
+	}
+
+	// A null variant without a default variant, with a rule reason.
+	if !decodeCode(fallback|binNoVariant|binHasMessage, `{"reason":"OFF_BY_POLICY"}`, f, &r) ||
+		r.Reason != "OFF_BY_POLICY" || r.Variant != "" || r.Value != nil || !r.ruleReason || r.ErrorMessage != "" {
+		t.Fatalf("got %+v", r)
+	}
+
+	// Metadata alone keeps the base reason; the core's FALLBACK is DEFAULT.
+	if !decodeCode(fallback|binNoVariant|binHasMessage, `{"metadata":{"details":"x"}}`, f, &r) ||
+		r.Reason != ReasonDefault || r.ruleReason || r.FlagMetadata["details"] != "x" {
+		t.Fatalf("got %+v", r)
+	}
+
+	// Without table metadata, the rule's metadata is the result's.
+	bare := newBinaryFlag([]string{"on"}, []interface{}{true}, nil)
+	if !decodeCode(targetingMatch|binHasMessage, `{"metadata":{"details":"x"}}`, bare, &r) ||
+		!reflect.DeepEqual(r.FlagMetadata, map[string]interface{}{"details": "x"}) {
+		t.Fatalf("got %+v", r)
+	}
+
+	// With an error code, the message is the error message.
+	const general = 4<<binReasonShift | 4<<binErrorShift
+	if !decodeCode(general|binNoVariant|binHasMessage, `{"reason":"X"}`, f, &r) ||
+		r.ErrorMessage != `{"reason":"X"}` || r.Reason != ReasonError || r.ruleReason {
+		t.Fatalf("got %+v", r)
+	}
+
+	if decodeCode(targetingMatch|1|binHasMessage, "not json", f, &r) {
+		t.Fatal("malformed extras accepted")
 	}
 }

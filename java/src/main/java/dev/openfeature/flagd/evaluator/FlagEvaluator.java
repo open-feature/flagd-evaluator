@@ -839,10 +839,20 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             result.setErrorMessage("Binary result 0x" + Integer.toHexString(code) + " does not fit the variant table");
             return result;
         }
-        if (BinaryResult.hasMessage(code)) {
+        // The core's own FALLBACK is reported as DEFAULT; a rule's reason (extras) is not mapped.
+        result.setReason(normalizeReason(result.getReason()));
+        if (BinaryResult.hasExtras(code)) {
+            String extras = readBinaryMessage(inst);
+            if (!BinaryResult.applyExtras(result, extras, flag, OBJECT_MAPPER)) {
+                EvaluationResult<T> error = new EvaluationResult<>();
+                error.setReason("ERROR");
+                error.setErrorCode("GENERAL");
+                error.setErrorMessage("Binary result extras are not valid: " + extras);
+                return error;
+            }
+        } else if (BinaryResult.hasMessage(code)) {
             result.setErrorMessage(readBinaryMessage(inst));
         }
-        result.setReason(normalizeReason(result.getReason()));
         return result;
     }
 
@@ -1395,7 +1405,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return errorEvaluation(defaultValue, e);
         }
 
-        String reason = normalizeReason(result.getReason());
+        // Already the reported reason: the core's FALLBACK is mapped to DEFAULT where results are
+        // decoded, a resolve rule's reason is passed through as is.
+        String reason = result.getReason();
 
         // Engine-reported error: return the caller default with the mapped error code.
         if (result.getErrorCode() != null) {
@@ -1482,8 +1494,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * The reason this wrapper reports: the core's {@code FALLBACK} (no variant, the caller's
-     * default applies) as {@code DEFAULT}, as Java's flagd-core does; every other reason as is.
+     * The reason this wrapper reports for a reason of the core: the core's {@code FALLBACK} (no
+     * variant, the caller's default applies) as {@code DEFAULT}, as Java's flagd-core does; every
+     * other reason as is. Applied to the base reason of a binary result only, never to a
+     * {@code resolve} rule's reason.
      */
     static String normalizeReason(String reason) {
         return "FALLBACK".equals(reason) ? "DEFAULT" : reason;

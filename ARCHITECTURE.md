@@ -31,6 +31,7 @@ src/
 │   ├── cbor.rs         # Deterministic CBOR encoding of fractional bucketing inputs
 │   ├── common.rs       # starts_with, ends_with
 │   ├── fractional.rs   # MurmurHash3-over-CBOR consistent bucketing
+│   ├── resolve.rs      # resolve: a terminal result with a rule reason and metadata
 │   └── sem_ver.rs      # Semantic version comparison (=, !=, <, <=, >, >=, ^, ~)
 ├── types.rs            # EvaluationResult, ResolutionReason, ErrorCode
 ├── validation.rs       # JSON Schema validation against the flagd schemas (boon)
@@ -71,7 +72,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `set_validation_mode` | `(mode) -> u64` | Strict (0, default) or permissive (1) validation |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices` |
 | `variant_table` | `() -> u64` | Variant table of the current state |
-| `binary_result_message` | `() -> u64` | Error message of the last binary result (module-owned buffer, no `dealloc`) |
+| `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse once, return per-flag payloads and hashes |
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
 | `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
@@ -123,7 +124,7 @@ it prepares a plan per flag (`BinaryPlan` in `src/evaluator.rs`) with the sorted
 and every outcome that doesn't depend on the context (disabled, static, the default variant,
 an empty variant name). An evaluation then parses the context, runs the rule and looks the
 selected name up in the sorted names: no flag lookup by key, no value, variant or metadata
-copies, and an error message only when the code has one (written straight into the
+copies, and a message only when the code has one (written straight into the
 `binary_result_message` buffer).
 
 The three evaluation exports take `$flagd.timestamp` as their last argument. The core
@@ -146,14 +147,28 @@ ships the module it was built with.
 | 0–23 | variant index | index into the flag's `variants` in the variant table; `0xFFFFFF` = no variant (and no value) |
 | 24–26 | reason | 0 `STATIC`, 1 `DEFAULT`, 2 `TARGETING_MATCH`, 3 `DISABLED`, 4 `ERROR`, 5 `FALLBACK`; 6 is unassigned; 7 is not a reason (`CACHE_MISS`) |
 | 27–29 | error code | 0 none, 1 `FLAG_NOT_FOUND`, 2 `PARSE_ERROR`, 3 `TYPE_MISMATCH`, 4 `GENERAL` |
-| 30 | `M` (has message) | 1: the result has an `errorMessage`; read it with `binary_result_message` |
+| 30 | `M` (has message) | 1: the result has a message; read it with `binary_result_message`. With an error code it is the `errorMessage`; without one it is the result's **extras** (see below) |
 | 31 | – | always 0 |
 
 `CACHE_MISS` = `0x07FFFFFF` (reason field 7, no variant), returned only by `eval_cached_bin`.
 24 bits of variant index cover every flag a WASM host can load: 2^24 distinct variant names
 take more than the 100 MB configuration limit. (Should a flag still exceed it, the result is a
-`GENERAL` error with a message.) The core never returns `SPLIT`: a `fractional` rule resolves
-with `TARGETING_MATCH`, as in flagd.
+`GENERAL` error with a message.) The core itself never returns `SPLIT`: a `fractional` rule
+resolves with `TARGETING_MATCH`, as in flagd, unless a `resolve` in the bucket gives a reason.
+
+**Extras.** A `resolve` targeting result with a rule reason and/or rule metadata (see
+[Custom Operators](#custom-operators)) sets `M` with error code 0. The message is then UTF-8 JSON:
+
+```json
+{"reason":"ALLOWLIST","metadata":{"details":"customer-a allowlist"}}
+```
+
+Both members are optional, and at least one is present. `metadata` holds only the rule's pairs
+(reserved keys already dropped). The reason field keeps the **base** reason, the one the
+equivalent plain result has: `TARGETING_MATCH` for a variant, `DEFAULT` for `null` with a default
+variant, `FALLBACK` for `null` without one. No other successful result sets `M` (a disabled flag
+has error `FLAG_NOT_FOUND`), so `M` with error 0 always means extras. A `resolve` with neither a
+reason nor metadata has exactly the code of the plain result.
 
 ### Variant table
 
@@ -186,11 +201,16 @@ Given `code` and the flag's table entry `t`:
 1. `reason` = bits 24–26, `errorCode` = bits 27–29 (omitted when 0), `index` = bits 0–23.
 2. `index == 0xFFFFFF`: `value` = `null`, no `variant`. Otherwise `variant` =
    `t.variants[index][0]`, `value` = `t.variants[index][1]`.
-3. Bit 30 set: `errorMessage` = the UTF-8 string `binary_result_message()` points to (packed
-   pointer/length into a module-owned buffer: **don't `dealloc`**; valid until the next binary
-   evaluation call on the instance). Otherwise no `errorMessage`.
+3. Bit 30 set and error code non-zero: `errorMessage` = the UTF-8 string
+   `binary_result_message()` points to (packed pointer/length into a module-owned buffer:
+   **don't `dealloc`**; valid until the next binary evaluation call on the instance). Otherwise
+   no `errorMessage`.
 4. `flagMetadata` = `t.flagMetadata` when the reason is `STATIC`, `DEFAULT`,
    `TARGETING_MATCH`, `DISABLED` or `FALLBACK`; none otherwise.
+5. Bit 30 set and error code 0: parse the message as the extras JSON. Its `reason`, if present,
+   replaces the reason as is: a host that reports the core's `FALLBACK` as `DEFAULT` maps the
+   base reason only, never a rule's reason. Its `metadata`, if present, is merged over a copy of
+   `t.flagMetadata` (rule keys winning) and becomes the result's `flagMetadata`.
 
 The result equals the core's JSON result of the same evaluation field for field. Hosts must hand
 out fresh values: if a caller could mutate an object value or the metadata,
@@ -202,11 +222,13 @@ copy them (or make the table immutable) so callers can't corrupt the table.
 |---------|------|------------|
 | `STATIC` / `DEFAULT` / `TARGETING_MATCH` with a variant | reason + index | none |
 | No default variant and none selected (`FALLBACK`, `value: null`) | reason + `0xFFFFFF` | none |
+| `resolve` with a rule reason and/or metadata (variant or none) | base reason + index + M | `binary_result_message` (extras) |
 | `DISABLED` (error `FLAG_NOT_FOUND`, message, metadata) | reason + error + M | `binary_result_message` |
 | `ERROR`: `PARSE_ERROR` (bad context, rule error), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
 | `TYPE_MISMATCH` | never returned: type checks happen in the host | – |
 
-No outcome needs a JSON result: only error results need one extra call, for the message. Static and disabled flags are normally answered from `preEvaluated` on the host anyway.
+No outcome needs a JSON result: only error results and `resolve` results with extras need one
+extra call, for the message. Static and disabled flags are normally answered from `preEvaluated` on the host anyway.
 
 ### Compile-cache path
 
@@ -233,7 +255,8 @@ order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wis
 `tests/fixtures/evaluation-golden.jsonl` holds the core's results (`FlagEvaluator::evaluate_flag`)
 for every flag of `testbed/flags/*.json`, `testbed/evaluator/flags/*.json` and
 `tests/fixtures/binary-result-edge-flags.json` (disabled flags, no default variant, null, empty,
-unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors),
+unknown and non-string variant names, object values, metadata, non-ASCII names, rule errors,
+`resolve` reasons and metadata),
 against no context and every context in `tests/fixtures/binary-result-contexts.json`, plus one flag
 key that isn't in the configuration. It is JSON Lines: a header line with the contexts, then one
 result per line (`{"path", "flag", "context", "result"}`, `context` indexing the header's
@@ -244,7 +267,9 @@ a testbed bump).
 Every wrapper loads each configuration, evaluates every flag against every context through its
 public API and compares the results with the golden ones field for field. Compare metadata as
 maps, not as text: the core serializes it from a hash map in no fixed order. Also check that the
-outcomes of the table above occurred on the binary path, so the test can't pass vacuously. See
+outcomes of the table above occurred on the binary path, extras included, so the test can't pass
+vacuously. The golden results hold the core's reasons: the core's own `FALLBACK` never has a
+variant, so a golden `FALLBACK` with a variant is a rule's reason, which wrappers pass through. See
 `go/golden_results_test.go`, `java/.../GoldenResultsTest.java`, `dotnet/tests/.../GoldenResultsTests.cs`,
 `js/tests/binary-result.test.ts` and `python/tests/test_wasm_evaluator.py`; at the core level,
 `tests/binary_result_tests.rs` also covers malformed context JSON.
@@ -308,10 +333,16 @@ the Rust code changes. The other wrappers build or copy the module themselves (s
 
 ## Custom Operators
 
-`fractional`, `sem_ver`, `starts_with` and `ends_with` are implemented in `src/operators/` and
-registered in `create_evaluator()` (`src/operators/mod.rs`). The [README](README.md#custom-operators)
-describes their behavior; the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/)
+`fractional`, `sem_ver`, `starts_with`, `ends_with` and `resolve` are implemented in
+`src/operators/` and registered in `create_evaluator()` (`src/operators/mod.rs`). The
+[README](README.md#custom-operators) describes their behavior; the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/)
 defines them.
+
+`resolve` returns an arena object whose only key is a string private to `src/operators/resolve.rs`,
+recognised by its address rather than its text, so context data can't forge a result. `if` and
+`fractional` return a terminal branch's or bucket's result by reference, so the marker reaches the
+evaluator from every terminal position. The operator is declared non-deterministic so datalogic
+never folds a literal call into an owned copy, which would lose the marker's address.
 
 ## Validation
 
@@ -342,8 +373,13 @@ The core reports the reasons of the flagd-api (`github.com/open-feature/flagd/ap
 | `DISABLED` | The flag is disabled |
 | `ERROR` | An error, named by the error code: an unknown flag (`FLAG_NOT_FOUND`), a variant name that isn't in `variants`, a type mismatch, a rule or context error. Never `FALLBACK` |
 
+A `resolve` targeting result may replace the reason with a free-form one (`ResolutionReason::Custom`),
+which the core and every wrapper pass through as is. A rule reason never changes the outcome,
+even when spelled like a standard one: the value, variant and error code depend only on the
+variant, and whether an evaluation failed depends only on the error code.
+
 These are the core's reasons; the golden results hold them. Every wrapper (Go, Java, .NET,
-JavaScript, Python WASM and native) reports `FALLBACK` as `DEFAULT` at its whole public surface
+JavaScript, Python WASM and native) reports the core's own `FALLBACK` (never a rule's) as `DEFAULT` at its whole public surface
 (evaluation results, typed methods, pre-evaluated results), with no value and no variant; the
 typed methods return the caller's default. The one exception is the Go wrapper's flagd-api
 adapter (`go/flagd_api.go`), which returns the flagd-api's `ReasonFallback`, the reason that
