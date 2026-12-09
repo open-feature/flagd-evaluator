@@ -47,7 +47,10 @@ func WithCompileCacheLimit(n int) Option {
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	// One instance does the parsing; the others are untouched.
-	inst := e.pool.get()
+	inst, err := e.pool.get()
+	if err != nil {
+		return nil, err
+	}
 	res, err := prepareInstance(e.ctx, inst, configBytes)
 	e.pool.put(inst)
 	if err != nil {
@@ -73,6 +76,10 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	snap := buildCacheSnapshot(&res.UpdateStateResult)
 	snap.generation = gen
 	snap.hashes = res.Hashes
+	// prepare_flags keeps no state in the instance: every generation of
+	// this mode spawns from the setup image, and instances clear their
+	// compile cache lazily on the new generation.
+	snap.image = old.image
 	snap.cacheFlags = make(map[string]cacheEntry, len(res.CacheFlags))
 	for k, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
@@ -86,13 +93,14 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 }
 
 func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*prepareResult, error) {
-	configPtr, configLen, err := writeToWasm(ctx, inst.module, inst.allocFn, configBytes)
+	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
 	results, err := inst.prepareFn.Call(ctx, uint64(configPtr), uint64(configLen))
 	if err != nil {
+		inst.trapped = true
 		return nil, fmt.Errorf("prepare_flags call failed: %w", err)
 	}
 	ptr, n := unpackPtrLen(results[0])
@@ -115,6 +123,7 @@ func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte
 func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, snap *cacheSnapshot, entry cacheEntry, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			inst.trapped = true
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()
@@ -142,7 +151,7 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 		return fmt.Errorf("eval_cached_bin call failed: %w", err)
 	}
 	if uint32(code) == binCacheMiss {
-		flagPtr, flagLen, err := writeToWasm(ctx, inst.module, inst.allocFn, entry.payload)
+		flagPtr, flagLen, err := inst.write(ctx, entry.payload)
 		if err != nil {
 			return fmt.Errorf("failed to write flag payload: %w", err)
 		}
@@ -157,15 +166,11 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 	return nil
 }
 
-// CompileCacheLen reports the summed per-instance cache sizes (spike diagnostics;
-// call only while no evaluation is running).
+// CompileCacheLen reports the summed cache sizes of the idle instances
+// (spike diagnostics; call only while no evaluation is running).
 func (e *FlagEvaluator) CompileCacheLen() int {
 	total := 0
-	insts := make([]*wasmInstance, e.poolSize)
-	for i := range insts {
-		insts[i] = e.pool.get()
-	}
-	for _, inst := range insts {
+	for _, inst := range e.pool.takeIdle() {
 		if inst.cacheLenFn != nil {
 			if r, err := inst.cacheLenFn.Call(e.ctx); err == nil {
 				total += int(r[0])
@@ -176,13 +181,11 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 	return total
 }
 
-// EvaluateOnEveryInstance evaluates each flag once on every pool instance
-// (spike diagnostics: worst-case compile-cache fill). Blocks evaluations.
+// EvaluateOnEveryInstance evaluates each flag once on every idle pool
+// instance (spike diagnostics: worst-case compile-cache fill; call only
+// while no evaluation is running).
 func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[string]interface{}) error {
-	insts := make([]*wasmInstance, e.poolSize)
-	for i := range insts {
-		insts[i] = e.pool.get()
-	}
+	insts := e.pool.takeIdle()
 	defer func() {
 		for _, inst := range insts {
 			e.pool.put(inst)

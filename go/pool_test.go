@@ -1,31 +1,93 @@
 package evaluator
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tetratelabs/wazero/api"
 )
 
-func fakeInstances(n int) []*wasmInstance {
-	insts := make([]*wasmInstance, n)
+// fakeSource spawns instances without WASM. An instance's image pointer
+// stands for its generation.
+type fakeSource struct {
+	img       atomic.Pointer[image]
+	spawned   atomic.Int32
+	retired   atomic.Int32
+	oversized sync.Map // *wasmInstance -> true
+}
+
+func newFakeSource() *fakeSource {
+	s := &fakeSource{}
+	s.img.Store(&image{})
+	return s
+}
+
+func (s *fakeSource) spawn() (*wasmInstance, error) {
+	s.spawned.Add(1)
+	return &wasmInstance{image: s.img.Load()}, nil
+}
+
+func (s *fakeSource) retire(*wasmInstance) { s.retired.Add(1) }
+
+func (s *fakeSource) current(inst *wasmInstance) bool { return inst.image == s.img.Load() }
+
+func (s *fakeSource) reusable(inst *wasmInstance) bool {
+	_, big := s.oversized.Load(inst)
+	return !inst.trapped && !big && s.current(inst)
+}
+
+// newFakePool returns a pool of min instances that may grow to max.
+func newFakePool(min, max int, idle time.Duration, now func() int64) (*instancePool, *fakeSource) {
+	s := newFakeSource()
+	insts := make([]*wasmInstance, min)
 	for i := range insts {
-		insts[i] = &wasmInstance{}
+		insts[i], _ = s.spawn()
 	}
-	return insts
+	return newInstancePool(s, poolConfig{min: min, max: max, idleTimeout: idle, now: now}, insts), s
+}
+
+func mustGet(t testing.TB, p *instancePool) *wasmInstance {
+	t.Helper()
+	inst, err := p.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inst
+}
+
+// withClock sets the pool clock (monotonic nanoseconds).
+func withClock(now func() int64) Option {
+	return func(c *evaluatorConfig) { c.clock = now }
+}
+
+// retireAll retires every instance: the next evaluation runs on an instance
+// spawned from the snapshot. No evaluation may be running.
+func retireAll(t testing.TB, e *FlagEvaluator) {
+	t.Helper()
+	for _, inst := range e.pool.takeIdle() {
+		e.pool.drop(inst)
+	}
+	if n := e.pool.len(); n != 0 {
+		t.Fatalf("%d instances left after retiring all", n)
+	}
 }
 
 // A goroutine that keeps evaluating keeps getting the instance it returned
 // (the per-P hint), instead of cycling through the pool.
 func TestPoolPrefersInstanceReturnedLast(t *testing.T) {
-	p := newInstancePool(fakeInstances(8))
-	last := p.get()
+	p, _ := newFakePool(8, 8, time.Minute, nil)
+	last := mustGet(t, p)
 	p.put(last)
 	same := 0
 	const n = 1000
 	for k := 0; k < n; k++ {
-		inst := p.get()
+		inst := mustGet(t, p)
 		if inst == last {
 			same++
 		}
@@ -40,7 +102,7 @@ func TestPoolPrefersInstanceReturnedLast(t *testing.T) {
 }
 
 func TestPoolTryGet(t *testing.T) {
-	p := newInstancePool(fakeInstances(2))
+	p, _ := newFakePool(2, 2, time.Minute, nil)
 	a, b := p.tryGet(), p.tryGet()
 	if a == nil || b == nil || a == b {
 		t.Fatalf("tryGet on a full pool: %p %p", a, b)
@@ -54,12 +116,13 @@ func TestPoolTryGet(t *testing.T) {
 	}
 }
 
-// get blocks while every instance is checked out and wakes on put.
+// get blocks while every instance is checked out and the pool is at its
+// maximum, and wakes on put.
 func TestPoolGetBlocksUntilPut(t *testing.T) {
-	p := newInstancePool(fakeInstances(1))
-	a := p.get()
+	p, _ := newFakePool(1, 1, time.Minute, nil)
+	a := mustGet(t, p)
 	got := make(chan *wasmInstance)
-	go func() { got <- p.get() }()
+	go func() { got <- mustGet(t, p) }()
 	select {
 	case <-got:
 		t.Fatal("get returned while the pool was empty")
@@ -76,11 +139,11 @@ func TestPoolGetBlocksUntilPut(t *testing.T) {
 	}
 }
 
-// A blocked getter (UpdateState draining the pool) is served before
-// goroutines that keep returning and re-taking instances.
+// A getter that drains the pool is served before goroutines that keep
+// returning and re-taking instances.
 func TestPoolBlockedGetterIsNotStarved(t *testing.T) {
 	const size, workers = 4, 16
-	p := newInstancePool(fakeInstances(size))
+	p, _ := newFakePool(size, size, time.Minute, nil)
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -88,7 +151,7 @@ func TestPoolBlockedGetterIsNotStarved(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !stop.Load() {
-				p.put(p.get())
+				p.put(mustGet(t, p))
 			}
 		}()
 	}
@@ -99,7 +162,7 @@ func TestPoolBlockedGetterIsNotStarved(t *testing.T) {
 		go func() {
 			all := make([]*wasmInstance, size)
 			for i := range all {
-				all[i] = p.get()
+				all[i] = mustGet(t, p)
 			}
 			done <- all
 		}()
@@ -121,15 +184,12 @@ func TestPoolBlockedGetterIsNotStarved(t *testing.T) {
 	}
 }
 
-// No instance is ever held by two goroutines, and none is lost.
+// No instance is ever held by two goroutines, none is lost, and the pool
+// never exceeds its maximum, while it grows from min under contention.
 func TestPoolExclusiveUse(t *testing.T) {
-	const size, workers, iters = 4, 16, 2000
-	insts := fakeInstances(size)
-	p := newInstancePool(insts)
-	inUse := make(map[*wasmInstance]*atomic.Int32, size)
-	for _, i := range insts {
-		inUse[i] = new(atomic.Int32)
-	}
+	const min, max, workers, iters = 1, 4, 16, 2000
+	p, src := newFakePool(min, max, time.Minute, nil)
+	var inUse sync.Map // *wasmInstance -> *atomic.Int32
 	var wg sync.WaitGroup
 	var errs atomic.Int32
 	for w := 0; w < workers; w++ {
@@ -137,88 +197,405 @@ func TestPoolExclusiveUse(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for n := 0; n < iters; n++ {
-				i := p.get()
-				if inUse[i].Add(1) != 1 {
+				i := mustGet(t, p)
+				c, _ := inUse.LoadOrStore(i, new(atomic.Int32))
+				if c.(*atomic.Int32).Add(1) != 1 {
 					errs.Add(1)
 				}
-				inUse[i].Add(-1)
+				if int(src.spawned.Load()-src.retired.Load()) > max {
+					errs.Add(1)
+				}
+				c.(*atomic.Int32).Add(-1)
 				p.put(i)
 			}
 		}()
 	}
 	wg.Wait()
 	if errs.Load() != 0 {
-		t.Fatalf("%d concurrent double checkouts", errs.Load())
+		t.Fatalf("%d double checkouts or overgrowths", errs.Load())
 	}
-	for range insts {
-		if p.tryGet() == nil {
-			t.Fatal("an instance was lost")
+	n := p.len()
+	if n < min || n > max {
+		t.Fatalf("pool size %d outside [%d, %d]", n, min, max)
+	}
+	if got := len(p.takeIdle()); got != n {
+		t.Fatalf("%d of %d instances idle: an instance was lost", got, n)
+	}
+}
+
+// Sustained contention (getters waiting while every instance is held) grows
+// the pool to its maximum, and never beyond.
+func TestPoolGrowsToMaxUnderContention(t *testing.T) {
+	const min, max = 1, 3
+	p, src := newFakePool(min, max, time.Minute, nil)
+	held := []*wasmInstance{mustGet(t, p)}
+	// Each get waits growAfter, then spawns.
+	for len(held) < max {
+		held = append(held, mustGet(t, p))
+	}
+	if n := p.len(); n != max {
+		t.Fatalf("pool size %d, want %d", n, max)
+	}
+	// At the maximum, a getter waits for a put instead of growing.
+	got := make(chan *wasmInstance)
+	go func() { got <- mustGet(t, p) }()
+	select {
+	case <-got:
+		t.Fatal("get grew the pool past its maximum")
+	case <-time.After(50 * time.Millisecond):
+	}
+	p.put(held[0])
+	if g := <-got; g != held[0] {
+		t.Fatalf("got %p, want the returned %p", g, held[0])
+	}
+	held[0] = nil
+	if n, s := p.len(), src.spawned.Load(); n != max || s != max {
+		t.Fatalf("pool size %d, %d spawned, want %d", n, s, max)
+	}
+}
+
+// Instances idle longer than the idle timeout are retired on a later put,
+// down to min; recently used ones stay.
+func TestPoolShrinksToMinAfterIdle(t *testing.T) {
+	var clock atomic.Int64
+	const min, max = 2, 4
+	p, src := newFakePool(min, max, time.Minute, clock.Load)
+	held := make([]*wasmInstance, 0, max)
+	for len(held) < max {
+		held = append(held, mustGet(t, p))
+	}
+	for _, inst := range held {
+		p.put(inst)
+	}
+	if n := p.len(); n != max {
+		t.Fatalf("pool size %d, want %d", n, max)
+	}
+	clock.Add(int64(30 * time.Second))
+	p.put(mustGet(t, p))
+	if n := p.len(); n != max {
+		t.Fatalf("shrank before the idle timeout: size %d", n)
+	}
+	clock.Add(int64(61 * time.Second))
+	used := mustGet(t, p)
+	p.put(used)
+	if n := p.len(); n != min {
+		t.Fatalf("pool size %d after idle timeout, want %d", n, min)
+	}
+	if r := src.retired.Load(); r != max-min {
+		t.Fatalf("%d retired, want %d", r, max-min)
+	}
+	kept := false
+	for _, inst := range p.instances() {
+		kept = kept || inst == used
+	}
+	if !kept {
+		t.Fatal("the instance just used was retired")
+	}
+}
+
+// An instance whose memory grew past the recycle limit is retired on return;
+// the next get spawns a replacement.
+func TestPoolRecyclesOversizedInstance(t *testing.T) {
+	p, src := newFakePool(1, 1, time.Minute, nil)
+	inst := mustGet(t, p)
+	src.oversized.Store(inst, true)
+	p.put(inst)
+	if src.retired.Load() != 1 || p.len() != 0 {
+		t.Fatalf("oversized instance not retired: %d retired, size %d", src.retired.Load(), p.len())
+	}
+	if next := mustGet(t, p); next == inst {
+		t.Fatal("got the retired instance back")
+	}
+	if p.len() != 1 {
+		t.Fatalf("pool size %d after the replacement", p.len())
+	}
+}
+
+// A trapped instance is retired on return, and a getter blocked on it gets a
+// replacement.
+func TestPoolRetiresTrappedInstanceAndWakesGetter(t *testing.T) {
+	p, src := newFakePool(1, 1, time.Minute, nil)
+	inst := mustGet(t, p)
+	got := make(chan *wasmInstance)
+	go func() { got <- mustGet(t, p) }()
+	time.Sleep(20 * time.Millisecond)
+	inst.trapped = true
+	p.put(inst)
+	select {
+	case g := <-got:
+		if g == inst {
+			t.Fatal("blocked getter got the trapped instance")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked getter not served after a retire")
+	}
+	if src.retired.Load() != 1 {
+		t.Fatalf("%d retired, want 1", src.retired.Load())
+	}
+}
+
+// After a generation change, idle old instances are retired when found and
+// busy ones when returned; get only hands out current instances.
+func TestPoolRetiresOldGeneration(t *testing.T) {
+	p, src := newFakePool(2, 2, time.Minute, nil)
+	busy := mustGet(t, p)
+	src.img.Store(&image{})
+	inst := mustGet(t, p) // the idle old one is retired, a new one spawned
+	if !src.current(inst) {
+		t.Fatal("get returned an old-generation instance")
+	}
+	p.put(busy)
+	if r := src.retired.Load(); r != 2 {
+		t.Fatalf("%d retired, want 2", r)
+	}
+	for _, i := range p.instances() {
+		if !src.current(i) {
+			t.Fatal("an old-generation instance is still pooled")
 		}
 	}
 }
 
+func flagConfig(v string) string {
+	return fmt.Sprintf(`{"flags":{"f":{"state":"ENABLED","defaultVariant":"off",
+		"variants":{"on":%q,"off":"off"},
+		"targeting":{"if":[{"==":[{"var":"tier"},"premium"]},"on",null]}}}}`, v)
+}
+
 // Evaluations from more goroutines than instances, while UpdateState swaps
-// configurations: every result belongs to one of the configurations, and
-// UpdateState (which drains the whole pool) is not starved.
+// configurations: every result belongs to one of the configurations (no
+// instance mixes generations), and the pool stays within its bounds.
 func TestPoolEvaluateDuringUpdateState(t *testing.T) {
-	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolSize(4))
+	for _, opts := range [][]Option{{WithPermissiveValidation()}, {WithPermissiveValidation(), WithCompileCache()}} {
+		e, err := NewFlagEvaluator(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { e.Close() })
+		if _, err := e.UpdateState(flagConfig("A")); err != nil {
+			t.Fatal(err)
+		}
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		var bad atomic.Value
+		for w := 0; w < 16; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx := map[string]interface{}{"tier": "premium"}
+				for !stop.Load() {
+					if v := e.EvaluateString("f", ctx, "default"); v != "A" && v != "B" {
+						bad.Store(v)
+					}
+				}
+			}()
+		}
+		for i := 0; i < 50; i++ {
+			v := "A"
+			if i%2 == 1 {
+				v = "B"
+			}
+			done := make(chan error, 1)
+			go func() { _, err := e.UpdateState(flagConfig(v)); done <- err }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("UpdateState starved under evaluation load")
+			}
+			if n := e.pool.len(); n > defaultPoolMax {
+				t.Fatalf("pool size %d above its maximum", n)
+			}
+		}
+		stop.Store(true)
+		wg.Wait()
+		if v := bad.Load(); v != nil {
+			t.Fatalf("unexpected value %v", v)
+		}
+		// Once quiet, only the current generation is pooled.
+		for _, inst := range e.pool.takeIdle() {
+			if inst.image != e.cache.Load().image {
+				t.Fatal("an old-generation instance is still pooled")
+			}
+			e.pool.put(inst)
+		}
+	}
+}
+
+// A rejected or failing configuration leaves the current generation serving,
+// on the same instances.
+func TestPoolFailedUpdateKeepsGeneration(t *testing.T) {
+	e, err := NewFlagEvaluator()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	config := func(v string) string {
-		return fmt.Sprintf(`{"flags":{"f":{"state":"ENABLED","defaultVariant":"off",
-			"variants":{"on":%q,"off":"off"},
-			"targeting":{"if":[{"==":[{"var":"tier"},"premium"]},"on",null]}}}}`, v)
+	if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, err)
 	}
-	if _, err := e.UpdateState(config("A")); err != nil {
-		t.Fatal(err)
-	}
-	var stop atomic.Bool
-	var wg sync.WaitGroup
-	var bad atomic.Value
-	for w := 0; w < 16; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx := map[string]interface{}{"tier": "premium"}
-			for !stop.Load() {
-				if v := e.EvaluateString("f", ctx, "default"); v != "A" && v != "B" {
-					bad.Store(v)
-				}
-			}
-		}()
-	}
-	for i := 0; i < 50; i++ {
-		v := "A"
-		if i%2 == 1 {
-			v = "B"
+	before := e.cache.Load()
+	instances := append([]*wasmInstance(nil), e.pool.instances()...)
+	premium := map[string]interface{}{"tier": "premium"}
+
+	for _, config := range []string{
+		`{"flags":{"f":{"state":"BOGUS"}}}`, // rejected by validation (strict)
+		`not json`,
+	} {
+		r, err := e.UpdateState(config)
+		if err == nil && r.Success {
+			t.Fatalf("%s: accepted", config)
 		}
-		done := make(chan error, 1)
-		go func() { _, err := e.UpdateState(config(v)); done <- err }()
-		select {
-		case err := <-done:
+		if e.cache.Load() != before {
+			t.Fatalf("%s: the generation changed", config)
+		}
+		if v := e.EvaluateString("f", premium, "default"); v != "A" {
+			t.Fatalf("%s: got %q after a failed update, want A", config, v)
+		}
+	}
+	for i, inst := range e.pool.instances() {
+		if inst != instances[i] {
+			t.Fatal("a failed update replaced pool instances")
+		}
+	}
+}
+
+// trapFn calls the real evaluation export with a context pointer outside
+// linear memory, so the guest traps (out of bounds memory access) without a
+// change to the core.
+type trapFn struct{ api.Function }
+
+func (f trapFn) CallWithStack(ctx context.Context, stack []uint64) error {
+	// evaluate_by_index_bin and eval_cached_bin: (index|hash, context_ptr,
+	// context_len, timestamp).
+	stack[1], stack[2] = 0xFFFF_FF00, 0x1000
+	return f.Function.CallWithStack(ctx, stack)
+}
+
+// A call that traps returns an error for that call (GENERAL in the flagd-api
+// methods); the instance is retired, never pooled, and the next evaluation
+// succeeds on a fresh instance.
+func TestPoolTrapRetiresInstance(t *testing.T) {
+	modes := map[string][]Option{
+		"stateful":      {WithPoolMin(1), WithPoolMax(1)},
+		"compile-cache": {WithPoolMin(1), WithPoolMax(1), WithCompileCache()},
+	}
+	for name, opts := range modes {
+		t.Run(name, func(t *testing.T) {
+			e, err := NewFlagEvaluator(opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("UpdateState starved under evaluation load")
-		}
+			t.Cleanup(func() { e.Close() })
+			if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
+				t.Fatalf("UpdateState: %+v %v", r, err)
+			}
+			premium := map[string]interface{}{"tier": "premium"}
+			// Warm the compile cache, so the trap hits eval_cached_bin.
+			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+				t.Fatalf("got %q, want A", v)
+			}
+
+			inst := mustGet(t, e.pool)
+			inst.evalByIndexBinFn = trapFn{inst.evalByIndexBinFn}
+			if inst.evalCachedBinFn != nil {
+				inst.evalCachedBinFn = trapFn{inst.evalCachedBinFn}
+			}
+			e.pool.put(inst)
+			retired := e.retired.Load()
+
+			_, err = e.EvaluateFlag("f", premium)
+			if err == nil || !strings.Contains(err.Error(), "out of bounds") {
+				t.Fatalf("trapping call: err = %v, want an out of bounds trap", err)
+			}
+			if e.retired.Load() != retired+1 {
+				t.Fatal("the trapped instance was not retired")
+			}
+			for _, i := range e.pool.instances() {
+				if i == inst {
+					t.Fatal("the trapped instance is still pooled")
+				}
+			}
+			_, _, reason, _, apiErr := e.ResolveStringValue(context.Background(), "f", premium)
+			if apiErr != nil || reason != ReasonTargetingMatch {
+				t.Fatalf("next evaluation: reason %q, err %v", reason, apiErr)
+			}
+			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+				t.Fatalf("next evaluation: got %q, want A", v)
+			}
+			next := e.pool.instances()
+			if len(next) != 1 || next[0] == inst {
+				t.Fatal("no fresh instance after the trap")
+			}
+		})
 	}
-	stop.Store(true)
-	wg.Wait()
-	if v := bad.Load(); v != nil {
-		t.Fatalf("unexpected value %v", v)
+}
+
+// A trap reported through the flagd-api methods is a GENERAL error.
+func TestPoolTrapIsGeneralError(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	if _, err := e.UpdateState(flagConfig("A")); err != nil {
+		t.Fatal(err)
+	}
+	inst := mustGet(t, e.pool)
+	inst.evalByIndexBinFn = trapFn{inst.evalByIndexBinFn}
+	e.pool.put(inst)
+	_, _, reason, _, err := e.ResolveStringValue(context.Background(), "f", map[string]interface{}{"tier": "premium"})
+	var rerr *ResolutionError
+	if reason != ReasonError || !errors.As(err, &rerr) || rerr.code != ErrorGeneral {
+		t.Fatalf("reason %q, err %v; want ERROR and a GENERAL error", reason, err)
+	}
+}
+
+// Spawned instances evaluate like the loading instance, and the evaluator
+// shrinks to its minimum when idle.
+func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
+	var clock atomic.Int64
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(3), WithIdleTimeout(time.Second), withClock(clock.Load))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	if _, err := e.UpdateState(flagConfig("A")); err != nil {
+		t.Fatal(err)
+	}
+	held := []*wasmInstance{mustGet(t, e.pool), mustGet(t, e.pool), mustGet(t, e.pool)}
+	for _, inst := range held {
+		e.pool.put(inst)
+	}
+	if n := e.pool.len(); n != 3 {
+		t.Fatalf("pool size %d, want 3", n)
+	}
+	// Every instance, spawned or not, evaluates the current generation.
+	premium := map[string]interface{}{"tier": "premium"}
+	for _, inst := range e.pool.takeIdle() {
+		res := new(EvaluationResult)
+		snap := e.cache.Load()
+		ctx := appendFullContext(nil, premium)
+		idx := snap.flagIndex["f"]
+		if err := evaluateByIndexBin(e.ctx, inst, idx, snap.binTable[idx], ctx, res); err != nil || res.Value != "A" {
+			t.Fatalf("instance %p: %+v %v", inst, res, err)
+		}
+		e.pool.put(inst)
+	}
+	clock.Add(int64(2 * time.Second))
+	e.pool.put(mustGet(t, e.pool))
+	if n := e.pool.len(); n != 1 {
+		t.Fatalf("pool size %d after idle, want 1", n)
 	}
 }
 
 // Close does not wait for instances that are checked out.
 func TestPoolCloseWithInstanceInUse(t *testing.T) {
-	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolSize(2))
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))
 	if err != nil {
 		t.Fatal(err)
 	}
-	held := e.pool.get()
+	held := mustGet(t, e.pool)
 	done := make(chan error, 1)
 	go func() { done <- e.Close() }()
 	select {

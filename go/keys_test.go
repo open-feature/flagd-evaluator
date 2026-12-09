@@ -20,8 +20,8 @@ var keyModes = []struct {
 	name string
 	opts []Option
 }{
-	{"stateful", []Option{WithPermissiveValidation(), WithPoolSize(2)}},
-	{"compile-cache", []Option{WithPermissiveValidation(), WithPoolSize(2), WithCompileCache()}},
+	{"stateful", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2)}},
+	{"compile-cache", []Option{WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache()}},
 }
 
 func newKeyEvaluator(t testing.TB, opts []Option, config string) *FlagEvaluator {
@@ -133,9 +133,14 @@ func coreResult(t *testing.T, config, flagKey string) *EvaluationResult {
 // enter WASM (it would block on the pool).
 func withoutPool(t *testing.T, e *FlagEvaluator, f func()) {
 	t.Helper()
-	insts := make([]*wasmInstance, e.poolSize)
+	// The pool is at its maximum (min = max): get cannot grow it.
+	insts := make([]*wasmInstance, e.pool.len())
 	for i := range insts {
-		insts[i] = e.pool.get()
+		inst, err := e.pool.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		insts[i] = inst
 	}
 	defer func() {
 		for _, inst := range insts {

@@ -36,7 +36,7 @@ func newPair(t testing.TB, opts ...flagdevaluator.Option) *pair {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ad, err := flagdevaluator.NewFlagEvaluator(append(opts, flagdevaluator.WithPoolSize(4))...)
+	ad, err := flagdevaluator.NewFlagEvaluator(append(opts, flagdevaluator.WithPoolMin(4), flagdevaluator.WithPoolMax(4))...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -82,17 +82,36 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 | Option | Effect |
 |--------|--------|
 | `WithPermissiveValidation()` | Accept invalid configurations with warnings instead of rejecting them |
-| `WithPoolSize(n)` | Number of WASM instances (default `runtime.NumCPU()`) |
+| `WithPoolMin(n)` | Instances the pool starts with and shrinks back to (default 2) |
+| `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default 4; at least the minimum) |
+| `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
 | `WithEvaluationTimeout(d)` | Per-call deadline for a WASM evaluation (default none) |
 | `WithCompileCache()` | Compile-cache mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Compile-cache mode: drop an instance's cache when it would exceed `n` flags (0 = unbounded) |
 
 ## How it works
 
-- **Instance pool.** The module is compiled once and instantiated `WithPoolSize` times; each
-  instance serves one goroutine at a time. The pool prefers the instance last returned on the
-  caller's P (per-P `sync.Pool` hints over an idle flag per instance), so an evaluation usually
-  runs on an instance whose memory is still in the current core's cache, and uncontended
+- **Instance pool.** The module is compiled once. The first instance is set up (context
+  buffer, validation mode); every other instance is *spawned*: instantiated, its memory grown to
+  the snapshot's size, and the snapshot copied in, with no parsing or validation. The snapshot
+  of a generation is the linear memory of an idle instance after a successful `UpdateState`
+  (stateful mode) or after setup (compile-cache mode). Memory is all of an instance's state
+  between calls: the module's only mutable global, the stack pointer, is back at its initial
+  value then (`TestSnapshotGlobals` checks this). The pool is built from spawn and retire:
+  - it starts with `WithPoolMin` instances;
+  - it grows by one when a goroutine has waited 50 µs for an instance (sustained contention;
+    a single collision waits about one evaluation), up to `WithPoolMax`;
+  - it retires instances idle longer than `WithIdleTimeout`, down to the minimum, checked lazily
+    when instances are returned;
+  - an instance whose call failed (a trap) is retired, never pooled; that call returns an error
+    (`GENERAL` in the flagd-api methods), and the next evaluation spawns a replacement if the
+    pool is below its minimum;
+  - an instance returned with more than twice its snapshot's memory is retired (WASM memory
+    never shrinks).
+
+  Each instance serves one goroutine at a time. The pool prefers the instance last returned on
+  the caller's P (per-P `sync.Pool` hints over an idle flag per instance), so an evaluation
+  usually runs on an instance whose memory is still in the current core's cache, and uncontended
   get/put take no shared lock. When every instance is busy, waiting goroutines are served in
   arrival order.
 - **Host-side answers.** Static and disabled flags come from the pre-evaluated results of the
@@ -107,13 +126,18 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 
 ### Modes
 
-- **Stateful (default).** `UpdateState` takes every instance from the pool and loads the
-  configuration into each of them, so memory and update time grow with the pool size.
+- **Stateful (default).** `UpdateState` loads and validates the configuration in one instance,
+  spawned for it, while the pool keeps serving. A rejected configuration leaves the current
+  generation serving. On success the loading instance's memory becomes the new generation's
+  snapshot and the pool serves only the new generation from then on: instances of the old one
+  are retired when idle or when they are returned, so no instance ever mixes generations.
+  Update time does not grow with the pool size.
 - **Compile cache (`WithCompileCache()`).** `UpdateState` parses the configuration once on one
   instance (`prepare_flags`) and keeps a self-contained payload and hash per targeting flag on
   the host. Instances hold no flag state: each compiles a flag on first use
   (`eval_compile_bin`) and serves later calls from its own cache (`eval_cached_bin`). A new
-  configuration clears an instance's cache on its next use. `CompileCacheLen()` and
+  configuration clears an instance's cache on its next use; every generation spawns from the
+  setup snapshot, so instances are kept across updates. `CompileCacheLen()` and
   `EvaluateOnEveryInstance()` are diagnostics for this mode. A rejected configuration is
   returned as an error rather than as `UpdateStateResult{Success: false}`.
 
@@ -227,7 +251,8 @@ cd internal/conformance && go test ./...   # flagd api-testkit and differential 
 
 Notable tests:
 
-- `golden_results_test.go` compares every result, in both modes, with the core's golden results
+- `golden_results_test.go` compares every result, in both modes and on spawned instances, with
+  the core's golden results
   (`../tests/fixtures/evaluation-golden.jsonl`, see
   [ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)).
 - `internal/conformance/testkit_test.go` runs flagd's api-testkit
@@ -236,4 +261,6 @@ Notable tests:
   `var _ flagdapi.Evaluator = (*FlagEvaluator)(nil)` at compile time. The `fractional-v1` and
   `fractional-v2` scenarios are excluded, as for flagd/core.
 - `flagd_api_test.go` covers mapping, errors, changed keys, rejected configurations and
-  concurrency (`go test -race`); `pool_test.go` covers the instance pool.
+  concurrency (`go test -race`); `pool_test.go` covers the instance pool (growth, shrinking,
+  recycling, trap recovery, atomic and failed updates) and `snapshot_test.go` the snapshot
+  assumption.

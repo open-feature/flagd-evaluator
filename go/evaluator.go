@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,8 +27,10 @@ type wasmInstance struct {
 	evalCachedBinFn  api.Function // compile-cache mode only
 	evalCompileBinFn api.Function // compile-cache mode only
 	contextBufPtr    uint32
-	generation       uint64      // set during UpdateState
+	image            *image      // the generation's snapshot this instance was spawned from
 	idle             atomic.Bool // free in the pool (see instancePool)
+	trapped          bool        // a call failed: retired instead of pooled
+	lastUsed         int64       // pool clock when last returned (see instancePool)
 
 	// Per-call scratch, reused across evaluations: the instance is held by one
 	// goroutine at a time (pool checkout), so none of these need locking.
@@ -56,6 +57,7 @@ type cacheSnapshot struct {
 	hashes          map[string]string      // compile-cache mode only
 	notFoundMeta    map[string]interface{} // flag-set metadata without $ keys, for FLAG_NOT_FOUND
 	loaded          bool                   // built from a successful configuration: unknown flags are answered on the host
+	image           *image                 // the instances' snapshot for this generation
 }
 
 // contextPlan is the precomputed, per-configuration part of a flag's filtered
@@ -80,17 +82,20 @@ func newContextPlan(keys []string) *contextPlan {
 // instances. It is safe for concurrent use from multiple goroutines.
 //
 // Pre-evaluated (static/disabled) flags are served lock-free via atomic cache.
-// Targeting flags evaluate in parallel up to the pool size.
+// Targeting flags evaluate in parallel up to the pool's maximum size.
 type FlagEvaluator struct {
 	ctx      context.Context
 	rt       wazero.Runtime
 	compiled wazero.CompiledModule
 
-	// Pool of WASM instances
-	pool     *instancePool
-	poolSize int
+	// Pool of WASM instances, all spawned from the current cache snapshot's
+	// image (see instancePool).
+	pool        *instancePool
+	instanceSeq atomic.Uint64 // module names
+	retired     atomic.Uint64 // instances retired so far
 
-	// Host-side caches — atomically swapped on UpdateState
+	// Host-side caches and the instances' image: swapped atomically on
+	// UpdateState, which starts a new generation.
 	cache atomic.Pointer[cacheSnapshot]
 
 	// Serializes UpdateState calls
@@ -108,17 +113,25 @@ type FlagEvaluator struct {
 }
 
 // NewFlagEvaluator creates a new flag evaluator with the given options.
-// The WASM module is compiled once, then instantiated poolSize times.
-// Call Close() when done to release resources.
+// The WASM module is compiled once; the pool starts with WithPoolMin
+// instances. Call Close() when done to release resources.
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	cfg := &evaluatorConfig{}
 	for _, opt := range opts {
 		opt(cfg)
 	}
-
-	poolSize := cfg.poolSize
-	if poolSize <= 0 {
-		poolSize = runtime.NumCPU()
+	pc := poolConfig{min: cfg.poolMin, max: cfg.poolMax, idleTimeout: cfg.idleTimeout, now: cfg.clock}
+	if pc.min <= 0 {
+		pc.min = defaultPoolMin
+	}
+	if pc.max <= 0 {
+		pc.max = defaultPoolMax
+	}
+	if pc.max < pc.min {
+		pc.max = pc.min
+	}
+	if pc.idleTimeout == 0 {
+		pc.idleTimeout = defaultIdleTimeout
 	}
 
 	ctx := context.Background()
@@ -139,107 +152,59 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		ctx:                  ctx,
 		rt:                   r,
 		compiled:             compiled,
-		poolSize:             poolSize,
 		permissiveValidation: cfg.permissiveValidation,
 		evaluationTimeout:    cfg.evaluationTimeout,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
 	}
 
-	// Store empty cache
+	// The first instance is set up; its image is the generation before the
+	// first configuration, and every other instance is spawned from it.
+	first, err := e.setupInstance()
+	if err != nil {
+		r.Close(ctx)
+		return nil, fmt.Errorf("failed to create WASM instance: %w", err)
+	}
+	img, err := takeImage(first, initialMemoryBytes(compiled))
+	if err != nil {
+		r.Close(ctx)
+		return nil, err
+	}
+	first.image = img
 	e.cache.Store(&cacheSnapshot{
 		preEvaluated:   make(map[string]*EvaluationResult),
 		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
+		image:          img,
 	})
 
-	// Create pool of instances
-	insts := make([]*wasmInstance, 0, poolSize)
-	for i := 0; i < poolSize; i++ {
-		inst, err := e.newInstance(i)
+	insts := []*wasmInstance{first}
+	for len(insts) < pc.min {
+		inst, err := e.spawnFrom(img)
 		if err != nil {
 			r.Close(ctx)
-			return nil, fmt.Errorf("failed to create WASM instance %d: %w", i, err)
+			return nil, fmt.Errorf("failed to create WASM instance %d: %w", len(insts), err)
 		}
 		insts = append(insts, inst)
 	}
-	e.pool = newInstancePool(insts)
+	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
 
 	return e, nil
 }
 
-// newInstance creates a single WASM module instance with pre-allocated buffers.
-func (e *FlagEvaluator) newInstance(id int) (*wasmInstance, error) {
-	name := fmt.Sprintf("flagd_evaluator_%d", id)
-	mod, err := e.rt.InstantiateModule(e.ctx, e.compiled,
-		wazero.NewModuleConfig().WithName(name))
-	if err != nil {
-		return nil, fmt.Errorf("failed to instantiate module %q: %w", name, err)
+// initialMemoryBytes is the size of a fresh instance's memory.
+func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
+	for _, m := range compiled.ExportedMemories() {
+		return m.Min() * wasmPageSize
 	}
-
-	allocFn := mod.ExportedFunction("alloc")
-	deallocFn := mod.ExportedFunction("dealloc")
-	updateStateFn := mod.ExportedFunction("update_state")
-	inst := &wasmInstance{
-		module:           mod,
-		allocFn:          allocFn,
-		deallocFn:        deallocFn,
-		updateStateFn:    updateStateFn,
-		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
-		variantTableFn:   mod.ExportedFunction("variant_table"),
-		binMessageFn:     mod.ExportedFunction("binary_result_message"),
-	}
-	required := []api.Function{allocFn, deallocFn, updateStateFn,
-		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn}
-	if e.compileCache {
-		inst.prepareFn = mod.ExportedFunction("prepare_flags")
-		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
-		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
-		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
-		inst.cacheLenFn = mod.ExportedFunction("cache_len")
-		required = append(required, inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn)
-	}
-	for _, fn := range required {
-		if fn == nil {
-			mod.Close(e.ctx)
-			return nil, fmt.Errorf("WASM module missing required exports")
-		}
-	}
-
-	// Pre-allocate the context buffer
-	results, err := allocFn.Call(e.ctx, maxContextSize)
-	if err != nil {
-		mod.Close(e.ctx)
-		return nil, fmt.Errorf("failed to allocate context buffer: %w", err)
-	}
-	inst.contextBufPtr = uint32(results[0])
-
-	// Set validation mode
-	setValidationFn := mod.ExportedFunction("set_validation_mode")
-	if setValidationFn != nil {
-		mode := uint64(0) // strict
-		if e.permissiveValidation {
-			mode = 1
-		}
-		if _, err := setValidationFn.Call(e.ctx, mode); err != nil {
-			mod.Close(e.ctx)
-			return nil, fmt.Errorf("failed to set validation mode: %w", err)
-		}
-	}
-	return inst, nil
+	return 0
 }
 
-// Close releases all resources associated with the evaluator.
+// Close releases all resources associated with the evaluator. Instances in
+// use are closed with the runtime.
 func (e *FlagEvaluator) Close() error {
-	// Drain and close all instances
-	for i := 0; i < e.poolSize; i++ {
-		inst := e.pool.tryGet()
-		if inst == nil {
-			// Instance is in use; skip (runtime.Close will clean up)
-			continue
-		}
-		inst.deallocFn.Call(e.ctx, uint64(inst.contextBufPtr), maxContextSize)
-		inst.module.Close(e.ctx)
+	for _, inst := range e.pool.takeIdle() {
+		e.closeInstance(inst)
 	}
 	return e.rt.Close(e.ctx)
 }
@@ -270,77 +235,65 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 		return e.updateStateCached(configBytes)
 	}
 
-	// Drain all instances from pool (blocks until all are returned)
-	instances := make([]*wasmInstance, e.poolSize)
-	for i := 0; i < e.poolSize; i++ {
-		instances[i] = e.pool.get()
-	}
-
-	// Update first instance and capture result
-	result, err := updateInstance(e.ctx, instances[0], configBytes)
+	// One instance loads and validates the configuration: a fresh copy of
+	// the current generation, outside the pool, so the pool keeps serving
+	// the current generation meanwhile.
+	cur := e.cache.Load()
+	loader, err := e.spawnFrom(cur.image)
 	if err != nil {
-		// Return all instances before failing
-		for _, inst := range instances {
-			e.pool.put(inst)
-		}
+		return nil, err
+	}
+	discard := func() { evaluatorSource{e}.retire(loader) }
+
+	result, err := updateInstance(e.ctx, loader, configBytes)
+	if err != nil {
+		discard()
 		return nil, err
 	}
 	if !result.Success {
-		// Rejected configuration: the instances keep their flags, so keep the
-		// host-side caches too (pre-evaluated results, indices, flag-set
-		// metadata) instead of swapping in the empty ones of a failed result.
-		for _, inst := range instances {
-			e.pool.put(inst)
-		}
+		// Rejected configuration: the current generation keeps serving, with
+		// its host-side caches (pre-evaluated results, indices, flag-set
+		// metadata) instead of the empty ones of a failed result.
+		discard()
 		return result, nil
 	}
 
-	// Variant table for binary results, read once from the first instance
-	// (all instances get the same state).
-	binTable, err := fetchVariantTable(e.ctx, instances[0], result.FlagIndices)
+	// Variant table for binary results, read from the loader.
+	binTable, err := fetchVariantTable(e.ctx, loader, result.FlagIndices)
 	if err != nil {
-		for _, inst := range instances {
-			e.pool.put(inst)
-		}
+		discard()
 		return nil, err
 	}
 
-	// Update remaining instances in parallel
-	if len(instances) > 1 {
-		var wg sync.WaitGroup
-		wg.Add(len(instances) - 1)
-		for _, inst := range instances[1:] {
-			go func(inst *wasmInstance) {
-				defer wg.Done()
-				updateInstance(e.ctx, inst, configBytes)
-			}(inst)
-		}
-		wg.Wait()
+	// The loader is idle: its memory is the new generation's image.
+	img, err := takeImage(loader, initialMemoryBytes(e.compiled))
+	if err != nil {
+		discard()
+		return nil, err
 	}
-
-	// Increment generation and stamp on cache + all instances
-	gen := e.generation.Add(1)
+	loader.image = img
 
 	snap := buildCacheSnapshot(result)
-	snap.generation = gen
+	snap.generation = e.generation.Add(1)
 	snap.binTable = binTable
+	snap.image = img
 
-	for _, inst := range instances {
-		inst.generation = gen
-	}
-
-	// Atomically swap caches, then return instances
+	// The pool serves the new generation from here: it only hands out
+	// instances of the current image and retires the others when they are
+	// returned (or now, if idle).
 	e.cache.Store(snap)
-	for _, inst := range instances {
-		e.pool.put(inst)
+	e.pool.retireStale()
+	if e.pool.adopt(loader) {
+		e.pool.put(loader)
 	}
+	_ = e.pool.fill() // a failed spawn is retried on demand
 
 	return result, nil
 }
 
 // updateInstance calls update_state on a single WASM instance.
 func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*UpdateStateResult, error) {
-	configPtr, configLen, err := writeToWasm(ctx, inst.module, inst.allocFn, configBytes)
+	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
@@ -348,6 +301,7 @@ func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte)
 
 	results, err := inst.updateStateFn.Call(ctx, uint64(configPtr), uint64(configLen))
 	if err != nil {
+		inst.trapped = true
 		return nil, fmt.Errorf("update_state call failed: %w", err)
 	}
 
