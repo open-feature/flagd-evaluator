@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	flagdevaluator "github.com/open-feature/flagd-evaluator/go"
@@ -141,6 +142,14 @@ var knownDifferences = []knownDifference{
 			}
 			withZeros["targetingKey"] = ""
 			return reflect.DeepEqual(c.rejson(withZeros), c.ad)
+		},
+	},
+	{
+		specBacked: true,
+		why: "The resolve operator (flagd custom operations spec, 'resolve'; testbed @resolve scenarios) is not in " +
+			"flagd/core v0.19.3, whose evaluator.JSON fails these flags with an error; the core resolves them.",
+		match: func(c diffCase) bool {
+			return strings.HasPrefix(c.key, "resolve-") && c.json.Code != "" && c.ad.Code != c.json.Code
 		},
 	},
 	{

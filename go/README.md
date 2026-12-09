@@ -124,7 +124,8 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
   `evaluate_by_index_bin` together with the current Unix time. The core adds `$flagd.flagKey`,
   `$flagd.timestamp` and a default `targetingKey`. The result comes back as a binary code that
   is rebuilt from the variant table fetched after each `UpdateState`: one WASM call, no result
-  memory. See [ARCHITECTURE.md](../ARCHITECTURE.md#binary-evaluation-result) for the ABI.
+  memory. An error message, or the reason and metadata of a `resolve` rule, takes one more call
+  for the message. See [ARCHITECTURE.md](../ARCHITECTURE.md#binary-evaluation-result) for the ABI.
 
 ### Modes
 
@@ -197,15 +198,22 @@ const ReasonFallback = "FALLBACK"
   | flag not found | zero | `""` | `ERROR` | `FLAG_NOT_FOUND` |
   | wrong type (a string for `ResolveBooleanValue`, a fraction for `ResolveIntValue`, an array for `ResolveObjectValue`, ...) | zero | the variant | `ERROR` | `TYPE_MISMATCH` |
   | targeting error / unknown variant | zero | `""` | `ERROR` | `PARSE_ERROR` / `GENERAL` |
+  | `resolve` with a reason | as without the reason | as without the reason | the rule's reason | as without the reason |
 
 - **No default variant.** A flag without a default variant whose targeting (if any) selects no
   variant has no value and no variant: the caller's default applies. The core reports `FALLBACK`;
   the flagd-api methods return `ReasonFallback`, the flagd-api's reason for this case, and
   `EvaluateFlag`, the typed `Evaluate*` methods and `UpdateState`'s pre-evaluated results report
   `DEFAULT`.
+- **Rule reasons.** A `resolve` targeting result may give a free-form reason, which every method
+  returns as is, also when it is spelled like a standard reason (`DISABLED`, `ERROR`,
+  `FALLBACK`, ...). It never changes the outcome: a rule reason `DISABLED` on a variant serves
+  the variant, and a `null` variant without a default variant keeps the rule's reason instead
+  of `FALLBACK`. Only the error code marks a failed evaluation.
 - **Numbers.** As in flagd/core, `ResolveIntValue` accepts any number without a fractional part
   that fits in an int64.
-- **Metadata.** The flag-set metadata merged with the flag metadata. For missing and erroneous
+- **Metadata.** The flag-set metadata merged with the flag metadata, and a `resolve` rule's
+  metadata on top. For missing and erroneous
   flags it is the flag-set metadata ("best effort", flagd providers spec). Returned metadata
   maps and object values are copies the caller may modify.
 - **Context.** The evaluation context is passed through as is. The core adds

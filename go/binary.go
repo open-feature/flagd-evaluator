@@ -130,9 +130,24 @@ func binaryFlagFromPayload(payload []byte) (*binaryFlag, error) {
 	return newBinaryFlag(names, values, p.Metadata), nil
 }
 
-// decodeBinary rebuilds the result a code stands for into out. It returns
-// false for a code that does not fit the layout or the table.
+// decodeBinary rebuilds the result a code stands for into out, reading the
+// message from inst when the code has one. It returns false for a code that
+// does not fit the layout or the table.
 func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binaryFlag, out *EvaluationResult) bool {
+	var message string
+	if code&binHasMessage != 0 {
+		msg, ok := readBinaryMessage(ctx, inst)
+		if !ok {
+			return false
+		}
+		message = msg
+	}
+	return decodeCode(code, message, f, out)
+}
+
+// decodeCode rebuilds the result of code and its message (read when bit M is
+// set: the error message with an error code, the resolve extras without one).
+func decodeCode(code uint32, message string, f *binaryFlag, out *EvaluationResult) bool {
 	if code&binSignBit != 0 {
 		return false
 	}
@@ -156,13 +171,6 @@ func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binar
 			out.Value = deepCopyJSON(out.Value)
 		}
 	}
-	if code&binHasMessage != 0 {
-		msg, ok := readBinaryMessage(ctx, inst)
-		if !ok {
-			return false
-		}
-		out.ErrorMessage = msg
-	}
 	if f.metadata != nil {
 		switch reason {
 		case ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled, ReasonFallback:
@@ -170,6 +178,42 @@ func decodeBinary(ctx context.Context, inst *wasmInstance, code uint32, f *binar
 		}
 	}
 	out.Reason = publicReason(reason)
+	if code&binHasMessage != 0 {
+		if errBits != 0 {
+			out.ErrorMessage = message
+		} else if !applyExtras(message, out) {
+			return false
+		}
+	}
+	return true
+}
+
+// binExtras is the message of a result without an error that has bit M set:
+// the reason and metadata of a resolve targeting result.
+type binExtras struct {
+	Reason   *string                `json:"reason"`
+	Metadata map[string]interface{} `json:"metadata"`
+}
+
+// applyExtras applies a resolve result's extras to out: the rule's reason
+// replaces the reported reason as is (the FALLBACK to DEFAULT mapping is for
+// the core's own reason only), and the rule's metadata is merged over the
+// result's copy of the table metadata.
+func applyExtras(message string, out *EvaluationResult) bool {
+	var extras binExtras
+	if err := json.Unmarshal([]byte(message), &extras); err != nil {
+		return false
+	}
+	if extras.Reason != nil {
+		out.Reason = *extras.Reason
+		out.ruleReason = true
+	}
+	if len(extras.Metadata) > 0 {
+		if out.FlagMetadata == nil {
+			out.FlagMetadata = make(map[string]interface{}, len(extras.Metadata))
+		}
+		maps.Copy(out.FlagMetadata, extras.Metadata)
+	}
 	return true
 }
 
@@ -184,8 +228,8 @@ func decodeBinaryOrError(ctx context.Context, inst *wasmInstance, code uint32, f
 		ErrorMessage: fmt.Sprintf("binary result %#x does not fit the variant table", code)}
 }
 
-// readBinaryMessage copies the error message of the instance's last binary
-// result (a module-owned buffer: not freed).
+// readBinaryMessage copies the message (an error message or resolve extras)
+// of the instance's last binary result (a module-owned buffer: not freed).
 func readBinaryMessage(ctx context.Context, inst *wasmInstance) (string, bool) {
 	packed, err := inst.call(ctx, inst.binMessageFn)
 	if err != nil {

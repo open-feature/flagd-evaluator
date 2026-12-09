@@ -89,9 +89,12 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	if werr != nil {
 		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
 	}
+	// Reasons never decide the outcome on their own: a targeting rule's
+	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
+	// still a successful result.
 	switch {
-	case res.Reason == ReasonDisabled:
-		// The core also sets FLAG_NOT_FOUND on disabled flags; a disabled flag
+	case res.Reason == ReasonDisabled && res.ErrorCode == ErrorFlagNotFound:
+		// The core sets FLAG_NOT_FOUND on disabled flags; a disabled flag
 		// resolves successfully and the caller's default applies (testbed
 		// disabled.feature).
 		return nil, "", ReasonDisabled, ownMetadata(res.FlagMetadata, fresh), false, nil
@@ -106,8 +109,13 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	case res.Variant == "":
 		// No variant (the core's FALLBACK, which the evaluator's results
 		// report as DEFAULT): the flagd-api contract uses ReasonFallback for
-		// "no value, the caller's default applies", so the adapter returns it.
-		return nil, "", ReasonFallback, ownMetadata(res.FlagMetadata, fresh), false, nil
+		// "no value, the caller's default applies", so the adapter returns it,
+		// unless a resolve rule gave its own reason, which is kept.
+		reason := ReasonFallback
+		if res.ruleReason {
+			reason = res.Reason
+		}
+		return nil, "", reason, ownMetadata(res.FlagMetadata, fresh), false, nil
 	}
 	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, fresh), true, nil
 }

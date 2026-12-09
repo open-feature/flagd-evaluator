@@ -118,6 +118,59 @@ func TestFlagdAPIResolvers(t *testing.T) {
 	}
 }
 
+// Rule reasons (resolve) never decide the outcome: a rule reason spelled
+// DISABLED, ERROR or FALLBACK serves the variant, and a null variant without
+// a default variant keeps the rule's reason instead of FALLBACK.
+func TestFlagdAPIResolveReasons(t *testing.T) {
+	const cfg = `{
+  "metadata": {"flagSetId": "set", "version": "1"},
+  "flags": {
+    "disabled-reason": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                        "targeting": {"resolve": ["on", "DISABLED", [["details", "rule"]]]}},
+    "error-reason":    {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                        "targeting": {"resolve": ["on", "ERROR"]}},
+    "fallback-reason": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                        "targeting": {"resolve": ["on", "FALLBACK"]}},
+    "policy":          {"state": "ENABLED", "variants": {"on": true, "off": false},
+                        "targeting": {"resolve": [null, "OFF_BY_POLICY", [["details", "policy"]]]}},
+    "no-reason":       {"state": "ENABLED", "variants": {"on": true, "off": false},
+                        "targeting": {"resolve": [null, null, [["details", "none"]]]}},
+    "disabled":        {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}}
+  }
+}`
+	for _, m := range apiModes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newAPIEvaluator(t, m.opts...)
+			if err := e.SetFlags(cfg); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			set := map[string]any{"flagSetId": "set", "version": "1"}
+			with := func(details string) map[string]any {
+				return map[string]any{"flagSetId": "set", "version": "1", "details": details}
+			}
+			cases := []struct {
+				name string
+				got  res
+				want res
+			}{
+				{"rule reason DISABLED", r(e.ResolveBooleanValue(ctx, "disabled-reason", nil)), res{true, "on", "DISABLED", with("rule"), ""}},
+				{"rule reason ERROR", r(e.ResolveBooleanValue(ctx, "error-reason", nil)), res{true, "on", "ERROR", set, ""}},
+				{"rule reason FALLBACK", r(e.ResolveBooleanValue(ctx, "fallback-reason", nil)), res{true, "on", "FALLBACK", set, ""}},
+				{"null variant, rule reason", r(e.ResolveBooleanValue(ctx, "policy", nil)), res{false, "", "OFF_BY_POLICY", with("policy"), ""}},
+				{"null variant, no rule reason", r(e.ResolveBooleanValue(ctx, "no-reason", nil)), res{false, "", "FALLBACK", with("none"), ""}},
+				{"disabled flag", r(e.ResolveBooleanValue(ctx, "disabled", nil)), res{false, "", "DISABLED", set, ""}},
+				{"rule reason, type mismatch", r(e.ResolveStringValue(ctx, "disabled-reason", nil)), res{"", "on", "ERROR", with("rule"), "TYPE_MISMATCH"}},
+			}
+			for _, c := range cases {
+				if !reflect.DeepEqual(c.got, c.want) {
+					t.Errorf("%s:\n got  %+v\n want %+v", c.name, c.got, c.want)
+				}
+			}
+		})
+	}
+}
+
 func TestFlagdAPIResolutionError(t *testing.T) {
 	e := newAPIEvaluator(t, apiModes[0].opts...)
 	if err := e.SetFlags(configV1); err != nil {
