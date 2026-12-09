@@ -7,7 +7,8 @@ export interface WasmExports {
   alloc: (len: number) => number;
   dealloc: (ptr: number, len: number) => void;
   update_state: (configPtr: number, configLen: number) => bigint;
-  set_validation_mode: (mode: number) => bigint;
+  /** Status: 0 when the mode is set, 1 when the mode is invalid. */
+  set_validation_mode: (mode: number) => number;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */
   evaluate_by_index_bin: (
     flagIndex: number,
@@ -174,6 +175,14 @@ function buildImports(
 }
 
 /** Compile the WASM module once; every instance is instantiated from it. */
+/** Set the validation mode (0 strict, 1 permissive); throws if the module rejects it. */
+export function setValidationMode(wasm: WasmExports, mode: number): void {
+  const status = wasm.set_validation_mode(mode);
+  if (status !== 0) {
+    throw new Error(`Failed to set validation mode ${mode}: invalid mode (status ${status})`);
+  }
+}
+
 export async function compileWasm(wasmPath: string): Promise<WebAssembly.Module> {
   return WebAssembly.compile(readFileSync(wasmPath));
 }

@@ -58,6 +58,17 @@ public class PoolTests
     });
 
     [Fact]
+    public void InvalidValidationModeIsRejected()
+    {
+        using var runtime = new WasmRuntime();
+        using var inst = WasmInstance.Create(runtime, false, false);
+        inst.SetValidationMode(1);
+        inst.SetValidationMode(0);
+        var act = () => inst.SetValidationMode(2);
+        act.Should().Throw<InvalidOperationException>().WithMessage("*invalid mode*");
+    }
+
+    [Fact]
     public void StartsWithMinInstancesSpawnedFromTheSetupSnapshot()
     {
         using var ev = New(cache: false);

@@ -64,7 +64,9 @@ func TestSnapshotGlobals(t *testing.T) {
 		return ptr, uint64(len(b))
 	}
 
-	call("set_validation_mode", 1)
+	if status := call("set_validation_mode", 1); status != 0 {
+		t.Fatalf("set_validation_mode: status %d", status)
+	}
 	cfg, cfgLen := write([]byte(flagConfig("A")))
 	packed := call("update_state", cfg, cfgLen)
 	call("dealloc", cfg, cfgLen)

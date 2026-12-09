@@ -885,3 +885,23 @@ if e.GetFlagSetMetadata() != nil {
 t.Errorf("expected GetFlagSetMetadata() to return nil, got %v", e.GetFlagSetMetadata())
 }
 }
+
+// set_validation_mode returns a status: 0 for a valid mode, 1 for an invalid
+// one, which setValidationMode reports as an error.
+func TestSetValidationModeStatus(t *testing.T) {
+	e := newTestEvaluator(t)
+	inst, err := e.instantiate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.module.Close(e.ctx)
+	fn := inst.module.ExportedFunction("set_validation_mode")
+	for _, mode := range []uint64{0, 1} {
+		if err := setValidationMode(e.ctx, fn, mode); err != nil {
+			t.Errorf("mode %d: %v", mode, err)
+		}
+	}
+	if err := setValidationMode(e.ctx, fn, 2); err == nil {
+		t.Error("mode 2: no error, want an invalid mode error")
+	}
+}

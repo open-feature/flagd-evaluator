@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
 import type { EvaluationResult } from "../src/evaluator.js";
 import { serializeContext, serializeFilteredContext } from "../src/context.js";
-import { unpackPtrLen } from "../src/wasm-runtime.js";
+import { compileWasm, instantiate, setValidationMode, unpackPtrLen } from "../src/wasm-runtime.js";
 import { buildBinaryTable, decodeBinaryResult } from "../src/binary-result.js";
 import type { VariantTableEntry } from "../src/binary-result.js";
 import type { WasmExports } from "../src/wasm-runtime.js";
@@ -266,5 +266,16 @@ describe("WASM memory codec", () => {
     }
     expect(wasm.memory.buffer.byteLength).toBeGreaterThanOrEqual(sizeBefore);
     expect(ev.evaluateFlag("targeted-access", SMALL)).toEqual(before);
+  });
+});
+
+describe("set_validation_mode", () => {
+  it("returns status 0 for a valid mode and rejects an invalid one", async () => {
+    const wasm = instantiate(await compileWasm(WASM_PATH));
+    expect(wasm.set_validation_mode(0)).toBe(0);
+    expect(wasm.set_validation_mode(1)).toBe(0);
+    expect(wasm.set_validation_mode(2)).toBe(1);
+    expect(() => setValidationMode(wasm, 1)).not.toThrow();
+    expect(() => setValidationMode(wasm, 2)).toThrow(/invalid mode/);
   });
 });
