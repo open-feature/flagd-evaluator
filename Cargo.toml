@@ -73,6 +73,10 @@ harness = false
 name = "unified"
 harness = false
 
+[[bench]]
+name = "binary"
+harness = false
+
 [profile.release]
 # opt-level 3 + one codegen unit: half the WASM size of opt-level 2 with 16
 # units, and the same speed or faster on wazero, Endive and Endive Redline.

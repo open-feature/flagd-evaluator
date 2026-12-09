@@ -16,7 +16,8 @@
 //! The hash covers everything evaluation reads, so a stale hit is impossible.
 
 use crate::binary_result::BinaryResult;
-use crate::evaluator::{sorted_variant_names, FlagEvaluator, ValidationMode};
+use crate::binary_result::HAS_MESSAGE;
+use crate::evaluator::{BinaryPlan, FlagEvaluator, ValidationMode};
 use crate::model::FeatureFlag;
 use crate::operators::engine;
 use crate::types::{ErrorCode, EvaluationResult};
@@ -184,10 +185,10 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     }
 }
 
-/// A compiled flag with its sorted variant names (for binary results).
+/// A compiled flag with its binary result plan.
 struct CachedFlag {
     flag: FeatureFlag,
-    variant_names: Box<[String]>,
+    plan: BinaryPlan,
 }
 
 struct Cache {
@@ -217,13 +218,19 @@ pub fn eval_cached(hash: u64, context: &str) -> Option<EvaluationResult> {
 
 /// [`eval_cached`] as a binary result (see [`crate::binary_result`]).
 pub fn eval_cached_bin(hash: u64, context: &str) -> Option<BinaryResult> {
+    let mut message = String::new();
+    let code = eval_cached_into(hash, context, &mut message)?;
+    Some(with_message(code, message))
+}
+
+/// [`eval_cached_bin`] writing the message, if any, into `message`.
+pub(crate) fn eval_cached_into(hash: u64, context: &str, message: &mut String) -> Option<u32> {
     CACHE.with(|c| {
         let c = c.borrow();
-        let cached = c.flags.get(&hash)?.clone();
-        let key = cached.flag.key.as_deref().unwrap_or("");
+        let cached = c.flags.get(&hash)?;
         Some(
             c.evaluator
-                .evaluate_detached_bin(&cached.flag, key, &cached.variant_names, context),
+                .evaluate_plan_into(&cached.plan, context, message),
         )
     })
 }
@@ -243,17 +250,39 @@ pub fn eval_compile(hash: u64, payload: &str, context: &str) -> EvaluationResult
 
 /// [`eval_compile`] as a binary result (see [`crate::binary_result`]).
 pub fn eval_compile_bin(hash: u64, payload: &str, context: &str) -> BinaryResult {
+    let mut message = String::new();
+    let code = eval_compile_into(hash, payload, context, &mut message);
+    with_message(code, message)
+}
+
+/// [`eval_compile_bin`] writing the message, if any, into `message`.
+pub(crate) fn eval_compile_into(
+    hash: u64,
+    payload: &str,
+    context: &str,
+    message: &mut String,
+) -> u32 {
     match compile(hash, payload) {
         Ok(cached) => CACHE.with(|c| {
-            let key = cached.flag.key.as_deref().unwrap_or("");
-            c.borrow().evaluator.evaluate_detached_bin(
-                &cached.flag,
-                key,
-                &cached.variant_names,
-                context,
-            )
+            c.borrow()
+                .evaluator
+                .evaluate_plan_into(&cached.plan, context, message)
         }),
-        Err(e) => BinaryResult::from_variantless(e),
+        Err(e) => {
+            let result = BinaryResult::from_variantless(e);
+            if let Some(m) = &result.message {
+                message.push_str(m);
+            }
+            result.code
+        }
+    }
+}
+
+/// A [`BinaryResult`] of a code and the message written for it.
+fn with_message(code: u32, message: String) -> BinaryResult {
+    BinaryResult {
+        code,
+        message: (code & HAS_MESSAGE != 0).then_some(message),
     }
 }
 
@@ -287,11 +316,9 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<CachedFlag>, EvaluationResult
             }
         }
     }
-    let variant_names = sorted_variant_names(&flag);
-    let cached = Arc::new(CachedFlag {
-        flag,
-        variant_names,
-    });
+    let key = flag.key.as_deref().unwrap_or("");
+    let plan = BinaryPlan::new(engine(), &flag, key);
+    let cached = Arc::new(CachedFlag { flag, plan });
     CACHE.with(|c| c.borrow_mut().flags.insert(hash, cached.clone()));
     Ok(cached)
 }

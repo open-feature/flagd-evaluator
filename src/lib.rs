@@ -383,30 +383,34 @@ thread_local! {
     static BINARY_MESSAGE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Returns a binary result's code and keeps its message for
-/// [`binary_result_message`].
-fn finish_binary(result: binary_result::BinaryResult) -> u32 {
+/// Runs a binary evaluation: `f` returns the code and writes the message, if
+/// any, into the [`binary_result_message`] buffer (cleared first, reused
+/// across calls). A panic becomes a GENERAL error.
+fn run_binary(f: impl FnOnce(&mut String) -> u32) -> u32 {
+    init_panic_hook();
     BINARY_MESSAGE.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
-        if let Some(message) = &result.message {
-            m.push_str(message);
-        }
-    });
-    result.code
+        let message = &mut *m;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(message))).unwrap_or_else(|_| {
+            let e = binary_result::BinaryResult::error(
+                &ResolutionReason::Error,
+                &ErrorCode::General,
+                "Evaluation panic".to_string(),
+            );
+            emit_binary(&e, &mut m)
+        })
+    })
 }
 
-/// Runs a binary evaluation, turning a panic into a GENERAL error.
-fn run_binary(f: impl FnOnce() -> binary_result::BinaryResult + std::panic::UnwindSafe) -> u32 {
-    init_panic_hook();
-    let result = std::panic::catch_unwind(f).unwrap_or_else(|_| {
-        binary_result::BinaryResult::error(
-            &ResolutionReason::Error,
-            &ErrorCode::General,
-            "Evaluation panic".to_string(),
-        )
-    });
-    finish_binary(result)
+/// Writes a [`binary_result::BinaryResult`]: its message into `message`,
+/// replacing what was written; returns its code.
+fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u32 {
+    message.clear();
+    if let Some(m) = &result.message {
+        message.push_str(m);
+    }
+    result.code
 }
 
 /// Evaluates a feature flag by numeric index and returns a binary result.
@@ -432,21 +436,26 @@ pub extern "C" fn evaluate_by_index_bin(
     context_ptr: *const u8,
     context_len: u32,
 ) -> u32 {
-    run_binary(|| {
+    run_binary(|message| {
         wasm_evaluator::with_evaluator(|eval| {
             if eval.get_state().is_none() {
-                return binary_result::BinaryResult::error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::FlagNotFound,
-                    "Flag state not initialized. Call update_state first.".to_string(),
+                return emit_binary(
+                    &binary_result::BinaryResult::error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::FlagNotFound,
+                        "Flag state not initialized. Call update_state first.".to_string(),
+                    ),
+                    message,
                 );
             }
             // SAFETY: The caller guarantees valid memory regions
             let context = match unsafe { context_from_memory(context_ptr, context_len) } {
                 Ok(v) => v,
-                Err(e) => return binary_result::BinaryResult::from_variantless(e),
+                Err(e) => {
+                    return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
+                }
             };
-            eval.evaluate_flag_by_index_bin(flag_index, context)
+            eval.evaluate_by_index_into(flag_index, context, message)
         })
     })
 }
@@ -531,16 +540,15 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn eval_cached_bin(hash: u64, context_ptr: *const u8, context_len: u32) -> u32 {
-    run_binary(|| {
+    run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
         let context = match unsafe { context_from_memory(context_ptr, context_len) } {
             Ok(v) => v,
-            Err(e) => return binary_result::BinaryResult::from_variantless(e),
+            Err(e) => {
+                return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
+            }
         };
-        compile_cache::eval_cached_bin(hash, context).unwrap_or(binary_result::BinaryResult {
-            code: binary_result::CACHE_MISS,
-            message: None,
-        })
+        compile_cache::eval_cached_into(hash, context, message).unwrap_or(binary_result::CACHE_MISS)
     })
 }
 
@@ -559,24 +567,29 @@ pub extern "C" fn eval_compile_bin(
     context_ptr: *const u8,
     context_len: u32,
 ) -> u32 {
-    run_binary(|| {
+    run_binary(|message| {
         // SAFETY: The caller guarantees valid memory regions
         let payload = match unsafe { memory::str_from_memory(flag_ptr, flag_len) } {
             Ok(s) => s,
             Err(e) => {
-                return binary_result::BinaryResult::error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::ParseError,
-                    format!("Failed to read flag payload: {}", e),
+                return emit_binary(
+                    &binary_result::BinaryResult::error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::ParseError,
+                        format!("Failed to read flag payload: {}", e),
+                    ),
+                    message,
                 )
             }
         };
         // SAFETY: The caller guarantees valid memory regions
         let context = match unsafe { context_from_memory(context_ptr, context_len) } {
             Ok(v) => v,
-            Err(e) => return binary_result::BinaryResult::from_variantless(e),
+            Err(e) => {
+                return emit_binary(&binary_result::BinaryResult::from_variantless(e), message)
+            }
         };
-        compile_cache::eval_compile_bin(hash, payload, context)
+        compile_cache::eval_compile_into(hash, payload, context, message)
     })
 }
 
