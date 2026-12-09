@@ -16,7 +16,10 @@ export const REASON_SHIFT = 24;
 /** Bits 27–29: the error code. */
 export const ERROR_SHIFT = 27;
 export const FIELD_MASK = 0x7;
-/** Bit 30: the result has an error message (`binary_result_message`). */
+/**
+ * Bit 30: the result has a message (`binary_result_message`): the error
+ * message with an error code, the `resolve` extras without one.
+ */
 export const HAS_MESSAGE = 1 << 30;
 
 /** Reason codes 0–5; 6 is unassigned, 7 is not a reason (CACHE_MISS). */
@@ -49,7 +52,8 @@ const METADATA_REASONS = new Set(["STATIC", "DEFAULT", "TARGETING_MATCH", "DISAB
 /**
  * The reason the wrapper reports for a core reason: the core's FALLBACK (no
  * variant, the caller's code default applies) is reported as DEFAULT, as the
- * JS flagd providers report it; every other reason as is.
+ * JS flagd providers report it; every other reason as is. Applies to the base
+ * reason of the code only, never to a `resolve` rule's reason.
  */
 export function publicReason(reason: string): string {
   return reason === "FALLBACK" ? "DEFAULT" : reason;
@@ -99,10 +103,21 @@ export function cloneJson(value: unknown): unknown {
   return out;
 }
 
+/** The extras of a `resolve` result: `{"reason"?, "metadata"?}`. */
+interface ResolveExtras {
+  reason?: unknown;
+  metadata?: unknown;
+}
+
 /**
  * Rebuilds the result a code stands for. `readMessage` is called only when
  * the code has a message. Returns `undefined` for a code that doesn't fit
- * the layout or the table (the caller then uses the JSON path).
+ * the layout or the table, or extras that aren't the documented JSON (the
+ * caller then uses the JSON path).
+ *
+ * A message without an error code is the extras of a `resolve` result: its
+ * reason replaces the reported reason as is, and its metadata is merged over
+ * a copy of the table's.
  */
 export function decodeBinaryResult(
   code: number,
@@ -127,9 +142,31 @@ export function decodeBinaryResult(
     result = { value, variant: flag.names[index], reason: publicReason(reason) };
   }
   if (errorCode !== undefined) result.errorCode = errorCode;
-  if ((code & HAS_MESSAGE) !== 0) result.errorMessage = readMessage();
+  let extras: ResolveExtras | undefined;
+  if ((code & HAS_MESSAGE) !== 0) {
+    if (errorCode !== undefined) {
+      result.errorMessage = readMessage();
+    } else {
+      try {
+        extras = JSON.parse(readMessage()) as ResolveExtras;
+      } catch {
+        return undefined;
+      }
+      if (extras === null || typeof extras !== "object") return undefined;
+    }
+  }
   if (flag.flagMetadata !== undefined && METADATA_REASONS.has(reason)) {
     result.flagMetadata = cloneJson(flag.flagMetadata) as Record<string, unknown>;
+  }
+  if (extras !== undefined) {
+    if (extras.reason !== undefined) {
+      if (typeof extras.reason !== "string") return undefined;
+      result.reason = extras.reason;
+    }
+    if (extras.metadata !== undefined) {
+      if (extras.metadata === null || typeof extras.metadata !== "object") return undefined;
+      result.flagMetadata = { ...result.flagMetadata, ...(extras.metadata as Record<string, unknown>) };
+    }
   }
   return result;
 }

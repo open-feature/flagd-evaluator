@@ -42,7 +42,8 @@ internal static class BinaryResult
     /// <summary>
     /// The reason the wrapper reports for a reason of the core: FALLBACK (no variant determined,
     /// no value, the caller's default applies) is reported as DEFAULT, as .NET Flagd.Core does;
-    /// every other reason as is.
+    /// every other reason as is. Applies to the core's own reasons only, never to a
+    /// <c>resolve</c> rule's reason.
     /// </summary>
     internal static string ReportedReason(string reason) => reason == "FALLBACK" ? "DEFAULT" : reason;
 
@@ -50,8 +51,12 @@ internal static class BinaryResult
         [null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL"];
 
     /// <summary>
-    /// Rebuilds the result. <paramref name="message"/> is called only when the code has an error
-    /// message (bit 30); it must read it before the next evaluation call on the instance.
+    /// Rebuilds the result. <paramref name="message"/> is called only when the code has a message
+    /// (bit 30); it must read it before the next evaluation call on the instance. With an error
+    /// code the message is the error message. Without one it is the extras of a <c>resolve</c>
+    /// result, <c>{"reason":…,"metadata":{…}}</c>: the reason replaces the reported reason as is
+    /// (the base reason in the code is already mapped), and the metadata is merged over a copy of
+    /// the table's.
     /// </summary>
     internal static EvaluationResult Decode(int code, FlagTableEntry entry, Func<string> message)
     {
@@ -75,14 +80,55 @@ internal static class BinaryResult
             result.Variant = entry.Names[index];
             result.Value = entry.Values[index];
         }
-        if ((code & HasMessage) != 0)
+        bool extras = (code & HasMessage) != 0 && error == 0;
+        if ((code & HasMessage) != 0 && error != 0)
             result.ErrorMessage = message();
         // STATIC, DEFAULT, TARGETING_MATCH, DISABLED and FALLBACK carry the metadata (ERROR does
         // not). A copy per result: the caller may mutate the dictionary, as it could the one the
         // JSON path returned.
         if (reason != 4 && entry.Metadata != null)
             result.FlagMetadata = new Dictionary<string, JsonElement>(entry.Metadata);
+        if (extras)
+            ApplyExtras(result, message());
         return result;
+    }
+
+    /// <summary>
+    /// Applies the extras of a <c>resolve</c> result: its reason replaces the result's, its
+    /// metadata is merged over the result's (rule keys win).
+    /// </summary>
+    private static void ApplyExtras(EvaluationResult result, string json)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(json);
+        }
+        catch (JsonException e)
+        {
+            throw new EvaluatorException($"Invalid resolve extras in binary evaluation result: {e.Message}");
+        }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new EvaluatorException("Invalid resolve extras in binary evaluation result: not an object");
+            if (root.TryGetProperty("reason", out var reason))
+            {
+                result.Reason = reason.ValueKind == JsonValueKind.String
+                    ? reason.GetString()!
+                    : throw new EvaluatorException("Invalid resolve extras in binary evaluation result: reason is not a string");
+            }
+            if (root.TryGetProperty("metadata", out var metadata))
+            {
+                if (metadata.ValueKind != JsonValueKind.Object)
+                    throw new EvaluatorException("Invalid resolve extras in binary evaluation result: metadata is not an object");
+                var merged = result.FlagMetadata ?? new Dictionary<string, JsonElement>();
+                foreach (var p in metadata.EnumerateObject())
+                    merged[p.Name] = p.Value.Clone();
+                result.FlagMetadata = merged;
+            }
+        }
     }
 
     /// <summary>

@@ -66,6 +66,19 @@ function loadGolden(): Golden {
 
 const GOLDEN = loadGolden();
 
+/** The reasons the core itself reports; any other is a `resolve` rule's. */
+const CORE_REASONS = new Set(["STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK"]);
+
+/**
+ * The result the wrapper reports for a golden result: the core's own FALLBACK
+ * (never with a variant) as DEFAULT; a rule's reason, FALLBACK included, as is.
+ */
+function reported(expected: EvaluationResult): EvaluationResult {
+  return expected.variant === undefined
+    ? { ...expected, reason: publicReason(expected.reason) }
+    : expected;
+}
+
 function sortKeys(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -98,6 +111,9 @@ describe("binary evaluation result", () => {
     ["an instance spawned from the snapshot", true],
   ])("matches the golden result for every flag and context on %s", (_, spawned) => {
     let checked = 0;
+    // Results whose binary code carried `resolve` extras.
+    let customReasons = 0;
+    let ruleFallbackWithVariant = 0;
     for (const { path, results } of GOLDEN.configs) {
       const file = resolve(ROOT, path);
       if (!existsSync(file)) {
@@ -115,16 +131,20 @@ describe("binary evaluation result", () => {
       for (const [key, expected] of Object.entries(results)) {
         GOLDEN.contexts.forEach((context, i) => {
           const got = binary.evaluateFlag(key, context ?? undefined);
-          // The wrapper reports the core's FALLBACK as DEFAULT.
-          const want = { ...expected[i], reason: publicReason(expected[i].reason) };
+          const want = reported(expected[i]);
           expect(normalized(got), `${path} ${key} ${JSON.stringify(context)}`).toEqual(
             normalized(want),
           );
+          if (!CORE_REASONS.has(got.reason)) customReasons++;
+          if (got.reason === "FALLBACK" && got.variant !== undefined) ruleFallbackWithVariant++;
           checked++;
         });
       }
     }
     expect(checked).toBeGreaterThan(1000);
+    // The extras outcomes occurred on the binary path.
+    expect(customReasons).toBeGreaterThan(0);
+    expect(ruleFallbackWithVariant).toBeGreaterThan(0);
   });
 
   it("answers every flag before the first configuration with the core's error", async () => {
@@ -209,5 +229,49 @@ describe("binary evaluation result", () => {
     ).toEqual({ value: null, reason: "ERROR", errorCode: "PARSE_ERROR", errorMessage: "boom" });
     expect(decodeBinaryResult(0x07ffffff, table[0], message)).toBeUndefined(); // CACHE_MISS
     expect(decodeBinaryResult(5, table[0], message)).toBeUndefined(); // index past the table
+  });
+
+  it("applies the extras of a resolve result", () => {
+    const table = buildBinaryTable([
+      { key: "f", variants: [["off", false], ["on", true]], flagMetadata: { team: "x", details: "flag" } },
+    ]);
+    const extras = (json: string) => () => json;
+    // A rule reason spelled FALLBACK stays FALLBACK; rule metadata wins.
+    expect(
+      decodeBinaryResult(
+        1 | (2 << 24) | HAS_MESSAGE,
+        table[0],
+        extras('{"reason":"FALLBACK","metadata":{"details":"rule","n":0.25}}'),
+      ),
+    ).toEqual({
+      value: true,
+      variant: "on",
+      reason: "FALLBACK",
+      flagMetadata: { team: "x", details: "rule", n: 0.25 },
+    });
+    // A null variant without a default: base FALLBACK, rule reason.
+    expect(
+      decodeBinaryResult(
+        NO_VARIANT | (5 << 24) | HAS_MESSAGE,
+        table[0],
+        extras('{"reason":"OFF_BY_POLICY"}'),
+      ),
+    ).toEqual({ value: null, reason: "OFF_BY_POLICY", flagMetadata: { team: "x", details: "flag" } });
+    // Metadata only: the base reason, with the core's FALLBACK reported as DEFAULT.
+    expect(
+      decodeBinaryResult(
+        NO_VARIANT | (5 << 24) | HAS_MESSAGE,
+        table[0],
+        extras('{"metadata":{"details":"rule"}}'),
+      ),
+    ).toEqual({ value: null, reason: "DEFAULT", flagMetadata: { team: "x", details: "rule" } });
+    // The table's metadata is not changed.
+    expect(table[0].flagMetadata).toEqual({ team: "x", details: "flag" });
+    // A rule reason spelled ERROR is not an error.
+    const error = decodeBinaryResult(1 | (2 << 24) | HAS_MESSAGE, table[0], extras('{"reason":"ERROR"}'));
+    expect(error?.errorCode).toBeUndefined();
+    expect(error?.reason).toBe("ERROR");
+    // Malformed extras.
+    expect(decodeBinaryResult(1 | (2 << 24) | HAS_MESSAGE, table[0], extras("nope"))).toBeUndefined();
   });
 });

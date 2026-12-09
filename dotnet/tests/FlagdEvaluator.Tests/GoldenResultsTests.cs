@@ -28,6 +28,11 @@ public class GoldenResultsTests(ITestOutputHelper output)
         "TARGETING_MATCH/-/variant",
         "ERROR/PARSE_ERROR/no variant",
         "ERROR/GENERAL/no variant",
+        // resolve extras from the edge fixture (the testbed may be absent): a rule reason with
+        // and without a variant, and a rule reason spelled ERROR, which is passed through.
+        "STATIC/-/variant",
+        "OFF_BY_POLICY/-/no variant",
+        "ERROR/-/variant",
     ];
 
     private static string RepoRoot()
@@ -132,10 +137,16 @@ public class GoldenResultsTests(ITestOutputHelper output)
 
             foreach (var (flagName, expectedJson) in results)
             {
-                // The core's FALLBACK is reported as DEFAULT by the wrapper (as .NET Flagd.Core does).
+                // The core's own FALLBACK (never with a variant) is reported as DEFAULT by the
+                // wrapper (as .NET Flagd.Core does); a rule's reason, FALLBACK included, as is.
                 var expected = expectedJson
                     .Select(r => JsonSerializer.Deserialize<EvaluationResult>(r.GetRawText())!)
-                    .Select(r => { r.Reason = r.Reason == "FALLBACK" ? "DEFAULT" : r.Reason; return r; })
+                    .Select(r =>
+                    {
+                        if (r.Variant.Length == 0)
+                            r.Reason = BinaryResult.ReportedReason(r.Reason);
+                        return r;
+                    })
                     .ToList();
                 for (int c = 0; c < contexts.Count; c++)
                 {
@@ -239,5 +250,55 @@ public class GoldenResultsTests(ITestOutputHelper output)
         var second = ev.EvaluateFlag("objects-and-metadata", new() { ["tier"] = "premium" });
         second.FlagMetadata!["owner"].GetString().Should().Be("b");
         second.FlagMetadata.Should().ContainKey("version");
+    }
+
+    [Fact]
+    public void DecodesTheExtrasOfAResolveResult()
+    {
+        var meta = new Dictionary<string, JsonElement>
+        {
+            ["team"] = JsonDocument.Parse("\"x\"").RootElement.Clone(),
+            ["details"] = JsonDocument.Parse("\"flag\"").RootElement.Clone(),
+        };
+        var entry = new FlagTableEntry(["off", "on"],
+            [JsonDocument.Parse("false").RootElement.Clone(), JsonDocument.Parse("true").RootElement.Clone()],
+            meta);
+
+        // A rule reason spelled FALLBACK stays FALLBACK; rule metadata wins over the table's.
+        var r = BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry,
+            () => "{\"reason\":\"FALLBACK\",\"metadata\":{\"details\":\"rule\",\"n\":0.25}}");
+        r.Variant.Should().Be("on");
+        r.Reason.Should().Be("FALLBACK");
+        r.ErrorCode.Should().BeNull();
+        r.ErrorMessage.Should().BeNull();
+        r.FlagMetadata!["details"].GetString().Should().Be("rule");
+        r.FlagMetadata["team"].GetString().Should().Be("x");
+        r.FlagMetadata["n"].GetDouble().Should().Be(0.25);
+        entry.Metadata!["details"].GetString().Should().Be("flag", "the table is unchanged");
+
+        // A null variant without a default: base FALLBACK, rule reason.
+        r = BinaryResult.Decode(BinaryResult.NoVariant | (5 << 24) | BinaryResult.HasMessage, entry,
+            () => "{\"reason\":\"OFF_BY_POLICY\"}");
+        r.Variant.Should().BeEmpty();
+        r.Reason.Should().Be("OFF_BY_POLICY");
+
+        // Metadata only: the base reason, the core's FALLBACK reported as DEFAULT.
+        r = BinaryResult.Decode(BinaryResult.NoVariant | (5 << 24) | BinaryResult.HasMessage, entry,
+            () => "{\"metadata\":{\"details\":\"rule\"}}");
+        r.Reason.Should().Be("DEFAULT");
+        r.FlagMetadata!["details"].GetString().Should().Be("rule");
+
+        // A rule reason spelled ERROR is not an error.
+        r = BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry, () => "{\"reason\":\"ERROR\"}");
+        r.Reason.Should().Be("ERROR");
+        r.ErrorCode.Should().BeNull();
+
+        // An error keeps its message.
+        r = BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (4 << 27) | BinaryResult.HasMessage, entry, () => "boom");
+        r.ErrorMessage.Should().Be("boom");
+        r.FlagMetadata.Should().BeNull();
+
+        var bad = () => BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry, () => "nope");
+        bad.Should().Throw<EvaluatorException>();
     }
 }
