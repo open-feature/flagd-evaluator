@@ -164,7 +164,7 @@ func TestNoVariantReportsDefault(t *testing.T) {
 		"targeted-nodef": {"state": "ENABLED", "variants": {"on": true, "off": false},
 			"targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", null]}}
 	}}`
-	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -661,7 +661,7 @@ func TestTypedEvaluators(t *testing.T) {
 // for the "probe" flag and never a value leaked from a padding flag.
 func TestGenerationGuard(t *testing.T) {
 	// Small pool to increase contention window
-	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolSize(2))
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))
 	if err != nil {
 		t.Fatalf("failed to create evaluator: %v", err)
 	}

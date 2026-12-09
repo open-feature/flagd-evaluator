@@ -33,7 +33,10 @@ type Option func(*evaluatorConfig)
 
 type evaluatorConfig struct {
 	permissiveValidation bool
-	poolSize             int
+	poolMin              int
+	poolMax              int
+	idleTimeout          time.Duration
+	clock                func() int64 // pool clock, monotonic nanoseconds (tests)
 	evaluationTimeout    time.Duration
 	compileCache         bool
 	compileCacheLimit    int
@@ -47,12 +50,31 @@ func WithPermissiveValidation() Option {
 	}
 }
 
-// WithPoolSize sets the number of WASM instances in the evaluation pool.
-// More instances allow more parallel targeting evaluations.
-// Defaults to runtime.NumCPU().
-func WithPoolSize(n int) Option {
+// WithPoolMin sets the number of WASM instances the pool starts with and
+// shrinks back to (default 2). Instances beyond the first are spawned by
+// copying the first one's memory.
+func WithPoolMin(n int) Option {
 	return func(c *evaluatorConfig) {
-		c.poolSize = n
+		c.poolMin = n
+	}
+}
+
+// WithPoolMax sets the largest number of WASM instances (default 4, at least
+// the minimum): the limit of targeting evaluations running in parallel. The
+// pool grows only under sustained contention, when a caller has waited 50 µs
+// for an instance.
+func WithPoolMax(n int) Option {
+	return func(c *evaluatorConfig) {
+		c.poolMax = n
+	}
+}
+
+// WithIdleTimeout sets how long an instance may stay idle before the pool
+// retires it, down to the minimum (default 60 s; checked lazily when
+// instances are returned). A negative value disables shrinking.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(c *evaluatorConfig) {
+		c.idleTimeout = d
 	}
 }
 

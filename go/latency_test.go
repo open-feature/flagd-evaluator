@@ -288,7 +288,7 @@ func TestP99LatencyStabilityConcurrent(t *testing.T) {
 
 	e, err := NewFlagEvaluator(
 		WithPermissiveValidation(),
-		WithPoolSize(numGoroutines),
+		WithPoolMin(numGoroutines), WithPoolMax(numGoroutines),
 		WithEvaluationTimeout(evalTimeout),
 	)
 	if err != nil {

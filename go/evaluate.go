@@ -95,23 +95,38 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		return flagNotFound(snap, flagKey, out), false, nil
 	}
 
-	// Acquire an instance from the pool
-	inst := e.pool.get()
-	defer func() { e.pool.put(inst) }()
-
-	// If an UpdateState completed between cache.Load() and pool acquire,
-	// the snap has stale indices. Reload to match the instance's generation.
-	// (Compile-cache mode: instances carry no state; the snapshot is used as is.)
-	if !e.compileCache && snap.generation != inst.generation {
-		snap = e.cache.Load()
+	// Acquire an instance of the snapshot's generation. If an UpdateState
+	// completed between cache.Load() and the acquire, the instance is newer:
+	// reload the snapshot, whose indices match it. If one completes after the
+	// acquire, the instance is older: return it (the pool retires it) and
+	// take another. (Compile-cache mode: every generation has the same image.)
+	inst, err := e.pool.get()
+	if err != nil {
+		return nil, false, err
+	}
+	if inst.image != snap.image {
+		for {
+			snap = e.cache.Load()
+			if inst.image == snap.image {
+				break
+			}
+			e.pool.put(inst)
+			if inst, err = e.pool.get(); err != nil {
+				return nil, false, err
+			}
+		}
 		// Re-check pre-eval cache — flag may now be static, or gone
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
+			e.pool.put(inst)
 			return cached, false, nil
 		}
 		if _, ok := snap.flagIndex[flagKey]; !ok {
+			e.pool.put(inst)
 			return flagNotFound(snap, flagKey, out), false, nil
 		}
 	}
+	// A trapped instance is retired here, never pooled.
+	defer func() { e.pool.put(inst) }()
 
 	// Serialize the context into the instance's reusable scratch buffer:
 	// filtered to the flag's required keys when they are known, else in full.
@@ -181,6 +196,7 @@ func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *E
 func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint32, flag *binaryFlag, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			inst.trapped = true
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()

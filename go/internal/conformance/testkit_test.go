@@ -40,7 +40,7 @@ func TestFlagdAPITestkit(t *testing.T) {
 	// The testbed's flag files contain flags that break the flagd schema on
 	// purpose (operators with wrong arguments, a negative fractional weight)
 	// to test errors at evaluation time; flagd/core loads them too.
-	common := []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithPoolSize(1)}
+	common := []flagdevaluator.Option{flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithPoolMin(1), flagdevaluator.WithPoolMax(1)}
 	for _, mode := range modes {
 		t.Run(mode.name, func(t *testing.T) {
 			// The testkit calls the factory once per scenario. Compiling the

@@ -72,12 +72,18 @@ func loadGolden(t *testing.T) goldenFile {
 
 func TestGoldenResults(t *testing.T) {
 	golden := loadGolden(t)
+	// The spawned modes retire every instance after each configuration, so
+	// every evaluation runs on an instance spawned from the snapshot (a
+	// copy of the loading instance's memory, or of the setup instance's).
 	modes := []struct {
-		name string
-		opts []Option
+		name    string
+		opts    []Option
+		respawn bool
 	}{
-		{"stateful", []Option{WithPermissiveValidation(), WithPoolSize(1)}},
-		{"compile-cache", []Option{WithPermissiveValidation(), WithPoolSize(1), WithCompileCache()}},
+		{"stateful", []Option{WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1)}, false},
+		{"compile-cache", []Option{WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache()}, false},
+		{"stateful-spawned", []Option{WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1)}, true},
+		{"compile-cache-spawned", []Option{WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache()}, true},
 	}
 	for _, m := range modes {
 		t.Run(m.name, func(t *testing.T) {
@@ -94,6 +100,9 @@ func TestGoldenResults(t *testing.T) {
 				}
 				if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
 					t.Fatalf("%s: update failed: %+v %v", cfg.Path, r, err)
+				}
+				if m.respawn {
+					retireAll(t, e)
 				}
 				keys := make([]string, 0, len(cfg.Results))
 				for k := range cfg.Results {
@@ -136,7 +145,7 @@ func normalized(r *EvaluationResult) EvaluationResult {
 
 // Before the first configuration, every flag is an error, as in the module.
 func TestEvaluateBeforeUpdate(t *testing.T) {
-	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -159,7 +168,7 @@ func TestFullContextEnrichment(t *testing.T) {
 	    {"==": [{"var": "$flagd.flagKey"}, "whole"]},
 	    {"==": [{"var": "targetingKey"}, ""]},
 	    {"==": [{"var": {"cat": ["x"]}}, "\"q\""]}]}, "yes", "no"]}}}}`
-	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -190,7 +199,7 @@ func TestFilteredContextEnrichment(t *testing.T) {
 	    {">": [{"var": "$flagd.timestamp"}, 1700000000]},
 	    {"==": [{"var": "targetingKey"}, ""]},
 	    {"==": [{"var": "$flagdUser"}, "u"]}]}, "yes", "no"]}}}}`
-	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -218,7 +227,7 @@ func TestBinaryResultCallerOwned(t *testing.T) {
 	const cfg = `{"metadata": {"set": "s"}, "flags": {"o": {"state": "ENABLED", "defaultVariant": "a",
 	  "variants": {"a": {"k": [1, {"x": "y"}]}, "b": {"k": []}}, "metadata": {"owner": "team"},
 	  "targeting": {"if": [{"==": [{"var": "v"}, 1]}, "b", null]}}}}`
-	for _, opts := range [][]Option{{WithPoolSize(1)}, {WithPoolSize(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)

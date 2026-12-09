@@ -1,0 +1,172 @@
+package evaluator
+
+import (
+	"fmt"
+
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+)
+
+// wasmPageSize is the WebAssembly page size in bytes.
+const wasmPageSize = 65536
+
+// recycleFactor: an instance returned with more than recycleFactor times the
+// generation's recycle reference (cacheSnapshot.recyclePages) in memory pages
+// is retired instead of pooled (WASM memory never shrinks; retiring is the
+// only way to give it back).
+const recycleFactor = 2
+
+// image is the memory snapshot instances of a generation are spawned from:
+// the linear memory of an idle instance right after a successful
+// update_state (stateful mode) or after setup (compile-cache mode, and
+// stateful mode before the first configuration).
+//
+// It is all the state an instance has between calls. The module's only
+// mutable global is __stack_pointer, which is back at its initial value
+// whenever no call is running (TestSnapshotGlobals checks both); tables are
+// never written.
+type image struct {
+	mem           []byte // memory up to its last non-zero byte (at least the initial memory)
+	pages         uint32 // memory size in pages
+	contextBufPtr uint32 // the instance's pre-allocated context buffer
+}
+
+// takeImage snapshots an idle instance's memory.
+func takeImage(inst *wasmInstance, initialBytes uint32) (*image, error) {
+	mem := inst.module.Memory()
+	size := mem.Size()
+	view, ok := mem.Read(0, size)
+	if !ok {
+		return nil, fmt.Errorf("failed to read instance memory (%d bytes)", size)
+	}
+	// A fresh instance's memory is zero past its data segments, which lie
+	// in the initial memory: the trailing zeros need no copy.
+	n := len(view)
+	for n > int(initialBytes) && view[n-1] == 0 {
+		n--
+	}
+	return &image{
+		mem:           append([]byte(nil), view[:n]...),
+		pages:         size / wasmPageSize,
+		contextBufPtr: inst.contextBufPtr,
+	}, nil
+}
+
+// instantiate creates a module instance and binds its exports.
+func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
+	name := fmt.Sprintf("flagd_evaluator_%d", e.instanceSeq.Add(1))
+	mod, err := e.rt.InstantiateModule(e.ctx, e.compiled,
+		wazero.NewModuleConfig().WithName(name))
+	if err != nil {
+		return nil, fmt.Errorf("failed to instantiate module %q: %w", name, err)
+	}
+	inst := &wasmInstance{
+		module:           mod,
+		allocFn:          mod.ExportedFunction("alloc"),
+		deallocFn:        mod.ExportedFunction("dealloc"),
+		updateStateFn:    mod.ExportedFunction("update_state"),
+		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
+		variantTableFn:   mod.ExportedFunction("variant_table"),
+		binMessageFn:     mod.ExportedFunction("binary_result_message"),
+	}
+	required := []api.Function{inst.allocFn, inst.deallocFn, inst.updateStateFn,
+		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn}
+	if e.compileCache {
+		inst.prepareFn = mod.ExportedFunction("prepare_flags")
+		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
+		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
+		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
+		inst.cacheLenFn = mod.ExportedFunction("cache_len")
+		required = append(required, inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn)
+	}
+	for _, fn := range required {
+		if fn == nil {
+			mod.Close(e.ctx)
+			return nil, fmt.Errorf("WASM module missing required exports")
+		}
+	}
+	return inst, nil
+}
+
+// setupInstance creates the first instance: it allocates the context buffer
+// and sets the validation mode. Every later instance is spawned from its
+// image.
+func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
+	inst, err := e.instantiate()
+	if err != nil {
+		return nil, err
+	}
+	results, err := inst.allocFn.Call(e.ctx, maxContextSize)
+	if err != nil {
+		inst.module.Close(e.ctx)
+		return nil, fmt.Errorf("failed to allocate context buffer: %w", err)
+	}
+	inst.contextBufPtr = uint32(results[0])
+
+	if setValidationFn := inst.module.ExportedFunction("set_validation_mode"); setValidationFn != nil {
+		mode := uint64(0) // strict
+		if e.permissiveValidation {
+			mode = 1
+		}
+		if _, err := setValidationFn.Call(e.ctx, mode); err != nil {
+			inst.module.Close(e.ctx)
+			return nil, fmt.Errorf("failed to set validation mode: %w", err)
+		}
+	}
+	return inst, nil
+}
+
+// spawnFrom creates an instance at img's generation: instantiate, grow the
+// memory to the image's size and copy the image in. No parsing, no
+// validation.
+func (e *FlagEvaluator) spawnFrom(img *image) (*wasmInstance, error) {
+	inst, err := e.instantiate()
+	if err != nil {
+		return nil, err
+	}
+	mem := inst.module.Memory()
+	if have := mem.Size() / wasmPageSize; have < img.pages {
+		if _, ok := mem.Grow(img.pages - have); !ok {
+			inst.module.Close(e.ctx)
+			return nil, fmt.Errorf("failed to grow instance memory to %d pages", img.pages)
+		}
+	}
+	if !mem.Write(0, img.mem) {
+		inst.module.Close(e.ctx)
+		return nil, fmt.Errorf("failed to write the memory snapshot (%d bytes)", len(img.mem))
+	}
+	inst.image = img
+	inst.contextBufPtr = img.contextBufPtr
+	return inst, nil
+}
+
+// closeInstance closes an instance's module.
+func (e *FlagEvaluator) closeInstance(inst *wasmInstance) {
+	if inst.module != nil {
+		inst.module.Close(e.ctx)
+	}
+}
+
+// evaluatorSource is the evaluator's instanceSource.
+type evaluatorSource struct{ e *FlagEvaluator }
+
+func (s evaluatorSource) spawn() (*wasmInstance, error) {
+	return s.e.spawnFrom(s.e.cache.Load().image)
+}
+
+func (s evaluatorSource) retire(inst *wasmInstance) {
+	s.e.retired.Add(1)
+	s.e.closeInstance(inst)
+}
+
+func (s evaluatorSource) current(inst *wasmInstance) bool {
+	return inst.image == s.e.cache.Load().image
+}
+
+func (s evaluatorSource) reusable(inst *wasmInstance) bool {
+	snap := s.e.cache.Load()
+	if inst.trapped || inst.image != snap.image {
+		return false
+	}
+	return uint64(inst.module.Memory().Size()) <= recycleFactor*wasmPageSize*uint64(snap.recyclePages)
+}

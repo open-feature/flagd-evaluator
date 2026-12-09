@@ -25,12 +25,12 @@ const cacheTestConfig = `{
 }`
 
 func TestCompileCacheMatchesStateful(t *testing.T) {
-	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolSize(2))
+	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stateful.Close()
-	cached, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolSize(2), WithCompileCache())
+	cached, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -69,12 +69,14 @@ func writeToPreallocBuffer(mod api.Module, bufPtr, bufSize uint32, data []byte) 
 const callStackSize = 8
 
 // call invokes fn with the instance's reusable stack and returns the first
-// result (0 for functions without results). Unlike api.Function.Call it does
+// result (0 for functions without results). A failed call (a trap) marks the
+// instance trapped: its memory may be mid-operation, so the pool retires it. Unlike api.Function.Call it does
 // not allocate. The instance must be exclusively held by the caller.
 func (inst *wasmInstance) call(ctx context.Context, fn api.Function, params ...uint64) (uint64, error) {
 	stack := inst.stack[:]
 	copy(stack, params)
 	if err := fn.CallWithStack(ctx, stack); err != nil {
+		inst.trapped = true
 		return 0, err
 	}
 	return stack[0], nil
@@ -105,4 +107,14 @@ func (inst *wasmInstance) keepScratch(b []byte) {
 	} else {
 		inst.ctxScratch = nil
 	}
+}
+
+// write allocates instance memory and writes data to it, like writeToWasm.
+// A failure marks the instance trapped.
+func (inst *wasmInstance) write(ctx context.Context, data []byte) (uint32, uint32, error) {
+	ptr, n, err := writeToWasm(ctx, inst.module, inst.allocFn, data)
+	if err != nil {
+		inst.trapped = true
+	}
+	return ptr, n, err
 }

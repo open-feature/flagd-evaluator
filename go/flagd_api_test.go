@@ -24,7 +24,7 @@ var apiModes = []struct {
 
 func newAPIEvaluator(t testing.TB, opts ...evaluator.Option) *evaluator.FlagEvaluator {
 	t.Helper()
-	e, err := evaluator.NewFlagEvaluator(append(opts, evaluator.WithPoolSize(4))...)
+	e, err := evaluator.NewFlagEvaluator(append(opts, evaluator.WithPoolMin(4), evaluator.WithPoolMax(4))...)
 	if err != nil {
 		t.Fatal(err)
 	}
