@@ -115,6 +115,36 @@ var knownDifferences = []knownDifference{
 	},
 	{
 		specBacked: false,
+		why: "Arithmetic (+ - * / %) on a context value the context lacks: the core takes null as 0 (JSON Logic); " +
+			"evaluator.JSON fails with PARSE_ERROR. Proven equal to evaluator.JSON with those values set to 0 " +
+			"(and targetingKey=\"\" where the context has none, see above). The testbed scenarios always set them.",
+		match: func(c diffCase) bool {
+			vars := arithmeticVars[c.key]
+			if c.json.Code != "PARSE_ERROR" || len(vars) == 0 {
+				return false
+			}
+			withZeros := map[string]any{}
+			for k, v := range c.evalCtx {
+				withZeros[k] = v
+			}
+			for _, v := range vars {
+				if _, ok := c.evalCtx[v]; ok {
+					return false
+				}
+				withZeros[v] = 0
+			}
+			if reflect.DeepEqual(c.rejson(withZeros), c.ad) {
+				return true
+			}
+			if _, ok := c.evalCtx["targetingKey"]; ok {
+				return false
+			}
+			withZeros["targetingKey"] = ""
+			return reflect.DeepEqual(c.rejson(withZeros), c.ad)
+		},
+	},
+	{
+		specBacked: false,
 		why: "sem_ver '^' with a pre-release (1.0.0-beta vs ^1): the core applies semver range rules " +
 			"(1.0.0-beta < 1.0.0, no match); evaluator.JSON compares the major version only (match), which is " +
 			"what the custom-operations spec text says ('^' = match major version). No testbed scenario covers it.",
@@ -122,6 +152,22 @@ var knownDifferences = []knownDifference{
 			return c.key == "semver-partial-version-flag" && c.evalCtx["version"] == "1.0.0-beta"
 		},
 	},
+}
+
+// arithmeticVars: the context values the testbed's arithmetic rules compute
+// with, per flag (evaluator/flags/jsonlogic-operators-flags.json and the
+// computed-weight fractional flags of testkit-flags.json).
+var arithmeticVars = map[string][]string{
+	"add-flag":                          {"x"},
+	"sub-flag":                          {"x"},
+	"mul-flag":                          {"x"},
+	"div-flag":                          {"x"},
+	"mod-flag":                          {"x"},
+	"coerce-plus-flag":                  {"x"},
+	"fractional-arithmetic-weight-flag": {"now"},
+	"fractional-float-weight-flag":      {"total"},
+	"fractional-computed-negative-weight-flag":      {"a", "b"},
+	"fractional-all-computed-negative-weights-flag": {"a", "b"},
 }
 
 var modes = []struct {

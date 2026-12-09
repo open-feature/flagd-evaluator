@@ -9,6 +9,7 @@ use flagd_evaluator::compile_cache;
 use flagd_evaluator::{EvaluationResult, FlagEvaluator, ValidationMode};
 use serde_json::{json, Map, Value};
 use std::fs;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TS: i64 = 1_700_000_000;
@@ -58,13 +59,16 @@ fn pairs(flag_key: &str) -> Vec<(String, String)> {
 }
 
 fn configs() -> Vec<(String, String)> {
-    let mut paths: Vec<_> = fs::read_dir("testbed/flags")
-        .expect("testbed checked out")
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    paths.sort();
-    paths.push("testbed/evaluator/flags/testkit-flags.json".into());
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in ["testbed/flags", "testbed/evaluator/flags"] {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .expect("testbed checked out")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        paths.extend(files);
+    }
     paths.push("tests/fixtures/binary-result-edge-flags.json".into());
     paths
         .into_iter()
