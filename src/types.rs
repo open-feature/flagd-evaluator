@@ -19,8 +19,10 @@ use std::collections::HashMap;
 /// | `FALLBACK` | no variant: the flag has no default variant and targeting (if any) selected none; no value, the caller's code default applies |
 /// | `DISABLED` | the flag is disabled |
 /// | `ERROR` | an error, with an [`ErrorCode`]: flag not found (`FLAG_NOT_FOUND`), a variant that is not in `variants`, a type mismatch, a targeting error |
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+///
+/// A `resolve` targeting result may replace the reason with a free-form one
+/// ([`ResolutionReason::Custom`]).
+#[derive(Debug, Clone, PartialEq)]
 pub enum ResolutionReason {
     /// The resolved value is the default variant of a flag without targeting.
     Static,
@@ -38,6 +40,51 @@ pub enum ResolutionReason {
     /// variant; the caller uses its code default (see
     /// [`EvaluationResult::no_variant`]).
     Fallback,
+    /// The reason a targeting rule gave with `resolve`, passed through as
+    /// is. It never changes the outcome, even when it is spelled like a
+    /// standard reason (`Custom("DISABLED")` is a successful result): the
+    /// value, variant and error code don't depend on it.
+    Custom(String),
+}
+
+impl ResolutionReason {
+    /// The reason as it is serialized: `STATIC`, `DEFAULT`, ..., or the
+    /// custom reason's text.
+    pub fn as_str(&self) -> &str {
+        match self {
+            ResolutionReason::Static => "STATIC",
+            ResolutionReason::Default => "DEFAULT",
+            ResolutionReason::TargetingMatch => "TARGETING_MATCH",
+            ResolutionReason::Disabled => "DISABLED",
+            ResolutionReason::Error => "ERROR",
+            ResolutionReason::Fallback => "FALLBACK",
+            ResolutionReason::Custom(reason) => reason,
+        }
+    }
+}
+
+impl Serialize for ResolutionReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// The standard names become their variants and any other text
+/// [`ResolutionReason::Custom`], so a custom reason spelled like a standard
+/// one doesn't round-trip: compare serialized reasons as strings.
+impl<'de> Deserialize<'de> for ResolutionReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let reason = String::deserialize(deserializer)?;
+        Ok(match reason.as_str() {
+            "STATIC" => ResolutionReason::Static,
+            "DEFAULT" => ResolutionReason::Default,
+            "TARGETING_MATCH" => ResolutionReason::TargetingMatch,
+            "DISABLED" => ResolutionReason::Disabled,
+            "ERROR" => ResolutionReason::Error,
+            "FALLBACK" => ResolutionReason::Fallback,
+            _ => ResolutionReason::Custom(reason),
+        })
+    }
 }
 
 /// Error codes matching the flagd provider specification.
@@ -343,5 +390,23 @@ mod tests {
             let parsed: Value = serde_json::from_str(&json_str).unwrap();
             assert_eq!(parsed["reason"], expected_reason);
         }
+    }
+
+    #[test]
+    fn custom_reasons_serialize_as_their_text() {
+        let reason = ResolutionReason::Custom("ALLOWLIST".into());
+        assert_eq!(serde_json::to_value(&reason).unwrap(), json!("ALLOWLIST"));
+        let back: ResolutionReason = serde_json::from_value(json!("ALLOWLIST")).unwrap();
+        assert_eq!(back, reason);
+        let standard: ResolutionReason = serde_json::from_value(json!("DISABLED")).unwrap();
+        assert_eq!(standard, ResolutionReason::Disabled);
+        assert_eq!(
+            serde_json::to_value(ResolutionReason::Custom("DISABLED".into())).unwrap(),
+            json!("DISABLED")
+        );
+        assert_ne!(
+            ResolutionReason::Custom("DISABLED".into()),
+            ResolutionReason::Disabled
+        );
     }
 }

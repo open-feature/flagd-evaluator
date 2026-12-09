@@ -29,14 +29,20 @@ Each suite runs with `filter_run_and_exit` and `fail_on_skipped`: a failed step,
 
 ## Exclusions
 
-Scenarios are excluded by tag only. `EXCLUDED_TAGS` in `gherkin_tests.rs` lists each excluded tag
-with its reason:
+Scenarios are excluded by tag. `EXCLUDED_TAGS` in `gherkin_tests.rs` lists each excluded tag with
+its reason:
 
 - `@grace`, `@metadata-change`: provider lifecycle (connection loss, change events), not evaluation
-- `@resolve`: the `resolve` operator (a variant with a custom reason and rule metadata) is not
-  implemented in the core
 - `@fractional-v1`, `@fractional-v2`: bucketing vectors of superseded fractional algorithms; the
   evaluator implements v3 (deterministic CBOR, flagd#2011), whose `@fractional-v3` vectors run
+
+Known deviations are excluded by feature file and scenario name. `EXCLUDED_SCENARIOS` lists each
+with its reason:
+
+- `targeting.feature`, "Resolve with a non-finite computed number in metadata falls back to the
+  default variant" (2 example runs): both examples divide JSON integers by zero, which datalogic-rs
+  fails regardless of its `division_by_zero` setting, so the rule errors (ERROR/PARSE_ERROR) before
+  `resolve` sees a non-finite number
 
 ## Running the Tests
 

@@ -13,6 +13,7 @@
 //! - `FractionalOperator`: Percentage-based bucket assignment for A/B testing
 //! - `SemVerOperator`: Semantic version comparison
 //! - `StartsWithOperator` / `EndsWithOperator`: string prefix/suffix tests
+//! - `ResolveOperator`: a terminal targeting result with a reason and metadata
 //!
 //! ## Module Organization
 //!
@@ -20,15 +21,18 @@
 //! - `cbor.rs`: Deterministic CBOR encoding of fractional bucketing inputs
 //! - `common.rs`: `starts_with` / `ends_with`
 //! - `fractional.rs`: Fractional/percentage-based bucket assignment
+//! - `resolve.rs`: The `resolve` operator
 //! - `sem_ver.rs`: Semantic version comparison
 
 pub mod cbor;
 mod common;
 pub mod fractional;
+pub(crate) mod resolve;
 mod sem_ver;
 
 pub use common::{EndsWithOperator, StartsWithOperator};
 pub use fractional::FractionalOperator;
+pub use resolve::ResolveOperator;
 pub use sem_ver::{SemVer, SemVerOperator};
 
 use datalogic_rs::Engine;
@@ -46,6 +50,7 @@ fn build_engine() -> Engine {
         .add_operator("sem_ver", SemVerOperator)
         .add_operator("starts_with", StartsWithOperator)
         .add_operator("ends_with", EndsWithOperator)
+        .add_operator("resolve", ResolveOperator)
         .build()
 }
 
@@ -90,6 +95,7 @@ pub fn get_evaluator() -> FlagdLogic {
 /// - `fractional`: For A/B testing bucket assignment
 /// - `sem_ver`: For semantic version comparison
 /// - `starts_with` / `ends_with`: string prefix/suffix tests
+/// - `resolve`: a terminal targeting result with a reason and metadata
 ///
 /// # Example
 ///

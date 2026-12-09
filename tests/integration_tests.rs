@@ -1740,3 +1740,243 @@ fn test_strict_mode_accepts_spec_fractional_forms() {
         .unwrap();
     assert!(!response.success, "a negative literal weight is invalid");
 }
+
+/// The `resolve` operator through the evaluator: schema validation, reasons
+/// that never drive the outcome, metadata merging, and the binary result.
+mod resolve_operator {
+    use flagd_evaluator::binary_result::{self, HAS_MESSAGE};
+    use flagd_evaluator::{ErrorCode, FlagEvaluator, ResolutionReason, ValidationMode};
+    use serde_json::{json, Value};
+    use std::fs;
+
+    const TS: i64 = 1_700_000_000;
+
+    fn load(mode: ValidationMode, config: &Value) -> FlagEvaluator {
+        let mut ev = FlagEvaluator::new(mode);
+        let response = ev.update_state(&config.to_string()).unwrap();
+        assert!(response.success, "{:?}", response.error);
+        ev
+    }
+
+    fn flag(targeting: Value) -> Value {
+        json!({
+            "metadata": {"flagSetId": "set", "version": "1", "team": "set"},
+            "flags": {"f": {
+                "state": "ENABLED",
+                "variants": {"on": "on", "off": "off"},
+                "defaultVariant": "off",
+                "metadata": {"owner": "flag"},
+                "targeting": targeting
+            }}
+        })
+    }
+
+    /// The testbed's `resolve` flags (with the `$evaluators` they reference) load
+    /// in strict mode. Other flags of `custom-ops.json` (some `sem_ver` and
+    /// `starts_with` forms) are outside this schema, so only the `resolve-*`
+    /// flags are taken.
+    #[test]
+    fn testbed_resolve_flags_load_in_strict_mode() {
+        for path in [
+            "testbed/flags/custom-ops.json",
+            "testbed/flags/selector-resolve-metadata.json",
+        ] {
+            let mut config: Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            let flags = config["flags"].as_object_mut().unwrap();
+            flags.retain(|key, _| key.starts_with("resolve-"));
+            assert!(!flags.is_empty(), "{path}");
+            let mut ev = FlagEvaluator::new(ValidationMode::Strict);
+            let response = ev.update_state(&config.to_string()).unwrap();
+            assert!(response.success, "{path}: {:?}", response.error);
+        }
+    }
+
+    #[test]
+    fn strict_mode_rejects_misplaced_or_malformed_resolve() {
+        for targeting in [
+            // Consumed by another operator.
+            json!({"==": [{"resolve": ["on"]}, "on"]}),
+            // Too many arguments.
+            json!({"resolve": ["on", "R", [], "x"]}),
+            // A literal reserved metadata key.
+            json!({"resolve": ["on", "R", [["flagSetId", "x"]]]}),
+            // A literal non-string reason.
+            json!({"resolve": ["on", 1]}),
+        ] {
+            let mut ev = FlagEvaluator::new(ValidationMode::Strict);
+            let response = ev.update_state(&flag(targeting.clone()).to_string());
+            let rejected = match response {
+                Ok(r) => !r.success,
+                Err(_) => true,
+            };
+            assert!(rejected, "{targeting} was accepted");
+        }
+    }
+
+    /// Reasons are free-form: a standard name never changes the value, the
+    /// variant, the error code or the rule metadata (testbed#448's "reserved
+    /// reason" values included).
+    #[test]
+    fn reasons_never_drive_the_outcome() {
+        for reason in [
+            "STATIC",
+            "DEFAULT",
+            "TARGETING_MATCH",
+            "DISABLED",
+            "ERROR",
+            "FALLBACK",
+            "UNKNOWN",
+            "SPLIT",
+            "CACHED",
+        ] {
+            let ev = load(
+                ValidationMode::Permissive,
+                &flag(json!({"resolve": ["on", reason, [["details", "rule"]]]})),
+            );
+            for result in [
+                ev.evaluate_flag("f", json!({})),
+                ev.evaluate_string("f", json!({})),
+            ] {
+                assert_eq!(result.value, json!("on"), "{reason}");
+                assert_eq!(result.variant.as_deref(), Some("on"), "{reason}");
+                assert_eq!(result.error_code, None, "{reason}");
+                assert_eq!(result.error_message, None, "{reason}");
+                assert_eq!(result.reason, ResolutionReason::Custom(reason.into()));
+                assert_eq!(result.reason.as_str(), reason);
+                let metadata = result.flag_metadata.unwrap();
+                assert_eq!(metadata["details"], json!("rule"), "{reason}");
+                assert_eq!(metadata["owner"], json!("flag"), "{reason}");
+                assert_eq!(metadata["flagSetId"], json!("set"), "{reason}");
+            }
+            // The type check still runs for a rule reason spelled DISABLED or
+            // FALLBACK.
+            let mismatch = ev.evaluate_bool("f", json!({}));
+            assert_eq!(
+                mismatch.error_code,
+                Some(ErrorCode::TypeMismatch),
+                "{reason}"
+            );
+            assert_eq!(mismatch.reason, ResolutionReason::Error);
+        }
+    }
+
+    #[test]
+    fn a_null_variant_keeps_its_fallback_with_the_rule_reason_and_metadata() {
+        let ev = load(
+            ValidationMode::Permissive,
+            &flag(json!({"resolve": [null, "OFF_BY_POLICY", [["details", "policy"]]]})),
+        );
+        let result = ev.evaluate_flag("f", json!({}));
+        assert_eq!(result.value, json!("off"));
+        assert_eq!(result.variant.as_deref(), Some("off"));
+        assert_eq!(
+            result.reason,
+            ResolutionReason::Custom("OFF_BY_POLICY".into())
+        );
+        assert_eq!(result.flag_metadata.unwrap()["details"], json!("policy"));
+
+        let no_default = json!({"flags": {"f": {
+            "state": "ENABLED",
+            "variants": {"on": "on"},
+            "targeting": {"resolve": [null, "FALLBACK"]}
+        }}});
+        let ev = load(ValidationMode::Permissive, &no_default);
+        let result = ev.evaluate_flag("f", json!({}));
+        assert_eq!(result.value, Value::Null);
+        assert_eq!(result.variant, None);
+        assert_eq!(result.error_code, None);
+        assert_eq!(result.reason, ResolutionReason::Custom("FALLBACK".into()));
+    }
+
+    #[test]
+    fn a_missing_or_empty_variant_is_general_without_extras() {
+        for (targeting, default) in [
+            (json!({"resolve": ["nope", "R", [["details", "x"]]]}), true),
+            (json!({"resolve": ["", "R", [["details", "x"]]]}), true),
+            (json!({"resolve": ["", "R"]}), false),
+        ] {
+            let mut config = flag(targeting.clone());
+            if !default {
+                config["flags"]["f"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("defaultVariant");
+            }
+            let ev = load(ValidationMode::Permissive, &config);
+            let result = ev.evaluate_flag("f", json!({}));
+            assert_eq!(result.reason, ResolutionReason::Error, "{targeting}");
+            assert_eq!(result.error_code, Some(ErrorCode::General), "{targeting}");
+            assert_eq!(result.flag_metadata, None, "{targeting}");
+            let bin = ev.evaluate_flag_by_index_bin(0, "{}", TS);
+            let error = (bin.code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK;
+            assert_eq!(error, 4, "{targeting}");
+            assert_eq!(bin.message, result.error_message, "{targeting}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_call_falls_back_without_extras() {
+        let ev = load(
+            ValidationMode::Permissive,
+            &flag(json!({"resolve": ["on", {"var": "r"}, [["details", "x"]]]})),
+        );
+        let result = ev.evaluate_flag("f", json!({"r": 1}));
+        assert_eq!(result.reason, ResolutionReason::Default);
+        assert_eq!(result.variant.as_deref(), Some("off"));
+        let metadata = result.flag_metadata.unwrap();
+        assert!(!metadata.contains_key("details"));
+        let bin = ev.evaluate_flag_by_index_bin(0, r#"{"r": 1}"#, TS);
+        assert_eq!(bin.code & HAS_MESSAGE, 0);
+    }
+
+    /// A `resolve` without a reason or metadata has the binary code of the plain
+    /// string: the common path is unchanged.
+    #[test]
+    fn a_bare_resolve_has_the_plain_code() {
+        for (bare, plain) in [
+            (json!({"resolve": ["on"]}), json!("on")),
+            (json!({"resolve": ["on", null, []]}), json!("on")),
+            (
+                json!({"resolve": [null]}),
+                json!({"if": [false, "on", null]}),
+            ),
+            (
+                json!({"if": [{"var": "x"}, {"resolve": ["on", ""]}, "off"]}),
+                json!({"if": [{"var": "x"}, "on", "off"]}),
+            ),
+        ] {
+            let a = load(ValidationMode::Permissive, &flag(bare.clone()));
+            let b = load(ValidationMode::Permissive, &flag(plain));
+            for context in ["{}", r#"{"x": true}"#] {
+                let ra = a.evaluate_flag_by_index_bin(0, context, TS);
+                let rb = b.evaluate_flag_by_index_bin(0, context, TS);
+                assert_eq!(ra, rb, "{bare} {context}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_binary_extras_carry_the_rule_reason_and_metadata() {
+        let ev = load(
+            ValidationMode::Permissive,
+            &flag(json!({"resolve": ["on", "ALLOWLIST", [["details", "x"], ["n", 0.25]]]})),
+        );
+        let bin = ev.evaluate_flag_by_index_bin(0, "{}", TS);
+        assert_ne!(bin.code & HAS_MESSAGE, 0);
+        assert_eq!(
+            (bin.code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK,
+            0
+        );
+        assert_eq!(
+            (bin.code >> binary_result::REASON_SHIFT) & binary_result::FIELD_MASK,
+            2,
+            "the base reason is TARGETING_MATCH"
+        );
+        let extras: Value = serde_json::from_str(bin.message.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            extras,
+            json!({"reason": "ALLOWLIST", "metadata": {"details": "x", "n": 0.25}})
+        );
+    }
+}

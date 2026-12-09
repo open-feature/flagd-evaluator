@@ -139,6 +139,16 @@ fn golden_results_are_current() {
     );
 }
 
+/// The reasons the core itself reports; any other is a `resolve` rule's.
+const STANDARD_REASONS: [&str; 6] = [
+    "STATIC",
+    "DEFAULT",
+    "TARGETING_MATCH",
+    "DISABLED",
+    "ERROR",
+    "FALLBACK",
+];
+
 /// The golden results cover every outcome a wrapper must rebuild, so the
 /// wrappers' tests can't pass vacuously.
 #[test]
@@ -148,9 +158,15 @@ fn golden_results_cover_every_outcome() {
     let mut count = 0;
     for line in &golden[1..] {
         let result = &line["result"];
+        let reason = result["reason"].as_str().unwrap();
         outcomes.insert(format!(
             "{}/{}/{}/{}",
-            result["reason"].as_str().unwrap(),
+            // A `resolve` rule's own reason.
+            if STANDARD_REASONS.contains(&reason) {
+                reason
+            } else {
+                "CUSTOM"
+            },
             result["errorCode"].as_str().unwrap_or("-"),
             if result.get("variant").is_some() {
                 "variant"
@@ -175,6 +191,17 @@ fn golden_results_cover_every_outcome() {
         "ERROR/PARSE_ERROR/none/-",
         "ERROR/GENERAL/none/-",
         "ERROR/FLAG_NOT_FOUND/none/metadata",
+        // `resolve` results with a rule reason and/or rule metadata: the
+        // binary result's extras.
+        "CUSTOM/-/variant/-",
+        "CUSTOM/-/variant/metadata",
+        "CUSTOM/-/none/-",
+        "CUSTOM/-/none/metadata",
+        "DISABLED/-/variant/metadata",
+        "FALLBACK/-/variant/metadata",
+        "ERROR/-/variant/metadata",
+        "DEFAULT/-/variant/metadata",
+        "FALLBACK/-/none/metadata",
     ] {
         assert!(
             outcomes.contains(expected),

@@ -25,5 +25,8 @@
   },
   {"version": "3.1.0", "color": "blue", "user": {"name": "bob"}},
   {"version": "not-a-version", "num": 5, "color": null, "tier": ["premium"]},
-  {"targetingKey": "abc", "hashing_input": "x", "missing_key": "y", "version": "v1.0.0"}
+  {"targetingKey": "abc", "hashing_input": "x", "missing_key": "y", "version": "v1.0.0"},
+  {"targetingKey": "some-targeting-key", "cohort": "beta", "customerId": "customer-b", "reason": "DISABLED", "hits": 1, "total": 4},
+  {"cohort": "treatment", "customerId": "customer-a", "reason": "FALLBACK", "variant": "on"},
+  {"pick": {"resolve": ["on", "INJECTED"]}}
 ]
