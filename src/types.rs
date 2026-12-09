@@ -9,25 +9,34 @@ use std::collections::HashMap;
 
 /// The reason for the evaluation result.
 ///
-/// These reasons match the flagd provider specification for evaluation results.
+/// The reasons and their meaning match the flagd-api (`github.com/open-feature/flagd/api`):
+///
+/// | Reason | When |
+/// |---|---|
+/// | `STATIC` | no targeting, the default variant is used |
+/// | `TARGETING_MATCH` | targeting selected a variant |
+/// | `DEFAULT` | targeting returned `null`, the default variant is used |
+/// | `FALLBACK` | no variant: the flag has no default variant and targeting (if any) selected none; no value, the caller's code default applies |
+/// | `DISABLED` | the flag is disabled |
+/// | `ERROR` | an error, with an [`ErrorCode`]: flag not found (`FLAG_NOT_FOUND`), a variant that is not in `variants`, a type mismatch, a targeting error |
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ResolutionReason {
-    /// The resolved value is statically configured (no targeting rules exist).
+    /// The resolved value is the default variant of a flag without targeting.
     Static,
-    /// The resolved value uses the default variant because targeting didn't match.
+    /// The resolved value is the default variant because targeting returned `null`.
     Default,
     /// The resolved value is the result of a successful targeting rule match.
     TargetingMatch,
-    /// The flag is disabled, returning the default variant.
+    /// The flag is disabled.
     Disabled,
-    /// An error occurred during evaluation.
+    /// An error occurred; the result's [`ErrorCode`] says which (an unknown
+    /// flag is `FLAG_NOT_FOUND`).
     Error,
-    /// The flag was not found in the configuration.
-    FlagNotFound,
-    /// No longer returned by the evaluator: a flag without a default variant
-    /// resolves with [`ResolutionReason::Default`] and no value
-    /// (see [`EvaluationResult::no_variant`]). Kept for compatibility.
+    /// No variant could be determined: the flag has no default variant and
+    /// targeting (if any) selected none. The result has no value and no
+    /// variant; the caller uses its code default (see
+    /// [`EvaluationResult::no_variant`]).
     Fallback,
 }
 
@@ -152,12 +161,12 @@ impl EvaluationResult {
         }
     }
 
-    /// Creates a flag not found result.
+    /// Creates a flag not found result: reason ERROR, error code FLAG_NOT_FOUND.
     pub fn flag_not_found(flag_key: &str) -> Self {
         Self {
             value: Value::Null,
             variant: None,
-            reason: ResolutionReason::FlagNotFound,
+            reason: ResolutionReason::Error,
             error_code: Some(ErrorCode::FlagNotFound),
             error_message: Some(format!("Flag '{}' not found in configuration", flag_key)),
             flag_metadata: None,
@@ -165,7 +174,7 @@ impl EvaluationResult {
     }
 
     /// Creates a result without a variant, for a flag without a default
-    /// variant whose targeting (if any) did not select one: reason DEFAULT,
+    /// variant whose targeting (if any) did not select one: reason FALLBACK,
     /// value `null`, no error. The caller uses its code default, as the flagd
     /// spec requires (flag definitions: `defaultVariant` may be null or
     /// omitted, in which case the code default is used).
@@ -173,29 +182,9 @@ impl EvaluationResult {
         Self {
             value: Value::Null,
             variant: None,
-            reason: ResolutionReason::Default,
+            reason: ResolutionReason::Fallback,
             error_code: None,
             error_message: None,
-            flag_metadata: None,
-        }
-    }
-
-    /// Creates a fallback result.
-    ///
-    /// This is used when no defaultVariant is set, signaling the client
-    /// to use its code-defined default value. The FALLBACK reason provides
-    /// more semantic information than ERROR, though consumers may map this
-    /// to FLAG_NOT_FOUND for compatibility.
-    pub fn fallback(flag_key: &str) -> Self {
-        Self {
-            value: Value::Null,
-            variant: None,
-            reason: ResolutionReason::Fallback,
-            error_code: Some(ErrorCode::FlagNotFound),
-            error_message: Some(format!(
-                "Flag '{}' has no default variant defined, will use code default",
-                flag_key
-            )),
             flag_metadata: None,
         }
     }
@@ -266,17 +255,18 @@ mod tests {
     #[test]
     fn test_flag_not_found() {
         let result = EvaluationResult::flag_not_found("missing-flag");
-        assert_eq!(result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
         assert!(result.error_message.unwrap().contains("missing-flag"));
     }
 
     #[test]
-    fn test_fallback() {
-        let result = EvaluationResult::fallback("my-flag");
+    fn test_no_variant() {
+        let result = EvaluationResult::no_variant();
         assert_eq!(result.reason, ResolutionReason::Fallback);
-        assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
-        assert!(result.error_message.unwrap().contains("my-flag"));
+        assert_eq!(result.value, Value::Null);
+        assert!(result.variant.is_none());
+        assert!(result.error_code.is_none());
     }
 
     #[test]
@@ -344,8 +334,8 @@ mod tests {
                 EvaluationResult::error(ErrorCode::General, "error"),
                 "ERROR",
             ),
-            (EvaluationResult::flag_not_found("test"), "FLAG_NOT_FOUND"),
-            (EvaluationResult::fallback("test"), "FALLBACK"),
+            (EvaluationResult::flag_not_found("test"), "ERROR"),
+            (EvaluationResult::no_variant(), "FALLBACK"),
         ];
 
         for (result, expected_reason) in test_cases {

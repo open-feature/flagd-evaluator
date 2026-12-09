@@ -844,7 +844,7 @@ mod tests {
         evaluator.update_state(config).unwrap();
 
         let result = evaluator.evaluate_flag("nonexistentFlag", json!({}));
-        assert_eq!(result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
     }
 
@@ -1092,7 +1092,7 @@ mod tests {
         evaluator.update_state(config).unwrap();
 
         let result = evaluator.evaluate_string("stringFlag", json!({}));
-        assert_eq!(result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(result.reason, ResolutionReason::Error);
     }
 
     #[test]
@@ -1175,19 +1175,19 @@ mod tests {
         evaluator.update_state(config).unwrap();
 
         let bool_result = evaluator.evaluate_bool("missingFlag", json!({}));
-        assert_eq!(bool_result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(bool_result.reason, ResolutionReason::Error);
 
         let string_result = evaluator.evaluate_string("missingFlag", json!({}));
-        assert_eq!(string_result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(string_result.reason, ResolutionReason::Error);
 
         let int_result = evaluator.evaluate_int("missingFlag", json!({}));
-        assert_eq!(int_result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(int_result.reason, ResolutionReason::Error);
 
         let float_result = evaluator.evaluate_float("missingFlag", json!({}));
-        assert_eq!(float_result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(float_result.reason, ResolutionReason::Error);
 
         let object_result = evaluator.evaluate_object("missingFlag", json!({}));
-        assert_eq!(object_result.reason, ResolutionReason::FlagNotFound);
+        assert_eq!(object_result.reason, ResolutionReason::Error);
     }
 
     #[test]

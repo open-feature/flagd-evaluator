@@ -163,7 +163,7 @@ fn indexed_binary_results_match_json_results() {
     for expected in [
         "Static/None/true",
         "Default/None/true",
-        "Default/None/false",
+        "Fallback/None/false",
         "TargetingMatch/None/true",
         "Disabled/Some(FlagNotFound)/false",
         "Error/Some(ParseError)/false",

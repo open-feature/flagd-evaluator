@@ -1668,11 +1668,11 @@ fn test_fractional_boundary_hashes_do_not_panic() {
     }
 }
 
-/// A flag without a default variant resolves with reason DEFAULT, no value
+/// A flag without a default variant resolves with reason FALLBACK, no value
 /// and no error, so the caller uses its code default (flagd spec), also
 /// through the typed API.
 #[test]
-fn test_no_default_variant_resolves_default_without_value() {
+fn test_no_default_variant_resolves_fallback_without_value() {
     use flagd_evaluator::types::ResolutionReason;
     use flagd_evaluator::{FlagEvaluator, ValidationMode};
     use serde_json::json;
@@ -1693,7 +1693,7 @@ fn test_no_default_variant_resolves_default_without_value() {
 
     for (key, context) in [("static", json!({})), ("targeted", json!({"x": 2}))] {
         let result = evaluator.evaluate_bool(key, context);
-        assert_eq!(result.reason, ResolutionReason::Default, "{key}");
+        assert_eq!(result.reason, ResolutionReason::Fallback, "{key}");
         assert_eq!(result.value, serde_json::Value::Null, "{key}");
         assert_eq!(result.variant, None, "{key}");
         assert_eq!(result.error_code, None, "{key}");
