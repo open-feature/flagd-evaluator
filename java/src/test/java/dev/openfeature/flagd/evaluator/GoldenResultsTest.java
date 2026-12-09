@@ -41,7 +41,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * flag files, the evaluator flag files, {@code tests/fixtures/binary-result-edge-flags.json},
  * plus an unknown key) is evaluated against no context and every context of the golden file, in
  * both evaluation modes (index and compile cache) and on both backends (Redline native code and
- * the bytecode fallback), through the {@link EvaluationContext} and the raw-JSON entry points. The
+ * the bytecode fallback), on the instance that loaded the configuration and on one spawned from
+ * the generation's memory copy, through the {@link EvaluationContext} and the raw-JSON entry points. The
  * results must equal the core's field for field; metadata is compared as a map. The testbed
  * configurations need the flagd-testbed submodule ({@code git submodule update --init testbed});
  * without it, the test runs over the edge-case fixture alone.
@@ -51,9 +52,10 @@ class GoldenResultsTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Path ROOT = Paths.get("..").toAbsolutePath().normalize();
 
-    @ParameterizedTest(name = "compileCache={0}, bytecode={1}")
-    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void matchesTheGoldenResultForEveryFlagAndContext(boolean compileCache, boolean bytecode)
+    @ParameterizedTest(name = "compileCache={0}, bytecode={1}, spawned={2}")
+    @CsvSource({"false, false, false", "true, false, false", "false, true, false", "true, true, false",
+            "false, false, true", "true, false, true"})
+    void matchesTheGoldenResultForEveryFlagAndContext(boolean compileCache, boolean bytecode, boolean spawned)
             throws Exception {
         JsonNode golden = loadGolden();
         List<Map<String, Object>> contexts = MAPPER.convertValue(golden.get("contexts"),
@@ -69,6 +71,11 @@ class GoldenResultsTest {
                     continue;
                 }
                 evaluator.updateState(new String(Files.readAllBytes(path), StandardCharsets.UTF_8));
+                if (spawned) {
+                    // Serve from an instance spawned from the generation's memory copy, not from
+                    // the instance that loaded the configuration.
+                    evaluator.respawnAll();
+                }
                 Iterator<Map.Entry<String, JsonNode>> flags = config.get("results").fields();
                 while (flags.hasNext()) {
                     Map.Entry<String, JsonNode> flag = flags.next();
@@ -288,7 +295,7 @@ class GoldenResultsTest {
     private static FlagEvaluator evaluator(boolean compileCache, boolean bytecode) {
         return FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
-                .poolSize(1)
+                .poolMin(1).poolMax(1)
                 .compileCache(compileCache)
                 .bytecode(bytecode)
                 .build();

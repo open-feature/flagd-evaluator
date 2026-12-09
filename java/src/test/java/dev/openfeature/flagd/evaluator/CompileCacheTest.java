@@ -83,7 +83,7 @@ class CompileCacheTest {
     private static FlagEvaluator create(boolean cache, int poolSize, int limit, boolean permissive) {
         return FlagEvaluator.builder()
                 .validationMode(permissive ? FlagEvaluator.ValidationMode.PERMISSIVE : FlagEvaluator.ValidationMode.STRICT)
-                .poolSize(poolSize)
+                .poolMin(poolSize).poolMax(poolSize)
                 .compileCache(cache)
                 .compileCacheLimit(limit)
                 .build();
@@ -246,7 +246,7 @@ class CompileCacheTest {
     }
 
     @Test
-    void updateClearsInstanceCachesLazily() throws Exception {
+    void updateStartsInstancesWithEmptyCaches() throws Exception {
         stateful.updateState(CONFIG);
         cached.updateState(CONFIG);
         cached.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[0]);
@@ -254,10 +254,10 @@ class CompileCacheTest {
 
         stateful.updateState(NEXT_CONFIG);
         cached.updateState(NEXT_CONFIG);
-        // Instances are not touched by the update itself ...
-        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+        // The previous generation's instances are retired: the new ones have empty caches ...
+        assertThat(cached.compileCacheCount()).isZero();
 
-        // ... each clears its cache on its next use, then compiles the new definition.
+        // ... and each compiles the new definition on first use.
         cached.evaluateOnEveryInstance(List.of("targeted"), CONTEXTS[1]);
         assertThat(cached.compileCacheCount()).isEqualTo(2);
         assertThat(cached.evaluateFlag(Boolean.class, "targeted", CONTEXTS[1]).getVariant()).isEqualTo("granted");

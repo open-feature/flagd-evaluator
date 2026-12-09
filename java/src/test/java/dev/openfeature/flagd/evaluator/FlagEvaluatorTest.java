@@ -575,7 +575,7 @@ class FlagEvaluatorTest {
     @Test
     void testPoolSize1() throws EvaluatorException {
         // Regression: single-instance pool still works correctly
-        FlagEvaluator singlePool = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE, 1);
+        FlagEvaluator singlePool = FlagEvaluator.builder().validationMode(FlagEvaluator.ValidationMode.PERMISSIVE).poolMin(1).poolMax(1).build();
         try {
             assertThat(singlePool.getPoolSize()).isEqualTo(1);
 
@@ -602,8 +602,8 @@ class FlagEvaluatorTest {
     }
 
     @Test
-    void testPoolSizeMatchesConstructorArg() {
-        FlagEvaluator customPool = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE, 4);
+    void testPoolSizeMatchesPoolMin() {
+        FlagEvaluator customPool = FlagEvaluator.builder().validationMode(FlagEvaluator.ValidationMode.PERMISSIVE).poolMin(4).poolMax(4).build();
         try {
             assertThat(customPool.getPoolSize()).isEqualTo(4);
         } finally {
