@@ -16,6 +16,7 @@ use serde_json::{Map, Value as JsonValue, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 thread_local! {
     /// Evaluation arena, reused across evaluations on this thread and reset
@@ -87,6 +88,125 @@ enum Resolution<'f> {
     Error(ErrorCode, String),
 }
 
+/// What a flag's binary result needs, prepared when the flag is loaded
+/// (#135): evaluating then takes no flag lookup by key, no variant name or
+/// value clones and no message unless the result has one. Only the code and,
+/// for an error, its message are produced.
+pub(crate) struct BinaryPlan {
+    /// The flag key (messages, `$flagd.flagKey` enrichment).
+    key: Box<str>,
+    /// The flag's variant names, sorted: a variant's position is its index in
+    /// the code (see [`FlagEvaluator::variant_table`]).
+    variant_names: Box<[String]>,
+    rule: PlanRule,
+}
+
+/// How a [`BinaryPlan`] resolves.
+enum PlanRule {
+    /// The result doesn't depend on the context: a disabled flag, a flag
+    /// without targeting, or a rule that doesn't compile.
+    Fixed(BinaryResult),
+    /// A compiled targeting rule.
+    Targeting {
+        logic: Arc<Logic>,
+        /// The result when the rule returns `null`: the default variant.
+        on_null: BinaryResult,
+        /// The result when the rule returns an empty variant name.
+        on_empty: BinaryResult,
+    },
+}
+
+impl BinaryPlan {
+    /// The plan of `flag`: every outcome that doesn't depend on the context
+    /// is resolved here, with the same decisions as [`FlagEvaluator::resolve_flag`].
+    pub(crate) fn new(engine: &Engine, flag: &FeatureFlag, flag_key: &str) -> Self {
+        Self::with_names(engine, flag, flag_key, sorted_variant_names(flag))
+    }
+
+    /// [`Self::new`] given the flag's sorted variant names.
+    fn with_names(
+        engine: &Engine,
+        flag: &FeatureFlag,
+        flag_key: &str,
+        variant_names: Box<[String]>,
+    ) -> Self {
+        let encode =
+            |resolution| FlagEvaluator::encode_resolution(resolution, flag_key, &variant_names);
+        let rule = if flag.state == "DISABLED" {
+            PlanRule::Fixed(encode(Resolution::Disabled))
+        } else {
+            match &flag.targeting {
+                None => PlanRule::Fixed(encode(FlagEvaluator::resolve_default(
+                    flag,
+                    ResolutionReason::Static,
+                ))),
+                Some(JsonValue::Object(map)) if map.is_empty() => PlanRule::Fixed(encode(
+                    FlagEvaluator::resolve_default(flag, ResolutionReason::Static),
+                )),
+                Some(targeting) => {
+                    let logic = match &flag.compiled_targeting {
+                        Some(logic) => Ok(logic.clone()),
+                        // Not compiled at load: compiling fails the same way
+                        // on every evaluation, so it is done once here.
+                        None => engine.compile_arc(targeting).map_err(|e| e.to_string()),
+                    };
+                    match logic {
+                        Ok(logic) => PlanRule::Targeting {
+                            logic,
+                            on_null: encode(FlagEvaluator::resolve_default(
+                                flag,
+                                ResolutionReason::Default,
+                            )),
+                            on_empty: match flag.default_variant.as_deref() {
+                                None | Some("") => encode(Resolution::NoVariant),
+                                Some(_) => encode(Resolution::Error(
+                                    ErrorCode::General,
+                                    format!(
+                                        "Targeting rule returned empty variant name for flag '{}'",
+                                        flag_key
+                                    ),
+                                )),
+                            },
+                        },
+                        Err(e) => PlanRule::Fixed(encode(Resolution::Error(
+                            ErrorCode::ParseError,
+                            format!("Evaluation error: {}", e),
+                        ))),
+                    }
+                }
+            }
+        };
+        Self {
+            key: flag_key.into(),
+            variant_names,
+            rule,
+        }
+    }
+}
+
+/// Writes a precomputed binary result: its code, and its message into `message`.
+fn emit(result: &BinaryResult, message: &mut String) -> u32 {
+    if let Some(m) = &result.message {
+        message.push_str(m);
+    }
+    result.code
+}
+
+/// Writes an error result without a variant: the code, and `text` into `message`.
+fn emit_error(
+    reason: &ResolutionReason,
+    error: &ErrorCode,
+    text: std::fmt::Arguments<'_>,
+    message: &mut String,
+) -> u32 {
+    use std::fmt::Write;
+    let _ = message.write_fmt(text);
+    binary_result::NO_VARIANT
+        | (binary_result::reason_code(reason) << binary_result::REASON_SHIFT)
+        | (binary_result::error_code(Some(error)) << binary_result::ERROR_SHIFT)
+        | binary_result::HAS_MESSAGE
+}
+
 /// Validation mode determines how validation errors are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationMode {
@@ -134,9 +254,9 @@ pub struct FlagEvaluator {
     /// Top-level context keys each targeting flag reads (always including
     /// `targetingKey`). Flags missing from the map need the full context.
     required_context_keys: HashMap<String, Box<[String]>>,
-    /// Variant names per flag index, sorted: the variant index of a binary
-    /// result is the position in this list (see [`Self::variant_table`]).
-    variant_names: Vec<Box<[String]>>,
+    /// Binary result plan per flag index (sorted variant names and the
+    /// outcomes that don't depend on the context).
+    binary_plans: Vec<BinaryPlan>,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -164,7 +284,7 @@ impl FlagEvaluator {
             logic: create_evaluator(),
             flag_index_map: Vec::new(),
             required_context_keys: HashMap::new(),
-            variant_names: Vec::new(),
+            binary_plans: Vec::new(),
         }
     }
 
@@ -261,10 +381,11 @@ impl FlagEvaluator {
             Some(new_parsing_result.flag_set_metadata.clone())
         };
 
-        // Sorted variant names per flag index, for binary results
-        self.variant_names = index_to_key
+        // Binary result plans per flag index
+        let engine = self.logic.engine();
+        self.binary_plans = index_to_key
             .iter()
-            .map(|key| sorted_variant_names(&new_parsing_result.flags[key]))
+            .map(|key| BinaryPlan::new(engine, &new_parsing_result.flags[key], key))
             .collect();
 
         // Store the index-to-key mapping for evaluate_by_index_bin lookups
@@ -340,7 +461,7 @@ impl FlagEvaluator {
         self.state = None;
         self.flag_index_map.clear();
         self.required_context_keys.clear();
-        self.variant_names.clear();
+        self.binary_plans.clear();
     }
 
     // =========================================================================
@@ -1241,42 +1362,130 @@ impl FlagEvaluator {
     ///
     /// A host rebuilds the result from the code and [`Self::variant_table`].
     pub fn evaluate_flag_by_index_bin(&self, index: u32, context: &str) -> BinaryResult {
+        let mut message = String::new();
+        let code = self.evaluate_by_index_into(index, context, &mut message);
+        BinaryResult {
+            code,
+            message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
+        }
+    }
+
+    /// [`Self::evaluate_flag_by_index_bin`] writing the message, if any, into
+    /// `message` (appended): the WASM export keeps it in a reused buffer.
+    pub(crate) fn evaluate_by_index_into(
+        &self,
+        index: u32,
+        context: &str,
+        message: &mut String,
+    ) -> u32 {
         // The same checks in the same order as `evaluate_flag_by_index_str`.
-        let Some(flag_key) = self.flag_index_map.get(index as usize) else {
-            return BinaryResult::error(
+        let Some(plan) = self.binary_plans.get(index as usize) else {
+            return emit_error(
                 &ResolutionReason::Error,
                 &ErrorCode::FlagNotFound,
-                format!("No flag at index {}", index),
+                format_args!("No flag at index {}", index),
+                message,
             );
         };
+        if self.state.is_none() {
+            // Unreachable: plans exist only with a state. Parse first, as
+            // the JSON path does, so a bad context still reports that.
+            return with_arena(|arena| match parse_context(context, false, arena) {
+                Err(e) => emit(&BinaryResult::from_variantless(e), message),
+                Ok(_) => emit_error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::General,
+                    format_args!("No flag configuration loaded"),
+                    message,
+                ),
+            });
+        }
+        self.evaluate_plan_into(plan, context, message)
+    }
+
+    /// Evaluates a [`BinaryPlan`] against a context given as JSON text
+    /// (enriched unless it carries `$flagd`): the code, and the message, if
+    /// any, appended to `message`.
+    pub(crate) fn evaluate_plan_into(
+        &self,
+        plan: &BinaryPlan,
+        context: &str,
+        message: &mut String,
+    ) -> u32 {
         with_arena(|arena| {
             let (data, needs_enrichment) = match parse_context(context, false, arena) {
                 Ok(parsed) => parsed,
-                Err(e) => return BinaryResult::from_variantless(e),
+                Err(e) => return emit(&BinaryResult::from_variantless(e), message),
             };
-            let Some(state) = &self.state else {
-                return BinaryResult::error(
+            let (logic, on_null, on_empty) = match &plan.rule {
+                PlanRule::Fixed(result) => return emit(result, message),
+                PlanRule::Targeting {
+                    logic,
+                    on_null,
+                    on_empty,
+                } => (logic, on_null, on_empty),
+            };
+            let data = if needs_enrichment {
+                Self::enrich_data(&plan.key, data, arena)
+            } else {
+                data
+            };
+            let selected = match self.logic.engine().evaluate(logic, data, arena) {
+                Ok(selected) => selected,
+                Err(e) => {
+                    return emit_error(
+                        &ResolutionReason::Error,
+                        &ErrorCode::ParseError,
+                        format_args!("Evaluation error: {}", e),
+                        message,
+                    )
+                }
+            };
+            // The selected variant name, as `selected_of` reads it, without
+            // copying a string result.
+            let owned;
+            let name: &str = match selected {
+                DataValue::Null => return emit(on_null, message),
+                DataValue::String(s) => s,
+                other => {
+                    owned = other.to_string();
+                    owned.trim_matches('"')
+                }
+            };
+            if name.is_empty() {
+                return emit(on_empty, message);
+            }
+            match binary_result::variant_index(&plan.variant_names, name) {
+                Some(i) if (i as u32) < binary_result::NO_VARIANT => {
+                    (i as u32)
+                        | (binary_result::reason_code(&ResolutionReason::TargetingMatch)
+                            << binary_result::REASON_SHIFT)
+                }
+                Some(_) => emit_error(
                     &ResolutionReason::Error,
                     &ErrorCode::General,
-                    "No flag configuration loaded".to_string(),
-                );
-            };
-            let Some(flag) = state.flags.get(flag_key.as_str()) else {
-                // Unreachable: every index names a flag of the state.
-                return BinaryResult::error(
-                    &ResolutionReason::FlagNotFound,
-                    &ErrorCode::FlagNotFound,
-                    format!("Flag '{}' not found in configuration", flag_key),
-                );
-            };
-            let resolution =
-                self.resolve_flag(flag, flag_key, Ctx::Data(data, arena), needs_enrichment);
-            Self::encode_resolution(resolution, flag_key, &self.variant_names[index as usize])
+                    format_args!(
+                        "Variant '{}' of flag '{}' has no binary result index",
+                        name, plan.key
+                    ),
+                    message,
+                ),
+                None => emit_error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::General,
+                    format_args!(
+                        "Targeting rule returned variant '{}' which is not defined in flag variants",
+                        name
+                    ),
+                    message,
+                ),
+            }
         })
     }
 
     /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
-    /// sorted variant names (the compile cache keeps them per flag).
+    /// sorted variant names. The compile cache keeps a [`BinaryPlan`] per
+    /// flag instead, which skips this per-call preparation.
     pub fn evaluate_detached_bin(
         &self,
         flag: &FeatureFlag,
@@ -1284,15 +1493,14 @@ impl FlagEvaluator {
         variant_names: &[String],
         context: &str,
     ) -> BinaryResult {
-        with_arena(|arena| {
-            let (data, needs_enrichment) = match parse_context(context, false, arena) {
-                Ok(parsed) => parsed,
-                Err(e) => return BinaryResult::from_variantless(e),
-            };
-            let resolution =
-                self.resolve_flag(flag, flag_key, Ctx::Data(data, arena), needs_enrichment);
-            Self::encode_resolution(resolution, flag_key, variant_names)
-        })
+        let plan =
+            BinaryPlan::with_names(self.logic.engine(), flag, flag_key, variant_names.into());
+        let mut message = String::new();
+        let code = self.evaluate_plan_into(&plan, context, &mut message);
+        BinaryResult {
+            code,
+            message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
+        }
     }
 
     /// The variant table of the current configuration: one entry per flag
@@ -1305,8 +1513,9 @@ impl FlagEvaluator {
         };
         self.flag_index_map
             .iter()
-            .zip(&self.variant_names)
-            .map(|(key, names)| {
+            .zip(&self.binary_plans)
+            .map(|(key, plan)| {
+                let names = &plan.variant_names;
                 let flag = &state.flags[key];
                 VariantTableEntry {
                     key,
