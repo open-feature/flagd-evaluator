@@ -163,7 +163,7 @@ class Impl:
 
 
 def _evaluator_version() -> str:
-    v = metadata.version("flagd-evaluator")
+    v = metadata.version("openfeature-flagd-evaluator")
     sha = os.environ.get("FLAGD_EVALUATOR_GIT_SHA")
     return f"{v}+{sha}" if sha else v
 
