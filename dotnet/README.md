@@ -68,6 +68,24 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 | `UseCompileCache` | `true` | Compile-cache mode: the host holds the flag state, instances compile flags on first use; `false` selects stateful mode (see below) |
 | `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; its whole cache is dropped when exceeded (0 = unbounded) |
 
+#### Steady high concurrency
+
+The pool starts with `PoolMin` instances and grows only under sustained contention, so under
+constant load it takes a while to reach `PoolMax`. If many threads evaluate targeting flags all
+the time, start the pool at full size instead:
+
+```csharp
+var evaluator = new FlagEvaluator(new FlagEvaluatorOptions
+{
+    PoolMin = Environment.ProcessorCount, // PoolMax is at least PoolMin
+});
+```
+
+The cost is memory: every instance stays resident, and with `PoolMin` equal to `PoolMax`,
+`IdleTimeout` never shrinks the pool. In compile-cache mode an instance holds only the flags it
+has evaluated, so the extra memory is small; in stateful mode every instance holds the whole
+configuration.
+
 ### `EvaluationResult`
 
 | Property | Type | Description |

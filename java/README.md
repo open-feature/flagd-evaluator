@@ -84,6 +84,22 @@ FlagEvaluator evaluator = FlagEvaluator.builder()
 The constructors `FlagEvaluator()` and `FlagEvaluator(ValidationMode)` use the defaults for
 everything else.
 
+**Steady high concurrency.** The pool starts with `poolMin` instances and grows only under
+sustained contention, up to `poolMax` (default 4). If many threads evaluate targeting flags all
+the time, start the pool at full size instead:
+
+```java
+int cpus = Runtime.getRuntime().availableProcessors();
+FlagEvaluator evaluator = FlagEvaluator.builder()
+    .poolMin(cpus) // without poolMax, the maximum is at least poolMin
+    .build();
+```
+
+The cost is memory: every instance stays resident, and with `poolMin` equal to `poolMax`,
+`idleTimeout` never shrinks the pool. In compile-cache mode an instance holds only the flags it
+has evaluated, so the extra memory is small; in stateful mode every instance holds the whole
+configuration.
+
 - **Strict** validation rejects configurations that fail the flagd schema; **permissive** accepts
   them (as flagd's in-process providers do).
 - **Compile cache** (the default): `updateState` validates and parses the configuration once, on
