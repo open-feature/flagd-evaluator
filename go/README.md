@@ -100,12 +100,20 @@ e, err := evaluator.NewFlagEvaluator(
 )
 ```
 
-On a 16-core machine, 16 goroutines evaluating a large context (U7 in
-[BENCHMARKS.md](../BENCHMARKS.md)) took 86 ns/op aggregate with 16 instances from the start,
-against 91 ns/op with the default minimum of 2. The cost is memory: every instance stays
-resident, and with the minimum equal to the maximum `WithIdleTimeout` never shrinks the pool. In
-compile-cache mode an instance holds only the flags it has evaluated, so the extra memory is
-small; in stateful mode every instance holds the whole configuration.
+On a 16-core machine (`benchmarks/go`, 5 × 2 s per scenario; U6/U7 in stateful mode, compile-cache
+mode is within 10 %):
+
+| | default (min 2) | `WithPoolMin(16)` |
+|---|---:|---:|
+| U6, 4 goroutines, ns/op aggregate | 212 | 153 |
+| U7, 16 goroutines, ns/op aggregate | 125 | 63 |
+| M1 RSS after loading 10,000 flags, compile cache | 82 MB | 83 MB |
+| M1 RSS after loading 10,000 flags, stateful | 165 MB | 786 MB |
+
+The cost is memory: every instance stays resident, and with the minimum equal to the maximum
+`WithIdleTimeout` never shrinks the pool. In compile-cache mode a fresh instance holds no flags
+and each one grows only with the flags it evaluates; in stateful mode every instance holds the
+whole configuration.
 
 ## How it works
 
