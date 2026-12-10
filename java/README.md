@@ -76,7 +76,7 @@ FlagEvaluator evaluator = FlagEvaluator.builder()
     .poolMin(2)                                              // instances created up front and kept; default 2
     .poolMax(4)                                              // most instances under contention; default 4
     .idleTimeout(Duration.ofSeconds(60))                     // instances beyond poolMin retire after this; default 60 s
-    .compileCache(true)                                      // default off
+    .compileCache(false)                                     // stateful mode; default true (compile cache)
     .compileCacheLimit(1000)                                 // most flags one instance keeps compiled; 0 = unbounded (default)
     .build();
 ```
@@ -86,12 +86,15 @@ everything else.
 
 - **Strict** validation rejects configurations that fail the flagd schema; **permissive** accepts
   them (as flagd's in-process providers do).
-- **Compile cache:** `updateState` validates and parses the configuration once, on one
-  instance, and the host keeps each targeting flag's definition (a content hash and a
+- **Compile cache** (the default): `updateState` validates and parses the configuration once, on
+  one instance, and the host keeps each targeting flag's definition (a content hash and a
   self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
   cheaper and memory follows the flags actually evaluated, at the cost of one compilation per flag
-  and instance on first use. Results are the same as without the cache.
+  and instance on first use.
+- **Stateful** (`compileCache(false)`): every instance holds the parsed flag state; the instance
+  that loads a configuration becomes the memory new instances are spawned from. Results are the
+  same in both modes.
 
 ### Results
 
@@ -125,8 +128,9 @@ selected value. The rule's metadata is merged over the flag set and flag metadat
   own linear memory and a pre-allocated context buffer. An evaluation of a targeting flag takes an
   instance, evaluates and returns it. The pool is last-in-first-out, so a thread that evaluates
   repeatedly gets the same instance back, with its code and memory still hot in the CPU caches.
-  - **Generations and spawn.** A generation is a loaded configuration plus a copy of the linear
-    memory of the idle instance that loaded it. A new instance is *spawned* from it: the module is
+  - **Generations and spawn.** A generation is a loaded configuration plus the linear memory new
+    instances start from: the memory after setup with the compile cache, a copy of the memory of
+    the idle instance that loaded it in stateful mode. A new instance is *spawned* from it: the module is
     instantiated (on Redline, reusing the native code loaded once per JVM, though each instance
     still maps its own copy of it), its memory is grown to the generation's size, and the copy is
     written into it. No parsing, no validation. The module's only mutable global,
@@ -140,36 +144,39 @@ selected value. The rule's metadata is merged over the flag set and flag metadat
     thread.
   - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
     call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods).
-  - **Recycle.** An instance whose memory has grown past twice its generation's is retired when
-    it is returned (WASM memory never shrinks). With the compile cache, the reference is the
-    larger of the setup memory and the memory `prepare_flags` needed for the current
-    configuration, so instances that hold a large compile cache are kept.
+  - **Recycle.** An instance whose memory has grown past twice its generation's recycle reference
+    is retired when it is returned (WASM memory never shrinks). With the compile cache, the
+    reference is the larger of the setup memory and the memory `prepare_flags` needed for the
+    current configuration, so instances that hold a large compile cache are kept; in stateful
+    mode it is the generation's memory.
   - **Refill.** The thread that retires an instance (trap, recycle, previous generation) spawns
     its replacement from the current generation while the pool is below `poolMin`, so evaluations
     do not pay for it. A replacement that fails to spawn is left to the next caller. The pool size
     (`getPoolSize()`) stays between `poolMin` and `poolMax`, except while a replacement is being
     spawned and after one failed to spawn.
 - **Host-side answers.** `updateState` publishes an immutable snapshot with one volatile write:
-  pre-evaluated results for static and disabled flags, each flag's index and required context
-  keys, and the variant table. Static and disabled flags are returned from the snapshot without
+  pre-evaluated results for static and disabled flags, required context keys, the variant table,
+  and each targeting flag's hash and payload (compile cache) or index (stateful). Static and disabled flags are returned from the snapshot without
   WASM; unknown flags get reason `ERROR` with error code `FLAG_NOT_FOUND` and the flag-set
   metadata on the host.
 - **Evaluation.** The context is written as UTF-8 JSON straight into the instance's buffer,
   filtered to the flag's `requiredContextKeys` when they are known. The host passes the current
-  Unix time as the `timestamp` argument of `evaluate_by_index_bin`; the module adds `$flagd` and a
+  Unix time as the `timestamp` argument of `eval_cached_bin` / `eval_compile_bin` (compile cache)
+  or `evaluate_by_index_bin` (stateful); the module adds `$flagd` and a
   default `targetingKey`. The result comes back as one `i32` code that the host rebuilds with the
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
 - **Updates** load and validate the configuration on one new instance, spawned at the current
   generation, so the changed flags are computed against the current state. On failure it is
-  retired and the current generation keeps serving. On success its memory becomes the new
-  generation and the snapshot is published with one volatile write; the loading instance joins the
-  pool, free instances of the previous generation are retired at once and busy ones when they are
-  returned. An evaluation answers from the generation of the instance it took, so it sees the old
-  or the new configuration, never a mix. With the compile cache, the loading instance runs
-  `prepare_flags`; instances hold no flag state, so the new generation keeps the previous memory
-  copy and each new instance starts with an empty cache.
+  retired, `updateState` throws an `EvaluatorException` and the current generation keeps serving.
+  On success the snapshot is published with one volatile write as a new generation; the loading
+  instance joins the pool, free instances of the previous generation are retired at once and busy
+  ones when they are returned. An evaluation answers from the generation of the instance it took,
+  so it sees the old or the new configuration, never a mix. With the compile cache, the loading
+  instance runs `prepare_flags`; instances hold no flag state, so the new generation keeps the
+  setup memory and each new instance starts with an empty cache. In stateful mode the loading
+  instance's memory becomes the new generation's.
 
 `FlagEvaluator` is thread-safe and `AutoCloseable`.
 
@@ -189,9 +196,11 @@ compiles the Java sources, runs the tests and packages the jar.
 
 Notable tests: `GoldenResultsTest` compares every result with the core's golden results
 (`tests/fixtures/evaluation-golden.jsonl`, see
-[ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)); `FlagdEvaluatorComplianceTest`
-runs the flagd-api-testkit Gherkin suite; `WasmBackendTest` covers the Redline and bytecode
-backends; `CompileCacheTest` covers the compile cache.
+[ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)) in both modes;
+`FlagdEvaluatorComplianceTest` runs the flagd-api-testkit Gherkin suite in the default
+(compile-cache) mode and `FlagdEvaluatorStatefulComplianceTest` in stateful mode;
+`WasmBackendTest` covers the Redline and bytecode backends; `CompileCacheTest` compares the two
+modes.
 
 ## Benchmarks
 

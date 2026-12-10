@@ -29,14 +29,14 @@ public sealed class FlagEvaluatorOptions
     public bool PermissiveValidation { get; set; }
 
     /// <summary>
-    /// Opt-in compile-cache mode. When true, <see cref="FlagEvaluator.UpdateState"/> validates and
-    /// parses the configuration once, on a single WASM instance, and the host keeps every targeting
-    /// flag as a self-contained payload. WASM instances hold no flag state: each compiles a flag on
-    /// its first use and serves later evaluations of it from its own cache. This keeps memory and
-    /// update time independent of the pool size. Defaults to false (every instance holds the full
-    /// flag state).
+    /// Compile-cache mode. When true (the default), <see cref="FlagEvaluator.UpdateState"/> validates
+    /// and parses the configuration once, on a single WASM instance, and the host keeps every
+    /// targeting flag as a self-contained payload. WASM instances hold no flag state: each compiles a
+    /// flag on its first use and serves later evaluations of it from its own cache. This keeps memory
+    /// and update time independent of the pool size. False selects stateful mode: every instance
+    /// holds the full flag state.
     /// </summary>
-    public bool UseCompileCache { get; set; }
+    public bool UseCompileCache { get; set; } = true;
 
     /// <summary>
     /// With <see cref="UseCompileCache"/>: the most flags one instance keeps compiled. When an

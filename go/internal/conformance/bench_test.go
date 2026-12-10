@@ -74,7 +74,7 @@ func benchScenario(b *testing.B, evalCtx map[string]any) {
 		}
 	})
 	b.Run("wrapper", func(b *testing.B) {
-		e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache())
+		e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func benchScenario(b *testing.B, evalCtx map[string]any) {
 		}
 	})
 	b.Run("flagd-api", func(b *testing.B) {
-		e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache())
+		e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))
 		if err != nil {
 			b.Fatal(err)
 		}

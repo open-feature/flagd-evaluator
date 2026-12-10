@@ -1,14 +1,14 @@
 package evaluator
 
-// Spike: "v5 + cold storage + per-instance compile cache".
-//
-// With WithCompileCache, UpdateState validates and parses the configuration
-// once (prepare_flags on a single instance) and keeps, per targeted flag, a
-// self-contained payload (canonical rule JSON with $refs resolved, variants,
-// default variant, merged metadata) and its 64-bit hash. WASM instances hold
-// no flag state: each compiles a flag on first use (eval_compile) and serves
-// later calls from its own cache (eval_cached). A configuration change bumps
-// the generation; each instance clears its cache lazily on its next use.
+// Compile-cache mode ("cold storage + per-instance compile cache", the
+// default; see WithCompileCache): UpdateState validates and parses the
+// configuration once (prepare_flags on a single instance) and keeps, per
+// targeted flag, a self-contained payload (canonical rule JSON with $refs
+// resolved, variants, default variant, merged metadata) and its 64-bit hash.
+// WASM instances hold no flag state: each compiles a flag on first use
+// (eval_compile) and serves later calls from its own cache (eval_cached). A
+// configuration change bumps the generation; each instance clears its cache
+// lazily on its next use.
 
 import (
 	"context"
@@ -34,13 +34,17 @@ type cacheEntry struct {
 	bin     *binaryFlag // nil: JSON results only
 }
 
-// WithCompileCache enables the per-instance compile cache mode (spike).
-func WithCompileCache() Option {
-	return func(c *evaluatorConfig) { c.compileCache = true }
+// WithCompileCache selects the mode (default true). In compile-cache mode
+// UpdateState validates and parses the configuration once, on a single
+// instance, and the host keeps every targeting flag; instances hold no flag
+// state and compile a flag on first use. WithCompileCache(false) selects
+// stateful mode: every instance holds the parsed flag state.
+func WithCompileCache(enabled bool) Option {
+	return func(c *evaluatorConfig) { c.compileCache = enabled }
 }
 
 // WithCompileCacheLimit bounds each instance's compile cache to n flags; the
-// whole cache is dropped when it would exceed n (spike; 0 = unbounded).
+// whole cache is dropped when it would exceed n (default 0 = unbounded).
 func WithCompileCacheLimit(n int) Option {
 	return func(c *evaluatorConfig) { c.compileCacheLimit = n }
 }
@@ -58,6 +62,12 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	if err != nil {
 		evaluatorSource{e}.retire(loader)
 		return nil, err
+	}
+	if !res.Success {
+		// Rejected configuration, as in stateful mode: the current
+		// generation keeps serving.
+		evaluatorSource{e}.retire(loader)
+		return &res.UpdateStateResult, nil
 	}
 	// Instances holding a compile cache of this configuration may grow as
 	// large: the recycle reference is at least this size.
@@ -123,9 +133,6 @@ func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte
 	var res prepareResult
 	if err := json.Unmarshal(b, &res); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal prepare_flags result: %w", err)
-	}
-	if !res.Success {
-		return nil, fmt.Errorf("prepare_flags failed: %s", res.Error)
 	}
 	return &res, nil
 }

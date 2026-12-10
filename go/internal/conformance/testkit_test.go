@@ -34,8 +34,8 @@ func TestFlagdAPITestkit(t *testing.T) {
 		name string
 		opts []flagdevaluator.Option
 	}{
-		{"compile-cache", []flagdevaluator.Option{flagdevaluator.WithCompileCache()}},
-		{"stateful", nil},
+		{"compile-cache", []flagdevaluator.Option{flagdevaluator.WithCompileCache(true)}},
+		{"stateful", []flagdevaluator.Option{flagdevaluator.WithCompileCache(false)}},
 	}
 	// The testbed's flag files contain flags that break the flagd schema on
 	// purpose (operators with wrong arguments, a negative fractional weight)

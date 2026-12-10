@@ -32,10 +32,10 @@ import java.util.Objects;
  * {@code resolveXxxValue}). That keeps the call path identical for both sides.
  *
  * <ul>
- *   <li>{@code evaluator}: this repo's WASM {@link FlagEvaluator}, PERMISSIVE validation (matching
+ *   <li>{@code evaluator}: this repo's WASM {@link FlagEvaluator} in stateful mode, PERMISSIVE validation (matching
  *       flagd-core's {@code throwIfInvalid=false}), default pool size (= available processors).
  *       Uses the pre-evaluated cache, context-key filtering and index-based evaluation internally.</li>
- *   <li>{@code evaluator-cache}: the same evaluator with the opt-in compile cache: the host keeps
+ *   <li>{@code evaluator-cache}: the same evaluator in compile-cache mode (the default): the host keeps
  *       the flag definitions, each pool instance compiles a targeting flag on first use.</li>
  *   <li>{@code flagd-core}: published {@link FlagdCore}, constructed exactly like the in-process
  *       provider does by default: {@code new FlagdCore(false, compile)} where {@code compile}
@@ -44,8 +44,9 @@ import java.util.Objects;
  */
 public final class UnifiedFixtures {
 
+    /** The evaluator in stateful mode ({@code FlagEvaluator.builder().compileCache(false)}). */
     public static final String IMPL_EVALUATOR = "evaluator";
-    /** The same evaluator with the opt-in compile cache ({@code FlagEvaluator.builder().compileCache(true)}). */
+    /** The same evaluator in compile-cache mode, the default ({@code FlagEvaluator.builder().compileCache(true)}). */
     public static final String IMPL_EVALUATOR_CACHE = "evaluator-cache";
     public static final String IMPL_FLAGD_CORE = "flagd-core";
 
@@ -104,7 +105,10 @@ public final class UnifiedFixtures {
         switch (impl) {
             case IMPL_EVALUATOR:
                 evaluatorBackend();
-                return new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
+                return FlagEvaluator.builder()
+                        .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                        .compileCache(false)
+                        .build();
             case IMPL_EVALUATOR_CACHE:
                 evaluatorBackend();
                 return FlagEvaluator.builder()

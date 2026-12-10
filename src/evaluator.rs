@@ -486,6 +486,26 @@ impl FlagEvaluator {
         self.update_state(&json)
     }
 
+    /// Load flag configuration from a JSON or YAML string.
+    ///
+    /// A configuration whose first non-whitespace character is `{` is JSON
+    /// and goes to [`update_state`](Self::update_state); anything else is
+    /// YAML and goes to [`update_state_from_yaml`](Self::update_state_from_yaml).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if parsing fails or if `update_state` returns an error.
+    pub fn update_state_json_or_yaml(
+        &mut self,
+        config: &str,
+    ) -> Result<UpdateStateResponse, String> {
+        if crate::yaml::is_json(config) {
+            self.update_state(config)
+        } else {
+            self.update_state_from_yaml(config)
+        }
+    }
+
     /// Gets a reference to the current flag state.
     pub fn get_state(&self) -> Option<&ParsingResult> {
         self.state.as_ref()

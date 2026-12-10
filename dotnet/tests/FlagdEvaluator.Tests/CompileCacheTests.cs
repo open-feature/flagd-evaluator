@@ -6,8 +6,8 @@ using Xunit;
 namespace FlagdEvaluator.Tests;
 
 /// <summary>
-/// Compile-cache mode (<see cref="FlagEvaluatorOptions.UseCompileCache"/>) must behave exactly like
-/// the default stateful mode. Mirrors go/cache_test.go (TestCompileCacheMatchesStateful).
+/// Compile-cache mode (<see cref="FlagEvaluatorOptions.UseCompileCache"/>, the default) must behave
+/// exactly like stateful mode. Mirrors go/cache_test.go (TestCompileCacheMatchesStateful).
 /// </summary>
 public class CompileCacheTests : IDisposable
 {
@@ -95,6 +95,29 @@ public class CompileCacheTests : IDisposable
                 }
             }
         }
+    }
+
+    [Fact]
+    public void DefaultOptionsUseTheCompileCache()
+    {
+        new FlagEvaluatorOptions().UseCompileCache.Should().BeTrue();
+        const string config = """
+        {"flags": {"t": {"state": "ENABLED", "defaultVariant": "a", "variants": {"a": "A", "b": "B"},
+          "targeting": {"if": [{"==": [{"var": "k"}, 1]}, "b", null]}}}}
+        """;
+        var ctx = new Dictionary<string, object?> { ["targetingKey"] = "u", ["k"] = 1 };
+        using var byDefault = new FlagEvaluator();
+        using var byOptions = new FlagEvaluator(new FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1 });
+        foreach (var ev in new[] { byDefault, byOptions })
+        {
+            ev.UpdateState(config).Success.Should().BeTrue();
+            ev.EvaluateFlag("t", ctx).Variant.Should().Be("b");
+            // Only compile-cache mode compiles the targeting flag into an instance's cache.
+            ev.CompileCacheCount().Should().Be(1);
+        }
+        _stateful.UpdateState(config).Success.Should().BeTrue();
+        _stateful.EvaluateFlag("t", ctx).Variant.Should().Be("b");
+        _stateful.CompileCacheCount().Should().Be(0);
     }
 
     [Fact]

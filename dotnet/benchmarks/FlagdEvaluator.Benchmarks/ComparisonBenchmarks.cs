@@ -8,7 +8,7 @@ namespace FlagdEvaluator.Benchmarks;
 
 /// <summary>
 /// Unified cross-language comparison suite (benchmarks/shared/SPEC.md), U1–U7:
-/// this repo's Wasmtime-based evaluator (default stateful mode, and compile-cache mode as
+/// this repo's Wasmtime-based evaluator (stateful mode, and compile-cache mode, the default, as
 /// <c>EvaluatorCache</c>) vs the published OpenFeature.Providers.Flagd.Core (NuGet).
 ///
 /// Method names are <c>{Scenario}_{Impl}</c>; benchmarks/run-dotnet.sh relies on that to build

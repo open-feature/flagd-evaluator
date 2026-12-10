@@ -4,8 +4,9 @@ There are two kinds of benchmarks:
 
 - **Unified cross-language suite** ([benchmarks/shared/SPEC.md](benchmarks/shared/SPEC.md)): the
   same flags, contexts and scenarios (U1–U7, L1, M1) in Rust, Go, Java, .NET, Python and JS,
-  comparing each wrapper (and its compile-cache mode, where it has one) with the published
-  flagd-core of that language. Run with `benchmarks/run-<lang>.sh`.
+  comparing each wrapper with the published flagd-core of that language. Go, Java and .NET are
+  measured in both modes: `evaluator` is stateful mode, `evaluator-cache` the default
+  compile-cache mode. Run with `benchmarks/run-<lang>.sh`.
 - **Language-specific suites**: Criterion (Rust), JMH (Java), BenchmarkDotNet (.NET),
   `go test -bench` (Go) and pytest-benchmark (Python), following the matrix below.
 

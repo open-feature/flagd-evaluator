@@ -136,8 +136,9 @@ The `updateState` response carries what the wrappers use to keep boundary crossi
 2. **Required context keys**: the core extracts the context keys each targeting rule reads (e.g. `{"var": "email"}` -> `email`), so the host serializes only those instead of the whole context.
 3. **Flag indices and binary results**: the host evaluates by index and gets one `i32` code back, which it rebuilds with the variant table: no result JSON to allocate, read or parse. The core adds `$flagd.flagKey`, `$flagd.timestamp` (passed as an argument) and a default `targetingKey`.
 
-The Java, Go and .NET wrappers also offer a compile-cache mode in which the host keeps the flag
-state and each instance compiles flags on first use. [ARCHITECTURE.md](ARCHITECTURE.md) describes
+The Java, Go and .NET wrappers run in compile-cache mode by default: the host keeps the flag state
+and each instance compiles flags on first use. Their stateful mode, in which every instance holds
+the parsed flag state as described above, is an option. [ARCHITECTURE.md](ARCHITECTURE.md) describes
 the exports and the result encoding; [BENCHMARKS.md](BENCHMARKS.md) the measurements.
 
 ## Custom Operators

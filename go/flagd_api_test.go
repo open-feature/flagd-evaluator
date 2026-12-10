@@ -18,8 +18,8 @@ var apiModes = []struct {
 	name string
 	opts []evaluator.Option
 }{
-	{"compile-cache", []evaluator.Option{evaluator.WithPermissiveValidation(), evaluator.WithCompileCache()}},
-	{"stateful", []evaluator.Option{evaluator.WithPermissiveValidation()}},
+	{"compile-cache", []evaluator.Option{evaluator.WithPermissiveValidation(), evaluator.WithCompileCache(true)}},
+	{"stateful", []evaluator.Option{evaluator.WithPermissiveValidation(), evaluator.WithCompileCache(false)}},
 }
 
 func newAPIEvaluator(t testing.TB, opts ...evaluator.Option) *evaluator.FlagEvaluator {

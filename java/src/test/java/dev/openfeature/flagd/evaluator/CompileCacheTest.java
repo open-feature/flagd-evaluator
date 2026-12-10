@@ -27,8 +27,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Compile-cache mode ({@link FlagEvaluator.Builder#compileCache(boolean)}) must behave exactly
- * like the default stateful mode. Mirrors the .NET {@code CompileCacheTests} and Go
+ * Compile-cache mode ({@link FlagEvaluator.Builder#compileCache(boolean)}, the default) must behave
+ * exactly like stateful mode. Mirrors the .NET {@code CompileCacheTests} and Go
  * {@code TestCompileCacheMatchesStateful}.
  */
 class CompileCacheTest {
@@ -127,6 +127,26 @@ class CompileCacheTest {
         List<String> copy = new ArrayList<>(keys);
         copy.sort(null);
         return copy;
+    }
+
+    @Test
+    void aDefaultEvaluatorUsesTheCompileCache() throws Exception {
+        String config = "{\"flags\":{\"t\":{\"state\":\"ENABLED\",\"defaultVariant\":\"a\","
+                + "\"variants\":{\"a\":\"A\",\"b\":\"B\"},"
+                + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"k\"},1]},\"b\",null]}}}}";
+        EvaluationContext ctx = new ImmutableContext("u", Map.of("k", new Value(1)));
+        try (FlagEvaluator byConstructor = new FlagEvaluator();
+             FlagEvaluator byBuilder = FlagEvaluator.builder().poolMin(1).poolMax(1).build()) {
+            for (FlagEvaluator evaluator : List.of(byConstructor, byBuilder)) {
+                evaluator.updateState(config);
+                assertThat(evaluator.evaluateFlag(String.class, "t", ctx).getValue()).isEqualTo("B");
+                // Only compile-cache mode compiles the targeting flag into an instance's cache.
+                assertThat(evaluator.compileCacheCount()).isEqualTo(1);
+            }
+        }
+        stateful.updateState(config);
+        assertThat(stateful.evaluateFlag(String.class, "t", ctx).getValue()).isEqualTo("B");
+        assertThat(stateful.compileCacheCount()).isZero();
     }
 
     @Test

@@ -5,6 +5,12 @@
 
 use serde_json::Value;
 
+/// Whether a flag configuration is JSON: its first non-whitespace character
+/// is `{`. Every other configuration is treated as YAML.
+pub fn is_json(config: &str) -> bool {
+    config.trim_start().starts_with('{')
+}
+
 /// Parse a YAML flag configuration string into a JSON string.
 ///
 /// This converts a YAML flag configuration (as used in flagd `.yaml` files)

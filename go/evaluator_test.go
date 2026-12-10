@@ -164,7 +164,7 @@ func TestNoVariantReportsDefault(t *testing.T) {
 		"targeted-nodef": {"state": "ENABLED", "variants": {"on": true, "off": false},
 			"targeting": {"if": [{"==": [{"var": "x"}, 1]}, "on", null]}}
 	}}`
-	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache()}} {
+	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1), WithCompileCache(false)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache(true)}} {
 		e, err := NewFlagEvaluator(opts...)
 		if err != nil {
 			t.Fatal(err)
@@ -391,8 +391,14 @@ func TestRequiredContextKeys(t *testing.T) {
 	}
 }
 
+// Flag indices are a stateful-mode result: compile-cache mode keys flags by
+// content hash instead.
 func TestFlagIndices(t *testing.T) {
-	e := newTestEvaluator(t)
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithCompileCache(false))
+	if err != nil {
+		t.Fatalf("failed to create evaluator: %v", err)
+	}
+	t.Cleanup(func() { e.Close() })
 
 	config := `{
 		"flags": {
@@ -660,8 +666,8 @@ func TestTypedEvaluators(t *testing.T) {
 // indices to shift. Evaluator goroutines verify the result is always valid
 // for the "probe" flag and never a value leaked from a padding flag.
 func TestGenerationGuard(t *testing.T) {
-	// Small pool to increase contention window
-	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2))
+	// Small pool to increase contention window; flag indices are stateful mode.
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(2), WithPoolMax(2), WithCompileCache(false))
 	if err != nil {
 		t.Fatalf("failed to create evaluator: %v", err)
 	}
