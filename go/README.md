@@ -88,6 +88,25 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 | `WithCompileCache(enabled)` | Compile-cache mode (default `true`); `false` selects stateful mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Compile-cache mode: drop an instance's cache when it would exceed `n` flags (0 = unbounded) |
 
+#### Steady high concurrency
+
+The pool starts with `WithPoolMin` instances and grows by one only when a goroutine has waited
+50 µs for an instance, so under constant load it takes a while to reach `WithPoolMax`. If many
+goroutines evaluate targeting flags all the time, start the pool at full size instead:
+
+```go
+e, err := evaluator.NewFlagEvaluator(
+	evaluator.WithPoolMin(runtime.GOMAXPROCS(0)), // the maximum follows the minimum
+)
+```
+
+On a 16-core machine, 16 goroutines evaluating a large context (U7 in
+[BENCHMARKS.md](../BENCHMARKS.md)) took 86 ns/op aggregate with 16 instances from the start,
+against 91 ns/op with the default minimum of 2. The cost is memory: every instance stays
+resident, and with the minimum equal to the maximum `WithIdleTimeout` never shrinks the pool. In
+compile-cache mode an instance holds only the flags it has evaluated, so the extra memory is
+small; in stateful mode every instance holds the whole configuration.
+
 ## How it works
 
 - **Instance pool.** The module is compiled once. The first instance is set up (context
