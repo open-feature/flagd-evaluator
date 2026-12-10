@@ -69,6 +69,22 @@ public class PoolTests
     }
 
     [Fact]
+    public void DefaultsToTwoInstancesGrowingToTheProcessorCount()
+    {
+        using var ev = new FlagEvaluator();
+        ev.Pool.Min.Should().Be(2);
+        ev.Pool.Max.Should().Be(Math.Max(Environment.ProcessorCount, 2));
+        ev.PoolCount.Should().Be(2);
+    }
+
+    [Fact]
+    public void PoolMaxIsRaisedToPoolMin()
+    {
+        using var ev = New(cache: false, min: 3, max: 1);
+        ev.Pool.Max.Should().Be(3);
+    }
+
+    [Fact]
     public void StartsWithMinInstancesSpawnedFromTheSetupSnapshot()
     {
         using var ev = New(cache: false);

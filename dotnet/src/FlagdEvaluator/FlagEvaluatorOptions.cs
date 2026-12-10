@@ -12,10 +12,13 @@ public sealed class FlagEvaluatorOptions
     public int PoolMin { get; set; } = 2;
 
     /// <summary>
-    /// Most WASM instances the pool grows to under sustained contention. Defaults to 4; raised
-    /// to <see cref="PoolMin"/> if lower.
+    /// Most WASM instances the pool grows to under sustained contention. Defaults to
+    /// <see cref="Environment.ProcessorCount"/>, which honours container CPU limits and the
+    /// <c>DOTNET_PROCESSOR_COUNT</c> override; raised to <see cref="PoolMin"/> if lower. The pool
+    /// only grows past <see cref="PoolMin"/> under contention and shrinks back after
+    /// <see cref="IdleTimeout"/>.
     /// </summary>
-    public int PoolMax { get; set; } = 4;
+    public int PoolMax { get; set; } = Environment.ProcessorCount;
 
     /// <summary>
     /// How long instances above <see cref="PoolMin"/> may stay unused before they are retired.
