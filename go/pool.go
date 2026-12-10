@@ -1,15 +1,16 @@
 package evaluator
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Pool defaults (see WithPoolMin, WithPoolMax, WithIdleTimeout).
+// Pool defaults (see WithPoolMin, WithPoolMax, WithIdleTimeout). The default
+// maximum is defaultPoolMax.
 const (
 	defaultPoolMin     = 2
-	defaultPoolMax     = 4
 	defaultIdleTimeout = 60 * time.Second
 
 	// growAfter is the grow rule: a getter that has waited this long for an
@@ -18,6 +19,13 @@ const (
 	// sustained contention reaches it; a spawn costs a snapshot copy.
 	growAfter = 50 * time.Microsecond
 )
+
+// defaultPoolMax is the default pool maximum: GOMAXPROCS, the number of
+// goroutines that can run at once, so saturated concurrency gets one instance
+// per usable CPU. GOMAXPROCS respects container CPU limits, can be set by the
+// user, and is read when NewFlagEvaluator runs rather than fixed at process
+// start. NewFlagEvaluator raises it to the minimum when it is smaller.
+func defaultPoolMax() int { return runtime.GOMAXPROCS(0) }
 
 // instanceSource creates and drops the pool's instances.
 type instanceSource interface {
