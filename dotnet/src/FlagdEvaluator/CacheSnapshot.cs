@@ -105,7 +105,7 @@ internal sealed class CacheSnapshot
 /// <summary>
 /// A targeting flag in compile-cache mode: its 64-bit content hash (the instance-side cache key)
 /// and the UTF-8 payload (canonical rule with <c>$ref</c>s resolved, variants, default variant and
-/// merged metadata) that <c>eval_compile</c> compiles on a miss.
+/// merged metadata) that <c>eval_compile_bin</c> compiles on a miss.
 /// </summary>
 /// <see cref="Table"/> is the flag's variant table entry, for its binary results.
 internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload, FlagTableEntry Table);

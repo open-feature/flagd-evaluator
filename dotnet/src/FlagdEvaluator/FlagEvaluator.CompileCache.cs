@@ -125,30 +125,29 @@ public sealed partial class FlagEvaluator
             return FlagNotFound(snap, flagKey);
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
+        // Serialized before the take, so the instance isn't held while the context is built.
         var contextBytes = SerializeContext(filter, context);
+        var call = new CachedCall(this, snap, entry);
+        return RunOnPooledInstance(ref call, contextBytes);
+    }
 
-        WasmInstance? inst = _pool.Take();
-        try
+    private readonly struct CachedCall : IPooledCall
+    {
+        private readonly FlagEvaluator _owner;
+        private readonly CacheSnapshot _snap;
+        private readonly CompiledFlagEntry _entry;
+
+        internal CachedCall(FlagEvaluator owner, CacheSnapshot snap, CompiledFlagEntry entry)
         {
-            BeforeEvaluate?.Invoke(inst);
-            return Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit));
+            _owner = owner;
+            _snap = snap;
+            _entry = entry;
         }
-        catch (Wasmtime.WasmtimeException e)
+
+        public EvaluationResult Run(WasmInstance inst, ReadOnlySpan<byte> contextBytes)
         {
-            // A trap may leave the memory mid-operation: never pool the instance again.
-            _pool.Retire(inst);
-            inst = null;
-            return Trapped(e);
-        }
-        catch (EvaluatorException e)
-        {
-            // Not a trap: the instance is intact and goes back to the pool in the finally block.
-            return Failed(e.Message);
-        }
-        finally
-        {
-            if (inst != null)
-                _pool.Return(inst);
+            _owner.BeforeEvaluate?.Invoke(inst);
+            return _owner.Observed(inst.CallEvaluateCachedBinary(_entry, contextBytes, _snap.Generation, _owner._compileCacheLimit));
         }
     }
 
