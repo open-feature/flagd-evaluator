@@ -37,6 +37,10 @@ cargo build
 The `testbed` submodule ([flagd-testbed](https://github.com/open-feature/flagd-testbed)) is
 required by the Gherkin and golden-result tests.
 
+The flag JSON schemas in `schemas/` are vendored from
+[flagd-schemas](https://github.com/open-feature/flagd-schemas). See
+[schemas/README.md](schemas/README.md) for the upstream commit, local changes and how to update them.
+
 ## Building the Project
 
 ### Development Build
