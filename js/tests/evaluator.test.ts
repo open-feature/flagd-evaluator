@@ -130,7 +130,9 @@ describe("FlagEvaluator", () => {
     evaluator.updateState(mixedConfig);
     const result = evaluator.evaluateFlag("disabled-flag");
     expect(result.reason).toBe("DISABLED");
-    expect(result.errorCode).toBe("FLAG_NOT_FOUND");
+    expect(result.errorCode).toBeUndefined();
+    expect(result.errorMessage).toBeUndefined();
+    expect(result.variant).toBeUndefined();
   });
 
   it("should handle disabled flags via pre-eval cache", () => {

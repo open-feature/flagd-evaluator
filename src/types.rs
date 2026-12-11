@@ -99,6 +99,9 @@ pub enum ErrorCode {
     TypeMismatch,
     /// Generic evaluation error.
     General,
+    /// The evaluation context is invalid: larger than the limit (measured on
+    /// the bytes the host sends, after filtering).
+    InvalidContext,
 }
 
 /// The result of a feature flag evaluation.
@@ -346,6 +349,7 @@ mod tests {
             ErrorCode::ParseError,
             ErrorCode::TypeMismatch,
             ErrorCode::General,
+            ErrorCode::InvalidContext,
         ];
 
         for error_code in error_codes {

@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -317,5 +318,91 @@ func TestDecodeResolveExtras(t *testing.T) {
 
 	if decodeCode(targetingMatch|1|binHasMessage, "not json", f, &r) {
 		t.Fatal("malformed extras accepted")
+	}
+}
+
+// A disabled flag is answered on the host from the pre-evaluated cache,
+// without WASM, in both modes; that answer must be the golden result
+// (DISABLED, no error code, no variant, the flag's metadata), and the
+// flagd-api methods return the caller's default with reason DISABLED.
+func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
+	const path, key = "tests/fixtures/binary-result-edge-flags.json", "disabled"
+	golden := loadGolden(t)
+	var want []*EvaluationResult
+	for _, cfg := range golden.Configs {
+		if cfg.Path == path {
+			want = cfg.Results[key]
+		}
+	}
+	if len(want) != len(golden.Contexts) {
+		t.Fatalf("%s %s: %d golden results", path, key, len(want))
+	}
+	b, err := os.ReadFile(filepath.Join("..", path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cache := range []bool{false, true} {
+		e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(cache))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
+			t.Fatalf("compileCache=%v: update failed: %+v %v", cache, r, err)
+		}
+		cached, ok := e.cache.Load().preEvaluated[key]
+		if !ok {
+			t.Fatalf("compileCache=%v: %s not in the host cache", cache, key)
+		}
+		if got := normalized(&cached.res); !reflect.DeepEqual(got, normalized(want[0])) {
+			t.Errorf("compileCache=%v: cached\n got  %+v\n want %+v", cache, got, normalized(want[0]))
+		}
+		for i, ctx := range golden.Contexts {
+			got, err := e.EvaluateFlag(key, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Reason != ReasonDisabled || got.ErrorCode != "" || got.ErrorMessage != "" || got.Variant != "" ||
+				!reflect.DeepEqual(normalized(got), normalized(want[i])) {
+				t.Errorf("compileCache=%v ctx %d:\n got  %+v\n want %+v", cache, i, got, want[i])
+			}
+		}
+		value, variant, reason, md, err := e.ResolveBooleanValue(context.Background(), key, nil)
+		if err != nil || value || variant != "" || reason != ReasonDisabled || md["owner"] != "a" {
+			t.Errorf("compileCache=%v: ResolveBooleanValue = %v %q %q %v %v", cache, value, variant, reason, md, err)
+		}
+
+		// Proof that the host answered: a sentinel planted in the host cache
+		// comes back; WASM could not produce it.
+		e.cache.Load().preEvaluated[key] = &sharedResult{res: EvaluationResult{Reason: "HOST_SENTINEL"}}
+		if got, err := e.EvaluateFlag(key, golden.Contexts[1]); err != nil || got.Reason != "HOST_SENTINEL" {
+			t.Errorf("compileCache=%v: not answered from the host cache: %+v %v", cache, got, err)
+		}
+	}
+}
+
+// The binary results the core now returns: a disabled flag evaluated in WASM
+// (no variant, no error, no message, the table metadata) and INVALID_CONTEXT
+// (error code 5, with its message, no metadata).
+func TestDecodeDisabledAndInvalidContext(t *testing.T) {
+	f := newBinaryFlag([]string{"off", "on"}, []interface{}{false, true}, map[string]interface{}{"team": "x"})
+	var r EvaluationResult
+	if !decodeCode(3<<binReasonShift|binNoVariant, "", f, &r) {
+		t.Fatal("disabled rejected")
+	}
+	want := EvaluationResult{Reason: ReasonDisabled, FlagMetadata: map[string]interface{}{"team": "x"}}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("disabled: got %+v, want %+v", r, want)
+	}
+	r = EvaluationResult{}
+	if !decodeCode(4<<binReasonShift|5<<binErrorShift|binNoVariant|binHasMessage, "too big", f, &r) {
+		t.Fatal("INVALID_CONTEXT rejected")
+	}
+	want = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorInvalidContext, ErrorMessage: "too big"}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("INVALID_CONTEXT: got %+v, want %+v", r, want)
+	}
+	if decodeCode(4<<binReasonShift|6<<binErrorShift|binNoVariant, "", f, &r) {
+		t.Fatal("unassigned error code 6 accepted")
 	}
 }

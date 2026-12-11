@@ -50,6 +50,10 @@ def test_disabled_flag(make_evaluator):
 
     result = evaluator.evaluate("disabledFlag", {})
     assert result["reason"] == "DISABLED"
+    assert result["value"] is None
+    assert "errorCode" not in result
+    assert "errorMessage" not in result
+    assert "variant" not in result
 
 
 def test_flag_with_metadata(make_evaluator):

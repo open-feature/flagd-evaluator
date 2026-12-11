@@ -23,7 +23,8 @@
 //!   2 TARGETING_MATCH, 3 DISABLED, 4 ERROR, 5 FALLBACK. 6 is unassigned;
 //!   7 is not a reason: [`CACHE_MISS`] uses it.
 //! - bits 27–29: the error code ([`error_code`]): 0 none, 1 FLAG_NOT_FOUND,
-//!   2 PARSE_ERROR, 3 TYPE_MISMATCH, 4 GENERAL.
+//!   2 PARSE_ERROR, 3 TYPE_MISMATCH, 4 GENERAL, 5 INVALID_CONTEXT. 6 and 7
+//!   are unassigned.
 //! - bit 30 ([`HAS_MESSAGE`]): the result has a message; read it with
 //!   `binary_result_message` before the next evaluation call. With an error
 //!   code, it is the error message. Without one, the result came from a
@@ -110,6 +111,7 @@ pub fn error_code(code: Option<&ErrorCode>) -> u32 {
         Some(ErrorCode::ParseError) => 2,
         Some(ErrorCode::TypeMismatch) => 3,
         Some(ErrorCode::General) => 4,
+        Some(ErrorCode::InvalidContext) => 5,
     }
 }
 
@@ -122,6 +124,7 @@ pub fn error_from_code(code: u32) -> Result<Option<ErrorCode>, u32> {
         2 => ErrorCode::ParseError,
         3 => ErrorCode::TypeMismatch,
         4 => ErrorCode::General,
+        5 => ErrorCode::InvalidContext,
         other => return Err(other),
     }))
 }
@@ -310,11 +313,12 @@ mod tests {
         ResolutionReason::Fallback,
     ];
 
-    const ERRORS: [ErrorCode; 4] = [
+    const ERRORS: [ErrorCode; 5] = [
         ErrorCode::FlagNotFound,
         ErrorCode::ParseError,
         ErrorCode::TypeMismatch,
         ErrorCode::General,
+        ErrorCode::InvalidContext,
     ];
 
     #[test]
@@ -356,7 +360,7 @@ mod tests {
             let code = BinaryResult::error(&ResolutionReason::Error, error, String::new()).code;
             assert_eq!((code >> ERROR_SHIFT) & FIELD_MASK, n);
         }
-        assert_eq!(error_from_code(5), Err(5));
+        assert_eq!(error_from_code(6), Err(6));
         assert_eq!(error_from_code(7), Err(7));
     }
 
@@ -430,15 +434,15 @@ mod tests {
         assert_eq!(none.variant, None);
         assert_eq!(none.flag_metadata, Some(metadata.clone()));
 
-        let disabled = BinaryResult::error(
-            &ResolutionReason::Disabled,
-            &ErrorCode::FlagNotFound,
-            "flag: f is disabled".into(),
-        );
-        let r = decode(disabled.code, disabled.message.as_deref(), &entry).unwrap();
+        // A disabled flag: no variant, no value, no error, its metadata.
+        let disabled = BinaryResult::variant(&ResolutionReason::Disabled, None);
+        assert!(disabled.message.is_none());
+        let r = decode(disabled.code, None, &entry).unwrap();
         assert_eq!(r.reason, ResolutionReason::Disabled);
-        assert_eq!(r.error_code, Some(ErrorCode::FlagNotFound));
-        assert_eq!(r.error_message.as_deref(), Some("flag: f is disabled"));
+        assert_eq!(r.value, Value::Null);
+        assert_eq!(r.variant, None);
+        assert_eq!(r.error_code, None);
+        assert_eq!(r.error_message, None);
         assert_eq!(r.flag_metadata, Some(metadata), "DISABLED keeps metadata");
 
         let err = BinaryResult::error(&ResolutionReason::Error, &ErrorCode::General, "x".into());

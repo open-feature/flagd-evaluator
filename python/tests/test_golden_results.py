@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from conftest import native_class, wasm_class
-from golden import golden_mismatches, min_checks
+from golden import GOLDEN, ROOT, canonical, golden_mismatches, min_checks
 
 def _native():
     evaluator = native_class()(permissive=True)
@@ -122,3 +122,33 @@ def test_comparison_catches_a_wrong_result(evaluator, broken):
 
     mismatches, _ = golden_mismatches(load, broken_evaluate)
     assert mismatches
+
+
+@pytest.mark.parametrize("make", [native_class, wasm_class], ids=["native", "wasm"])
+def test_disabled_flag_answered_on_the_host_is_golden(make):
+    """A disabled flag is answered on the host from preEvaluated (no WASM call
+    for the WASM wrapper): the cached entry and every evaluation of it are the
+    golden result (DISABLED, no error code, no variant, the flag's metadata)."""
+    path = "tests/fixtures/binary-result-edge-flags.json"
+    expected = next(c for c in GOLDEN["configs"] if c["path"] == path)["results"]["disabled"]
+    assert len(expected) == len(GOLDEN["contexts"])
+    evaluator = make()(permissive=True)
+    update = evaluator.update_state((ROOT / path).read_text())
+    assert update["success"], update
+    assert canonical(update["preEvaluated"]["disabled"]) == canonical(expected[0])
+
+    wasm_calls = []
+    if hasattr(evaluator, "_evaluate_binary"):
+        assert "disabled" in evaluator._pre_evaluated
+        real = evaluator._evaluate_binary
+        evaluator._evaluate_binary = lambda *a: wasm_calls.append(a) or real(*a)
+    try:
+        for context, want in zip(GOLDEN["contexts"], expected):
+            assert want["reason"] == "DISABLED"
+            assert not {"errorCode", "errorMessage", "variant"} & want.keys(), want
+            assert canonical(evaluator.evaluate("disabled", context or {})) == canonical(want)
+        assert evaluator.evaluate_bool("disabled", {}, False) is False
+    finally:
+        if hasattr(evaluator, "close"):
+            evaluator.close()
+    assert not wasm_calls, "a disabled flag is answered on the host"

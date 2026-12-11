@@ -48,7 +48,7 @@ internal static class BinaryResult
     internal static string ReportedReason(string reason) => reason == "FALLBACK" ? "DEFAULT" : reason;
 
     private static readonly string?[] ErrorCodes =
-        [null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL"];
+        [null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", "INVALID_CONTEXT"];
 
     /// <summary>
     /// Rebuilds the result. <paramref name="message"/> is called only when the code has a message

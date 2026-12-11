@@ -200,3 +200,15 @@ def test_update_state_invalid_yaml_raises(make_evaluator):
     evaluator = make_evaluator()
     with pytest.raises(ValueError):
         evaluator.update_state("flags: [")
+
+
+def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
+    """Without a configuration there are no flags: FLAG_NOT_FOUND, with the
+    same message in the native binding and the WASM wrapper."""
+    evaluator = make_evaluator()
+    result = evaluator.evaluate("myFlag", {})
+    assert result["reason"] == "ERROR"
+    assert result["errorCode"] == "FLAG_NOT_FOUND"
+    assert result["errorMessage"] == "Flag state not initialized. Call update_state first."
+    assert result["value"] is None
+    assert "variant" not in result

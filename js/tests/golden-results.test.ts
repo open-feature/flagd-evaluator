@@ -147,6 +147,43 @@ describe("binary evaluation result", () => {
     expect(ruleFallbackWithVariant).toBeGreaterThan(0);
   });
 
+  // A disabled flag is answered on the host from preEvaluated, without WASM:
+  // the cached entry and every evaluation of it are the golden result
+  // (DISABLED, no error code, no variant, the flag's metadata).
+  it("answers a disabled flag on the host with the golden result", () => {
+    const path = "tests/fixtures/binary-result-edge-flags.json";
+    const expected = GOLDEN.configs.find((c) => c.path === path)!.results["disabled"];
+    expect(expected).toHaveLength(GOLDEN.contexts.length);
+    const state = binary.updateState(readFileSync(resolve(ROOT, path), "utf8"));
+    expect(state.success, state.error).toBe(true);
+    expect(normalized(state.preEvaluated!["disabled"])).toEqual(normalized(expected[0]));
+
+    const internals = binary as unknown as { wasm: object };
+    const real = internals.wasm;
+    let wasmCalls = 0;
+    internals.wasm = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "evaluate_by_index_bin") wasmCalls++;
+        return Reflect.get(target, prop);
+      },
+    });
+    try {
+      GOLDEN.contexts.forEach((context, i) => {
+        const want = expected[i];
+        expect(want.reason).toBe("DISABLED");
+        expect(want.errorCode).toBeUndefined();
+        expect(want.errorMessage).toBeUndefined();
+        expect(want.variant).toBeUndefined();
+        expect(normalized(binary.evaluateFlag("disabled", context ?? undefined))).toEqual(
+          normalized(want),
+        );
+      });
+    } finally {
+      internals.wasm = real;
+    }
+    expect(wasmCalls, "a disabled flag is answered on the host").toBe(0);
+  });
+
   it("answers every flag before the first configuration with the core's error", async () => {
     const fresh = await FlagEvaluator.create(WASM_PATH);
     expect(fresh.evaluateFlag("any", { targetingKey: "u" })).toEqual({
@@ -227,6 +264,16 @@ describe("binary evaluation result", () => {
     expect(
       decodeBinaryResult(NO_VARIANT | (4 << 24) | (2 << 27) | HAS_MESSAGE, table[0], message),
     ).toEqual({ value: null, reason: "ERROR", errorCode: "PARSE_ERROR", errorMessage: "boom" });
+    // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
+    expect(decodeBinaryResult(NO_VARIANT | (3 << 24), table[0], message)).toEqual({
+      value: null,
+      reason: "DISABLED",
+      flagMetadata: { team: "x" },
+    });
+    expect(
+      decodeBinaryResult(NO_VARIANT | (4 << 24) | (5 << 27) | HAS_MESSAGE, table[0], message),
+    ).toEqual({ value: null, reason: "ERROR", errorCode: "INVALID_CONTEXT", errorMessage: "boom" });
+    expect(decodeBinaryResult(NO_VARIANT | (4 << 24) | (6 << 27), table[0], message)).toBeUndefined(); // unassigned error
     expect(decodeBinaryResult(0x07ffffff, table[0], message)).toBeUndefined(); // CACHE_MISS
     expect(decodeBinaryResult(5, table[0], message)).toBeUndefined(); // index past the table
   });

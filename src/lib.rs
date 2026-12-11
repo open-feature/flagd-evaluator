@@ -341,7 +341,7 @@ pub extern "C" fn evaluate_by_index_bin(
                     &binary_result::BinaryResult::error(
                         &ResolutionReason::Error,
                         &ErrorCode::FlagNotFound,
-                        "Flag state not initialized. Call update_state first.".to_string(),
+                        evaluator::NO_STATE_MESSAGE.to_string(),
                     ),
                     message,
                 );
@@ -546,9 +546,11 @@ unsafe fn context_from_memory<'a>(
         return Ok("");
     }
 
+    // The limit applies to the bytes the host sends: the context after
+    // filtering to the flag's required keys, serialized.
     if context_len as usize > MAX_CONTEXT_BYTES {
         return Err(EvaluationResult::error(
-            ErrorCode::ParseError,
+            ErrorCode::InvalidContext,
             format!(
                 "Context size ({} bytes) exceeds the maximum allowed size of {} bytes (1 MB)",
                 context_len, MAX_CONTEXT_BYTES
@@ -753,8 +755,24 @@ mod tests {
 
         let result = evaluator.evaluate_bool("disabledFlag", json!({}));
         assert_eq!(result.value, Value::Null);
+        assert_eq!(result.variant, None);
         assert_eq!(result.reason, ResolutionReason::Disabled);
+        assert_eq!(result.error_code, None);
+        assert_eq!(result.error_message, None);
+    }
+
+    #[test]
+    fn test_evaluator_without_configuration_is_flag_not_found() {
+        let evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        let result = evaluator.evaluate_flag("anyFlag", json!({}));
+        assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
+        assert_eq!(result.variant, None);
+        assert_eq!(result.value, Value::Null);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some(evaluator::NO_STATE_MESSAGE)
+        );
     }
 
     #[test]
@@ -2042,7 +2060,7 @@ mod adversarial_wasm_tests {
     }
 
     /// Verifies that a context payload length exceeding `MAX_CONTEXT_BYTES` (1 MB)
-    /// is rejected during flag evaluation with a deterministic PARSE_ERROR.
+    /// is rejected during flag evaluation with a deterministic INVALID_CONTEXT.
     ///
     /// Passes a valid flag key and a tiny context allocation with a claimed length
     /// above the limit. The size check fires before the context bytes are read.
@@ -2082,8 +2100,8 @@ mod adversarial_wasm_tests {
         );
         assert_eq!(
             (code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK,
-            binary_result::error_code(Some(&types::ErrorCode::ParseError)),
-            "Expected PARSE_ERROR for oversized context, got: {code:#010x} {message}"
+            binary_result::error_code(Some(&types::ErrorCode::InvalidContext)),
+            "Expected INVALID_CONTEXT for oversized context, got: {code:#010x} {message}"
         );
         assert!(message.contains("exceeds"), "{message}");
     }

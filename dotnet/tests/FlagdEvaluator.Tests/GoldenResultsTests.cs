@@ -181,6 +181,41 @@ public class GoldenResultsTests(ITestOutputHelper output)
         }
     }
 
+    /// A disabled flag is answered on the host from preEvaluated, without WASM, in both modes:
+    /// the cached entry and every evaluation of it equal the golden result (DISABLED, no error
+    /// code, no variant, the flag's metadata).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnswersADisabledFlagOnTheHostWithTheGoldenResult(bool cache)
+    {
+        const string file = "tests/fixtures/binary-result-edge-flags.json";
+        var root = RepoRoot();
+        var (goldenContexts, configs) = LoadGolden(root);
+        var expected = configs.Single(c => c.Path == file).Flags.Single(f => f.Flag == "disabled").Results
+            .Select(r => JsonSerializer.Deserialize<EvaluationResult>(r.GetRawText())!)
+            .ToList();
+        expected.Should().HaveCount(goldenContexts.Count);
+
+        using var ev = New(cache);
+        int wasmCalls = 0;
+        ev.BeforeEvaluate = _ => wasmCalls++;
+        var state = ev.UpdateState(File.ReadAllText(Path.Combine(root, file)));
+        state.Success.Should().BeTrue(state.Error);
+        state.PreEvaluated.Should().ContainKey("disabled");
+        Canonical(state.PreEvaluated!["disabled"]).Should().Be(Canonical(expected[0]));
+        for (int c = 0; c < goldenContexts.Count; c++)
+        {
+            expected[c].Reason.Should().Be("DISABLED");
+            expected[c].ErrorCode.Should().BeNull();
+            expected[c].ErrorMessage.Should().BeNull();
+            var actual = ev.EvaluateFlag("disabled", Context(goldenContexts[c]));
+            Canonical(actual).Should().Be(Canonical(expected[c]));
+            actual.IsError.Should().BeFalse();
+        }
+        wasmCalls.Should().Be(0, "a disabled flag is answered on the host");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -304,5 +339,35 @@ public class GoldenResultsTests(ITestOutputHelper output)
 
         var bad = () => BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry, () => "nope");
         bad.Should().Throw<EvaluatorException>();
+    }
+
+    [Fact]
+    public void DecodesADisabledResultAndInvalidContext()
+    {
+        var entry = new FlagTableEntry(["off", "on"],
+            [JsonDocument.Parse("false").RootElement.Clone(), JsonDocument.Parse("true").RootElement.Clone()],
+            new Dictionary<string, JsonElement> { ["team"] = JsonDocument.Parse("\"x\"").RootElement.Clone() });
+        Func<string> noMessage = () => throw new InvalidOperationException("no message to read");
+
+        // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
+        var r = BinaryResult.Decode(BinaryResult.NoVariant | (3 << 24), entry, noMessage);
+        r.Reason.Should().Be("DISABLED");
+        r.Value.Should().BeNull();
+        r.Variant.Should().BeEmpty();
+        r.ErrorCode.Should().BeNull();
+        r.ErrorMessage.Should().BeNull();
+        r.IsError.Should().BeFalse();
+        r.FlagMetadata!["team"].GetString().Should().Be("x");
+
+        // INVALID_CONTEXT is error code 5, with its message and no metadata.
+        r = BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (5 << 27) | BinaryResult.HasMessage, entry,
+            () => "too big");
+        r.Reason.Should().Be("ERROR");
+        r.ErrorCode.Should().Be("INVALID_CONTEXT");
+        r.ErrorMessage.Should().Be("too big");
+        r.FlagMetadata.Should().BeNull();
+
+        var unassigned = () => BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (6 << 27), entry, noMessage);
+        unassigned.Should().Throw<EvaluatorException>();
     }
 }

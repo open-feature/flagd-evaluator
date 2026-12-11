@@ -57,8 +57,8 @@ _REASONS = (
     None,
     None,
 )
-# Error codes 1-4; 0 is "no error", 5-7 are unassigned.
-_ERROR_CODES = (None, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", None, None, None)
+# Error codes 1-5; 0 is "no error", 6-7 are unassigned.
+_ERROR_CODES = (None, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", "INVALID_CONTEXT", None, None)
 # Reasons whose results carry the flag's table metadata.
 _METADATA_REASONS = frozenset(("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "FALLBACK"))
 

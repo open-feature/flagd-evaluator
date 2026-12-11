@@ -34,14 +34,14 @@ const REASONS: readonly (string | undefined)[] = [
   undefined,
 ];
 
-/** Error codes 1–4; 0 is "no error", 5–7 are unassigned. */
+/** Error codes 1–5; 0 is "no error", 6–7 are unassigned. */
 const ERROR_CODES: readonly (string | undefined)[] = [
   undefined,
   "FLAG_NOT_FOUND",
   "PARSE_ERROR",
   "TYPE_MISMATCH",
   "GENERAL",
-  undefined,
+  "INVALID_CONTEXT",
   undefined,
   undefined,
 ];

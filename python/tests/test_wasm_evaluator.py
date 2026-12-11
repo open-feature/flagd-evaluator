@@ -697,12 +697,17 @@ class TestBinaryResult:
             "reason": "DEFAULT",
             "flagMetadata": {"team": "x"},
         }
-        assert decode(0xFFFFFF | (3 << 24) | (1 << 27) | (1 << 30), flag, message) == {
+        # A disabled flag: no variant, no error, the flag's metadata.
+        assert decode(0xFFFFFF | (3 << 24), flag, message) == {
             "value": None,
             "reason": "DISABLED",
-            "errorCode": "FLAG_NOT_FOUND",
-            "errorMessage": "boom",
             "flagMetadata": {"team": "x"},
+        }
+        assert decode(0xFFFFFF | (4 << 24) | (5 << 27) | (1 << 30), flag, message) == {
+            "value": None,
+            "reason": "ERROR",
+            "errorCode": "INVALID_CONTEXT",
+            "errorMessage": "boom",
         }
         assert decode(0xFFFFFF | (4 << 24) | (2 << 27) | (1 << 30), flag, message) == {
             "value": None,
@@ -713,7 +718,7 @@ class TestBinaryResult:
         assert decode(0x07FFFFFF, flag, message) is None  # CACHE_MISS
         assert decode(0xFFFFFF | (6 << 24), flag, message) is None  # unassigned reason
         assert decode(5, flag, message) is None  # index past the table
-        assert decode((5 << 27) | (4 << 24), flag, message) is None  # unassigned error code
+        assert decode((6 << 27) | (4 << 24), flag, message) is None  # unassigned error code
 
     def test_decodes_resolve_extras(self):
         """A message without an error code is a `resolve` result's extras:

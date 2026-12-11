@@ -37,9 +37,9 @@ final class BinaryResult {
     /** Reason codes 0–5; 6 is unassigned, 7 is not a reason. */
     private static final String[] REASONS = {
         "STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK", null, null};
-    /** Error codes 1–4; 0 is "no error", 5–7 are unassigned. */
+    /** Error codes 1–5; 0 is "no error", 6–7 are unassigned. */
     private static final String[] ERROR_CODES = {
-        null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", null, null, null};
+        null, "FLAG_NOT_FOUND", "PARSE_ERROR", "TYPE_MISMATCH", "GENERAL", "INVALID_CONTEXT", null, null};
 
     private BinaryResult() {
     }

@@ -187,7 +187,7 @@ fn golden_results_cover_every_outcome() {
         "FALLBACK/-/none/-",
         "TARGETING_MATCH/-/variant/-",
         "TARGETING_MATCH/-/variant/metadata",
-        "DISABLED/FLAG_NOT_FOUND/none/metadata",
+        "DISABLED/-/none/metadata",
         "ERROR/PARSE_ERROR/none/-",
         "ERROR/GENERAL/none/-",
         "ERROR/FLAG_NOT_FOUND/none/metadata",
@@ -209,4 +209,55 @@ fn golden_results_cover_every_outcome() {
         );
     }
     assert!(count > 1000, "only {count} results");
+}
+
+/// The wrappers answer static and disabled flags on the host from
+/// `preEvaluated`, without a WASM call, so that entry must be the golden
+/// result, from `update_state` and from `prepare_flags` (compile cache) alike.
+/// A disabled flag's result is reason DISABLED with no error code, message
+/// or variant, and its metadata.
+#[test]
+fn pre_evaluated_disabled_flag_is_the_golden_result() {
+    let path = "tests/fixtures/binary-result-edge-flags.json";
+    let config = fs::read_to_string(path).unwrap();
+    let golden: Vec<Value> = fs::read_to_string(GOLDEN)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["path"] == path && line["flag"] == "disabled")
+        .map(|line| line["result"].clone())
+        .collect();
+    assert_eq!(
+        golden.len(),
+        contexts().len(),
+        "golden lines for {path} disabled"
+    );
+    let want = &golden[0];
+    assert!(golden.iter().all(|g| g == want), "context-independent");
+    assert_eq!(want["reason"], "DISABLED");
+    assert!(want.get("errorCode").is_none(), "{want}");
+    assert!(want.get("errorMessage").is_none(), "{want}");
+    assert!(want.get("variant").is_none(), "{want}");
+    assert!(want.get("flagMetadata").is_some(), "{want}");
+
+    let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
+    let update = ev.update_state(&config).unwrap();
+    assert!(update.success, "{:?}", update.error);
+    let pre = update.pre_evaluated.unwrap();
+    assert_eq!(
+        &serde_json::to_value(&pre["disabled"]).unwrap(),
+        want,
+        "update_state"
+    );
+
+    let prepared =
+        flagd_evaluator::compile_cache::prepare_flags(&config, ValidationMode::Permissive);
+    assert!(prepared.update.success, "{:?}", prepared.update.error);
+    let pre = prepared.update.pre_evaluated.unwrap();
+    assert_eq!(
+        &serde_json::to_value(&pre["disabled"]).unwrap(),
+        want,
+        "prepare_flags"
+    );
 }

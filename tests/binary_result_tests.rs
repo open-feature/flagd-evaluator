@@ -174,7 +174,7 @@ fn indexed_binary_results_match_json_results() {
         "Default/None/true/false",
         "Fallback/None/false/false",
         "TargetingMatch/None/true/false",
-        "Disabled/Some(FlagNotFound)/false/true",
+        "Disabled/None/false/false",
         "Error/Some(ParseError)/false/true",
         "Error/Some(General)/false/true",
         // `resolve` extras: a rule reason, rule metadata, a rule reason
