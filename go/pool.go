@@ -50,6 +50,13 @@ type instanceSource interface {
 //   - recovery, recycle, update: put retires an instance the source does not
 //     find reusable (trapped, oversized, or of an old generation), and get
 //     retires an idle one that is no longer current;
+//   - update: an available instance (idle, or waiting in handoff) of an old
+//     generation is retired by the updater (retireStale) or by the goroutine
+//     that made it available (release). The updater publishes the generation
+//     and then looks at the pool; release makes the instance available and
+//     then looks at the generation: whatever the interleaving, one of them
+//     sees the other. So once an update has returned and no get or put is
+//     running, every instance of the pool is of the current generation;
 //   - refill: the goroutine that retires an instance spawns replacements, at
 //     the current generation, while size < min (after an update, the updater
 //     does); a slot is reserved before each spawn, so concurrent retires
@@ -315,20 +322,72 @@ func (p *instancePool) put(inst *wasmInstance) {
 }
 
 // release makes a checked-out instance available: to a blocked getter, or
-// idle in the pool.
+// idle in the pool. It checks the generation after that, not before: an
+// update that started in between has already looked at the pool, and would
+// leave an old-generation instance in it.
 func (p *instancePool) release(inst *wasmInstance) {
 	if p.waiting.Load() > 0 {
-		p.handoff <- inst // never blocks: capacity is max
+		p.toHandoff(inst)
 		return
 	}
 	inst.idle.Store(true)
+	if !p.src.current(inst) {
+		// Whoever claims it retires it: this goroutine, a getter or the
+		// updater.
+		if claim(inst) {
+			p.drop(inst)
+		}
+		return
+	}
 	// A getter may have announced its wait after the check above and missed
 	// the store in its scan: hand the instance over if it is still idle.
 	if p.waiting.Load() > 0 && claim(inst) {
-		p.handoff <- inst
+		p.toHandoff(inst)
 		return
 	}
 	p.local.Put(inst)
+}
+
+// toHandoff sends a checked-out instance to the blocked getters. A getter
+// retires an old-generation instance it receives, but the getters may all be
+// served otherwise and leave it in handoff, so the sender checks.
+func (p *instancePool) toHandoff(inst *wasmInstance) {
+	p.handoff <- inst // never blocks: capacity is max
+	if !p.src.current(inst) {
+		p.purgeHandoff((*instancePool).drop)
+	}
+}
+
+// purgeHandoff retires the old-generation instances waiting in handoff, with
+// retire (drop or discard). It takes the instances out with receives, which
+// synchronize with the sends (len(p.handoff) would not), so a sender and an
+// updater cannot miss each other. The instances of the current generation
+// are released again, first: a blocked getter may see one leave handoff and
+// come back, or get the replacement that discard spawns while getters are
+// blocked. An instance sent after the receives was sent after the update was
+// published: its sender sees the new generation.
+func (p *instancePool) purgeHandoff(retire func(*instancePool, *wasmInstance)) {
+	var taken []*wasmInstance
+	for len(taken) < cap(p.handoff) { // bounded: senders may keep sending
+		select {
+		case inst := <-p.handoff:
+			taken = append(taken, inst)
+			continue
+		default:
+		}
+		break
+	}
+	var stale []*wasmInstance
+	for _, inst := range taken {
+		if p.src.current(inst) {
+			p.release(inst)
+		} else {
+			stale = append(stale, inst)
+		}
+	}
+	for _, inst := range stale {
+		retire(p, inst)
+	}
 }
 
 // sweep retires instances idle since before t-idleTimeout, down to min.
@@ -353,10 +412,12 @@ func (p *instancePool) sweep(t int64) {
 	}
 }
 
-// retireStale retires the idle instances of old generations. Busy ones are
-// retired when they are returned. It does not refill to min: the updater
-// adopts its loader and then calls fill.
+// retireStale retires the available instances of old generations: the idle
+// ones and those waiting in handoff. Busy ones are retired when they are
+// returned. It does not refill to min: the updater adopts its loader and then
+// calls fill.
 func (p *instancePool) retireStale() {
+	p.purgeHandoff((*instancePool).discard)
 	for _, inst := range p.instances() {
 		if claim(inst) {
 			if p.src.current(inst) {
