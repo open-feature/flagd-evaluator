@@ -83,6 +83,34 @@ pub fn is_context_independent(logic: &datalogic_rs::Logic) -> bool {
     !facts.reads_data() && facts.is_deterministic()
 }
 
+/// The response of a configuration that could not be prepared.
+fn failure(error: String) -> PrepareResponse {
+    PrepareResponse {
+        update: crate::model::UpdateStateResponse {
+            success: false,
+            error: Some(error),
+            changed_flags: None,
+            pre_evaluated: None,
+            required_context_keys: None,
+            flag_indices: None,
+            flag_set_metadata: None,
+        },
+        cache_flags: None,
+        hashes: None,
+    }
+}
+
+/// `map` as a JSON object with its keys inserted in sorted order.
+fn sorted_object(map: &HashMap<String, Value>) -> Value {
+    let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+    Value::Object(
+        sorted
+            .into_iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
+}
+
 /// Validates and parses `config` (JSON, or YAML when it does not start with
 /// `{`) once and builds the per-flag payloads for
 /// every flag that needs targeting evaluation (static and disabled flags are
@@ -91,21 +119,7 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     let mut ev = FlagEvaluator::new(mode);
     let update = match ev.update_state_json_or_yaml(config) {
         Ok(r) => r,
-        Err(e) => {
-            return PrepareResponse {
-                update: crate::model::UpdateStateResponse {
-                    success: false,
-                    error: Some(e),
-                    changed_flags: None,
-                    pre_evaluated: None,
-                    required_context_keys: None,
-                    flag_indices: None,
-                    flag_set_metadata: None,
-                },
-                cache_flags: None,
-                hashes: None,
-            }
-        }
+        Err(e) => return failure(e),
     };
     if !update.success {
         return PrepareResponse {
@@ -118,7 +132,9 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     // A fresh evaluator reports every flag as changed; the host diffs `hashes`.
     update.changed_flags = None;
     update.flag_indices = None;
-    let state = ev.get_state().expect("state after successful update");
+    let Some(state) = ev.get_state() else {
+        return failure("No state after a successful update".to_string());
+    };
     let mut pre = update.pre_evaluated.take().unwrap_or_default();
     let mut out = HashMap::new();
     let mut hashes = HashMap::with_capacity(state.flags.len());
@@ -162,10 +178,8 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
             obj.insert("defaultVariant".into(), Value::String(d.clone()));
         }
         // Sorted for a stable hash (HashMap iteration order is not).
-        let variants: std::collections::BTreeMap<_, _> = flag.variants.iter().collect();
-        obj.insert("variants".into(), serde_json::to_value(variants).unwrap());
-        let metadata: std::collections::BTreeMap<_, _> = metadata.iter().collect();
-        obj.insert("metadata".into(), serde_json::to_value(metadata).unwrap());
+        obj.insert("variants".into(), sorted_object(&flag.variants));
+        obj.insert("metadata".into(), sorted_object(&metadata));
         obj.insert("targeting".into(), targeting);
         let payload = Value::Object(obj).to_string();
         out.insert(
