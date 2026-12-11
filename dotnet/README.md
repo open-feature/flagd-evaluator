@@ -117,8 +117,12 @@ metadata. A rule reason never signals an error: check `ErrorCode` (`IsError`), n
 
 ## Errors and exceptions
 
-Only an unusable installation throws: the `FlagEvaluator` constructor throws `EvaluatorException`
-when the embedded WASM module is missing, lacks an export or rejects the validation mode.
+Only an unusable installation and caller misuse throw:
+
+- the `FlagEvaluator` constructor throws `EvaluatorException` when the embedded WASM module is
+  missing, lacks an export or rejects the validation mode;
+- a `null` flag key throws `ArgumentNullException`, and evaluating a targeting flag after
+  `Dispose()` throws `ObjectDisposedException`.
 
 Everything else is reported in the result, as in the JS wrapper:
 

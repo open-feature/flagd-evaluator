@@ -48,7 +48,7 @@ public class BoundaryTests
         result.IsError.Should().BeTrue();
         result.Reason.Should().Be("ERROR");
         result.ErrorCode.Should().Be("GENERAL");
-        result.ErrorMessage.Should().Match("Context size * exceeds the maximum of 1048576 bytes");
+        result.ErrorMessage.Should().Match("Evaluation failed: Context size * exceeds the maximum of 1048576 bytes");
 
         // The typed methods promise defaultValue on error, an oversized context included.
         ev.EvaluateBool("targeted", huge, true).Should().BeTrue();
@@ -60,6 +60,58 @@ public class BoundaryTests
         // The instance went back to the pool (pool size 1) and its buffers are intact.
         ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
         ev.EvaluateFlag("targeted", new() { ["role"] = "user" }).Variant.Should().Be("denied");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADecodeFailure_ReturnsAnErrorResult_AndThePoolStaysIntact(bool cache)
+    {
+        using var ev = New(cache, poolSize: 1);
+        // Stands in for a malformed binary code or a variant-index miss: the hook runs in the
+        // evaluation's try block, where Decode and the variant-table check throw.
+        ev.BeforeEvaluate = _ => throw new EvaluatorException("Invalid binary evaluation result 80000001");
+
+        var result = ev.EvaluateFlag("targeted", new() { ["role"] = "admin" });
+        result.IsError.Should().BeTrue();
+        result.ErrorCode.Should().Be("GENERAL");
+        result.ErrorMessage.Should().Be("Evaluation failed: Invalid binary evaluation result 80000001");
+        ev.EvaluateBool("targeted", new() { ["role"] = "admin" }, false).Should().BeFalse();
+
+        // Not a trap: the only instance is back in the pool, not retired.
+        ev.BeforeEvaluate = null;
+        ev.PoolCount.Should().Be(1);
+        ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnOversizedConfig_FailsTheUpdate_AndThePreviousFlagsKeepServing(bool cache)
+    {
+        using var ev = New(cache, poolSize: 1);
+        var huge = "{\"flags\":{},\"pad\":\"" + new string('x', WasmInstance.MaxConfigSize) + "\"}";
+
+        var update = ev.UpdateState(huge);
+        update.Success.Should().BeFalse();
+        update.Error.Should().Contain("exceeds max");
+
+        ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
+        ev.EvaluateBool("simple", null, false).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CallerMisuseStillThrows(bool cache)
+    {
+        var ev = New(cache, poolSize: 1);
+        var nullKey = () => ev.EvaluateFlag(null!, null);
+        nullKey.Should().Throw<ArgumentNullException>();
+
+        ev.Dispose();
+        var disposed = () => ev.EvaluateFlag("targeted", new() { ["role"] = "admin" });
+        disposed.Should().Throw<ObjectDisposedException>();
     }
 
     [Theory]

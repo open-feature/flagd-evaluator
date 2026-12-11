@@ -91,11 +91,11 @@ public sealed partial class FlagEvaluator : IDisposable
     /// The result of a call that failed without a trap (an oversized context, a binary result
     /// that doesn't fit the variant table): the instance is intact and goes back to the pool.
     /// </summary>
-    private static EvaluationResult Failed(EvaluatorException e) => new()
+    private static EvaluationResult Failed(string message) => new()
     {
         Reason = "ERROR",
         ErrorCode = "GENERAL",
-        ErrorMessage = e.Message,
+        ErrorMessage = $"Evaluation failed: {message}",
     };
 
     /// <summary>
@@ -131,7 +131,7 @@ public sealed partial class FlagEvaluator : IDisposable
                 }
                 catch (Exception e) when (e is EvaluatorException or JsonException)
                 {
-                    return new UpdateStateResult { Success = false, Error = e.Message };
+                    return new UpdateStateResult { Success = false, Error = $"update_state failed: {e.Message}" };
                 }
 
                 var gen = ++_generation;
@@ -227,7 +227,7 @@ public sealed partial class FlagEvaluator : IDisposable
             var flagIndex = snap.FlagIndices[flagKey];
             var table = snap.VariantTable;
             if (flagIndex >= table.Length)
-                throw new EvaluatorException($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
+                return Failed($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
             BeforeEvaluate?.Invoke(inst);
             return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
         }
@@ -241,7 +241,7 @@ public sealed partial class FlagEvaluator : IDisposable
         catch (EvaluatorException e)
         {
             // Not a trap: the instance is intact and goes back to the pool in the finally block.
-            return Failed(e);
+            return Failed(e.Message);
         }
         finally
         {

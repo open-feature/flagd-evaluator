@@ -43,7 +43,7 @@ public sealed partial class FlagEvaluator
             }
             catch (EvaluatorException e)
             {
-                return new UpdateStateResult { Success = false, Error = e.Message };
+                return new UpdateStateResult { Success = false, Error = $"prepare_flags failed: {e.Message}" };
             }
             finally
             {
@@ -57,7 +57,7 @@ public sealed partial class FlagEvaluator
             }
             catch (JsonException e)
             {
-                return new UpdateStateResult { Success = false, Error = $"Invalid prepare_flags result: {e.Message}" };
+                return new UpdateStateResult { Success = false, Error = $"prepare_flags failed: {e.Message}" };
             }
             if (prepared == null)
                 return new UpdateStateResult { Success = false, Error = "Failed to deserialize prepare_flags result" };
@@ -143,7 +143,7 @@ public sealed partial class FlagEvaluator
         catch (EvaluatorException e)
         {
             // Not a trap: the instance is intact and goes back to the pool in the finally block.
-            return Failed(e);
+            return Failed(e.Message);
         }
         finally
         {
