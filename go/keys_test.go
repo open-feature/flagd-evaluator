@@ -12,8 +12,7 @@ import (
 
 // Context keys, flag keys and unknown flag keys at the host<->WASM boundary
 // (found during #142/#144): keys that need JSON escaping, unknown keys
-// answered on the host in both modes, and keys longer than the 256-byte flag
-// key buffer.
+// answered on the host in both modes, and keys longer than 256 bytes.
 
 // keyModes: both wrapper modes.
 var keyModes = []struct {
@@ -157,7 +156,7 @@ func withoutPool(t *testing.T, e *FlagEvaluator, f func()) {
 }
 
 func TestUnknownFlagKeyAnsweredOnHost(t *testing.T) {
-	long := strings.Repeat("k", 300) // > the 256-byte flag key buffer
+	long := strings.Repeat("k", 300) // > 256 bytes
 	for _, key := range []string{"missing", `mi"ss\ing`, long} {
 		want := coreResult(t, notFoundConfig, key)
 		if want.ErrorCode != ErrorFlagNotFound || want.Reason != ReasonError {
@@ -217,7 +216,7 @@ func TestUnknownFlagKeyBeforeConfiguration(t *testing.T) {
 	}
 }
 
-// Flag keys longer than the 256-byte flag key buffer: the core has no limit,
+// Flag keys longer than 256 bytes: the core has no limit,
 // so an existing flag evaluates in both modes, whatever path it takes.
 func TestLongFlagKeyEvaluates(t *testing.T) {
 	long := strings.Repeat("l", 300)

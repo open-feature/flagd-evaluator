@@ -69,9 +69,10 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		variantTableFn:   mod.ExportedFunction("variant_table"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
+		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
 	}
 	required := []api.Function{inst.allocFn, inst.deallocFn, inst.updateStateFn,
-		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn}
+		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn, inst.setValidationFn}
 	if e.compileCache {
 		inst.prepareFn = mod.ExportedFunction("prepare_flags")
 		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
@@ -104,15 +105,13 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 	}
 	inst.contextBufPtr = uint32(results[0])
 
-	if setValidationFn := inst.module.ExportedFunction("set_validation_mode"); setValidationFn != nil {
-		mode := uint64(0) // strict
-		if e.permissiveValidation {
-			mode = 1
-		}
-		if err := setValidationMode(e.ctx, setValidationFn, mode); err != nil {
-			inst.module.Close(e.ctx)
-			return nil, err
-		}
+	mode := uint64(0) // strict
+	if e.permissiveValidation {
+		mode = 1
+	}
+	if err := setValidationMode(e.ctx, inst.setValidationFn, mode); err != nil {
+		inst.module.Close(e.ctx)
+		return nil, err
 	}
 	return inst, nil
 }

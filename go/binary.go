@@ -42,7 +42,7 @@ var binErrorCodes = [8]string{
 
 // binaryFlag is one flag's variant table, ready to build results. It is
 // shared by all evaluations and never handed out: object and array values
-// and the metadata are copied per result, as the JSON path returns fresh ones.
+// and the metadata are copied per result so callers get fresh values.
 type binaryFlag struct {
 	names    []string
 	values   []interface{}
@@ -75,8 +75,8 @@ func newBinaryFlag(names []string, values []interface{}, metadata map[string]int
 }
 
 // parseVariantTable parses the variant_table export's JSON array and checks
-// it against the flag indices of the same update_state. It returns nil (use
-// the JSON path) when the table does not fit them.
+// it against the flag indices of the same update_state. It returns an error
+// when the table does not fit them.
 func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFlag, error) {
 	var entries []variantTableEntry
 	if err := json.Unmarshal(data, &entries); err != nil {

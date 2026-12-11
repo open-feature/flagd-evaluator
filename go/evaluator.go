@@ -26,6 +26,7 @@ type wasmInstance struct {
 	binMessageFn     api.Function
 	evalCachedBinFn  api.Function // compile-cache mode only
 	evalCompileBinFn api.Function // compile-cache mode only
+	setValidationFn  api.Function // set_validation_mode, required in both modes
 	contextBufPtr    uint32
 	image            *image      // the generation's snapshot this instance was spawned from
 	idle             atomic.Bool // free in the pool (see instancePool)
@@ -225,7 +226,7 @@ func (e *FlagEvaluator) GetFlagSetMetadata() map[string]interface{} {
 	return copyMetadata(snap.flagSetMetadata, snap.deepSetMeta)
 }
 
-// UpdateState updates the flag configuration across all WASM instances.
+// UpdateState validates and applies a flag configuration.
 // Returns information about changed flags and populates internal caches. A
 // rejected configuration returns a result with Success false and a nil error;
 // the current configuration keeps serving.

@@ -1,17 +1,22 @@
-.PHONY: build wasm test bench bench-unified fmt lint clean
+.PHONY: wasm test test-long bench bench-unified fmt lint clean
 
 # Build the WASM binary from the Rust source
 wasm:
 	../scripts/build-wasm.sh
 	cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm .
+	cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm ../flagd_evaluator.wasm
 
-# Run tests
+# Run tests (-short skips the latency tests, as CI does)
 test:
-	go test -v -count=1 ./...
+	go test -short -v -count=1 ./...
+
+# Run all tests including the long latency tests (roughly nine minutes of sleeps, not measured)
+test-long:
+	go test -v -count=1 -timeout 30m ./...
 
 # Run benchmarks
 bench:
-	go test -bench=. -benchmem -count=3 ./...
+	go test -run '^$$' -bench=. -benchmem -count=3 ./...
 
 # Run the unified cross-language comparison benchmark vs published flagd/core
 # (separate module in ../benchmarks/go; writes ../benchmarks/results/go-current.json)
