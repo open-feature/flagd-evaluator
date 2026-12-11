@@ -169,3 +169,61 @@ func TestCommitPreparedBadPayload(t *testing.T) {
 		t.Errorf("retired %d, want %d", got, retired+1)
 	}
 }
+
+// TestCompileCacheLimitBoundsEachInstance: with a limit below the number of
+// compiled flags an instance's cache never grows past the limit, and the
+// results still equal stateful mode's.
+func TestCompileCacheLimitBoundsEachInstance(t *testing.T) {
+	const limit = 2
+	keys := []string{"single-bucket", "targeted", "ab"}
+	ctx := map[string]interface{}{"role": "admin", "targetingKey": "u1"}
+
+	unbounded, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unbounded.Close()
+	limited, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1),
+		WithCompileCache(true), WithCompileCacheLimit(limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer limited.Close()
+	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateful.Close()
+	for _, e := range []*FlagEvaluator{unbounded, limited, stateful} {
+		if _, err := e.UpdateState(cacheTestConfig); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := unbounded.EvaluateOnEveryInstance(keys, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := unbounded.CompileCacheLen(); got <= limit {
+		t.Fatalf("unbounded cache holds %d flags, want more than %d (the limit test would prove nothing)", got, limit)
+	}
+	if err := limited.EvaluateOnEveryInstance(keys, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := limited.CompileCacheLen(); got > limit {
+		t.Errorf("limited cache holds %d flags, want at most %d", got, limit)
+	}
+
+	for _, k := range keys {
+		want, err := stateful.EvaluateFlag(k, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := limited.EvaluateFlag(k, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: limited %+v, stateful %+v", k, got, want)
+		}
+	}
+}
