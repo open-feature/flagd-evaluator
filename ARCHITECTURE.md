@@ -149,7 +149,7 @@ ships the module it was built with.
 |------|-------|--------|
 | 0–23 | variant index | index into the flag's `variants` in the variant table; `0xFFFFFF` = no variant (and no value) |
 | 24–26 | reason | 0 `STATIC`, 1 `DEFAULT`, 2 `TARGETING_MATCH`, 3 `DISABLED`, 4 `ERROR`, 5 `FALLBACK`; 6 is unassigned; 7 is not a reason (`CACHE_MISS`) |
-| 27–29 | error code | 0 none, 1 `FLAG_NOT_FOUND`, 2 `PARSE_ERROR`, 3 `TYPE_MISMATCH`, 4 `GENERAL` |
+| 27–29 | error code | 0 none, 1 `FLAG_NOT_FOUND`, 2 `PARSE_ERROR`, 3 `TYPE_MISMATCH`, 4 `GENERAL`, 5 `INVALID_CONTEXT`; 6 and 7 are unassigned |
 | 30 | `M` (has message) | 1: the result has a message; read it with `binary_result_message`. With an error code it is the `errorMessage`; without one it is the result's **extras** (see below) |
 | 31 | – | always 0 |
 
@@ -226,8 +226,8 @@ copy them (or make the table immutable) so callers can't corrupt the table.
 | `STATIC` / `DEFAULT` / `TARGETING_MATCH` with a variant | reason + index | none |
 | No default variant and none selected (`FALLBACK`, `value: null`) | reason + `0xFFFFFF` | none |
 | `resolve` with a rule reason and/or metadata (variant or none) | base reason + index + M | `binary_result_message` (extras) |
-| `DISABLED` (error `FLAG_NOT_FOUND`, message, metadata) | reason + error + M | `binary_result_message` |
-| `ERROR`: `PARSE_ERROR` (bad context, rule error), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
+| `DISABLED` (no error, no variant, `value: null`, metadata); answered on the host from `preEvaluated` in practice | reason + `0xFFFFFF` | none |
+| `ERROR`: `PARSE_ERROR` (unreadable context, rule error), `INVALID_CONTEXT` (context over 1 MB), `GENERAL` (unknown or empty variant name, missing default variant), `FLAG_NOT_FOUND` (index out of range, no state) | reason + error + M | `binary_result_message` |
 | `TYPE_MISMATCH` | never returned: type checks happen in the host | – |
 
 No outcome needs a JSON result: only error results and `resolve` results with extras need one
@@ -317,7 +317,8 @@ All limit violations return deterministic errors — no panics, no crashes:
 - Config size violation → `{"success": false, "error": "Config size (...) exceeds the maximum allowed size ..."}`
 - JSON depth violation → `{"success": false, "error": "JSON nesting depth exceeds ..."}`
 - `$ref` depth violation → `{"success": false, "error": "$ref resolution depth limit of 64 exceeded ..."}`
-- Evaluation with oversized context or flag payload → reason `ERROR`, error code `PARSE_ERROR`, with a message
+- Evaluation with an oversized context → reason `ERROR`, error code `INVALID_CONTEXT`, with a message. The limit applies to the bytes the host sends: the context after filtering to the flag's `requiredContextKeys`, serialized
+- Evaluation with an oversized flag payload (`eval_compile_bin`) → reason `ERROR`, error code `PARSE_ERROR`, with a message
 
 ## WASM Build
 
@@ -368,8 +369,9 @@ never folds a literal call into an owned copy, which would lose the marker's add
 
 | Error code | Meaning |
 |------------|---------|
-| `FLAG_NOT_FOUND` | Flag key not in the configuration, flag disabled, or no state loaded |
+| `FLAG_NOT_FOUND` | Flag key not in the configuration, or no configuration loaded (the evaluator has no readiness state: no configuration means no flags) |
 | `PARSE_ERROR` | Invalid context JSON or a rule evaluation error |
+| `INVALID_CONTEXT` | The context sent (after filtering) is larger than 1 MB |
 | `TYPE_MISMATCH` | Value doesn't match the requested type (checked by the typed Rust API and the wrappers) |
 | `GENERAL` | Other errors |
 
@@ -381,7 +383,7 @@ The core reports the reasons of the flagd-api (`github.com/open-feature/flagd/ap
 | `TARGETING_MATCH` | Targeting selected a variant |
 | `DEFAULT` | Targeting returned `null`; the default variant is used |
 | `FALLBACK` | No variant: the flag has no default variant, and no targeting or targeting selected none. No value and no variant; the caller's code default applies |
-| `DISABLED` | The flag is disabled |
+| `DISABLED` | The flag is disabled. Not an error: no error code, no variant, no value (the caller's default applies), and the flag's metadata |
 | `ERROR` | An error, named by the error code: an unknown flag (`FLAG_NOT_FOUND`), a variant name that isn't in `variants`, a type mismatch, a rule or context error. Never `FALLBACK` |
 
 A `resolve` targeting result may replace the reason with a free-form one (`ResolutionReason::Custom`),
