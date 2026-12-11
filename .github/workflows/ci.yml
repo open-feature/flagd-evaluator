@@ -112,6 +112,26 @@ jobs:
           path: target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
           retention-days: 30
 
+  # The committed flagd_evaluator.wasm and go/flagd_evaluator.wasm must be the
+  # build of this commit: contributors rebuild and commit them with every change
+  # to the Rust sources, the dependencies, the build flags or rust-toolchain.toml.
+  # Compares against the build-wasm artifact, so nothing is built twice.
+  wasm-staleness:
+    name: Check WASM Binary Staleness
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flagd_evaluator.wasm
+          path: ${{ runner.temp }}/built
+
+      - name: Compare the committed binaries with the build
+        run: ./scripts/check-wasm-staleness.sh "$RUNNER_TEMP/built/flagd_evaluator.wasm"
+
   test-go:
     name: Test Go Package
     needs: build-wasm
@@ -192,8 +212,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The golden results test runs over the flagd-testbed flag files; without
-          # the submodule it compares only the edge-case fixture.
+          # The golden results test runs over the flagd-testbed flag files and
+          # fails in CI when the submodule is missing.
           submodules: true
 
       - name: Set up .NET
@@ -286,8 +306,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The golden results test runs over the flagd-testbed flag files; without
-          # the submodule it compares only the edge-case fixture.
+          # The golden results test runs over the flagd-testbed flag files and
+          # fails in CI when the submodule is missing.
           submodules: true
 
       - name: Set up JDK 11
@@ -333,6 +353,7 @@ jobs:
       - clippy
       - fmt
       - build-wasm
+      - wasm-staleness
       - test-go
       - test-js
       - test-dotnet
