@@ -65,12 +65,11 @@ FLAGD_CORE_VERSION="$(prop flagd-core.version)"
 COMPILE="$(sed -n 's/^flagd-core compileTargeting (provider AUTO mode): //p' "$WORK/verify.txt")"
 BACKEND="$(sed -n 's/^evaluator wasm backend: //p' "$WORK/verify.txt")"
 WASM_RUNTIME="$WASM_RUNTIME, ${BACKEND:-unknown backend}"
-NPROC="$(nproc)"  # pool: min 2, max Runtime.availableProcessors() (set explicitly in UnifiedFixtures)
 
 python3 -I - "$RAW" "$WORK" "$OUT" "$VARIANT" "${PROJECT_VERSION}+${GIT_SHA}" "$WASM_RUNTIME" \
-  "$FLAGD_CORE_VERSION" "$COMPILE" "$NPROC" <<'PY'
+  "$FLAGD_CORE_VERSION" "$COMPILE" <<'PY'
 import json, sys
-raw, work, out, variant, eval_version, wasm_runtime, core_version, compile_flag, nproc = sys.argv[1:]
+raw, work, out, variant, eval_version, wasm_runtime, core_version, compile_flag = sys.argv[1:]
 jmh = json.load(open(raw))
 jdk = jmh[0]["jdkVersion"] if jmh else None
 vm = jmh[0]["vmName"] if jmh else "JVM"
@@ -78,11 +77,11 @@ vm = jmh[0]["vmName"] if jmh else "JVM"
 impl_version = {"evaluator": eval_version, "evaluator-cache": eval_version,
                 "evaluator-cache-worst": eval_version, "flagd-core": core_version}
 impl_notes = {
-    "evaluator": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool min 2 / max {nproc}",
-    "evaluator-cache": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool min 2 / max {nproc}; "
+    "evaluator": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool min 2 / max availableProcessors (at least 2)",
+    "evaluator-cache": f"wasm runtime {wasm_runtime}; flagd-api Evaluator interface; PERMISSIVE; pool min 2 / max availableProcessors (at least 2); "
                        "compile cache (builder().compileCache(true)): update parses once on one instance, "
                        "instances compile lazily",
-    "evaluator-cache-worst": f"wasm runtime {wasm_runtime}; PERMISSIVE; pool min 2 / max {nproc}; compile cache, worst case: "
+    "evaluator-cache-worst": f"wasm runtime {wasm_runtime}; PERMISSIVE; pool min 2 / max availableProcessors (at least 2); compile cache, worst case: "
                              "every targeting flag evaluated (compiled) on every pool instance",
     "flagd-core": f"flagd-api Evaluator interface; new FlagdCore(false, compileTargeting={compile_flag}) (provider AUTO mode)",
 }

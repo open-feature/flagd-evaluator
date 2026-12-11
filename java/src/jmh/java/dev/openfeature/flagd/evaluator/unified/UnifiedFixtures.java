@@ -33,7 +33,7 @@ import java.util.Objects;
  *
  * <ul>
  *   <li>{@code evaluator}: this repo's WASM {@link FlagEvaluator} in stateful mode, PERMISSIVE validation (matching
- *       flagd-core's {@code throwIfInvalid=false}), pool min 2 / max available processors (set explicitly).
+ *       flagd-core's {@code throwIfInvalid=false}), pool min 2 / max available processors, at least 2 (set explicitly).
  *       Uses the pre-evaluated cache, context-key filtering and index-based evaluation internally.</li>
  *   <li>{@code evaluator-cache}: the same evaluator in compile-cache mode (the default): the host keeps
  *       the flag definitions, each pool instance compiles a targeting flag on first use.</li>
@@ -108,7 +108,7 @@ public final class UnifiedFixtures {
                 return FlagEvaluator.builder()
                         .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
                         .poolMin(2)
-                        .poolMax(Runtime.getRuntime().availableProcessors())
+                        .poolMax(Math.max(2, Runtime.getRuntime().availableProcessors()))
                         .compileCache(false)
                         .build();
             case IMPL_EVALUATOR_CACHE:
@@ -116,7 +116,7 @@ public final class UnifiedFixtures {
                 return FlagEvaluator.builder()
                         .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
                         .poolMin(2)
-                        .poolMax(Runtime.getRuntime().availableProcessors())
+                        .poolMax(Math.max(2, Runtime.getRuntime().availableProcessors()))
                         .compileCache(true)
                         .build();
             case IMPL_FLAGD_CORE:

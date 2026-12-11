@@ -41,12 +41,12 @@ var implFactories = []implFactory{
 	{name: "flagd-core", new: newFlagdCoreImpl},
 }
 
-// evaluator-cache: same wrapper in compile-cache mode (the default).
 // Pool set explicitly to the defaults the result notes quote: min 2, max GOMAXPROCS.
 func benchPoolOptions() []flagdevaluator.Option {
 	return []flagdevaluator.Option{flagdevaluator.WithPoolMin(2), flagdevaluator.WithPoolMax(runtime.GOMAXPROCS(0))}
 }
 
+// evaluator-cache: same wrapper in compile-cache mode (the default).
 func newEvaluatorCacheImpl() (impl, error) {
 	e, err := flagdevaluator.NewFlagEvaluator(append(benchPoolOptions(), flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))...)
 	if err != nil {

@@ -302,8 +302,9 @@ func BenchmarkU7(b *testing.B) { benchScenario(b, "U7") }
 // evaluator.UpdateState / flagd-core SetState). The same config is reloaded
 // every iteration; both implementations fully parse + validate it each time.
 // Note the evaluator loads and validates the config on one loader instance
-// outside the pool (go/evaluator.go UpdateState), then refreshes the pool
-// (min 2, max GOMAXPROCS) from it; wall time is reported.
+// outside the pool (go/evaluator.go UpdateState). Stateful mode then refreshes
+// the pool (min 2, max GOMAXPROCS) from it; cache mode parses once and the
+// instances compile lazily. Wall time is reported.
 func BenchmarkL1(b *testing.B) {
 	cfg := generateFlags(b, loadFlags(b), 1000)
 	for _, f := range implFactories {
