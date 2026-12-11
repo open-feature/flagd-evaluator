@@ -477,7 +477,7 @@ func TestPoolEvaluatorRefillsAfterUpdate(t *testing.T) {
 			t.Fatal("a pooled instance is busy or of an old generation")
 		}
 	}
-	if v := e.EvaluateString("f", map[string]interface{}{"tier": "premium"}, "default"); v != "B" {
+	if v := resolveString(e, "f", map[string]interface{}{"tier": "premium"}, "default"); v != "B" {
 		t.Fatalf("got %q, want B", v)
 	}
 }
@@ -637,7 +637,7 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 				defer wg.Done()
 				ctx := map[string]interface{}{"tier": "premium"}
 				for !stop.Load() {
-					if v := e.EvaluateString("f", ctx, "default"); v != "A" && v != "B" {
+					if v := resolveString(e, "f", ctx, "default"); v != "A" && v != "B" {
 						bad.Store(v)
 					}
 				}
@@ -709,7 +709,7 @@ func testFailedUpdateKeepsGeneration(t *testing.T, opts []Option) {
 		if e.cache.Load() != before {
 			t.Fatalf("%s: the generation changed", config)
 		}
-		if v := e.EvaluateString("f", premium, "default"); v != "A" {
+		if v := resolveString(e, "f", premium, "default"); v != "A" {
 			t.Fatalf("%s: got %q after a failed update, want A", config, v)
 		}
 	}
@@ -752,7 +752,7 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 			}
 			premium := map[string]interface{}{"tier": "premium"}
 			// Warm the compile cache, so the trap hits eval_cached_bin.
-			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+			if v := resolveString(e, "f", premium, "default"); v != "A" {
 				t.Fatalf("got %q, want A", v)
 			}
 
@@ -779,7 +779,7 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 			if apiErr != nil || reason != ReasonTargetingMatch {
 				t.Fatalf("next evaluation: reason %q, err %v", reason, apiErr)
 			}
-			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+			if v := resolveString(e, "f", premium, "default"); v != "A" {
 				t.Fatalf("next evaluation: got %q, want A", v)
 			}
 			next := e.pool.instances()
@@ -904,7 +904,7 @@ func TestPoolCompileCacheRecycleReference(t *testing.T) {
 	if putAt(2*ref + 1) {
 		t.Fatal("an instance above 2x the recycle reference was kept")
 	}
-	if v := e.EvaluateString("flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
+	if v := resolveString(e, "flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
 		t.Fatalf("after the recycle: got %q", v)
 	}
 }

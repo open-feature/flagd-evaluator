@@ -119,7 +119,7 @@ func TestDefaultIsCompileCache(t *testing.T) {
 			t.Fatal("a pooled instance lacks the compile-cache exports")
 		}
 	}
-	if v := e.EvaluateString("f", map[string]interface{}{"tier": "premium"}, "default"); v != "A" {
+	if v := resolveString(e, "f", map[string]interface{}{"tier": "premium"}, "default"); v != "A" {
 		t.Fatalf("got %q, want A", v)
 	}
 

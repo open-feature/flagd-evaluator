@@ -374,10 +374,10 @@ func BenchmarkE13_PreEvaluatedWithMetadata(b *testing.B) {
 		})
 	}
 	// The typed methods only read the result.
-	b.Run("EvaluateBool", func(b *testing.B) {
+	b.Run("ResolveBooleanValue", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			e.EvaluateBool("static-bool", emptyCtx, false)
+			e.ResolveBooleanValue(context.Background(), "static-bool", emptyCtx)
 		}
 	})
 }
@@ -440,12 +440,6 @@ func BenchmarkE12_UnknownFlag(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				e.EvaluateFlag("nonexistent", smallCtx)
-			}
-		})
-		b.Run(m.name+"/metadata/EvaluateBool", func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				e.EvaluateBool("nonexistent", smallCtx, false)
 			}
 		})
 		b.Run(m.name+"/metadata/ResolveBooleanValue", func(b *testing.B) {

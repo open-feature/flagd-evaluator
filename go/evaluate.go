@@ -20,61 +20,6 @@ func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{})
 	return res, err
 }
 
-// EvaluateBool evaluates a boolean flag. Returns defaultValue on error.
-func (e *FlagEvaluator) EvaluateBool(flagKey string, ctx map[string]interface{}, defaultValue bool) bool {
-	result, err := e.evaluateFlag(flagKey, ctx)
-	if err != nil || result.IsError() || result.Value == nil {
-		return defaultValue
-	}
-	if v, ok := result.Value.(bool); ok {
-		return v
-	}
-	return defaultValue
-}
-
-// EvaluateString evaluates a string flag. Returns defaultValue on error.
-func (e *FlagEvaluator) EvaluateString(flagKey string, ctx map[string]interface{}, defaultValue string) string {
-	result, err := e.evaluateFlag(flagKey, ctx)
-	if err != nil || result.IsError() || result.Value == nil {
-		return defaultValue
-	}
-	if v, ok := result.Value.(string); ok {
-		return v
-	}
-	return defaultValue
-}
-
-// EvaluateInt evaluates an integer flag. Returns defaultValue on error.
-func (e *FlagEvaluator) EvaluateInt(flagKey string, ctx map[string]interface{}, defaultValue int64) int64 {
-	result, err := e.evaluateFlag(flagKey, ctx)
-	if err != nil || result.IsError() || result.Value == nil {
-		return defaultValue
-	}
-	// JSON numbers unmarshal as float64
-	if v, ok := result.Value.(float64); ok {
-		return int64(v)
-	}
-	return defaultValue
-}
-
-// EvaluateFloat evaluates a float flag. Returns defaultValue on error.
-func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}, defaultValue float64) float64 {
-	result, err := e.evaluateFlag(flagKey, ctx)
-	if err != nil || result.IsError() || result.Value == nil {
-		return defaultValue
-	}
-	if v, ok := result.Value.(float64); ok {
-		return v
-	}
-	return defaultValue
-}
-
-// evaluateFlag is the internal evaluation pipeline.
-func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
-	res, _, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
-	return res, err
-}
-
 // evaluateFlagInto evaluates a flag. A result produced by WASM is written to
 // out (allocated when nil), so a caller that only reads the result can keep
 // it on its stack. Results answered on the host are the snapshot's in whole

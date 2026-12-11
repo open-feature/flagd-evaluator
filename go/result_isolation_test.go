@@ -314,7 +314,7 @@ func TestResultIsolationConcurrent(t *testing.T) {
 							}
 							scribble(r)
 							e.FlagSetMetadata()["flagSet"] = "mallory"
-							e.EvaluateBool(flag, nil, false)
+							e.ResolveBooleanValue(context.Background(), flag, nil)
 						}
 					}
 				}()

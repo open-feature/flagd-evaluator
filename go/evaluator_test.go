@@ -1,6 +1,8 @@
 package evaluator
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -14,6 +16,16 @@ func newTestEvaluator(t *testing.T) *FlagEvaluator {
 	}
 	t.Cleanup(func() { e.Close() })
 	return e
+}
+
+// resolveString is ResolveStringValue with the caller's default applied
+// (errors, DISABLED, FALLBACK), as a provider does.
+func resolveString(e *FlagEvaluator, key string, ctx map[string]interface{}, def string) string {
+	v, variant, _, _, err := e.ResolveStringValue(context.Background(), key, ctx)
+	if err != nil || variant == "" {
+		return def
+	}
+	return v
 }
 
 func TestSimpleBooleanFlag(t *testing.T) {
@@ -182,7 +194,6 @@ func TestNoVariantReportsDefault(t *testing.T) {
 			if res.Reason != ReasonDefault || res.Value != nil || res.Variant != "" || res.ErrorCode != "" {
 				t.Errorf("%s: %+v", key, res)
 			}
-			assertEqual(t, true, e.EvaluateBool(key, ctx, true))
 			_, _, reason, _, ok, apiErr := e.resolveAPI(key, ctx)
 			if reason != ReasonFallback || ok || apiErr != nil {
 				t.Errorf("%s: flagd-api reason %q ok %v err %v", key, reason, ok, apiErr)
@@ -623,31 +634,27 @@ func TestTypedEvaluators(t *testing.T) {
 
 	ctx := map[string]interface{}{}
 
-	if v := e.EvaluateBool("bool-flag", ctx, false); v != true {
-		t.Errorf("EvaluateBool: expected true, got %v", v)
+	bg := context.Background()
+	if v, _, _, _, err := e.ResolveBooleanValue(bg, "bool-flag", ctx); err != nil || v != true {
+		t.Errorf("ResolveBooleanValue: expected true, got %v %v", v, err)
 	}
-	if v := e.EvaluateString("string-flag", ctx, "default"); v != "world" {
-		t.Errorf("EvaluateString: expected 'world', got %v", v)
+	if v, _, _, _, err := e.ResolveStringValue(bg, "string-flag", ctx); err != nil || v != "world" {
+		t.Errorf("ResolveStringValue: expected 'world', got %v %v", v, err)
 	}
-	if v := e.EvaluateInt("int-flag", ctx, 0); v != 42 {
-		t.Errorf("EvaluateInt: expected 42, got %v", v)
+	if v, _, _, _, err := e.ResolveIntValue(bg, "int-flag", ctx); err != nil || v != 42 {
+		t.Errorf("ResolveIntValue: expected 42, got %v %v", v, err)
 	}
-	if v := e.EvaluateFloat("float-flag", ctx, 0); v != 3.14 {
-		t.Errorf("EvaluateFloat: expected 3.14, got %v", v)
+	if v, _, _, _, err := e.ResolveFloatValue(bg, "float-flag", ctx); err != nil || v != 3.14 {
+		t.Errorf("ResolveFloatValue: expected 3.14, got %v %v", v, err)
 	}
 
-	// Test defaults for missing flags
-	if v := e.EvaluateBool("missing", ctx, true); v != true {
-		t.Errorf("EvaluateBool default: expected true, got %v", v)
+	// Missing flags are FLAG_NOT_FOUND: the caller applies its default.
+	var re *ResolutionError
+	if _, _, _, _, err := e.ResolveBooleanValue(bg, "missing", ctx); !errors.As(err, &re) || re.ErrorCode() != ErrorFlagNotFound {
+		t.Errorf("ResolveBooleanValue missing: %v", err)
 	}
-	if v := e.EvaluateString("missing", ctx, "fallback"); v != "fallback" {
-		t.Errorf("EvaluateString default: expected 'fallback', got %v", v)
-	}
-	if v := e.EvaluateInt("missing", ctx, 99); v != 99 {
-		t.Errorf("EvaluateInt default: expected 99, got %v", v)
-	}
-	if v := e.EvaluateFloat("missing", ctx, 1.5); v != 1.5 {
-		t.Errorf("EvaluateFloat default: expected 1.5, got %v", v)
+	if _, _, _, _, err := e.ResolveIntValue(bg, "missing", ctx); !errors.As(err, &re) || re.ErrorCode() != ErrorFlagNotFound {
+		t.Errorf("ResolveIntValue missing: %v", err)
 	}
 }
 
