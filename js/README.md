@@ -1,0 +1,133 @@
+# flagd-evaluator JavaScript
+
+TypeScript wrapper for the flagd-evaluator WASM module, running on the Node.js built-in
+`WebAssembly` API (no runtime dependencies). One `FlagEvaluator` owns one WASM instance; static,
+disabled and unknown flags are answered on the host without WASM.
+
+> **Status:** the package (`@openfeature/flagd-wasm-evaluator`) is private and not published to
+> npm. Use the wrapper from this repository: import `js/src/evaluator.ts` (see
+> [Quick Start](#quick-start)).
+
+## Requirements
+
+- Node.js 22.12 or newer
+- Rust toolchain with the `wasm32-unknown-unknown` target: the `.wasm` is not checked in under
+  `js/` (it is git-ignored), `make wasm` builds it with `../scripts/build-wasm.sh` and copies it to
+  `js/flagd_evaluator.wasm`
+
+```bash
+cd js
+npm install
+make wasm
+```
+
+## Quick Start
+
+```typescript
+import { FlagEvaluator } from "./src/evaluator.js"; // from js/; run with tsx or any TS-aware loader
+
+const evaluator = await FlagEvaluator.create("flagd_evaluator.wasm");
+
+const update = evaluator.updateState(JSON.stringify({
+  flags: {
+    "my-flag": {
+      state: "ENABLED",
+      defaultVariant: "off",
+      variants: { on: true, off: false },
+      targeting: {
+        if: [{ "==": [{ var: "email" }, "admin@example.com"] }, "on", "off"],
+      },
+    },
+  },
+}));
+if (!update.success) throw new Error(update.error);
+
+const result = evaluator.evaluateFlag("my-flag", { email: "admin@example.com" });
+// { value: true, variant: "on", reason: "TARGETING_MATCH" }
+
+evaluator.dispose();
+```
+
+## API Reference
+
+### `FlagEvaluator`
+
+| Member | Description |
+|--------|-------------|
+| `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
+| `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
+| `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result. There are no typed helpers: read `value` |
+| `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState`, as a copy |
+| `dispose(): void` | Release the pre-allocated context buffer |
+
+### `FlagEvaluatorOptions`
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `permissiveValidation` | `false` | Accept configurations that fail JSON Schema validation (strict mode rejects them) |
+
+### `EvaluationResult`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `value` | `unknown` | The resolved value; `null` for errors |
+| `variant` | `string?` | The resolved variant name |
+| `reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED` or `ERROR`; a `resolve` rule can set its own reason |
+| `errorCode` | `string?` | Set with `ERROR`, e.g. `FLAG_NOT_FOUND`, `GENERAL` |
+| `errorMessage` | `string?` | Set with `ERROR` |
+| `flagMetadata` | `Record<string, unknown>?` | Flag metadata merged over the flag-set metadata |
+
+A flag without a default variant whose targeting selects none resolves with `DEFAULT`, value
+`null` and no variant: apply your own code default. Every call returns a fresh object (object and
+array values and metadata are copies), so callers may modify results.
+
+### `UpdateStateResult`
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `success` | `boolean` | Whether the configuration was loaded |
+| `error` | `string?` | The reason when `success` is `false` |
+| `changedFlags` | `string[]?` | Flags added, removed or changed relative to the previous state |
+| `preEvaluated` | `Record<string, EvaluationResult>?` | Results of static and disabled flags |
+| `requiredContextKeys` | `Record<string, string[]>?` | Context keys each targeting flag reads |
+| `flagIndices` | `Record<string, number>?` | WASM index per flag |
+| `flagSetMetadata` | `Record<string, unknown>?` | Flag-set metadata |
+
+## Error Behaviour
+
+Evaluation errors are returned, not thrown:
+
+- Unknown flag: `reason: "ERROR"`, `errorCode: "FLAG_NOT_FOUND"` (with the flag-set metadata, without `$` keys); before the first successful `updateState` the message says the state is not initialized.
+- A WASM trap during evaluation: `errorCode: "GENERAL"`; the instance is replaced from the snapshot, so the next evaluation works.
+- A failed `updateState` (invalid configuration, or a trap while loading) returns `success: false` with `error`; the previous configuration keeps serving.
+
+Thrown errors: `create` for a missing file, a module without the required exports; `updateState` for a configuration over the size limit; `evaluateFlag` for a targeting flag whose serialized context (the flag's required keys only) is over the size limit.
+
+## Limits
+
+| Input | Maximum |
+|-------|---------|
+| Serialized context sent for a targeting flag (its required keys only; static, disabled and unknown flags are never serialized) | 1 MiB |
+| Flag configuration | 100 MiB |
+
+## How It Works
+
+- `updateState` spawns a fresh instance from a snapshot of the current instance's memory, loads and validates the configuration there, and swaps it in (with a new snapshot and host-side cache) only on success.
+- Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
+- The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey`, `$flagd.timestamp` and a default `targetingKey`.
+- An evaluation is one WASM call (`evaluate_by_index_bin`) returning an `i32` code that the host rebuilds with the variant table.
+- WASM memory never shrinks: an instance whose memory grows past twice the snapshot is replaced after the evaluation.
+
+There is **no instance pool and no compile cache** (unlike Java, Go and .NET): one instance per `FlagEvaluator`, evaluated synchronously. JavaScript runs one thread, so use one `FlagEvaluator` per worker thread if you need parallelism.
+
+## Build & Test
+
+```bash
+cd js
+make wasm    # build the WASM module and copy it to js/flagd_evaluator.wasm
+make build   # make wasm, then tsc --noEmit
+make test    # make wasm, then vitest run
+make bench   # make wasm, then the unified benchmark
+```
+
+The tests include the golden results: every flag of the shared fixtures is compared with the core's results (`../tests/fixtures/evaluation-golden.jsonl`). `make bench` implements the cross-language suite in [`benchmarks/shared/SPEC.md`](../benchmarks/shared/SPEC.md).

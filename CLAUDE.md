@@ -124,6 +124,7 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 | Java library (Endive) | [java/README.md](java/README.md) |
 | Go package (wazero) | [go/README.md](go/README.md) |
 | .NET library (Wasmtime) | [dotnet/README.md](dotnet/README.md) |
+| JavaScript package (Node.js WebAssembly) | [js/README.md](js/README.md) |
 | Python bindings (PyO3) | [python/README.md](python/README.md) |
 | Usage examples, JS wrapper, custom operators | [README.md](README.md) |
 
