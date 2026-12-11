@@ -51,10 +51,10 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 | Member | Description |
 |--------|-------------|
 | `FlagEvaluator(FlagEvaluatorOptions?)` | Create an evaluator with optional configuration |
-| `UpdateState(string configJson)` | Load a flag configuration; returns `UpdateStateResult` (`Success`, `Error`, `ChangedFlags`, `PreEvaluated`, `RequiredContextKeys`, `FlagIndices`, `FlagSetMetadata`) |
+| `UpdateState(string configJson)` | Load a flag configuration; returns `UpdateStateResult` (`Success`, `Error`, and `ChangedFlags`: read-only, never null, empty when rejected) |
 | `EvaluateFlag(string flagKey, Dictionary<string, object?>?)` | Evaluate a flag, returns the full `EvaluationResult` |
 | `EvaluateBool` / `EvaluateString` / `EvaluateInt` / `EvaluateDouble` `(flagKey, context, defaultValue)` | Typed evaluation, `defaultValue` on error or type mismatch |
-| `GetFlagSetMetadata()` | Flag-set metadata of the current configuration |
+| `GetFlagSetMetadata()` | Flag-set metadata of the current configuration without `$`-prefixed keys: read-only, never null (empty before the first successful update), replaced only by a successful update |
 | `Dispose()` | Release all resources |
 
 ### `FlagEvaluatorOptions`
@@ -172,8 +172,7 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
 - **Results are the caller's**: `EvaluateFlag` returns a new `EvaluationResult` with its own
   `FlagMetadata` dictionary on every call, also for static and disabled flags, so a caller may
   modify it (its values are immutable `JsonElement`s). The typed `Evaluate*` methods read the
-  cached result without copying it. `GetFlagSetMetadata()` returns a read-only dictionary, and
-  the snapshot shares nothing with the `UpdateStateResult` returned by `UpdateState`.
+  cached result without copying it. `GetFlagSetMetadata()` returns a read-only dictionary.
 - **Binary results**: targeting flags are evaluated with `eval_cached_bin` / `eval_compile_bin`
   (compile-cache mode) or `evaluate_by_index_bin` (stateful mode) and rebuilt from the returned
   `i32` code and the flag's variant table (built from its payload, or fetched after each

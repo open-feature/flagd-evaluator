@@ -1,31 +1,22 @@
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace FlagdEvaluator;
 
 /// <summary>
-/// Contains the result of updating flag state.
+/// The result of <see cref="FlagEvaluator.UpdateState"/>: whether the configuration was accepted,
+/// the error message when it was not, and the keys of the flags added, removed or changed. The
+/// flag-set metadata is read with <see cref="FlagEvaluator.GetFlagSetMetadata"/>.
 /// </summary>
 public sealed class UpdateStateResult
 {
     [JsonPropertyName("success")]
-    public bool Success { get; set; }
+    public bool Success { get; init; }
 
+    /// <summary>The error message when the update was rejected; null on success.</summary>
     [JsonPropertyName("error")]
-    public string? Error { get; set; }
+    public string? Error { get; init; }
 
+    /// <summary>Keys of the flags added, removed or changed; never null, empty on failure.</summary>
     [JsonPropertyName("changedFlags")]
-    public List<string>? ChangedFlags { get; set; }
-
-    [JsonPropertyName("preEvaluated")]
-    public Dictionary<string, EvaluationResult>? PreEvaluated { get; set; }
-
-    [JsonPropertyName("requiredContextKeys")]
-    public Dictionary<string, List<string>>? RequiredContextKeys { get; set; }
-
-    [JsonPropertyName("flagIndices")]
-    public Dictionary<string, uint>? FlagIndices { get; set; }
-
-    [JsonPropertyName("flagSetMetadata")]
-    public Dictionary<string, JsonElement>? FlagSetMetadata { get; set; }
+    public IReadOnlyList<string> ChangedFlags { get; init; } = Array.Empty<string>();
 }

@@ -81,10 +81,9 @@ public sealed partial class FlagEvaluator
             }
             changed.Sort(StringComparer.Ordinal);
 
-            var result = new UpdateStateResult
+            var response = new UpdateStateResponse
             {
                 Success = true,
-                ChangedFlags = changed,
                 PreEvaluated = prepared.PreEvaluated,
                 RequiredContextKeys = prepared.RequiredContextKeys,
                 FlagSetMetadata = prepared.FlagSetMetadata,
@@ -102,7 +101,7 @@ public sealed partial class FlagEvaluator
 
             _pool.RecycleAbovePages = 2 * Math.Max(_pool.Current.Pages, loaderPages);
             _generation++;
-            var baseSnap = CacheSnapshot.Build(result, _generation);
+            var baseSnap = CacheSnapshot.Build(response, _generation);
             _cache = new CacheSnapshot
             {
                 Generation = baseSnap.Generation,
@@ -114,7 +113,7 @@ public sealed partial class FlagEvaluator
                 Hashes = hashes,
                 NotFoundMetadata = baseSnap.NotFoundMetadata,
             };
-            return result;
+            return new UpdateStateResult { Success = true, ChangedFlags = changed.ToArray() };
         }
     }
 

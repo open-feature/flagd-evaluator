@@ -5,8 +5,8 @@ namespace FlagdEvaluator;
 
 /// <summary>
 /// Immutable snapshot of host-side caches. Replaced atomically via volatile reference on UpdateState.
-/// It shares no mutable object with callers: the pre-evaluated results and the flag-set metadata
-/// are its own copies of the <see cref="UpdateStateResult"/>'s, and evaluations hand out copies.
+/// It shares no mutable object with callers: evaluations hand out copies of the pre-evaluated
+/// results, and the flag-set metadata is read-only.
 /// </summary>
 internal sealed class CacheSnapshot
 {
@@ -17,7 +17,8 @@ internal sealed class CacheSnapshot
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
     /// <summary>Stateful mode: the variant table, by flag index (empty otherwise).</summary>
     internal FlagTableEntry[] VariantTable { get; init; }
-    internal IReadOnlyDictionary<string, JsonElement>? FlagSetMetadata { get; init; }
+    /// <summary>Flag-set metadata without <c>$</c> keys, read-only: what GetFlagSetMetadata returns.</summary>
+    internal IReadOnlyDictionary<string, JsonElement> FlagSetMetadata { get; init; }
 
     // Compile-cache mode only (null otherwise): the host-held "cold storage".
     /// <summary>Targeting flags by key: content hash plus the payload an instance compiles on a miss.</summary>
@@ -36,21 +37,22 @@ internal sealed class CacheSnapshot
         ContextFilters = new Dictionary<string, ContextFilter>();
         FlagIndices = new Dictionary<string, uint>();
         VariantTable = Array.Empty<FlagTableEntry>();
-        FlagSetMetadata = null;
+        FlagSetMetadata = EmptyMetadata;
     }
 
+    private static readonly IReadOnlyDictionary<string, JsonElement> EmptyMetadata =
+        new ReadOnlyDictionary<string, JsonElement>(new Dictionary<string, JsonElement>());
+
     /// <summary>
-    /// Builds a cache snapshot from an UpdateStateResult. The result is returned to the caller,
-    /// who may modify it: the snapshot copies what it keeps.
+    /// Builds a cache snapshot from the module's update output (stateful or compile-cache mode).
     /// </summary>
-    internal static CacheSnapshot Build(UpdateStateResult result, ulong generation, FlagTableEntry[]? variantTable = null)
+    internal static CacheSnapshot Build(UpdateStateResponse result, ulong generation, FlagTableEntry[]? variantTable = null)
     {
         var preEvaluated = new Dictionary<string, EvaluationResult>(result.PreEvaluated?.Count ?? 0);
         if (result.PreEvaluated != null)
         {
             foreach (var (flagKey, r) in result.PreEvaluated)
             {
-                // In place, so the UpdateStateResult's preEvaluated reports the same reasons.
                 r.Reason = BinaryResult.ReportedReason(r.Reason);
                 preEvaluated[flagKey] = r.Copy();
             }
@@ -69,6 +71,7 @@ internal sealed class CacheSnapshot
             ? new Dictionary<string, uint>(result.FlagIndices)
             : new Dictionary<string, uint>();
 
+        var notFoundMeta = NotFoundMetadataOf(result.FlagSetMetadata);
         return new CacheSnapshot
         {
             Generation = generation,
@@ -76,11 +79,11 @@ internal sealed class CacheSnapshot
             ContextFilters = filters,
             FlagIndices = flagIndices,
             VariantTable = variantTable ?? Array.Empty<FlagTableEntry>(),
-            // Read-only over the snapshot's own copy (its values are immutable JsonElements).
-            FlagSetMetadata = result.FlagSetMetadata != null
-                ? new ReadOnlyDictionary<string, JsonElement>(new Dictionary<string, JsonElement>(result.FlagSetMetadata))
-                : null,
-            NotFoundMetadata = NotFoundMetadataOf(result.FlagSetMetadata),
+            // Read-only over its own copy (its values are immutable JsonElements).
+            FlagSetMetadata = notFoundMeta != null
+                ? new ReadOnlyDictionary<string, JsonElement>(new Dictionary<string, JsonElement>(notFoundMeta))
+                : EmptyMetadata,
+            NotFoundMetadata = notFoundMeta,
         };
     }
 

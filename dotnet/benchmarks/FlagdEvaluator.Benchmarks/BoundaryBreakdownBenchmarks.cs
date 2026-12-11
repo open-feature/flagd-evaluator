@@ -56,7 +56,7 @@ public class BoundaryBreakdownBenchmarks
         int cfgPtr = alloc(config.Length);
         config.CopyTo(_memory.GetSpan(cfgPtr, config.Length));
         long packed = updateState(cfgPtr, config.Length);
-        var update = JsonSerializer.Deserialize<Eval.UpdateStateResult>(Read(packed))!;
+        var update = JsonSerializer.Deserialize<Eval.UpdateStateResponse>(Read(packed))!;
         _flagIndex = (int)update.FlagIndices!["targeted-access"];
         var required = new Eval.ContextFilter(update.RequiredContextKeys!["targeted-access"]);
 

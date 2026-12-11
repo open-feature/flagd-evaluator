@@ -202,8 +202,8 @@ public class GoldenResultsTests(ITestOutputHelper output)
         ev.BeforeEvaluate = _ => wasmCalls++;
         var state = ev.UpdateState(File.ReadAllText(Path.Combine(root, file)));
         state.Success.Should().BeTrue(state.Error);
-        state.PreEvaluated.Should().ContainKey("disabled");
-        Canonical(state.PreEvaluated!["disabled"]).Should().Be(Canonical(expected[0]));
+        ev.Cache.PreEvaluated.Should().ContainKey("disabled");
+        Canonical(ev.Cache.PreEvaluated["disabled"]).Should().Be(Canonical(expected[0]));
         for (int c = 0; c < goldenContexts.Count; c++)
         {
             expected[c].Reason.Should().Be("DISABLED");
