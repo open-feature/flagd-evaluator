@@ -274,7 +274,8 @@ outcomes of the table above occurred on the binary path, extras included, so the
 vacuously. The golden results hold the core's reasons: the core's own `FALLBACK` never has a
 variant, so a golden `FALLBACK` with a variant is a rule's reason, which wrappers pass through. See
 `go/golden_results_test.go`, `java/.../GoldenResultsTest.java`, `dotnet/tests/.../GoldenResultsTests.cs`,
-`js/tests/binary-result.test.ts` and `python/tests/test_wasm_evaluator.py`; at the core level,
+`js/tests/binary-result.test.ts`, `python/tests/test_wasm_evaluator.py` and
+`python/tests/test_golden_results.py` (the native binding and the WASM wrapper); at the core level,
 `tests/binary_result_tests.rs` also covers malformed context JSON.
 
 ## Memory Model
