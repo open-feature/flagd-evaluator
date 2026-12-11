@@ -7,7 +7,8 @@ no WASM runtime.
 
 The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same methods,
 signatures and results as `FlagEvaluator` (the tests run against both), except that
-`update_state` takes JSON only, no YAML, and there is no `get_flag_set_metadata`. It
+`update_state` takes JSON only (text that is not JSON is reported in the result, where
+`FlagEvaluator` parses it as YAML), and there is no `get_flag_set_metadata`. It
 runs the shared `flagd_evaluator.wasm` on [wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
 It is not part of the package: it exists for the WASM tests and the benchmark comparison.
 

@@ -17,6 +17,17 @@ from flagd_evaluator_wasm import WasmFlagEvaluator
 from golden import ROOT, golden_mismatches, min_checks, has_testbed
 
 
+def test_update_state_rejects_non_str_and_non_json():
+    ev = WasmFlagEvaluator()
+    try:
+        with pytest.raises(TypeError):
+            ev.update_state({"flags": {}})
+        # No YAML here: text that is not JSON is reported, not raised.
+        assert ev.update_state("flags: [")["success"] is False
+    finally:
+        ev.close()
+
+
 def update(evaluator, config: dict) -> dict:
     """``update_state`` with a configuration given as a dict."""
     return evaluator.update_state(json.dumps(config))
@@ -1003,7 +1014,10 @@ class TestUpdate:
         assert result["error"]
         self._assert_unchanged(ev, before)
 
-    def test_keeps_the_current_instance_serving_when_loading_traps(self, lifecycle_evaluator):
+    def test_keeps_the_current_instance_serving_when_loading_traps(
+        self, lifecycle_evaluator, monkeypatch
+    ):
+        """A trap while loading raises ValueError (as native does for an internal failure)."""
         ev = lifecycle_evaluator
         before = self._state(ev)
         spawn = ev._spawn
@@ -1014,12 +1028,10 @@ class TestUpdate:
             inst.update_state = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
             return inst
 
-        ev._spawn = trapping_spawn
-        try:
-            with pytest.raises(ValueError, match="out of bounds"):
-                update(ev, _lifecycle_config("v2"))
-        finally:
-            del ev._spawn
+        monkeypatch.setattr(ev, "_spawn", trapping_spawn)
+        with pytest.raises(ValueError, match="out of bounds"):
+            update(ev, _lifecycle_config("v2"))
+        monkeypatch.undo()
         self._assert_unchanged(ev, before)
 
     def test_concurrent_evaluations_see_whole_generations(self):

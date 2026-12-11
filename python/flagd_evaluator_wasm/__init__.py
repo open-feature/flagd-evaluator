@@ -435,6 +435,8 @@ class WasmFlagEvaluator:
         (a rejected configuration, or a trap while loading), the current
         instance keeps serving.
         """
+        if not isinstance(config, str):
+            raise TypeError(f"config must be a str, not {type(config).__name__}")
         config_bytes = config.encode("utf-8")
         with self._update_lock:
             # close() takes the update lock first, so the evaluator stays open

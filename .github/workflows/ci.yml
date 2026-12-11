@@ -269,7 +269,7 @@ jobs:
         run: |
           cd python
           source .venv/bin/activate
-          pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
+          FLAGD_REQUIRE_NATIVE=1 pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 
   test-python-wasm:
     name: Test Python WASM Evaluator
@@ -307,7 +307,7 @@ jobs:
         run: |
           cd python
           source .venv/bin/activate
-          pytest tests/test_wasm_evaluator.py tests/test_golden_results.py -v
+          FLAGD_REQUIRE_WASM=1 pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_basic.py tests/test_flag_evaluation.py -v
 
   test-java:
     name: Test Java Library

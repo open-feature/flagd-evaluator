@@ -289,3 +289,42 @@ def test_resolve_rule_reasons_and_metadata_pass_through(make_evaluator):
     assert result["value"] is None
     assert "variant" not in result and "errorCode" not in result
     assert result["flagMetadata"]["details"] == "none"
+
+
+def test_context_enrichment(make_evaluator):
+    """The core adds targetingKey, $flagd.flagKey and $flagd.timestamp."""
+    evaluator = make_evaluator()
+    evaluator.update_state(json.dumps({
+        "flags": {
+            "keyFlag": {
+                "state": "ENABLED",
+                "variants": {"match": "matched", "no": "nope"},
+                "defaultVariant": "no",
+                "targeting": {
+                    "if": [
+                        {"==": [{"var": "targetingKey"}, "user-abc"]},
+                        "match",
+                        "no",
+                    ]
+                },
+            },
+            "selfFlag": {
+                "state": "ENABLED",
+                "variants": {"match": "matched", "no": "nope"},
+                "defaultVariant": "no",
+                "targeting": {
+                    "if": [
+                        {"and": [
+                            {"==": [{"var": "$flagd.flagKey"}, "selfFlag"]},
+                            {">": [{"var": "$flagd.timestamp"}, 0]},
+                        ]},
+                        "match",
+                        "no",
+                    ]
+                },
+            },
+        }
+    }))
+    assert evaluator.evaluate("keyFlag", {"targetingKey": "user-abc"})["value"] == "matched"
+    assert evaluator.evaluate("keyFlag", {"targetingKey": "other"})["value"] == "nope"
+    assert evaluator.evaluate("selfFlag", {})["value"] == "matched"

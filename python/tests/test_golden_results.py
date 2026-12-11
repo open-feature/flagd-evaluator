@@ -1,9 +1,8 @@
 """The golden results, compared with both Python evaluators: the native PyO3
 binding (``FlagEvaluator``) and the WASM wrapper (``WasmFlagEvaluator``).
 
-An evaluator that isn't available is skipped: the native binding needs
-``maturin develop``, the WASM wrapper needs ``flagd_evaluator.wasm`` in
-``flagd_evaluator_wasm/``.
+An evaluator that isn't available is skipped, or fails when CI requires it
+(see ``conftest.py``).
 """
 
 import json
@@ -11,14 +10,11 @@ from pathlib import Path
 
 import pytest
 
+from conftest import native_class, wasm_class
 from golden import golden_mismatches, min_checks
 
-_WASM = Path(__file__).resolve().parents[1] / "flagd_evaluator_wasm" / "flagd_evaluator.wasm"
-
-
 def _native():
-    flagd_evaluator = pytest.importorskip("flagd_evaluator")
-    evaluator = flagd_evaluator.FlagEvaluator(permissive=True)
+    evaluator = native_class()(permissive=True)
 
     def load(path, text):
         assert evaluator.update_state(text)["success"], path
@@ -27,12 +23,7 @@ def _native():
 
 
 def _wasm():
-    pytest.importorskip("wasmtime")
-    if not _WASM.exists():
-        pytest.skip(f"{_WASM} is not built")
-    from flagd_evaluator_wasm import WasmFlagEvaluator
-
-    evaluator = WasmFlagEvaluator(permissive=True)
+    evaluator = wasm_class()(permissive=True)
 
     def load(path, text):
         assert evaluator.update_state(text)["success"], path
