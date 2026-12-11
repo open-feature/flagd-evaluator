@@ -8,7 +8,7 @@ it directly.
 ## Installation
 
 Not published to Maven Central yet. Build it from source with `cd java && ./mvnw clean install`
-(see [Building and testing](#building-and-testing)); that installs the jar into your local Maven
+(needs JDK 11+ and Rust, see [Building and testing](#building-and-testing)); that installs the jar into your local Maven
 repository, where this coordinate resolves:
 
 ```xml

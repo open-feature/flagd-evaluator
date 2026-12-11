@@ -13,7 +13,7 @@ permissions:
 # No job builds or publishes the core WASM, the Java jar or the other wrappers:
 # those jobs come with real publishing (#24, #13). Contributors commit
 # flagd_evaluator.wasm and go/flagd_evaluator.wasm with the change that alters
-# them, and the wasm-staleness job in ci.yml fails when they do not match the
+# them, and the WASM staleness check in ci.yml fails when they do not match the
 # source.
 jobs:
   release-please:
@@ -21,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@v4
-        id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
