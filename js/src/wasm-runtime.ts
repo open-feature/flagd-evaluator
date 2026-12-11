@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { webcrypto } from "node:crypto";
 
 /** WASM exports from the flagd-evaluator module. */
 export interface WasmExports {
@@ -94,87 +93,6 @@ export class WasmBuffer {
   }
 }
 
-/** Build the import object for WASM instantiation using prefix-based matching. */
-function buildImports(
-  moduleImports: WebAssembly.ModuleImportDescriptor[],
-  memoryRef: { memory: WebAssembly.Memory | null },
-): WebAssembly.Imports {
-  const imports: WebAssembly.Imports = {};
-
-  // Collect required modules and function names
-  const required = new Map<string, Set<string>>();
-  for (const imp of moduleImports) {
-    if (imp.kind !== "function") continue;
-    if (!required.has(imp.module)) required.set(imp.module, new Set());
-    required.get(imp.module)!.add(imp.name);
-  }
-
-  // Host functions by module and prefix
-  const hostFunctions: Record<
-    string,
-    Record<string, (...args: number[]) => number | bigint | void>
-  > = {
-    __wbindgen_placeholder__: {
-      __wbg_getRandomValues_: (
-        _self: number,
-        bufferPtr: number,
-      ) => {
-        const randomBytes = new Uint8Array(32);
-        (webcrypto as unknown as Crypto).getRandomValues(randomBytes);
-        new Uint8Array(memoryRef.memory!.buffer).set(randomBytes, bufferPtr);
-      },
-      __wbg_new_0_: () => 0,
-      __wbg_getTime_: () => Date.now(),
-      __wbg___wbindgen_throw: (ptr: number, len: number) => {
-        const msg = readString(memoryRef.memory!, ptr, len);
-        throw new Error(`WASM threw: ${msg}`);
-      },
-      __wbindgen_object_drop_ref: () => {},
-      __wbindgen_describe: () => {},
-    },
-    __wbindgen_externref_xform__: {
-      __wbindgen_externref_table_grow: () => 128,
-      __wbindgen_externref_table_set_null: () => {},
-    },
-  };
-
-  // Match imports by prefix
-  for (const [moduleName, funcNames] of required) {
-    const moduleImportObj: Record<
-      string,
-      (...args: number[]) => number | bigint | void
-    > = {};
-    const handlers = hostFunctions[moduleName];
-
-    if (!handlers) {
-      // Unknown module — provide no-op stubs
-      for (const name of funcNames) {
-        moduleImportObj[name] = () => {};
-      }
-      imports[moduleName] = moduleImportObj;
-      continue;
-    }
-
-    for (const name of funcNames) {
-      // Exact match first, then prefix match
-      if (handlers[name]) {
-        moduleImportObj[name] = handlers[name];
-      } else {
-        const prefix = Object.keys(handlers).find((p) => name.startsWith(p));
-        if (prefix) {
-          moduleImportObj[name] = handlers[prefix];
-        } else {
-          moduleImportObj[name] = () => {};
-        }
-      }
-    }
-    imports[moduleName] = moduleImportObj;
-  }
-
-  return imports;
-}
-
-/** Compile the WASM module once; every instance is instantiated from it. */
 /** Set the validation mode (0 strict, 1 permissive); throws if the module rejects it. */
 export function setValidationMode(wasm: WasmExports, mode: number): void {
   const status = wasm.set_validation_mode(mode);
@@ -183,21 +101,19 @@ export function setValidationMode(wasm: WasmExports, mode: number): void {
   }
 }
 
+/** Compile the WASM module once; every instance is instantiated from it. */
 export async function compileWasm(wasmPath: string): Promise<WebAssembly.Module> {
   return WebAssembly.compile(readFileSync(wasmPath));
 }
 
-/** Instantiate the compiled module: a fresh instance at the module's initial memory. */
+/**
+ * Instantiate the compiled module: a fresh instance at the module's initial memory.
+ *
+ * The module imports nothing, so the import object is empty: a module that did
+ * import something would fail to instantiate.
+ */
 export function instantiate(module: WebAssembly.Module): WasmExports {
-  // Use a ref object so host functions can access memory after instantiation
-  const memoryRef: { memory: WebAssembly.Memory | null } = { memory: null };
-  const imports = buildImports(WebAssembly.Module.imports(module), memoryRef);
-
-  const instance = new WebAssembly.Instance(module, imports);
-  const exports = instance.exports as unknown as WasmExports;
-  memoryRef.memory = exports.memory;
-
-  return exports;
+  return new WebAssembly.Instance(module, {}).exports as unknown as WasmExports;
 }
 
 /** WASM page size in bytes. */

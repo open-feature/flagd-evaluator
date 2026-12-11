@@ -111,7 +111,9 @@ reads (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`), 
 **No imports.** The module has no clock (the host passes the timestamp); `ahash` seeding uses a
 custom getrandom backend that fills zeros (`getrandom_backend="custom"`, `__getrandom_v03_custom`
 in `lib.rs`); `datalogic-rs` is built without default features, so no wasm-bindgen shims are
-imported. The Python WASM tests check that the module has no imports.
+imported. Every runtime instantiates the module without imports, so a module that imported
+something would fail to instantiate, and every wrapper's tests check that the module has no
+imports (Java `WasmRuntimeTest`, JS `wasm-runtime.test.ts`, .NET `WasmRuntimeTests`, Python).
 
 ## Binary Evaluation Result
 
