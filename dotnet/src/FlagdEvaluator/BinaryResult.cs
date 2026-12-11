@@ -24,7 +24,7 @@ internal sealed class FlagTableEntry
 /// <summary>
 /// The binary evaluation result (issue #136, ARCHITECTURE.md "Binary Evaluation Result"): decodes
 /// the i32 code of <c>evaluate_by_index_bin</c>, <c>eval_cached_bin</c> and <c>eval_compile_bin</c>
-/// and rebuilds the <see cref="EvaluationResult"/> the JSON path would return, from the flag's
+/// and rebuilds the <see cref="EvaluationResult"/> the core would otherwise serialize, from the flag's
 /// <see cref="FlagTableEntry"/>.
 /// </summary>
 internal static class BinaryResult
@@ -84,8 +84,7 @@ internal static class BinaryResult
         if ((code & HasMessage) != 0 && error != 0)
             result.ErrorMessage = message();
         // STATIC, DEFAULT, TARGETING_MATCH, DISABLED and FALLBACK carry the metadata (ERROR does
-        // not). A copy per result: the caller may mutate the dictionary, as it could the one the
-        // JSON path returned.
+        // not). A copy per result: the caller may mutate the dictionary.
         if (reason != 4 && entry.Metadata != null)
             result.FlagMetadata = new Dictionary<string, JsonElement>(entry.Metadata);
         if (extras)
