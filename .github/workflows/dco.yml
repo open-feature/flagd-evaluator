@@ -1,0 +1,40 @@
+name: DCO
+
+# Replaces the DCO GitHub App as the required `DCO` check, so it also reports
+# for the merge queue.
+# - pull_request: every commit of the PR (any base branch, so stacked PRs are
+#   checked too) must carry a Signed-off-by line matching its author.
+# - merge_group: passes without checking. The commits were checked on the PR and
+#   the squash commit keeps the sign-off trailers.
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: DCO
+    runs-on: ubuntu-latest
+    steps:
+      # Step-level conditions, not a job-level one: a skipped job would not
+      # report the same as a passing one for every ruleset setting.
+      - name: Checkout the PR commits
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Check sign-offs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/check-signoff.sh "$BASE_SHA" "$HEAD_SHA"
+
+      - name: Merge queue
+        if: github.event_name == 'merge_group'
+        run: echo "::notice::Sign-offs were checked on the pull request; nothing to check on the merge group."

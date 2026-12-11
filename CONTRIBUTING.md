@@ -324,6 +324,18 @@ git commit -m "docs: update API examples in README"
 - Address review feedback promptly
 - Keep PRs focused and reasonably sized
 
+### Merge Queue
+
+`main` merges through GitHub's merge queue (squash). Once a PR is approved and its checks are green, click **Merge when ready** to add it to the queue. The queue builds a temporary `gh-readonly-queue/...` branch (`main` plus the queued PRs) and merges only if the required checks pass on it, so there is no need to update your branch after other merges.
+
+| Check | On the PR | On the merge queue |
+|-------|-----------|--------------------|
+| `CI` (all jobs in `ci.yml`) | runs | runs again on the merge-group branch |
+| `DCO` (`dco.yml`) | checks every commit | passes without checking |
+| `Validate PR title`, Python wheels | run | not run (not required checks) |
+
+**Every commit still needs a sign-off.** Commit with `git commit -s`. The `DCO` job fails when a commit in the PR has no `Signed-off-by:` line matching its author; merge commits and bot commits (for example Dependabot) are skipped. To fix a PR, run `git rebase --signoff main` (or `git commit -s --amend` for the last commit) and force-push. You can run the same check locally with `scripts/check-signoff.sh <base> <head>`.
+
 ## Reporting Issues
 
 ### Bug Reports
