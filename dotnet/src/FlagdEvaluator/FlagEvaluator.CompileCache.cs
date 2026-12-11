@@ -41,13 +41,26 @@ public sealed partial class FlagEvaluator
             {
                 return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
             }
+            catch (EvaluatorException e)
+            {
+                return new UpdateStateResult { Success = false, Error = e.Message };
+            }
             finally
             {
                 loader.Dispose();
             }
 
-            var prepared = JsonSerializer.Deserialize<PrepareResult>(resultJson)
-                ?? throw new EvaluatorException("Failed to deserialize prepare_flags result");
+            PrepareResult? prepared;
+            try
+            {
+                prepared = JsonSerializer.Deserialize<PrepareResult>(resultJson);
+            }
+            catch (JsonException e)
+            {
+                return new UpdateStateResult { Success = false, Error = $"Invalid prepare_flags result: {e.Message}" };
+            }
+            if (prepared == null)
+                return new UpdateStateResult { Success = false, Error = "Failed to deserialize prepare_flags result" };
             if (!prepared.Success)
                 return new UpdateStateResult { Success = false, Error = prepared.Error };
 
@@ -126,6 +139,11 @@ public sealed partial class FlagEvaluator
             _pool.Retire(inst);
             inst = null;
             return Trapped(e);
+        }
+        catch (EvaluatorException e)
+        {
+            // Not a trap: the instance is intact and goes back to the pool in the finally block.
+            return Failed(e);
         }
         finally
         {

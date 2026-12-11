@@ -39,13 +39,23 @@ public class BoundaryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void OversizedContext_ThrowsClearError_AndEvaluatorStaysUsable(bool cache)
+    public void OversizedContext_ReturnsAnErrorResult_AndEvaluatorStaysUsable(bool cache)
     {
         using var ev = New(cache, poolSize: 1);
         var huge = new Dictionary<string, object?> { ["role"] = new string('x', MaxContextSize + 1) };
 
-        var act = () => ev.EvaluateFlag("targeted", huge);
-        act.Should().Throw<EvaluatorException>().WithMessage("Context size * exceeds the maximum of 1048576 bytes");
+        var result = ev.EvaluateFlag("targeted", huge);
+        result.IsError.Should().BeTrue();
+        result.Reason.Should().Be("ERROR");
+        result.ErrorCode.Should().Be("GENERAL");
+        result.ErrorMessage.Should().Match("Context size * exceeds the maximum of 1048576 bytes");
+
+        // The typed methods promise defaultValue on error, an oversized context included.
+        ev.EvaluateBool("targeted", huge, true).Should().BeTrue();
+        ev.EvaluateBool("targeted", huge, false).Should().BeFalse();
+        ev.EvaluateString("targeted", huge, "dflt").Should().Be("dflt");
+        ev.EvaluateInt("targeted", huge, 7).Should().Be(7);
+        ev.EvaluateDouble("targeted", huge, 1.5).Should().Be(1.5);
 
         // The instance went back to the pool (pool size 1) and its buffers are intact.
         ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");

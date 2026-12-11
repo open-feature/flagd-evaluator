@@ -88,6 +88,17 @@ public sealed partial class FlagEvaluator : IDisposable
     };
 
     /// <summary>
+    /// The result of a call that failed without a trap (an oversized context, a binary result
+    /// that doesn't fit the variant table): the instance is intact and goes back to the pool.
+    /// </summary>
+    private static EvaluationResult Failed(EvaluatorException e) => new()
+    {
+        Reason = "ERROR",
+        ErrorCode = "GENERAL",
+        ErrorMessage = e.Message,
+    };
+
+    /// <summary>
     /// Loads a new flag configuration. One instance, spawned from the current generation, loads
     /// and validates it; on success its memory becomes the snapshot of a new generation, which
     /// the pool serves from then on, and instances of the old one are retired. On failure the
@@ -117,6 +128,10 @@ public sealed partial class FlagEvaluator : IDisposable
                 catch (Wasmtime.WasmtimeException e)
                 {
                     return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
+                }
+                catch (Exception e) when (e is EvaluatorException or JsonException)
+                {
+                    return new UpdateStateResult { Success = false, Error = e.Message };
                 }
 
                 var gen = ++_generation;
@@ -222,6 +237,11 @@ public sealed partial class FlagEvaluator : IDisposable
             _pool.Retire(inst);
             inst = null;
             return Trapped(e);
+        }
+        catch (EvaluatorException e)
+        {
+            // Not a trap: the instance is intact and goes back to the pool in the finally block.
+            return Failed(e);
         }
         finally
         {
