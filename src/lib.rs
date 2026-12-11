@@ -341,7 +341,7 @@ pub extern "C" fn evaluate_by_index_bin(
                     &binary_result::BinaryResult::error(
                         &ResolutionReason::Error,
                         &ErrorCode::FlagNotFound,
-                        "Flag state not initialized. Call update_state first.".to_string(),
+                        evaluator::NO_STATE_MESSAGE.to_string(),
                     ),
                     message,
                 );
@@ -769,6 +769,10 @@ mod tests {
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
         assert_eq!(result.variant, None);
         assert_eq!(result.value, Value::Null);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some(evaluator::NO_STATE_MESSAGE)
+        );
     }
 
     #[test]
