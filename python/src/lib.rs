@@ -210,10 +210,12 @@ impl FlagEvaluator {
     ///
     /// Returns:
     ///     dict: Update response with changed flag keys, pre-evaluated results,
-    ///           required context keys, and flag indices
+    ///           required context keys, and flag indices. An invalid
+    ///           configuration does not raise: `success` is False and `error`
+    ///           holds the message.
     ///
     /// Raises:
-    ///     ValueError: If parsing fails or the configuration is invalid
+    ///     ValueError: If the YAML cannot be parsed
     fn update_state(&mut self, py: Python, config: &str) -> PyResult<Py<PyAny>> {
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
         let mut response = if config.trim_start().starts_with('{') {
