@@ -201,35 +201,29 @@ public sealed partial class FlagEvaluator : IDisposable
         if (!snap.FlagIndices.ContainsKey(flagKey))
             return FlagNotFound(snap, flagKey);
 
+        var call = new EvaluateCall(this, snap, flagKey, context);
+        var result = RunOnPooledInstance(ref call);
+        shared = call.Shared;
+        return result;
+    }
+
+    /// <summary>The body of an evaluation that runs on a checked-out pool instance.</summary>
+    private interface IPooledCall
+    {
+        EvaluationResult Run(WasmInstance inst);
+    }
+
+    /// <summary>
+    /// Takes an instance, runs the call on it and returns the instance, mapping failures to ERROR
+    /// results (the exception contract: nothing is thrown). A struct-generic call avoids a
+    /// delegate allocation per evaluation.
+    /// </summary>
+    private EvaluationResult RunOnPooledInstance<TCall>(ref TCall call) where TCall : struct, IPooledCall
+    {
         WasmInstance? inst = _pool.Take();
         try
         {
-            // Evaluate with the host state of the instance's own generation: when an UpdateState
-            // completed between the cache read and the take, that is the newer one (or, for an
-            // instance taken just before, the older one), never a mix.
-            var own = (CacheSnapshot)inst.Origin!.State!;
-            if (own != snap)
-            {
-                snap = own;
-                // Re-check pre-eval cache — flag may now be static, or gone
-                if (snap.PreEvaluated.TryGetValue(flagKey, out cached))
-                {
-                    shared = true;
-                    return cached;
-                }
-                if (!snap.FlagIndices.ContainsKey(flagKey))
-                    return FlagNotFound(snap, flagKey);
-            }
-
-            snap.ContextFilters.TryGetValue(flagKey, out var filter);
-            var contextBytes = SerializeContext(filter, context);
-
-            var flagIndex = snap.FlagIndices[flagKey];
-            var table = snap.VariantTable;
-            if (flagIndex >= table.Length)
-                return Failed($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
-            BeforeEvaluate?.Invoke(inst);
-            return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
+            return call.Run(inst);
         }
         catch (Wasmtime.WasmtimeException e)
         {
@@ -247,6 +241,57 @@ public sealed partial class FlagEvaluator : IDisposable
         {
             if (inst != null)
                 _pool.Return(inst);
+        }
+    }
+
+    private struct EvaluateCall : IPooledCall
+    {
+        private readonly FlagEvaluator _owner;
+        private CacheSnapshot _snap;
+        private readonly string _flagKey;
+        private readonly Dictionary<string, object?>? _context;
+
+        /// <summary>The result is the snapshot's cached one: shared and read-only.</summary>
+        internal bool Shared { get; private set; }
+
+        internal EvaluateCall(FlagEvaluator owner, CacheSnapshot snap, string flagKey, Dictionary<string, object?>? context)
+        {
+            _owner = owner;
+            _snap = snap;
+            _flagKey = flagKey;
+            _context = context;
+        }
+
+        public EvaluationResult Run(WasmInstance inst)
+        {
+            var snap = _snap;
+            var flagKey = _flagKey;
+            // Evaluate with the host state of the instance's own generation: when an UpdateState
+            // completed between the cache read and the take, that is the newer one (or, for an
+            // instance taken just before, the older one), never a mix.
+            var own = (CacheSnapshot)inst.Origin!.State!;
+            if (own != snap)
+            {
+                snap = own;
+                // Re-check pre-eval cache — flag may now be static, or gone
+                if (snap.PreEvaluated.TryGetValue(flagKey, out var cached))
+                {
+                    Shared = true;
+                    return cached;
+                }
+                if (!snap.FlagIndices.ContainsKey(flagKey))
+                    return FlagNotFound(snap, flagKey);
+            }
+
+            snap.ContextFilters.TryGetValue(flagKey, out var filter);
+            var contextBytes = SerializeContext(filter, _context);
+
+            var flagIndex = snap.FlagIndices[flagKey];
+            var table = snap.VariantTable;
+            if (flagIndex >= table.Length)
+                return Failed($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
+            _owner.BeforeEvaluate?.Invoke(inst);
+            return _owner.Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
         }
     }
 

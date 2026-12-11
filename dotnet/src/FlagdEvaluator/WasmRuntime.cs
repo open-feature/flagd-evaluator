@@ -13,8 +13,6 @@ internal sealed class WasmRuntime : IDisposable
     private readonly Engine _engine;
     private readonly Wasmtime.Module _module;
 
-    internal Engine Engine => _engine;
-
     /// <summary>The size of a freshly instantiated module's memory, in bytes.</summary>
     internal long InitialMemoryBytes { get; }
 

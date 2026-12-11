@@ -125,30 +125,32 @@ public sealed partial class FlagEvaluator
             return FlagNotFound(snap, flagKey);
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
-        var contextBytes = SerializeContext(filter, context);
+        var call = new CachedCall(this, snap, entry, filter, context);
+        return RunOnPooledInstance(ref call);
+    }
 
-        WasmInstance? inst = _pool.Take();
-        try
+    private readonly struct CachedCall : IPooledCall
+    {
+        private readonly FlagEvaluator _owner;
+        private readonly CacheSnapshot _snap;
+        private readonly CompiledFlagEntry _entry;
+        private readonly ContextFilter? _filter;
+        private readonly Dictionary<string, object?>? _context;
+
+        internal CachedCall(FlagEvaluator owner, CacheSnapshot snap, CompiledFlagEntry entry, ContextFilter? filter, Dictionary<string, object?>? context)
         {
-            BeforeEvaluate?.Invoke(inst);
-            return Observed(inst.CallEvaluateCachedBinary(entry, contextBytes, snap.Generation, _compileCacheLimit));
+            _owner = owner;
+            _snap = snap;
+            _entry = entry;
+            _filter = filter;
+            _context = context;
         }
-        catch (Wasmtime.WasmtimeException e)
+
+        public EvaluationResult Run(WasmInstance inst)
         {
-            // A trap may leave the memory mid-operation: never pool the instance again.
-            _pool.Retire(inst);
-            inst = null;
-            return Trapped(e);
-        }
-        catch (EvaluatorException e)
-        {
-            // Not a trap: the instance is intact and goes back to the pool in the finally block.
-            return Failed(e.Message);
-        }
-        finally
-        {
-            if (inst != null)
-                _pool.Return(inst);
+            var contextBytes = SerializeContext(_filter, _context);
+            _owner.BeforeEvaluate?.Invoke(inst);
+            return _owner.Observed(inst.CallEvaluateCachedBinary(_entry, contextBytes, _snap.Generation, _owner._compileCacheLimit));
         }
     }
 

@@ -254,27 +254,9 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Calls update_state on this WASM instance. Allocates memory for the config,
-    /// calls the export, reads and copies the result, then deallocates.
+    /// Calls update_state on this WASM instance.
     /// </summary>
-    internal string CallUpdateState(string configJson)
-    {
-        var configBytes = Encoding.UTF8.GetBytes(configJson);
-        if (configBytes.Length > MaxConfigSize)
-            throw new EvaluatorException($"Config size {configBytes.Length} exceeds max {MaxConfigSize}");
-        int configPtr = _alloc(configBytes.Length);
-        WriteBytes(configPtr, configBytes);
-
-        try
-        {
-            long packed = _updateState(configPtr, configBytes.Length);
-            return ReadAndDeallocResult(packed);
-        }
-        finally
-        {
-            _dealloc(configPtr, configBytes.Length);
-        }
-    }
+    internal string CallUpdateState(string configJson) => CallConfigExport(_updateState, configJson);
 
     /// <summary>
     /// Calls prepare_flags (compile-cache mode): validates, parses and compiles the configuration
@@ -284,6 +266,16 @@ internal sealed class WasmInstance : IDisposable
     {
         if (_prepareFlags == null)
             throw new EvaluatorException("prepare_flags export not available");
+        return CallConfigExport(_prepareFlags, configJson);
+    }
+
+    /// <summary>
+    /// Calls an export that takes the configuration (ptr, len) and returns a packed result:
+    /// allocates memory for the config, calls the export, reads and copies the result, then
+    /// deallocates.
+    /// </summary>
+    private string CallConfigExport(Func<int, int, long> export, string configJson)
+    {
         var configBytes = Encoding.UTF8.GetBytes(configJson);
         if (configBytes.Length > MaxConfigSize)
             throw new EvaluatorException($"Config size {configBytes.Length} exceeds max {MaxConfigSize}");
@@ -292,7 +284,7 @@ internal sealed class WasmInstance : IDisposable
 
         try
         {
-            long packed = _prepareFlags(configPtr, configBytes.Length);
+            long packed = export(configPtr, configBytes.Length);
             return ReadAndDeallocResult(packed);
         }
         finally
