@@ -41,7 +41,7 @@ schema; permissive validation accepts them.
 
 | Method | Returns |
 |--------|---------|
-| `update_state(config: str)` | The `update_state` response as a dict (`changedFlags`, `preEvaluated`, `requiredContextKeys`, `flagIndices`, `flagSetMetadata`). `config` is JSON or YAML text (JSON when it starts with `{`). Raises `ValueError` for an invalid configuration. |
+| `update_state(config: str)` | The `update_state` response as a dict (`success`, `error`, `changedFlags`, `preEvaluated`, `requiredContextKeys`, `flagIndices`, `flagSetMetadata`). `config` is JSON or YAML text (JSON when it starts with `{`). An invalid configuration does not raise: `success` is `False` and `error` holds the message. Only YAML that cannot be parsed raises `ValueError`. |
 | `evaluate(flag_key, context: dict)` | The result dict: `value`, `reason` and, when set, `variant`, `errorCode`, `errorMessage`, `flagMetadata`. Errors (unknown flag, rule errors) are results, not exceptions. |
 | `evaluate_bool` / `evaluate_string` / `evaluate_int` / `evaluate_float` `(flag_key, context, default_value)` | The value, or `default_value` when the result has an error or a value of another type. |
 | `get_flag_set_metadata()` | The flag-set metadata of the last `update_state`. |

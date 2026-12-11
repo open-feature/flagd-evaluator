@@ -21,7 +21,7 @@ Experimental, version `0.1.0-alpha`. Nothing is published to a registry and ther
 ```bash
 git clone --recurse-submodules https://github.com/open-feature/flagd-evaluator
 cd flagd-evaluator
-cargo run --example evaluators_demo    # needs a Rust toolchain; see examples/evaluators_demo.rs
+cargo run --example evaluators_demo    # needs a Rust toolchain; prints evaluation results for the demo flags
 ```
 
 It evaluates flag definitions like this one:
@@ -45,7 +45,7 @@ It evaluates flag definitions like this one:
 
 | Language | Runtime | Status | Requires | Mode | Docs |
 |----------|---------|--------|----------|------|------|
-| Java | [Endive](https://github.com/bytecodealliance/endive) (Redline native code where available) | `0.1.0-SNAPSHOT`, build from source | Java 11+ | pool, compile cache | [java](java/README.md) |
+| Java | [Endive](https://github.com/bytecodealliance/endive) (experimental Redline native code, see its README) | `0.1.0-SNAPSHOT`, build from source | Java 11+ | pool, compile cache | [java](java/README.md) |
 | Go | [wazero](https://wazero.io/) | untagged, `go get` of a pseudo-version | Go 1.26 | pool, compile cache | [go](go/README.md) |
 | .NET | [Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet) | `0.1.0-alpha.0`, build from source | .NET 8 | pool, compile cache | [dotnet](dotnet/README.md) |
 | JavaScript | Node.js `WebAssembly` | private package | Node 22.12+ | one instance | [js](js/README.md) |
@@ -57,7 +57,7 @@ Every wrapper follows the same pattern, shown here in pseudocode. The names diff
 ```
 evaluator = create()
 update = evaluator.updateState(configJson)
-if not update.success: handle update.error     # a rejected config keeps the previous state
+if not update.success: handle update.error     # `isSuccess()` / `Success` in Java and .NET; a rejected config keeps the previous state
 result = evaluator.evaluateFlag("my-flag", context)   # value, variant, reason, error code
 evaluator.close()
 ```
@@ -67,8 +67,8 @@ The API every binding must follow (typed methods, errors, update result, lifecyc
 ## How it works
 
 - The Rust core compiles to one WASM module that imports no host functions; Python links it natively.
-- The host answers static, disabled and unknown flags itself, without a WASM call.
-- For other flags the host sends only the context keys the flag's targeting reads (`requiredContextKeys`).
+- In the WASM wrappers, the host answers static, disabled and unknown flags itself, without a WASM call.
+- For other flags it sends only the context keys the flag's targeting reads (`requiredContextKeys`).
 - The core returns one `i32` code that the host rebuilds into value, variant and reason with a variant table.
 - The Java, Go and .NET wrappers use an instance pool and run in compile-cache mode by default.
 
@@ -80,7 +80,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory 
 
 ## Limits and errors
 
-Configs are limited to 100 MiB, contexts to 1 MiB, `$ref` chains to 64 hops and JSON nesting to 128 levels ([details](ARCHITECTURE.md#resource-limits)). A rejected or oversized config returns `success: false` and the previous state keeps serving. Evaluation errors are `ERROR` results rather than exceptions; what does throw is listed under [Error signalling](ARCHITECTURE.md#error-signalling).
+Configs are limited to 100 MiB, contexts to 1 MiB, `$ref` chains to 64 hops and JSON nesting to 128 levels ([details](ARCHITECTURE.md#resource-limits)). By the contract, a rejected or oversized config returns `success: false` and the previous state keeps serving. Evaluation errors are `ERROR` results rather than exceptions; what does throw is listed under [Error signalling](ARCHITECTURE.md#error-signalling).
 
 ## Custom Operators
 
@@ -106,7 +106,7 @@ When the Rust code changes, copy the new module to the committed `flagd_evaluato
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): design, exports, memory model, Wrapper API Contract
-- [BENCHMARKS.md](BENCHMARKS.md): benchmark matrix. The recorded results predate several recent changes; a fresh run is pending
+- [BENCHMARKS.md](BENCHMARKS.md): benchmark matrix. The recorded results predate several recent changes; a fresh run is pending ([#61](https://github.com/open-feature/flagd-evaluator/issues/61))
 - [CONTRIBUTING.md](CONTRIBUTING.md), [docs/operators.md](docs/operators.md), [schemas/README.md](schemas/README.md)
 - Wrappers: [Java](java/README.md), [Go](go/README.md), [.NET](dotnet/README.md), [JavaScript](js/README.md), [Python](python/README.md)
 - External: [flag definitions](https://flagd.dev/reference/flag-definitions/), [custom operations](https://flagd.dev/reference/specifications/custom-operations/), [provider specification](https://github.com/open-feature/flagd/blob/main/docs/reference/specifications/providers.md), [JSON Logic](https://jsonlogic.com/)
