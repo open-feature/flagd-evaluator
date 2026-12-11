@@ -331,8 +331,9 @@ without `wasm-opt`. `.cargo/config.toml` disables SIMD and selects the custom ge
 for the WASM target.
 
 `flagd_evaluator.wasm` (repository root) and `go/flagd_evaluator.wasm` are committed; the
-`wasm-staleness` workflow checks that they match a fresh build. Rebuild and copy both whenever
-the Rust code changes. The other wrappers build or copy the module themselves (see their READMEs).
+`wasm-staleness` job of the CI workflow fails when they differ from a fresh build. Rebuild and
+copy both whenever the Rust code, a dependency, the build flags or the pinned toolchain changes;
+releases ship the committed file. The other wrappers build or copy the module themselves (see their READMEs).
 
 ## Custom Operators
 

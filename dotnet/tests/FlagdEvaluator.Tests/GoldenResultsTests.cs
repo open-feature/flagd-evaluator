@@ -14,7 +14,8 @@ namespace FlagdEvaluator.Tests;
 /// of tests/fixtures/binary-result-contexts.json, plus a flag key the configuration doesn't have.
 /// Both modes (stateful and compile cache, miss and hit) must return them field for field,
 /// metadata compared as a map (an empty one counts as none). Configurations of the testbed are
-/// skipped when the submodule isn't checked out. The files used and the number of comparisons are
+/// skipped when the submodule isn't checked out, which fails the test in CI (when the CI
+/// environment variable is "true"). The files used and the number of comparisons are
 /// written to the test output.
 /// </summary>
 public class GoldenResultsTests(ITestOutputHelper output)
@@ -168,6 +169,9 @@ public class GoldenResultsTests(ITestOutputHelper output)
         output.WriteLine($"comparisons: {compared}");
         output.WriteLine($"binary outcomes: {string.Join(", ", decoded.OrderBy(o => o, StringComparer.Ordinal))}");
 
+        // In CI a missing testbed means a broken checkout, not a reduced local run.
+        if (Environment.GetEnvironmentVariable("CI") == "true")
+            skipped.Should().BeEmpty("the testbed submodule must be checked out in CI");
         compared.Should().BeGreaterThan(skipped.Count == 0 ? 1000 : 50);
         ExpectedOutcomes.Except(decoded).Should().BeEmpty("every outcome class must come through the binary path");
         if (spawnedOnly)
