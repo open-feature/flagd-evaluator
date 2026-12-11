@@ -4,24 +4,21 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'core/v*.*.*'
-
-env:
-  CARGO_TERM_COLOR: always
 
 permissions:
   contents: write
   pull-requests: write
 
+# Only release-please runs here, for the packages in release-please-config.json.
+# No job builds or publishes the core WASM, the Java jar or the other wrappers:
+# those jobs come with real publishing (#24, #13). Contributors commit
+# flagd_evaluator.wasm and go/flagd_evaluator.wasm with the change that alters
+# them, and the wasm-staleness job in ci.yml fails when they do not match the
+# source.
 jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release
@@ -29,138 +26,3 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-
-  # No job rebuilds the WASM for the release PR: contributors commit
-  # flagd_evaluator.wasm and go/flagd_evaluator.wasm with the change that alters
-  # them, and the wasm-staleness job in ci.yml fails when they do not match the
-  # source. Release PRs only touch changelogs and the manifest today; a package
-  # whose release bumps the version in Cargo.toml would change the module's
-  # bytes, and its release PR would need the rebuilt binaries committed.
-
-  build-java:
-    name: Build Java Library
-    needs: release-please
-    if: always() && (needs.release-please.outputs.release_created == 'true' || startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The golden results test fails in CI when the testbed is missing.
-          submodules: true
-
-      - name: Set up JDK 11
-        uses: actions/setup-java@v6
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-          cache: 'maven'
-
-      - name: Place WASM for Maven
-        run: |
-          mkdir -p target/wasm32-unknown-unknown/release
-          cp flagd_evaluator.wasm target/wasm32-unknown-unknown/release/
-
-      - name: Make Maven wrapper executable
-        run: chmod +x java/mvnw
-
-      - name: Build with Maven (skip WASM build)
-        run: cd java && ./mvnw clean package -Dexec.skip=true
-
-      - name: Generate checksums
-        run: |
-          cd java/target
-          # Only the library jar is a release asset; benchmarks.jar is a local tool.
-          for jar in flagd-evaluator-java-*.jar; do
-            sha256sum "$jar" > "$jar.sha256"
-            echo "SHA256 for $jar:"
-            cat "$jar.sha256"
-          done
-
-      - name: Upload Java artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: java
-          path: |
-            java/target/flagd-evaluator-java-*.jar
-            java/target/flagd-evaluator-java-*.jar.sha256
-
-  # Ships the committed binary, the file the Java jar and the Go module carry
-  # too, after checking it against a build of this commit: release.yml does not
-  # wait for ci.yml, so a stale binary on main or on a hand-pushed tag fails
-  # here (no artifact, so no release) instead of being published.
-  build-wasm:
-    name: Verify and Package WASM
-    needs: release-please
-    if: always() && (needs.release-please.outputs.release_created == 'true' || startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust (version from rust-toolchain.toml)
-        run: rustup toolchain install
-
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-release-
-
-      - name: Build WASM
-        run: ./scripts/build-wasm.sh
-
-      - name: Check the committed binaries against the build
-        run: ./scripts/check-wasm-staleness.sh
-
-      - name: Generate checksums
-        run: |
-          sha256sum flagd_evaluator.wasm > flagd_evaluator.wasm.sha256
-          echo "SHA256 checksum:"
-          cat flagd_evaluator.wasm.sha256
-          SIZE=$(stat -c%s flagd_evaluator.wasm)
-          echo "WASM file size: $SIZE bytes ($(echo "scale=2; $SIZE / 1024" | bc) KB)"
-
-      - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasm
-          path: |
-            flagd_evaluator.wasm
-            flagd_evaluator.wasm.sha256
-
-  create-release:
-    name: Create Release
-    needs: [release-please, build-wasm, build-java]
-    if: always() && (needs.release-please.outputs.release_created == 'true' || startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download WASM artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: artifacts
-
-      - name: Download Java artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: java
-          path: artifacts
-
-      - name: List artifacts
-        run: ls -la artifacts/
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.release-please.outputs.tag_name || github.ref_name }}
-          files: artifacts/*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
