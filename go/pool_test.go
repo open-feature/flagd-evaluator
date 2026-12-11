@@ -21,6 +21,18 @@ type fakeSource struct {
 	spawned   atomic.Int32
 	retired   atomic.Int32
 	oversized sync.Map // *wasmInstance -> true
+
+	// Optional hooks, run once: after spawn created an instance, and after
+	// reusable checked one. They place an update inside those windows.
+	afterSpawn, afterReusable func()
+}
+
+// once runs and clears a hook.
+func once(hook *func()) {
+	if f := *hook; f != nil {
+		*hook = nil
+		f()
+	}
 }
 
 func newFakeSource() *fakeSource {
@@ -31,7 +43,9 @@ func newFakeSource() *fakeSource {
 
 func (s *fakeSource) spawn() (*wasmInstance, error) {
 	s.spawned.Add(1)
-	return &wasmInstance{image: s.img.Load()}, nil
+	inst := &wasmInstance{image: s.img.Load()}
+	once(&s.afterSpawn)
+	return inst, nil
 }
 
 func (s *fakeSource) retire(*wasmInstance) { s.retired.Add(1) }
@@ -40,7 +54,9 @@ func (s *fakeSource) current(inst *wasmInstance) bool { return inst.image == s.i
 
 func (s *fakeSource) reusable(inst *wasmInstance) bool {
 	_, big := s.oversized.Load(inst)
-	return !inst.trapped && !big && s.current(inst)
+	ok := !inst.trapped && !big && s.current(inst)
+	once(&s.afterReusable)
+	return ok
 }
 
 // newFakePool returns a pool of min instances that may grow to max.
@@ -508,6 +524,89 @@ func TestPoolRetiresOldGeneration(t *testing.T) {
 			t.Fatal("an old-generation instance is still pooled")
 		}
 	}
+}
+
+// update is what UpdateState does to the pool, without the loader: publish a
+// new generation, retire the available instances of the old one, refill.
+func (s *fakeSource) update(t testing.TB, p *instancePool) {
+	t.Helper()
+	s.img.Store(&image{})
+	p.retireStale()
+	if err := p.fill(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertCurrent checks a quiet pool: min instances, all available and all of
+// the current generation, the ones waiting in handoff included.
+func assertCurrent(t *testing.T, p *instancePool, s *fakeSource) {
+	t.Helper()
+	idle := p.takeIdle()
+	if len(idle) != p.min || p.len() != p.min || int(p.size.Load()) != p.min {
+		t.Fatalf("%d available, %d listed, size %d; want %d", len(idle), p.len(), p.size.Load(), p.min)
+	}
+	for _, inst := range idle {
+		if !s.current(inst) {
+			t.Fatal("an old-generation instance is still pooled")
+		}
+		p.put(inst)
+	}
+}
+
+// An update that lands between put's generation check and the release finds
+// the instance busy and leaves it to put, which must not pool it. With a
+// getter in the blocking path, the instance goes to handoff instead of idle.
+func TestPoolPutRacingUpdateRetiresInstance(t *testing.T) {
+	for name, waiting := range map[string]int32{"idle": 0, "handoff": 1} {
+		t.Run(name, func(t *testing.T) {
+			p, s := newFakePool(2, 4, time.Hour, nil)
+			inst := mustGet(t, p)
+			s.afterReusable = func() { s.update(t, p) }
+			p.waiting.Add(waiting) // a getter that ends up served otherwise
+			p.put(inst)
+			p.waiting.Add(-waiting)
+			assertCurrent(t, p, s)
+		})
+	}
+}
+
+// The replacement that discard spawns for blocked getters may be spawned from
+// the image of a generation that an update replaces meanwhile.
+func TestPoolReplacementRacingUpdateIsNotPooled(t *testing.T) {
+	for name, stillWaiting := range map[string]bool{"idle": false, "handoff": true} {
+		t.Run(name, func(t *testing.T) {
+			p, s := newFakePool(2, 4, time.Hour, nil)
+			inst := mustGet(t, p)
+			inst.trapped = true
+			p.waiting.Add(1)
+			s.afterSpawn = func() {
+				s.update(t, p)
+				if !stillWaiting {
+					p.waiting.Add(-1)
+				}
+			}
+			p.put(inst)
+			if stillWaiting {
+				p.waiting.Add(-1)
+			}
+			assertCurrent(t, p, s)
+		})
+	}
+}
+
+// An instance left in handoff (its getter was served otherwise) is not idle;
+// an update retires it all the same.
+func TestPoolUpdateRetiresInstanceLeftInHandoff(t *testing.T) {
+	p, s := newFakePool(2, 4, time.Hour, nil)
+	inst := mustGet(t, p)
+	p.waiting.Add(1)
+	p.put(inst)
+	p.waiting.Add(-1)
+	if len(p.handoff) != 1 {
+		t.Fatalf("%d instances in handoff, want 1", len(p.handoff))
+	}
+	s.update(t, p)
+	assertCurrent(t, p, s)
 }
 
 func flagConfig(v string) string {
