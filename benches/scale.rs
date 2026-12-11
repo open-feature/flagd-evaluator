@@ -18,7 +18,7 @@ use std::time::Duration;
 /// - 25% simple targeting (single `==` condition)
 /// - 5% disabled
 ///
-/// Flag names follow the pattern `flag_0001`, `flag_0002`, etc.
+/// Flag names follow the pattern `flag_0000`, `flag_0001`, etc.
 fn generate_scale_config(num_flags: usize) -> String {
     let mut buf = String::with_capacity(num_flags * 200);
     buf.push_str(r#"{"flags":{"#);
