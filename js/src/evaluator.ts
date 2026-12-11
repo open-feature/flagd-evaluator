@@ -66,6 +66,7 @@ export class FlagEvaluator {
   private cache: CacheSnapshot;
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
+  private disposed = false;
   /** The context buffer, allocated before the first snapshot: at the same address in every instance. */
   private readonly contextPtr: number;
   private contextBuf: WasmBuffer;
@@ -147,6 +148,7 @@ export class FlagEvaluator {
    * current instance keeps serving and the result reports the error.
    */
   updateState(configJson: string): UpdateStateResult {
+    this.assertNotDisposed();
     const configBytes = new TextEncoder().encode(configJson);
     if (configBytes.byteLength > MAX_CONFIG_SIZE) {
       throw new Error(`Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`);
@@ -203,6 +205,7 @@ export class FlagEvaluator {
    * call, as a copy the caller may modify.
    */
   getFlagSetMetadata(): Record<string, unknown> {
+    this.assertNotDisposed();
     return cloneJson(this.cache.flagSetMetadata) as Record<string, unknown>;
   }
 
@@ -211,6 +214,7 @@ export class FlagEvaluator {
     flagKey: string,
     context?: Record<string, unknown>,
   ): EvaluationResult {
+    this.assertNotDisposed();
     // Fast path: pre-evaluated cache hit (static/disabled flags). The cached
     // result is shared: hand out a copy, like the other paths' fresh results.
     const cached = this.cache.preEvaluated.get(flagKey);
@@ -319,8 +323,17 @@ export class FlagEvaluator {
     );
   }
 
-  /** Release pre-allocated WASM buffers. */
+  private assertNotDisposed(): void {
+    if (this.disposed) throw new Error("FlagEvaluator: evaluator is disposed");
+  }
+
+  /**
+   * Release pre-allocated WASM buffers. Idempotent: a second call does
+   * nothing. Every other method throws afterwards.
+   */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
   }
 }
