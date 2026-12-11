@@ -41,14 +41,14 @@ def canonical(result: dict) -> str:
     return json.dumps(result, sort_keys=True)
 
 
-def testbed_present() -> bool:
+def has_testbed() -> bool:
     """Whether every golden config is there (the testbed submodule is checked out)."""
     return all((ROOT / config["path"]).exists() for config in GOLDEN["configs"])
 
 
 def min_checks() -> int:
     """A floor for the number of comparisons, so that a run cannot pass vacuously."""
-    return 1000 if testbed_present() else 50
+    return 1000 if has_testbed() else 50
 
 
 def golden_mismatches(

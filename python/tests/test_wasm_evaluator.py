@@ -13,7 +13,7 @@ import wasmtime
 
 import flagd_evaluator_wasm
 from flagd_evaluator_wasm import WasmFlagEvaluator
-from golden import ROOT, golden_mismatches, min_checks, testbed_present
+from golden import ROOT, golden_mismatches, min_checks, has_testbed
 
 
 # ---------------------------------------------------------------------------
@@ -834,7 +834,7 @@ class TestBinaryResult:
     def test_matches_the_golden_results(self, golden_evaluator, spawned):
         mismatches, checked, decoded = _golden_mismatches(golden_evaluator, spawned)
         assert not mismatches, mismatches[:5]
-        testbed = testbed_present()
+        testbed = has_testbed()
         assert checked > min_checks()
         # Static and disabled flags are answered from preEvaluated on the host,
         # so the binary path sees the outcomes of flags with targeting.
