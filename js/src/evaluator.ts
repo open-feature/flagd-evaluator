@@ -12,13 +12,19 @@ import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
-import type {
-  EvaluationResult,
-  UpdateStateResult,
-  CacheSnapshot,
-} from "./types.js";
+import type { EvaluationResult, UpdateStateResult } from "./types.js";
 
 export type { EvaluationResult, UpdateStateResult };
+
+/** Host-side cache built from UpdateStateResult. */
+interface CacheSnapshot {
+  preEvaluated: Map<string, EvaluationResult>;
+  requiredContextKeys: Map<string, Set<string>>;
+  flagIndices: Map<string, number>;
+  flagSetMetadata: Record<string, unknown>;
+  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata without `$` keys. */
+  notFoundMetadata: Record<string, unknown> | undefined;
+}
 
 const MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
 const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB

@@ -117,7 +117,7 @@ export function instantiate(module: WebAssembly.Module): WasmExports {
 }
 
 /** WASM page size in bytes. */
-export const WASM_PAGE = 65536;
+const WASM_PAGE = 65536;
 
 /**
  * An idle instance's linear memory: all its bytes, which fill whole pages.
