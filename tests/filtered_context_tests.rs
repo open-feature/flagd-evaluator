@@ -497,47 +497,21 @@ fn evaluate_flag_parity() {
 fn typed_evaluation_parity() {
     let (filtered, full) = evaluators();
     type Owned = fn(&FlagEvaluator, &str, Value) -> EvaluationResult;
-    type Borrowed = fn(&FlagEvaluator, &str, &Value) -> EvaluationResult;
-    let variants: [(&str, Owned, Borrowed); 5] = [
-        (
-            "bool",
-            FlagEvaluator::evaluate_bool,
-            FlagEvaluator::evaluate_bool_ref,
-        ),
-        (
-            "string",
-            FlagEvaluator::evaluate_string,
-            FlagEvaluator::evaluate_string_ref,
-        ),
-        (
-            "int",
-            FlagEvaluator::evaluate_int,
-            FlagEvaluator::evaluate_int_ref,
-        ),
-        (
-            "float",
-            FlagEvaluator::evaluate_float,
-            FlagEvaluator::evaluate_float_ref,
-        ),
-        (
-            "object",
-            FlagEvaluator::evaluate_object,
-            FlagEvaluator::evaluate_object_ref,
-        ),
+    let variants: [(&str, Owned); 5] = [
+        ("bool", FlagEvaluator::evaluate_bool),
+        ("string", FlagEvaluator::evaluate_string),
+        ("int", FlagEvaluator::evaluate_int),
+        ("float", FlagEvaluator::evaluate_float),
+        ("object", FlagEvaluator::evaluate_object),
     ];
     for flag_key in flag_keys() {
         for (ctx_name, ctx) in contexts() {
-            for (type_name, owned_fn, ref_fn) in &variants {
+            for (type_name, owned_fn) in &variants {
                 let expected = as_json(&owned_fn(&full, &flag_key, ctx.clone()));
                 let owned = as_json(&owned_fn(&filtered, &flag_key, ctx.clone()));
-                let borrowed = as_json(&ref_fn(&filtered, &flag_key, &ctx));
                 assert_eq!(
                     owned, expected,
                     "{type_name}: flag={flag_key} ctx={ctx_name}"
-                );
-                assert_eq!(
-                    borrowed, expected,
-                    "{type_name}_ref: flag={flag_key} ctx={ctx_name}"
                 );
             }
         }
@@ -621,11 +595,11 @@ fn expected_values_on_filtered_path() {
     assert_eq!(variant("targeting_key_rule", &json!({})), "c");
     assert_eq!(variant("targeting_key_rule", &large), "b");
     assert_eq!(
-        filtered.evaluate_int_ref("int_flag", &large).value,
+        filtered.evaluate_int("int_flag", large.clone()).value,
         json!(100)
     );
     assert_eq!(
-        filtered.evaluate_float_ref("float_flag", &large).value,
+        filtered.evaluate_float("float_flag", large.clone()).value,
         json!(2.5)
     );
     assert_eq!(

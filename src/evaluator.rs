@@ -633,66 +633,6 @@ impl FlagEvaluator {
         self.evaluate_with_type_check(flag_key, ContextArg::Borrowed(context), None, true)
     }
 
-    /// Evaluates a boolean flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_bool_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Boolean),
-            true,
-        )
-    }
-
-    /// Evaluates a string flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_string_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::String),
-            true,
-        )
-    }
-
-    /// Evaluates an integer flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_int_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Integer),
-            true,
-        )
-    }
-
-    /// Evaluates a float flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_float_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Float),
-            true,
-        )
-    }
-
-    /// Evaluates an object flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_object_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Object),
-            true,
-        )
-    }
-
     // =========================================================================
     // Internal evaluation logic
     // =========================================================================
@@ -1515,19 +1455,6 @@ impl FlagEvaluator {
                 message,
             );
         };
-        if self.state.is_none() {
-            // Unreachable: plans exist only with a state. Parse first, as
-            // the JSON path does, so a bad context still reports that.
-            return with_arena(|arena| match parse_context(context, true, arena) {
-                Err(e) => emit(&BinaryResult::from_variantless(e), message),
-                Ok(_) => emit_error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::General,
-                    format_args!("No flag configuration loaded"),
-                    message,
-                ),
-            });
-        }
         self.evaluate_plan_into(plan, context, timestamp, message)
     }
 
@@ -1640,28 +1567,6 @@ impl FlagEvaluator {
         }
         payload.write_extras(message);
         code | binary_result::HAS_MESSAGE
-    }
-
-    /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
-    /// sorted variant names and the `$flagd.timestamp` (the context is always
-    /// enriched, as in [`Self::evaluate_flag_by_index_bin`]). The compile cache keeps a [`BinaryPlan`] per
-    /// flag instead, which skips this per-call preparation.
-    pub fn evaluate_detached_bin(
-        &self,
-        flag: &FeatureFlag,
-        flag_key: &str,
-        variant_names: &[String],
-        context: &str,
-        timestamp: i64,
-    ) -> BinaryResult {
-        let plan =
-            BinaryPlan::with_names(self.logic.engine(), flag, flag_key, variant_names.into());
-        let mut message = String::new();
-        let code = self.evaluate_plan_into(&plan, context, timestamp, &mut message);
-        BinaryResult {
-            code,
-            message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
-        }
     }
 
     /// The variant table of the current configuration: one entry per flag

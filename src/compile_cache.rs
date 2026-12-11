@@ -61,7 +61,7 @@ pub struct PrepareResponse {
 }
 
 /// Hash of the fields `FeatureFlag::eq` compares, over canonical (sorted-key)
-/// JSON. (Ported from feat/host-compiled-blobs.)
+/// JSON.
 pub fn flag_hash(flag: &FeatureFlag) -> u64 {
     let canonical = serde_json::json!([
         flag.key,
