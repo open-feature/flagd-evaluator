@@ -286,12 +286,25 @@ details a typed method returns, for every flag of `tests/fixtures/typed-golden-f
 and every requested type, with no context. JSON Lines: a header `{"description", "path", "missingFlag", "defaults"}`
 (`defaults` maps `boolean`, `string`, `integer`, `float`, `object` to the caller's default), then one line per case,
 `{"flag", "type", "default", "expected"}`, by flag key, then in the order `boolean`, `string`, `integer`, `float`,
-`object`. A runner loads the file in `path`, calls its typed method for `type` with `default`, and compares with
-`expected`: `value`, `variant` (absent = none), `reason`, `errorCode` (absent = none) and `flagMetadata` (absent = `{}`;
-compare as maps). Don't compare `errorMessage`. `expected.value` is the caller's default on an error or when there is
-no value. Integers are the `i64` results: a binding with a narrower integer type (Java, .NET) expects `TYPE_MISMATCH`
-with the default for an integer outside its range. Some flags (e.g. an array variant) are not valid flagd schema, so
-load the file in permissive mode. Regenerate with `UPDATE_GOLDEN=1 cargo test --test typed_golden_tests`.
+`object`. A runner loads the file in `path` (permissive mode: the array variant is not valid flagd schema), calls its
+typed method for `type` with `default`, and compares with `expected`:
+
+- **Fields:** `value`, `variant`, `reason`, `errorCode` and `flagMetadata`. `null` never appears: an absent
+  `variant` or `errorCode` means none, an absent `flagMetadata` means `{}` (compare metadata as maps).
+  `errorMessage` is in the file for reading only; don't compare it.
+- **Value:** the caller's default on an error or when there is no value. `targeting-null-default-variant`
+  resolves to its default variant (reason `DEFAULT`); `targeting-null-no-default-variant` and
+  `no-default-variant` give the caller's default.
+- **Numbers:** for `integer`, compare as an exact integer and require the integer type (never through a double;
+  in Python also check the type, because `bool` is an `int`). For `float`, compare numerically as an IEEE double.
+  For `object`, compare deeply and numerically (`1` equals `1.0`). JavaScript has one number type: it runs the
+  `float` lines (and `boolean`, `string`, `object`) and skips the `integer` lines.
+- **Narrower integers (Java, .NET `int`):** the file holds the `i64` results. For an `integer` line whose value is
+  outside the binding's range (`int-2-pow-31`, `int-i64-max`, `int-neg-2-pow-31-minus-1`, ...) derive the
+  expectation: set `value` to `default`, `reason` to `ERROR`, `errorCode` to `TYPE_MISMATCH`, drop `variant`, keep
+  `flagMetadata`. `int-2-pow-31-minus-1` and `int-neg-2-pow-31` stay as in the file.
+
+Regenerate with `UPDATE_GOLDEN=1 cargo test --test typed_golden_tests`.
 
 ## Memory Model
 
@@ -477,8 +490,11 @@ Every typed method applies this rule in the wrapper; the Rust API's typed evalua
 - **On a mismatch** the result has reason `ERROR`, error code `TYPE_MISMATCH`, the caller's default
   as value, no variant, and the flag's merged metadata as flag metadata (OF 1.3.4 returns the
   default; flagd's Flag Metadata section says erroneous flags return their metadata).
-- **No value** (no default variant, or targeting returned `null`): the caller's default, reason
-  `DEFAULT`, no error (testbed `no-default-variant.feature`).
+- **No value**: when the flag has no default variant, or its targeting returned `null` and there is
+  no default variant, the result is the caller's default, reason `DEFAULT`, no error (testbed
+  `no-default-variant.feature`). Targeting that returns `null` resolves to the flag's default
+  variant (value and variant of that variant, reason `DEFAULT`); it is the caller's default only
+  when there is no default variant.
 - A result that already carries an error code MUST NOT be coerced.
 
 ### Error signalling

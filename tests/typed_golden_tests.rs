@@ -2,9 +2,9 @@
 //!
 //! `tests/fixtures/typed-golden.jsonl` holds, for every flag of
 //! `tests/fixtures/typed-golden-flags.json` and every requested type, the
-//! details a typed method returns for a caller's default, derived from the
-//! core's typed API (`evaluate_bool`, ...) by the contract in ARCHITECTURE.md
-//! ("Coercion rule"). See ARCHITECTURE.md ("Golden results, per wrapper") for
+//! details a typed method returns for a caller's default: the core's typed API
+//! (`evaluate_bool`, ...) supplies the raw result and the contract in
+//! ARCHITECTURE.md ("Coercion rule") supplies the rules applied on top. See ARCHITECTURE.md ("Golden results, per wrapper") for
 //! the line format.
 //!
 //! Regenerate with `UPDATE_GOLDEN=1 cargo test --test typed_golden_tests`.
@@ -194,7 +194,7 @@ fn typed_golden_covers_the_contract_cases() {
     assert!(d.get("errorCode").is_none() && d.get("variant").is_none());
     assert_eq!(d["value"], json!(-7));
     // no variant: the default, reason DEFAULT, no error
-    for flag in ["no-default-variant", "targeting-null-no-default"] {
+    for flag in ["no-default-variant", "targeting-null-no-default-variant"] {
         let n = expected(&g, flag, "integer");
         assert_eq!(n["reason"], "DEFAULT", "{flag}: {n}");
         assert!(
@@ -202,6 +202,39 @@ fn typed_golden_covers_the_contract_cases() {
             "{flag}: {n}"
         );
         assert_eq!(n["value"], json!(-7), "{flag}");
+    }
+    // 32-bit and i64 boundaries
+    for (f, v) in [
+        ("int-2-pow-31-minus-1", json!(2147483647_i64)),
+        ("int-neg-2-pow-31", json!(-2147483648_i64)),
+        ("int-neg-2-pow-31-minus-1", json!(-2147483649_i64)),
+        ("int-i64-max", json!(9223372036854775807_i64)),
+    ] {
+        assert_eq!(expected(&g, f, "integer")["value"], v, "{f}");
+    }
+    assert_eq!(expected(&g, "int-i64-max", "float")["reason"], "STATIC");
+    // targeting null: the default variant, not the caller's default
+    let t = expected(&g, "targeting-null-default-variant", "integer");
+    assert_eq!(
+        (t["value"].clone(), t["variant"].clone()),
+        (json!(2), json!("v"))
+    );
+    // invariants of every line
+    for line in &g[1..] {
+        let (e, d) = (&line["expected"], &line["default"]);
+        assert_ne!(e["reason"], "FALLBACK", "{line}");
+        assert!(
+            e.as_object().unwrap().values().all(|v| !v.is_null()),
+            "{line}"
+        );
+        if e.get("errorCode").is_some() {
+            assert_eq!(&e["value"], d, "{line}");
+            assert!(e.get("variant").is_none(), "{line}");
+            assert_eq!(e["reason"], "ERROR", "{line}");
+        }
+        if e["reason"] == "DISABLED" {
+            assert!(e.get("errorCode").is_none(), "{line}");
+        }
     }
     // unknown flag
     assert_eq!(
