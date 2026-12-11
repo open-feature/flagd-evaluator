@@ -22,8 +22,6 @@ def test_update_state_rejects_non_str_and_non_json():
     try:
         with pytest.raises(TypeError):
             ev.update_state({"flags": {}})
-        # No YAML here: text that is not JSON is reported, not raised.
-        assert ev.update_state("flags: [")["success"] is False
     finally:
         ev.close()
 

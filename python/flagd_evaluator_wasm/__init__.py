@@ -422,10 +422,10 @@ class WasmFlagEvaluator:
     def update_state(self, config: str) -> dict:
         """Update flag configuration from a JSON string; returns the result dict.
 
-        Like the native ``FlagEvaluator.update_state``, a rejected configuration
-        is reported in the result (``success`` False, ``error``), and an internal
-        failure (a trap while loading) raises ``ValueError``. Unlike it, YAML is
-        not accepted.
+        JSON or YAML, as the native ``FlagEvaluator.update_state``. A rejected
+        configuration is reported in the result (``success`` False, ``error``);
+        text that does not parse as YAML, and an internal failure (a trap while
+        loading), raise ``ValueError``.
 
         The configuration is loaded and validated in a fresh instance spawned
         from the current snapshot, so the changed flags are relative to the
@@ -450,6 +450,8 @@ class WasmFlagEvaluator:
                 result = inst.take_result(packed)
                 if not result.get("success"):
                     # The loading instance is dropped; the current one keeps serving.
+                    if str(result.get("error", "")).startswith("Failed to parse YAML"):
+                        raise ValueError(f"Failed to update state: {result['error']}")
                     return result
                 binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()

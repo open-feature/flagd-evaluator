@@ -180,3 +180,23 @@ def test_update_state_rejects_invalid_config_in_the_result(make_evaluator):
         assert result["error"]
     # The previous configuration keeps serving.
     assert evaluator.evaluate_int("int", {}, 0) == 7
+
+
+_YAML = """flags:
+  f:
+    state: ENABLED
+    variants: {on: true, off: false}
+    defaultVariant: "on"
+"""
+
+
+def test_update_state_accepts_yaml(make_evaluator):
+    evaluator = make_evaluator()
+    assert evaluator.update_state(_YAML)["success"] is True
+    assert evaluator.evaluate_bool("f", {}, False) is True
+
+
+def test_update_state_invalid_yaml_raises(make_evaluator):
+    evaluator = make_evaluator()
+    with pytest.raises(ValueError):
+        evaluator.update_state("flags: [")
