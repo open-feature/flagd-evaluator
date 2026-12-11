@@ -334,7 +334,7 @@ git commit -m "docs: update API examples in README"
 | `DCO` (`dco.yml`) | checks every commit | passes without checking |
 | `Validate PR title`, Python wheels | run | not run (not required checks) |
 
-**Every commit still needs a sign-off.** Commit with `git commit -s`. The `DCO` job fails when a commit in the PR has no `Signed-off-by:` line matching its author; merge commits and bot commits (for example Dependabot) are skipped. To fix a PR, run `git rebase --signoff main` (or `git commit -s --amend` for the last commit) and force-push. You can run the same check locally with `scripts/check-signoff.sh <base> <head>`.
+**Every commit still needs a sign-off.** Commit with `git commit -s`. The `DCO` job fails when a commit in the PR has no `Signed-off-by:` line whose email is the commit's author or committer email; merge commits and bot commits (for example Dependabot) are skipped. To fix a PR, run `git rebase --signoff main` (or `git commit -s --amend` for the last commit) and force-push. You can run the same check locally with `scripts/check-signoff.sh <base> <head>`. The squash commit keeps the trailers only while the repository's squash message setting is "Default to pull request title and commit details".
 
 ## Reporting Issues
 
