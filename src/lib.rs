@@ -2009,7 +2009,7 @@ mod adversarial_wasm_tests {
             "Expected success=false for oversized config, got: {response}"
         );
         let error = response["error"].as_str().expect("Expected error message");
-        assert!(error.contains("exceeds"), "{error}");
+        assert!(error.contains("Config size"), "{error}");
     }
 
     /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding
