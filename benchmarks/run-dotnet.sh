@@ -94,7 +94,7 @@ for b in benchmarks:
         rows.append(row(impl, "L1", ms=mean / 1e6, bpo=bpo,
                         notes="UpdateState/SetConfigurations of 1,000 generated flags on an initialized "
                               "instance; bytes_per_op = bytes allocated per load"
-                              + ("; evaluator updates all pool instances (pool = ProcessorCount) in parallel"
+                              + ("; evaluator loads on one loader instance, then refreshes the pool (min 2, max ProcessorCount)"
                                  if impl == "evaluator" else "")
                               + ("; evaluator-cache parses once on one instance, instances compile lazily"
                                  if impl == "evaluator-cache" else "")))
@@ -112,13 +112,13 @@ for impl, m in m1.items():
             f"RSS delta = {m['rss_bytes'] / 1e6:.1f} MB")
     if impl.startswith("evaluator"):
         note += (f"; WASM linear memory is native (not GC heap), so heap delta excludes it — "
-                 f"RSS delta covers {m['pool_size']} pooled WASM instances")
+                 f"RSS delta covers the {m['pool_size']} pooled WASM instances live at measurement (pool min 2, max ProcessorCount)")
     if impl == "evaluator-cache-worst":
         note += "; worst case: every targeting flag evaluated (compiled) on every pool instance"
     rows.append(row(impl, "M1", mb=m["heap_bytes"] / 1e6, notes=note))
 
 rows.append(row("evaluator-cache", "MISS", threads=1, ns=miss["miss_ns"], ops=1e9 / miss["miss_ns"],
-                notes=f"compile-cache miss (eval_cached miss + eval_compile of the payload + evaluate), "
+                notes=f"compile-cache miss (eval_cached_bin miss + eval_compile_bin of the payload + evaluate), "
                       f"mean over {miss['flags']} distinct targeting flags, SMALL context, pool size 1, "
                       f"best of {miss['rounds']} rounds; hit on the same flags = {miss['hit_ns']:.0f} ns"))
 
