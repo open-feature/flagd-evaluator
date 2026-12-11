@@ -2,14 +2,8 @@
 target/
 
 # IDE
-.idea/
-*.iml
 *.ipr
 *.iws
-.vscode/
 .settings/
 .classpath
 .project
-
-# macOS
-.DS_Store
