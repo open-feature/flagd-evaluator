@@ -396,6 +396,161 @@ typed methods return the caller's default. The one exception is the Go wrapper's
 adapter (`go/flagd_api.go`), which returns the flagd-api's `ReasonFallback`, the reason that
 contract uses for "no value, the caller's default applies".
 
+## Wrapper API Contract
+
+This section is the normative reference for the public API of every binding (Go, Java, .NET,
+JavaScript, Python native and Python WASM). The words MUST, MUST NOT and MAY are used as in RFC 2119.
+It is checked by the golden results ([Golden results, per wrapper](#golden-results-per-wrapper)) and
+the typed-evaluation golden fixture ([#252](https://github.com/open-feature/flagd-evaluator/issues/252)).
+The core's own error codes and reasons are in [Results](#results). The OpenFeature sections cited
+are the spec's sections 1 and 2 and `types.md` (OF); the testbed is `testbed/evaluator/gherkin/*.feature`.
+
+### Principles
+
+1. **An evaluation always returns a result.** It throws only when the caller made a programming
+   error. Anything caused by the flag, the configuration, the context content or the engine is an
+   `ERROR` result with an error code. This lets the providers on top of the bindings meet OF 1.4.10
+   (evaluation MUST NOT throw); OF 2.2.7 allows the error to be signalled in the result.
+2. **Loading a configuration never throws for bad data.** It returns `success: false` and keeps the
+   previous state serving.
+3. **One result shape and one coercion rule**, checked by shared golden fixtures rather than
+   re-derived in each language.
+4. **Expose only what callers need.** Fields a wrapper uses internally to call the module are private.
+
+The evaluator is not a provider: it has no readiness state. Readiness belongs to the provider that
+uses it, so no binding reports `PROVIDER_NOT_READY`.
+
+### Typed methods
+
+Every binding has:
+
+- the generic `evaluateFlag(key, context) -> EvaluationResult`, untyped, whose value is the raw JSON
+  value; and
+- one typed family whose **names, number of methods and integer width follow the language's
+  OpenFeature SDK**. Each method takes `(key, context, defaultValue)` and returns *details*: value,
+  variant, reason, error code, error message and flag metadata. A method that returns a bare value
+  MUST NOT exist, because it discards the reason and the error code.
+
+| Binding | Typed family | Integer type |
+|---|---|---|
+| Go | the flagd-api `Resolve{Boolean,String,Int,Float,Object}Value`; no second family | `int64` |
+| Java | the flagd-api `resolve{Boolean,String,Integer,Double,Object}Value`; no second family | `Integer` (32-bit) |
+| .NET | `Evaluate{Boolean,String,Integer,Double,Object}` returning `EvaluationResult<T>` | `int` (32-bit) |
+| JavaScript | `evaluate{Boolean,String,Number,Object}` (the OpenFeature JS SDK has one number type) | n/a |
+| Python (native and WASM) | `evaluate_{boolean,string,integer,float,object}` returning a details dict | `int`, limited to the i64 range |
+
+`evaluateFlag` stays because providers and the golden tests need the raw result.
+
+### Coercion rule
+
+Every typed method applies this rule in the wrapper; the Rust API's typed evaluation
+(`apply_type_check`) applies the same one.
+
+| Requested | Accepted values | Converted | Otherwise |
+|---|---|---|---|
+| boolean | JSON `true` / `false` | none | `TYPE_MISMATCH` |
+| string | a JSON string | none | `TYPE_MISMATCH` (no number-to-string conversion) |
+| integer | a JSON number with an integral value (`2`, `2.0`) inside the target type's range | to the integer type | `TYPE_MISMATCH` for `1.5`, out-of-range values and `true` |
+| float | any JSON number | an integer becomes a float (above 2^53 precision follows IEEE double) | `TYPE_MISMATCH` (`true` is not a number) |
+| object | a JSON object | deep copy | `TYPE_MISMATCH` for arrays and primitives |
+
+- The integer conversion is **lossless or it fails**: values are never truncated or saturated
+  (testbed `errors.feature`, "Type mismatch").
+- **On a mismatch** the result has reason `ERROR`, error code `TYPE_MISMATCH`, the caller's default
+  as value, no variant, and the flag's merged metadata as flag metadata (OF 1.3.4 returns the
+  default; flagd's Flag Metadata section says erroneous flags return their metadata).
+- **No value** (no default variant, or targeting returned `null`): the caller's default, reason
+  `DEFAULT`, no error (testbed `no-default-variant.feature`).
+- A result that already carries an error code MUST NOT be coerced.
+
+### Error signalling
+
+| Category | Signal | Error code / exception |
+|---|---|---|
+| **Caller misuse**: null key, null configuration, null context where the language has null, a call after close, invalid constructor options, a module that is missing or lacks exports | **throw**. In Go the constructor returns an `error`, and after `Close` an evaluation returns an `ERROR` result | the language's standard exception: `IllegalArgumentException` / `IllegalStateException`, `ArgumentNullException` / `ObjectDisposedException`, `TypeError` / `ValueError` / `RuntimeError`; `EvaluatorException` only for construction failures |
+| Empty key, unknown key, **no configuration loaded** | result | `ERROR` / `FLAG_NOT_FOUND`, with the flag-set metadata |
+| **Rejected configuration**: invalid JSON or YAML, schema error (strict mode), depth or `$ref` limit, bad compile-cache payload | update result `success: false` and `error`; state, metadata and caches stay unchanged | none |
+| **Oversized configuration** (over 100 MB) | the same as a rejected configuration | none |
+| **Oversized context** (over 1 MB, measured on what is sent after filtering) | result | `ERROR` / `INVALID_CONTEXT` |
+| Context that cannot be serialized (cycles, unsupported types) | result | `ERROR` / `INVALID_CONTEXT` |
+| Rule evaluation error, invalid context JSON | result (from the core) | `ERROR` / `PARSE_ERROR` |
+| **Trap** during an evaluation | result; the instance is retired and the pool refills | `ERROR` / `GENERAL` |
+| Trap during an update | `success: false`; the loader is retired | none |
+| **Decode error** (a binary code that doesn't fit the variant table, bad extras) | result | `ERROR` / `GENERAL` |
+| Decode error of the update or prepare output | `success: false` | none |
+
+All error codes are from OF `types.md`. The flagd-api adapters (Go `Resolve*`, Java `resolve*`,
+`setFlags`) keep their interface's idiom: Go returns a `*ResolutionError` for every `ERROR` result and
+`setFlags` throws `FlagStoreException` on `success: false`. They are adapters on top of this contract,
+not exceptions to it.
+
+### Update result
+
+The public type is `{ success, error, changedFlags }`.
+
+- `changedFlags` is always a list: empty on failure, and never null in either mode.
+- `flagIndices`, `requiredContextKeys` and `preEvaluated` are private: they are module plumbing,
+  null in compile-cache mode, and mutable aliases of the caches in some wrappers.
+- The flag-set metadata is not part of the result; read it with the getter.
+
+### Flag-set metadata getter
+
+`getFlagSetMetadata()` (Go `FlagSetMetadata()`, Python `get_flag_set_metadata()`) exists in every
+binding and:
+
+- returns a **copy or a read-only view**, never the live map;
+- returns an **empty map, never null**, also before the first update;
+- is replaced **only by a successful update**;
+- **strips `$`-prefixed keys**, like the metadata on results, so there is one definition of
+  flag-set metadata.
+
+### Disabled flags
+
+A disabled flag returns reason `DISABLED`, **no error code**, no error message and no variant. The
+value is the caller's default (typed methods) or null (`evaluateFlag`); the flag metadata is the
+flag's metadata merged over the flag set's. `isError` is false.
+
+OF `types.md` defines `DISABLED` as a reason and has no error code for it; flagd's evaluator
+returns the reason with no error, and testbed `disabled.feature` expects reason `DISABLED` and the
+default value.
+
+### Result shape
+
+| Field | Rule |
+|---|---|
+| value | the raw JSON value; null when there is no variant (typed methods: the default) |
+| variant | **null** when there is none |
+| reason | a string; the standard ones are offered as constants; custom `resolve` reasons pass through |
+| error code | null on success; `isError` is true exactly when the error code is not null |
+| error message | only when there is an error (OF 2.3.2) |
+| flag metadata | an **empty map when there is none** (OF 1.4.14); a fresh copy per result, never a shared mutable cache object |
+
+The core's `FALLBACK` is reported as `DEFAULT` at the public surface (see [Results](#results)). The
+Go flagd-api adapter's `ReasonFallback` is the one documented exception; whether it stays is decided
+in [#254](https://github.com/open-feature/flagd-evaluator/issues/254), which defaults to `DEFAULT`
+like the testbed and flagd's evaluator.
+
+### Lifecycle
+
+`close` / `dispose` is idempotent. After it, every evaluation (including flags answered on the host)
+and every update throws the language's "closed" exception; in Go an evaluation returns an `ERROR`
+result. Python native has `close()` like the other bindings.
+
+### Conformance
+
+Bindings and the core are brought in line by these tickets, all part of
+[#225](https://github.com/open-feature/flagd-evaluator/issues/225):
+
+- core: [#250](https://github.com/open-feature/flagd-evaluator/issues/250) (disabled, no configuration, oversized context),
+  [#251](https://github.com/open-feature/flagd-evaluator/issues/251) (integer coercion, size limits in the Rust API)
+- shared fixture: [#252](https://github.com/open-feature/flagd-evaluator/issues/252)
+- all bindings: [#253](https://github.com/open-feature/flagd-evaluator/issues/253) (update result and getter)
+- per binding: Go [#254](https://github.com/open-feature/flagd-evaluator/issues/254), Java [#255](https://github.com/open-feature/flagd-evaluator/issues/255),
+  .NET [#256](https://github.com/open-feature/flagd-evaluator/issues/256), JavaScript [#257](https://github.com/open-feature/flagd-evaluator/issues/257),
+  Python [#258](https://github.com/open-feature/flagd-evaluator/issues/258)
+
+Until a ticket is closed, its binding or the core differs from this section, and this section wins.
+
 ## Common Workflows
 
 ### Adding a custom operator

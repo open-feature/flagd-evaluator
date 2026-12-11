@@ -60,6 +60,8 @@ func main() {
 
 ## API
 
+The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
+
 ```go
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error)
 func (e *FlagEvaluator) Close() error

@@ -34,6 +34,8 @@ evaluator.evaluate("myFlag", {"targetingKey": "user-1"})
 
 ## API
 
+The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
+
 `FlagEvaluator(permissive=False)`: strict validation rejects configurations that fail the flagd
 schema; permissive validation accepts them.
 
