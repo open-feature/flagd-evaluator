@@ -6,7 +6,6 @@ import run.endive.runtime.Memory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
-import dev.openfeature.flagd.evaluator.jackson.EvaluationContextSerializer;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationResultDeserializer;
 import dev.openfeature.flagd.evaluator.jackson.ImmutableMetadataDeserializer;
 import dev.openfeature.contrib.tools.flagd.api.Evaluator;
@@ -77,7 +76,6 @@ import java.util.concurrent.locks.ReentrantLock;
 public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final EvaluationContextSerializer CONTEXT_SERIALIZER = new EvaluationContextSerializer();
     private static final EvaluationContext EMPTY_CONTEXT = new ImmutableContext();
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -89,7 +87,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Register custom serializers/deserializers with the ObjectMapper
         SimpleModule module = new SimpleModule();
         module.addDeserializer(ImmutableMetadata.class, new ImmutableMetadataDeserializer());
-        module.addSerializer(EvaluationContext.class, CONTEXT_SERIALIZER);
         module.addDeserializer(EvaluationResult.class, new EvaluationResultDeserializer<>());
         OBJECT_MAPPER.registerModule(module);
     }

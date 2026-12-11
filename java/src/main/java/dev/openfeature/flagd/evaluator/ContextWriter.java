@@ -153,7 +153,7 @@ final class ContextWriter {
         string(tk != null ? tk : "");
     }
 
-    // Mirrors EvaluationContextSerializer.writeValue (and Jackson's defaults) exactly.
+    // Mirrors the test-side EvaluationContextSerializer.writeValue (and Jackson's defaults) exactly.
     private void value(Value value) {
         if (value == null || value.isNull()) {
             put(NULL);
