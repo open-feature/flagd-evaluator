@@ -267,7 +267,7 @@ java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
 | `MixedContextBenchmark` | A rule reading scalars, a nested path and an array from a larger context |
 | `OperatorBenchmark` | Custom operators (fractional, sem_ver, starts_with, ends_with), O1-O6 |
 | `StateManagementBenchmark` | `updateState()` cost |
-| `ConcurrencyBenchmark` | One evaluator shared by 1-16 threads, with read/write contention, C1-C10; sweep the instance pool with `-p poolSize=1,4,16` |
+| `ConcurrencyBenchmark` | One evaluator shared by 1-16 threads, with read/write contention, C1-C10; `-p poolSize=1,4,16` sweeps the pool for the targeting scenarios (C4, C8; static and disabled flags skip the pool) |
 
 ## License
 

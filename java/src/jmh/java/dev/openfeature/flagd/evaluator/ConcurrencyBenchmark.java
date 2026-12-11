@@ -10,14 +10,17 @@ import java.util.concurrent.TimeUnit;
 /**
  * JMH concurrency benchmarks C1-C10 for {@link FlagEvaluator}.
  *
- * <p>All threads share one {@link FlagEvaluator}, as in production. The evaluator runs on a pool
- * of WASM instances, so throughput scales with the pool until threads wait for an instance.
- * Use {@code -p poolSize=1,4,16} to sweep the pool size; {@code 0} (default) keeps the library
- * default. A positive value fixes the pool at that many instances.
+ * <p>All threads share one {@link FlagEvaluator}, as in production. Static and disabled flags are
+ * answered on the host without a WASM instance, so only the targeting evaluations (C4, C8 and the
+ * targeting third of C5/C9) use the instance pool. The {@code poolSize} param therefore only moves
+ * those; the other scenarios give the same numbers for every pool size. {@code 0} (default)
+ * keeps the library default, a positive value fixes the pool at that many instances, and setup
+ * prints the pool size in effect.
  *
  * <p>JMH cannot take the thread count from a {@code @Param}, so each scenario fixes it with
- * {@code @Threads} (C1/C2/C3/C7 are the simple-flag sweep at 1/4/8/16 threads). Pass
- * {@code -t N} to override it.
+ * {@code @Threads} (C1/C2/C3/C7 are the simple-flag sweep at 1/4/8/16 threads). {@code -t N}
+ * overrides it for the plain scenarios only; it does not rescale the {@code @GroupThreads} of
+ * C6 and C10, and the names then no longer match the thread count.
  *
  * <ul>
  *   <li>C1-C3, C7: simple flag at 1, 4, 8 and 16 threads</li>
@@ -30,7 +33,7 @@ import java.util.concurrent.TimeUnit;
  * <pre>
  * ./mvnw -DskipTests package
  * java -jar target/benchmarks.jar ConcurrencyBenchmark
- * java -jar target/benchmarks.jar "ConcurrencyBenchmark.C1_.*" -p poolSize=1,4
+ * java -jar target/benchmarks.jar "ConcurrencyBenchmark.C4_.*" -p poolSize=1,4,16
  * </pre>
  */
 @BenchmarkMode(Mode.Throughput)
@@ -86,6 +89,8 @@ public class ConcurrencyBenchmark {
                 builder.poolMin(poolSize).poolMax(poolSize);
             }
             evaluator = builder.build();
+            System.out.println("ConcurrencyBenchmark: poolSize param=" + poolSize
+                + ", instances=" + evaluator.getPoolSize());
             UpdateStateResult result = evaluator.updateState(CONFIG);
             if (!result.isSuccess()) {
                 throw new RuntimeException("Failed to update flag state: " + result.getError());
