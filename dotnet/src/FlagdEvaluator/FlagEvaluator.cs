@@ -161,7 +161,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// Returns null if no metadata was present or UpdateState has not been called. The dictionary
     /// is read-only and the evaluator's own: changes to the <see cref="UpdateStateResult"/> don't show in it.
     /// </summary>
-    public IReadOnlyDictionary<string, object>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
+    public IReadOnlyDictionary<string, JsonElement>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
 
     /// <summary>
     /// Evaluates a flag and returns the full result. The result is the caller's: it and its

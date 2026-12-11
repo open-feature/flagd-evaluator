@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace FlagdEvaluator;
@@ -21,7 +22,7 @@ internal sealed class PrepareResult
     public Dictionary<string, List<string>>? RequiredContextKeys { get; set; }
 
     [JsonPropertyName("flagSetMetadata")]
-    public Dictionary<string, object>? FlagSetMetadata { get; set; }
+    public Dictionary<string, JsonElement>? FlagSetMetadata { get; set; }
 
     [JsonPropertyName("cacheFlags")]
     public Dictionary<string, PreparedFlag>? CacheFlags { get; set; }

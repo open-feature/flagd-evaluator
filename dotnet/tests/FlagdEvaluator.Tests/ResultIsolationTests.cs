@@ -127,8 +127,8 @@ public class ResultIsolationTests
         Scribble(state.PreEvaluated!["static"]);
         Scribble(state.PreEvaluated["disabled"]);
         state.PreEvaluated.Remove("static");
-        state.FlagSetMetadata!["flagSet"] = "mallory";
-        state.FlagSetMetadata["added"] = true;
+        state.FlagSetMetadata!["flagSet"] = JsonSerializer.SerializeToElement("mallory");
+        state.FlagSetMetadata["added"] = JsonSerializer.SerializeToElement(true);
         state.FlagIndices?.Clear();
         state.RequiredContextKeys?.Clear();
 
@@ -138,7 +138,7 @@ public class ResultIsolationTests
         ev.EvaluateFlag("missing").FlagMetadata!["flagSet"].GetString().Should().Be("set-a");
         var md = ev.GetFlagSetMetadata()!;
         md.Should().HaveCount(1);
-        ((JsonElement)md["flagSet"]).GetString().Should().Be("set-a");
+        md["flagSet"].GetString().Should().Be("set-a");
     }
 
     [Theory]
@@ -149,11 +149,11 @@ public class ResultIsolationTests
         using var ev = New(cache, out var state);
         var md = ev.GetFlagSetMetadata()!;
         md.Should().NotBeSameAs(state.FlagSetMetadata);
-        (md is Dictionary<string, object>).Should().BeFalse("a caller could cast it and write to it");
-        ((IDictionary<string, object>)md).IsReadOnly.Should().BeTrue();
-        var write = () => ((IDictionary<string, object>)md)["flagSet"] = "mallory";
+        (md is Dictionary<string, JsonElement>).Should().BeFalse("a caller could cast it and write to it");
+        ((IDictionary<string, JsonElement>)md).IsReadOnly.Should().BeTrue();
+        var write = () => ((IDictionary<string, JsonElement>)md)["flagSet"] = JsonSerializer.SerializeToElement("mallory");
         write.Should().Throw<NotSupportedException>();
-        ((JsonElement)ev.GetFlagSetMetadata()!["flagSet"]).GetString().Should().Be("set-a");
+        ev.GetFlagSetMetadata()!["flagSet"].GetString().Should().Be("set-a");
     }
 
     // Permissive validation lets nested metadata through. Nested values are JsonElements too:
