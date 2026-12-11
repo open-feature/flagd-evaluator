@@ -62,8 +62,10 @@ and remaps `$CARGO_HOME` and the checkout path out of the binary, so the same co
 byte-identical WASM on every machine. The output is
 `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
 
-After changing Rust code, copy it to the committed `flagd_evaluator.wasm` and
-`go/flagd_evaluator.wasm`; the `wasm-staleness` workflow checks both.
+After changing Rust code, a dependency, the build flags or the toolchain in `rust-toolchain.toml`,
+copy it to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` in the same PR. The
+`wasm-staleness` job of the CI workflow fails when either differs from its own build; check
+locally with `./scripts/check-wasm-staleness.sh`.
 
 ## Testing
 
