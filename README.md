@@ -88,8 +88,9 @@ let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
 evaluator.update_state(&config).unwrap();
 
 // Borrows the context and copies only the keys the flag's targeting reads.
-// `evaluate_bool("my-flag", context)` takes an owned `serde_json::Value` instead.
-let result = evaluator.evaluate_bool_ref("my-flag", &context);
+// The type-checked `evaluate_bool("my-flag", context)` (and `_string`, `_int`,
+// `_float`, `_object`) take an owned `serde_json::Value` instead.
+let result = evaluator.evaluate_flag_ref("my-flag", &context);
 ```
 
 For a runnable example with `$evaluators` and `$ref`, see

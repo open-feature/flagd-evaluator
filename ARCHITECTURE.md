@@ -23,7 +23,7 @@ src/
 ├── lib.rs              # WASM exports, the per-instance FlagEvaluator, context reading
 ├── evaluator.rs        # FlagEvaluator: state, update_state, evaluation, BinaryPlan, context filtering
 ├── binary_result.rs    # Binary result code layout and variant table entries
-├── compile_cache.rs    # Compile cache: prepare_flags, eval_cached / eval_compile, per-instance cache
+├── compile_cache.rs    # Compile cache: prepare_flags, eval_cached_bin / eval_compile_bin, per-instance cache
 ├── memory.rs           # alloc/dealloc, pointer/length packing, reading strings from memory
 ├── limits.rs           # Size and depth limits
 ├── model/              # Flag configuration (FeatureFlag, $ref resolution, UpdateStateResponse)
@@ -35,8 +35,7 @@ src/
 │   └── sem_ver.rs      # Semantic version comparison (=, !=, <, <=, >, >=, ^, ~)
 ├── types.rs            # EvaluationResult, ResolutionReason, ErrorCode
 ├── validation.rs       # JSON Schema validation against the flagd schemas (boon)
-├── yaml.rs             # YAML configuration support
-└── error.rs            # Error types
+└── yaml.rs             # YAML configuration support
 ```
 
 ## Flag State

@@ -268,6 +268,35 @@ pub enum ValidationMode {
 /// This struct holds flag configuration and validation mode, allowing
 /// multiple independent evaluators without global state conflicts.
 ///
+/// # Evaluation entry points
+///
+/// The supported Rust API, by who prepares the context:
+///
+/// - **The evaluator enriches it** (adds `$flagd.flagKey`, `$flagd.timestamp`
+///   and a default `targetingKey`, replacing a caller's `$flagd`):
+///   [`evaluate_flag`](Self::evaluate_flag) (owned `serde_json::Value`),
+///   [`evaluate_flag_ref`](Self::evaluate_flag_ref) (borrowed; copies only
+///   the keys the rule reads), and the type-checked
+///   [`evaluate_bool`](Self::evaluate_bool),
+///   [`evaluate_string`](Self::evaluate_string),
+///   [`evaluate_int`](Self::evaluate_int),
+///   [`evaluate_float`](Self::evaluate_float) and
+///   [`evaluate_object`](Self::evaluate_object).
+/// - **The host may have enriched it** (enriched only when it has no
+///   `$flagd`): [`evaluate_flag_pre_enriched`](Self::evaluate_flag_pre_enriched),
+///   [`evaluate_flag_by_index`](Self::evaluate_flag_by_index) (by the index
+///   from `flagIndices`), and their JSON-text forms
+///   [`evaluate_flag_by_index_str`](Self::evaluate_flag_by_index_str) and
+///   [`evaluate_flag_str`](Self::evaluate_flag_str) (whose `always_enrich`
+///   picks either rule).
+/// - **Binary results** (what the WASM export `evaluate_by_index_bin` runs):
+///   [`evaluate_flag_by_index_bin`](Self::evaluate_flag_by_index_bin), rebuilt
+///   with [`variant_table`](Self::variant_table) and
+///   [`crate::binary_result::decode`].
+///
+/// The per-instance compile cache ([`crate::compile_cache`]) is separate:
+/// it evaluates host-held flag payloads without an evaluator state.
+///
 /// # Example
 ///
 /// ```
