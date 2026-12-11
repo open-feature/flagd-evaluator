@@ -213,11 +213,12 @@ class CompileCacheTest {
 
     @Test
     void constantFoldingPreEvaluatesContextIndependentRules() throws Exception {
-        UpdateStateResult r = cached.updateState(CONFIG);
-        assertThat(r.getPreEvaluated()).containsKeys("const", "simple", "off");
-        assertThat(r.getPreEvaluated().get("const").getVariant()).isEqualTo("b");
+        cached.updateState(CONFIG);
+        Map<String, EvaluationResult<Object>> pre = cached.preEvaluatedFlags();
+        assertThat(pre).containsKeys("const", "simple", "off");
+        assertThat(pre.get("const").getVariant()).isEqualTo("b");
         // A single-bucket fractional depends on the targeting key: never folded.
-        assertThat(r.getPreEvaluated()).doesNotContainKey("single-bucket");
+        assertThat(pre).doesNotContainKey("single-bucket");
 
         // Folded flags are served by the host without compiling anything.
         assertThat(cached.evaluateFlag(String.class, "const", CONTEXTS[0]).getValue()).isEqualTo("B");

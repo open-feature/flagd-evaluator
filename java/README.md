@@ -154,8 +154,10 @@ reported as is, `FALLBACK` included (only the core's own `FALLBACK` becomes `DEF
 reason spelled like a standard one (`DISABLED`, `ERROR`) is still a successful result with the
 selected value. The rule's metadata is merged over the flag set and flag metadata.
 
-`UpdateStateResult`: `isSuccess()`, `getError()`, `getChangedFlags()`, `getPreEvaluated()`,
-`getRequiredContextKeys()`, `getFlagIndices()`, `getFlagSetMetadata()`.
+`UpdateStateResult` is immutable: `isSuccess()`, `getError()` and `getChangedFlags()` (an
+unmodifiable list, never null). `getFlagSetMetadata()` returns the flag-set metadata without
+`$`-prefixed keys, as an unmodifiable map: empty before the first successful update, and replaced
+only by a successful one.
 
 ## How it works
 
