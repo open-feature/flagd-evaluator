@@ -38,11 +38,12 @@ type wasmInstance struct {
 	ctxScratch []byte                // serialized context
 
 	// Compile-cache mode; nil with WithCompileCache(false).
-	prepareFn    api.Function
-	clearCacheFn api.Function
-	cacheLenFn   api.Function
-	cacheGen     uint64
-	cacheLen     int
+	prepareFn       api.Function
+	clearCacheFn    api.Function
+	cacheLenFn      api.Function
+	setValidationFn api.Function
+	cacheGen        uint64
+	cacheLen        int
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -225,7 +226,7 @@ func (e *FlagEvaluator) GetFlagSetMetadata() map[string]interface{} {
 	return copyMetadata(snap.flagSetMetadata, snap.deepSetMeta)
 }
 
-// UpdateState updates the flag configuration across all WASM instances.
+// UpdateState validates and applies a flag configuration.
 // Returns information about changed flags and populates internal caches. A
 // rejected configuration returns a result with Success false and a nil error;
 // the current configuration keeps serving.

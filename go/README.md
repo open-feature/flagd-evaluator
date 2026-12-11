@@ -174,7 +174,7 @@ whole configuration.
   (`eval_cached_bin`). A new configuration clears an instance's cache on its next use; every
   generation spawns from the setup snapshot, so instances are kept across updates. Memory stays
   proportional to the flags actually evaluated, and update time does not grow with the pool
-  size. `CompileCacheLen()` and `EvaluateOnEveryInstance()` are diagnostics for this mode.
+  size.
 - **Stateful (`WithCompileCache(false)`).** `UpdateState` loads and validates the configuration
   in one instance, spawned for it, while the pool keeps serving. On success the loading
   instance's memory becomes the new generation's snapshot and the pool serves only the new

@@ -57,7 +57,7 @@ func TestBoundaryOversizedContext(t *testing.T) {
 }
 
 func TestBoundaryOversizedFlagKey(t *testing.T) {
-	long := strings.Repeat("k", 300) // > the 256-byte flag key buffer
+	long := strings.Repeat("k", 300) // > 256 bytes, a former fixed buffer size
 	for _, m := range apiModes {
 		t.Run(m.name, func(t *testing.T) {
 			e := newBoundaryEvaluator(t, m.opts)

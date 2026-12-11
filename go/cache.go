@@ -6,7 +6,7 @@ package evaluator
 // targeted flag, a self-contained payload (canonical rule JSON with $refs
 // resolved, variants, default variant, merged metadata) and its 64-bit hash.
 // WASM instances hold no flag state: each compiles a flag on first use
-// (eval_compile) and serves later calls from its own cache (eval_cached). A
+// (eval_compile_bin) and serves later calls from its own cache (eval_cached_bin). A
 // configuration change bumps the generation; each instance clears its cache
 // lazily on its next use.
 
@@ -31,7 +31,7 @@ type prepareResult struct {
 type cacheEntry struct {
 	hash    uint64
 	payload []byte
-	bin     *binaryFlag // nil: JSON results only
+	bin     *binaryFlag
 }
 
 // WithCompileCache selects the mode (default true). In compile-cache mode
@@ -100,9 +100,12 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	snap.cacheFlags = make(map[string]cacheEntry, len(res.CacheFlags))
 	for k, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
-		if bin, err := binaryFlagFromPayload(entry.payload); err == nil {
-			entry.bin = bin
+		bin, err := binaryFlagFromPayload(entry.payload)
+		if err != nil {
+			evaluatorSource{e}.retire(loader)
+			return nil, fmt.Errorf("invalid payload for flag %q: %w", k, err)
 		}
+		entry.bin = bin
 		snap.cacheFlags[k] = entry
 	}
 	e.cache.Store(snap)
@@ -181,49 +184,5 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 		inst.cacheLen++
 	}
 	decodeBinaryOrError(ctx, inst, uint32(code), entry.bin, out)
-	return nil
-}
-
-// CompileCacheLen reports the summed cache sizes of the idle instances
-// (spike diagnostics; call only while no evaluation is running).
-func (e *FlagEvaluator) CompileCacheLen() int {
-	total := 0
-	for _, inst := range e.pool.takeIdle() {
-		if inst.cacheLenFn != nil {
-			if r, err := inst.cacheLenFn.Call(e.ctx); err == nil {
-				total += int(r[0])
-			}
-		}
-		e.pool.put(inst)
-	}
-	return total
-}
-
-// EvaluateOnEveryInstance evaluates each flag once on every idle pool
-// instance (spike diagnostics: worst-case compile-cache fill; call only
-// while no evaluation is running).
-func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[string]interface{}) error {
-	insts := e.pool.takeIdle()
-	defer func() {
-		for _, inst := range insts {
-			e.pool.put(inst)
-		}
-	}()
-	snap := e.cache.Load()
-	for _, inst := range insts {
-		for _, k := range flagKeys {
-			entry, ok := snap.cacheFlags[k]
-			if !ok {
-				continue
-			}
-			b, err := json.Marshal(ctx)
-			if err != nil {
-				return err
-			}
-			if err := e.evaluateCached(e.ctx, inst, snap, entry, b, new(EvaluationResult)); err != nil {
-				return err
-			}
-		}
-	}
 	return nil
 }
