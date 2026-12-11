@@ -17,4 +17,4 @@ bench: wasm
 	node --expose-gc --import tsx benchmarks/unified.bench.ts
 
 clean:
-	rm -rf node_modules dist $(WASM_TARGET)
+	rm -rf node_modules $(WASM_TARGET)
