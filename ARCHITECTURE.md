@@ -467,8 +467,8 @@ Every typed method applies this rule in the wrapper; the Rust API's typed evalua
 
 | Category | Signal | Error code / exception |
 |---|---|---|
-| **Caller misuse**: null key, null configuration, null context where the language has null, a call after close, invalid constructor options, a module that is missing or lacks exports | **throw**. In Go the constructor returns an `error`, and after `Close` an evaluation returns an `ERROR` result | the language's standard exception: `IllegalArgumentException` / `IllegalStateException`, `ArgumentNullException` / `ObjectDisposedException`, `TypeError` / `ValueError` / `RuntimeError`; `EvaluatorException` only for construction failures |
-| Empty key, unknown key, **no configuration loaded** | result | `ERROR` / `FLAG_NOT_FOUND`, with the flag-set metadata |
+| **Caller misuse**: null key, null configuration, null context where the language has null, a call after close, invalid constructor options, a module that is missing or lacks exports | **throw**. In Go the constructor returns an `error`; after `Close` an evaluation returns an `ERROR` / `GENERAL` result with a "closed" message, and an update returns `success: false` with a "closed" error | the language's standard exception: `IllegalArgumentException` / `IllegalStateException`, `ArgumentNullException` / `ObjectDisposedException`, `TypeError` / `ValueError` / `RuntimeError`; `EvaluatorException` only for construction failures |
+| Empty key, unknown key, **no configuration loaded** (including after a rejected first update) | result | `ERROR` / `FLAG_NOT_FOUND`, with the flag-set metadata; never `PROVIDER_NOT_READY`: the evaluator has no readiness state |
 | **Rejected configuration**: invalid JSON or YAML, schema error (strict mode), depth or `$ref` limit, bad compile-cache payload | update result `success: false` and `error`; state, metadata and caches stay unchanged | none |
 | **Oversized configuration** (over 100 MB) | the same as a rejected configuration | none |
 | **Oversized context** (over 1 MB, measured on what is sent after filtering) | result | `ERROR` / `INVALID_CONTEXT` |
@@ -486,11 +486,14 @@ not exceptions to it.
 
 ### Update result
 
-The public type is `{ success, error, changedFlags }`.
+The public type is `{ success: bool, error: string | null, changedFlags: list<string> }`; `error` is a message, never an exception object, and null on success.
 
 - `changedFlags` is always a list: empty on failure, and never null in either mode.
 - `flagIndices`, `requiredContextKeys` and `preEvaluated` are private: they are module plumbing,
-  null in compile-cache mode, and mutable aliases of the caches in some wrappers.
+  null in compile-cache mode, and mutable aliases of the caches in some wrappers. They stay internal
+  and wrappers MUST keep consuming them: `preEvaluated` drives the host-side short-circuit for static,
+  disabled and unknown flags, `requiredContextKeys` the context filtering, and `flagIndices` the
+  index-based calls into the module. Only the public result type drops them.
 - The flag-set metadata is not part of the result; read it with the getter.
 
 ### Flag-set metadata getter
@@ -533,8 +536,8 @@ like the testbed and flagd's evaluator.
 ### Lifecycle
 
 `close` / `dispose` is idempotent. After it, every evaluation (including flags answered on the host)
-and every update throws the language's "closed" exception; in Go an evaluation returns an `ERROR`
-result. Python native has `close()` like the other bindings.
+and every update throws the language's "closed" exception; in Go an evaluation returns an `ERROR` /
+`GENERAL` result and an update returns `success: false`, both with a "closed" message. Python native has `close()` like the other bindings.
 
 ### Conformance
 
