@@ -95,6 +95,8 @@ array values and metadata are copies), so callers may modify results.
 
 ## Error Behaviour
 
+The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
+
 Evaluation errors are returned, not thrown:
 
 - Unknown flag: `reason: "ERROR"`, `errorCode: "FLAG_NOT_FOUND"` (with the flag-set metadata, without `$` keys); before the first successful `updateState` the message says the state is not initialized.

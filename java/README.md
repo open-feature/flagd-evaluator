@@ -131,6 +131,8 @@ every instance holds the whole configuration.
 
 ### Results
 
+The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
+
 `EvaluationResult<T>`: `getValue()`, `getVariant()`, `getReason()`, `getErrorCode()`,
 `getErrorMessage()`, `getFlagMetadata()`, `isError()`.
 

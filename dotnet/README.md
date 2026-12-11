@@ -117,6 +117,8 @@ metadata. A rule reason never signals an error: check `ErrorCode` (`IsError`), n
 
 ## Errors and exceptions
 
+The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
+
 Only an unusable installation and caller misuse throw:
 
 - the `FlagEvaluator` constructor throws `EvaluatorException` when the embedded WASM module is
