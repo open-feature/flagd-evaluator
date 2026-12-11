@@ -42,7 +42,7 @@ var binErrorCodes = [8]string{
 
 // binaryFlag is one flag's variant table, ready to build results. It is
 // shared by all evaluations and never handed out: object and array values
-// and the metadata are copied per result, as fresh ones are returned for every result.
+// and the metadata are copied per result so callers get fresh values.
 type binaryFlag struct {
 	names    []string
 	values   []interface{}

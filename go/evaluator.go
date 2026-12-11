@@ -26,6 +26,7 @@ type wasmInstance struct {
 	binMessageFn     api.Function
 	evalCachedBinFn  api.Function // compile-cache mode only
 	evalCompileBinFn api.Function // compile-cache mode only
+	setValidationFn  api.Function // set_validation_mode, required in both modes
 	contextBufPtr    uint32
 	image            *image      // the generation's snapshot this instance was spawned from
 	idle             atomic.Bool // free in the pool (see instancePool)
@@ -38,12 +39,11 @@ type wasmInstance struct {
 	ctxScratch []byte                // serialized context
 
 	// Compile-cache mode; nil with WithCompileCache(false).
-	prepareFn       api.Function
-	clearCacheFn    api.Function
-	cacheLenFn      api.Function
-	setValidationFn api.Function
-	cacheGen        uint64
-	cacheLen        int
+	prepareFn    api.Function
+	clearCacheFn api.Function
+	cacheLenFn   api.Function
+	cacheGen     uint64
+	cacheLen     int
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.

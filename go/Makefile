@@ -10,7 +10,7 @@ wasm:
 test:
 	go test -short -v -count=1 ./...
 
-# Run all tests including the long latency tests (about nine minutes of sleeps)
+# Run all tests including the long latency tests (roughly nine minutes of sleeps, not measured)
 test-long:
 	go test -v -count=1 -timeout 30m ./...
 

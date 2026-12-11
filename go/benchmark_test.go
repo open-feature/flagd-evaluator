@@ -394,8 +394,8 @@ func BenchmarkE11_MissingFlag(b *testing.B) {
 }
 
 // E12: Unknown flag key with a configuration loaded, in both modes, through
-// EvaluateFlag and the flagd-api; "long" is a key over 256 bytes (a
-// former fixed buffer size). Unknown keys are answered on the host, without WASM.
+// EvaluateFlag and the flagd-api; "long" is a key over 256 bytes.
+// Unknown keys are answered on the host, without WASM.
 func BenchmarkE12_UnknownFlag(b *testing.B) {
 	keys := []struct{ name, key string }{
 		{"short", "nonexistent"},

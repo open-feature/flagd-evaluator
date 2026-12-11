@@ -69,6 +69,15 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		evaluatorSource{e}.retire(loader)
 		return &res.UpdateStateResult, nil
 	}
+	return e.commitPrepared(old, loader, res)
+}
+
+// commitPrepared turns a successful prepare_flags result into the next
+// generation: it builds the host-side entries, stores the snapshot and
+// adopts the loader. When a payload does not parse it retires the loader
+// and returns an error; the current generation keeps serving and the
+// generation counter is untouched.
+func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult) (*UpdateStateResult, error) {
 	// Instances holding a compile cache of this configuration may grow as
 	// large: the recycle reference is at least this size.
 	preparedPages := loader.module.Memory().Size() / wasmPageSize
@@ -88,9 +97,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	sort.Strings(changed)
 	res.ChangedFlags = changed
 
-	gen := e.generation.Add(1)
 	snap := buildCacheSnapshot(&res.UpdateStateResult)
-	snap.generation = gen
 	snap.hashes = res.Hashes
 	// prepare_flags keeps no state in the instance: every generation of
 	// this mode spawns from the setup image, and instances clear their
@@ -108,6 +115,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		entry.bin = bin
 		snap.cacheFlags[k] = entry
 	}
+	snap.generation = e.generation.Add(1)
 	e.cache.Store(snap)
 	// The loader is at the setup image: it joins the pool if there is room.
 	if e.pool.adopt(loader) {

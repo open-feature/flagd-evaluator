@@ -2,10 +2,10 @@ package evaluator
 
 import "encoding/json"
 
-// Test-only diagnostics. Call them only while no evaluation is running.
+// Test helpers. Call them only while no evaluation is running.
 
 // CompileCacheLen reports the summed cache sizes of the idle instances
-// (spike diagnostics; call only while no evaluation is running).
+// (test helper).
 func (e *FlagEvaluator) CompileCacheLen() int {
 	total := 0
 	for _, inst := range e.pool.takeIdle() {
@@ -20,8 +20,7 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 }
 
 // EvaluateOnEveryInstance evaluates each flag once on every idle pool
-// instance (spike diagnostics: worst-case compile-cache fill; call only
-// while no evaluation is running).
+// instance (test helper: worst-case compile-cache fill).
 func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[string]interface{}) error {
 	insts := e.pool.takeIdle()
 	defer func() {

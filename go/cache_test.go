@@ -131,3 +131,41 @@ func TestDefaultIsCompileCache(t *testing.T) {
 		t.Fatal("WithCompileCache(false) is in compile-cache mode")
 	}
 }
+
+// A payload that does not parse fails the update: the loader is retired and
+// neither the live snapshot nor the generation counter changes.
+func TestCommitPreparedBadPayload(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if res, err := e.UpdateState(cacheTestConfig); err != nil || !res.Success {
+		t.Fatalf("UpdateState: %v %+v", err, res)
+	}
+	old := e.cache.Load()
+	gen := e.generation.Load()
+	retired := e.retired.Load()
+
+	loader, err := e.spawnFrom(old.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := &prepareResult{
+		CacheFlags: map[string]cacheFlag{"broken": {Hash: 1, Payload: `{"variants":`}},
+		Hashes:     map[string]string{"broken": "1"},
+	}
+	res.Success = true
+	if _, err := e.commitPrepared(old, loader, res); err == nil || !strings.Contains(err.Error(), `"broken"`) {
+		t.Fatalf("want an error naming the flag, got %v", err)
+	}
+	if e.cache.Load() != old {
+		t.Error("snapshot was replaced")
+	}
+	if got := e.generation.Load(); got != gen {
+		t.Errorf("generation %d, want %d", got, gen)
+	}
+	if got := e.retired.Load(); got != retired+1 {
+		t.Errorf("retired %d, want %d", got, retired+1)
+	}
+}
