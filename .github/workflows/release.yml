@@ -84,16 +84,39 @@ jobs:
             java/target/flagd-evaluator-java-*.jar
             java/target/flagd-evaluator-java-*.jar.sha256
 
-  # Packages the committed binary: CI checked that it is the build of this
-  # commit (wasm-staleness in ci.yml), and the Java jar and the Go module ship
-  # the same file.
+  # Ships the committed binary, the file the Java jar and the Go module carry
+  # too, after checking it against a build of this commit: release.yml does not
+  # wait for ci.yml, so a stale binary on main or on a hand-pushed tag fails
+  # here (no artifact, so no release) instead of being published.
   build-wasm:
-    name: Package WASM
+    name: Verify and Package WASM
     needs: release-please
     if: always() && (needs.release-please.outputs.release_created == 'true' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Build WASM
+        run: ./scripts/build-wasm.sh
+
+      - name: Check the committed binaries against the build
+        run: ./scripts/check-wasm-staleness.sh
 
       - name: Generate checksums
         run: |
