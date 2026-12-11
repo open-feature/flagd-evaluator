@@ -35,12 +35,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-test-
 
+      # Plain `cargo test` runs every test target: the lib unit tests, every
+      # tests/*.rs file (new ones included, no list to keep in sync) and the
+      # doc tests. It builds the examples but not the benches.
+      # --test-threads=1 keeps the serial run the lib and integration tests
+      # had before.
       - name: Run tests
-        run: |
-          cargo test --lib --verbose -- --test-threads=1
-          cargo test --test integration_tests --verbose -- --test-threads=1
-          cargo test --test gherkin_tests --verbose
-          cargo test --test binary_result_tests --verbose
+        run: cargo test --verbose -- --test-threads=1
 
   clippy:
     name: Clippy
@@ -160,7 +161,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The binary result parity test runs over the flagd-testbed flags.
+          # The golden results test runs over the flagd-testbed flag files; without
+          # the submodule it compares only the edge-case fixture.
           submodules: true
 
       - name: Set up Node.js
@@ -189,6 +191,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The golden results test runs over the flagd-testbed flag files; without
+          # the submodule it compares only the edge-case fixture.
+          submodules: true
 
       - name: Set up .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -241,6 +247,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The golden results test runs over the flagd-testbed flag files; without
+          # the submodule it compares only the edge-case fixture.
+          submodules: true
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -275,6 +285,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The golden results test runs over the flagd-testbed flag files; without
+          # the submodule it compares only the edge-case fixture.
+          submodules: true
 
       - name: Set up JDK 11
         uses: actions/setup-java@v6
