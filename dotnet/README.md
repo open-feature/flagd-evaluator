@@ -115,6 +115,21 @@ A `resolve` targeting result may give its own reason, which replaces the reason 
 reported as is (a rule's `FALLBACK` stays `FALLBACK`), and its own metadata, merged over the flag
 metadata. A rule reason never signals an error: check `ErrorCode` (`IsError`), not `Reason`.
 
+## Errors and exceptions
+
+Only an unusable installation throws: the `FlagEvaluator` constructor throws `EvaluatorException`
+when the embedded WASM module is missing, lacks an export or rejects the validation mode.
+
+Everything else is reported in the result, as in the JS wrapper:
+
+- `EvaluateFlag` returns an `EvaluationResult` with reason `ERROR` and an `ErrorCode` (`IsError`)
+  for a flag that isn't found, a type mismatch, a targeting error, a context over 1 MB, a result
+  the wrapper can't decode, and a trapped WASM instance (`GENERAL`; the instance is replaced).
+- `EvaluateBool` / `EvaluateString` / `EvaluateInt` / `EvaluateDouble` return `defaultValue` for
+  every one of these, never throw.
+- `UpdateState` returns `Success = false` and an `Error` for an invalid or oversized
+  configuration; the previous configuration keeps serving.
+
 ## How it works
 
 The WASM ABI (exports, binary result, variant table, context contract) is described in
