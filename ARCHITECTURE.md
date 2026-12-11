@@ -429,6 +429,5 @@ contract uses for "no value, the caller's default applies".
 | `murmurhash3` | Hash for `fractional` |
 | `ahash` | Hash maps, without AES-NI (`compile-time-rng`) |
 | `getrandom` (wasm32 only) | Custom backend for `ahash` seeding |
-| `thiserror` | Error types |
 
 Dev: `cucumber` and `tokio` (Gherkin tests, see [tests/GHERKIN_TESTS.md](tests/GHERKIN_TESTS.md)), `criterion` (benchmarks), `glob`.
