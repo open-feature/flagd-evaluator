@@ -5,6 +5,8 @@ name: Python Wheels
 # builds work, and a stacked PR can break them, so they are not gated on the
 # base. If the cost becomes a problem, gate the jobs on
 # `github.base_ref == 'main'`. Push stays limited to main.
+# The wheel matrix is advisory: it is not part of the required `CI` check
+# (ci-success), so a failing wheel build does not block merging by itself.
 on:
   push:
     branches: [main]
