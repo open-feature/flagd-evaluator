@@ -215,6 +215,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The golden results test runs over the flagd-testbed flag files; without
+          # the submodule it compares only the edge-case fixture.
+          submodules: true
 
       - name: Install Rust (version from rust-toolchain.toml)
         run: rustup toolchain install
@@ -277,7 +281,7 @@ jobs:
         run: |
           cd python
           source .venv/bin/activate
-          pytest tests/test_wasm_evaluator.py -v
+          pytest tests/test_wasm_evaluator.py tests/test_golden_results.py -v
 
   test-java:
     name: Test Java Library
