@@ -694,7 +694,14 @@ impl FlagEvaluator {
         let state = match &self.state {
             Some(s) => s,
             None => {
-                return EvaluationResult::error(ErrorCode::General, "No flag configuration loaded");
+                // No configuration means no flags: like any unknown key.
+                return EvaluationResult::error(
+                    ErrorCode::FlagNotFound,
+                    format!(
+                        "Flag '{}' not found: no flag configuration loaded",
+                        flag_key
+                    ),
+                );
             }
         };
 
@@ -742,24 +749,24 @@ impl FlagEvaluator {
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> EvaluationResult {
         let resolution = self.resolve_flag(flag, flag_key, context, needs_enrichment);
-        Self::build_result(resolution, flag, flag_key, flag_set_metadata)
+        Self::build_result(resolution, flag, flag_set_metadata)
     }
 
     /// Builds the [`EvaluationResult`] of a [`Resolution`].
     fn build_result(
         resolution: Resolution<'_>,
         flag: &FeatureFlag,
-        flag_key: &str,
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> EvaluationResult {
         match resolution {
-            // A disabled flag still returns its metadata, per spec
+            // A disabled flag is not an error: reason DISABLED, no value, no
+            // variant, and still its metadata, per spec.
             Resolution::Disabled => EvaluationResult {
                 value: JsonValue::Null,
                 variant: None,
                 reason: ResolutionReason::Disabled,
-                error_code: Some(ErrorCode::FlagNotFound),
-                error_message: Some(format!("flag: {} is disabled", flag_key)),
+                error_code: None,
+                error_message: None,
                 flag_metadata: Self::merge_metadata(flag_set_metadata, &flag.metadata),
             },
             Resolution::NoVariant { extras } => {
@@ -818,11 +825,7 @@ impl FlagEvaluator {
         variant_names: &[String],
     ) -> BinaryResult {
         match resolution {
-            Resolution::Disabled => BinaryResult::error(
-                &ResolutionReason::Disabled,
-                &ErrorCode::FlagNotFound,
-                format!("flag: {} is disabled", flag_key),
-            ),
+            Resolution::Disabled => BinaryResult::variant(&ResolutionReason::Disabled, None),
             Resolution::NoVariant { extras: None } => {
                 BinaryResult::variant(&ResolutionReason::Fallback, None)
             }

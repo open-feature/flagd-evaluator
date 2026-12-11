@@ -623,78 +623,78 @@
 {"context":9,"flag":"golden-missing-flag","path":"testbed/flags/custom-ops.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":10,"flag":"golden-missing-flag","path":"testbed/flags/custom-ops.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":11,"flag":"golden-missing-flag","path":"testbed/flags/custom-ops.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
-{"context":0,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: cross-flagset-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
+{"context":0,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"cross-flagset-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-boolean-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-float-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-integer-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-object-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-string-flag","path":"testbed/flags/disabled-flags.json","result":{"reason":"DISABLED","value":null}}
 {"context":0,"flag":"golden-missing-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":1,"flag":"golden-missing-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":2,"flag":"golden-missing-flag","path":"testbed/flags/disabled-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
@@ -1871,66 +1871,66 @@
 {"context":9,"flag":"boolean-zero-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"STATIC","value":false,"variant":"zero"}}
 {"context":10,"flag":"boolean-zero-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"STATIC","value":false,"variant":"zero"}}
 {"context":11,"flag":"boolean-zero-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"STATIC","value":false,"variant":"zero"}}
-{"context":0,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-boolean-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-float-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-integer-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-object-flag is disabled","reason":"DISABLED","value":null}}
-{"context":0,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled-string-flag is disabled","reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-boolean-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-float-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-integer-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-object-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DISABLED","value":null}}
 {"context":0,"flag":"ends-with-non-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DEFAULT","value":"fallback","variant":"fallback"}}
 {"context":1,"flag":"ends-with-non-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DEFAULT","value":"fallback","variant":"fallback"}}
 {"context":2,"flag":"ends-with-non-string-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"reason":"DEFAULT","value":"fallback","variant":"fallback"}}
@@ -2651,18 +2651,18 @@
 {"context":9,"flag":"golden-missing-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":10,"flag":"golden-missing-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
 {"context":11,"flag":"golden-missing-flag","path":"testbed/evaluator/flags/testkit-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"Flag 'golden-missing-flag' not found in configuration","reason":"ERROR","value":null}}
-{"context":0,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":1,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":2,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":3,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":4,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":5,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":6,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":7,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":8,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":9,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":10,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
-{"context":11,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"errorCode":"FLAG_NOT_FOUND","errorMessage":"flag: disabled is disabled","flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":0,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":1,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":2,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":3,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":4,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":5,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":6,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":7,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":8,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":9,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":10,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
+{"context":11,"flag":"disabled","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","owner":"a","version":3},"reason":"DISABLED","value":null}}
 {"context":0,"flag":"empty-variant-default","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","version":3},"reason":"TARGETING_MATCH","value":true,"variant":"on"}}
 {"context":1,"flag":"empty-variant-default","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","version":3},"reason":"TARGETING_MATCH","value":true,"variant":"on"}}
 {"context":2,"flag":"empty-variant-default","path":"tests/fixtures/binary-result-edge-flags.json","result":{"flagMetadata":{"flagSetId":"edge","version":3},"reason":"TARGETING_MATCH","value":true,"variant":"on"}}
