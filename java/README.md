@@ -64,7 +64,21 @@ try (FlagEvaluator evaluator = new FlagEvaluator()) {
 
 `updateState` accepts JSON or YAML. `evaluateFlag` takes the value type (`Boolean`, `String`,
 `Integer`, `Double` or `Value`) and either an OpenFeature `EvaluationContext` or a JSON string
-(`null` or `""` for none). Through the flagd-api `Evaluator` interface, use `setFlags`,
+(`null` or `""` for none).
+
+The value is converted to the requested type:
+
+- `Boolean` and `String` must match.
+- `Integer` accepts a number without a fractional part that fits an `int` (`2.0`, not `2.5`).
+- `Double` accepts any number; an integer beyond 2^53 loses precision.
+- `Value` wraps any value, objects included.
+- Any other class accepts a value that is an instance of it, so `Object` returns the value as
+  decoded.
+
+A value that does not fit gives a result with reason `ERROR` and error code `TYPE_MISMATCH`
+instead of a value; nothing is thrown.
+
+Through the flagd-api `Evaluator` interface, use `setFlags`,
 `setFlagsAndGetChangedKeys`, `getFlagSetMetadata` and `resolveBooleanValue` etc., which return a
 `ProviderEvaluation` and report `TYPE_MISMATCH` with the caller's default.
 
@@ -74,7 +88,7 @@ try (FlagEvaluator evaluator = new FlagEvaluator()) {
 FlagEvaluator evaluator = FlagEvaluator.builder()
     .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE) // default STRICT
     .poolMin(2)                                              // instances created up front and kept; default 2
-    .poolMax(4)                                              // most instances under contention; default 4
+    .poolMax(8)                                              // most instances under contention; default: CPU count, at least poolMin
     .idleTimeout(Duration.ofSeconds(60))                     // instances beyond poolMin retire after this; default 60 s
     .compileCache(false)                                     // stateful mode; default true (compile cache)
     .compileCacheLimit(1000)                                 // most flags one instance keeps compiled; 0 = unbounded (default)
@@ -85,8 +99,11 @@ The constructors `FlagEvaluator()` and `FlagEvaluator(ValidationMode)` use the d
 everything else.
 
 **Steady high concurrency.** The pool starts with `poolMin` instances and grows only under
-sustained contention, up to `poolMax` (default 4). If many threads evaluate targeting flags all
-the time, start the pool at full size instead:
+sustained contention, up to `poolMax`. The default maximum is
+`Runtime.getRuntime().availableProcessors()`, read when the evaluator is built, and at least
+`poolMin` (so 2 on a single-CPU host); it honours container CPU limits and
+`-XX:ActiveProcessorCount`. Growth is gradual, so if many threads
+evaluate targeting flags all the time, start the pool at full size instead:
 
 ```java
 int cpus = Runtime.getRuntime().availableProcessors();
@@ -95,10 +112,13 @@ FlagEvaluator evaluator = FlagEvaluator.builder()
     .build();
 ```
 
-The cost is memory: every instance stays resident, and with `poolMin` equal to `poolMax`,
-`idleTimeout` never shrinks the pool. In compile-cache mode an instance holds only the flags it
-has evaluated, so the extra memory is small; in stateful mode every instance holds the whole
-configuration.
+An instance beyond `poolMin` costs memory only while it lives (its linear memory and, on Redline,
+its own copy of the native code) and is retired after `idleTimeout`. Set `poolMax` to cap that.
+
+Starting at full size costs that memory all the time: every instance stays resident, and with
+`poolMin` equal to `poolMax`, `idleTimeout` never shrinks the pool. In compile-cache mode an
+instance holds only the flags it has evaluated, so the extra memory is small; in stateful mode
+every instance holds the whole configuration.
 
 - **Strict** validation rejects configurations that fail the flagd schema; **permissive** accepts
   them (as flagd's in-process providers do).

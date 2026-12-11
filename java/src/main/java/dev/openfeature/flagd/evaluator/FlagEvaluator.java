@@ -305,8 +305,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** Default {@link Builder#poolMin(int)}. */
     static final int DEFAULT_POOL_MIN = 2;
-    /** Default {@link Builder#poolMax(int)}. */
-    static final int DEFAULT_POOL_MAX = 4;
+    /**
+     * Default {@link Builder#poolMax(int)}, before it is raised to {@code poolMin}: the number of
+     * processors available to the JVM, read when the evaluator is built. It honours container CPU
+     * limits and {@code -XX:ActiveProcessorCount}.
+     */
+    static int defaultPoolMax() {
+        return Runtime.getRuntime().availableProcessors();
+    }
     /** Default {@link Builder#compileCache(boolean)}. */
     static final boolean DEFAULT_COMPILE_CACHE = true;
     /** Default {@link Builder#idleTimeout(Duration)}. */
@@ -347,8 +353,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param validationMode the validation mode to use
      */
     public FlagEvaluator(ValidationMode validationMode) {
-        this(validationMode, DEFAULT_POOL_MIN, DEFAULT_POOL_MAX, DEFAULT_IDLE_TIMEOUT, DEFAULT_COMPILE_CACHE, 0,
-                false);
+        this(validationMode, DEFAULT_POOL_MIN, Math.max(defaultPoolMax(), DEFAULT_POOL_MIN), DEFAULT_IDLE_TIMEOUT,
+                DEFAULT_COMPILE_CACHE, 0, false);
     }
 
     private FlagEvaluator(ValidationMode validationMode, int poolMin, int poolMax, Duration idleTimeout,
@@ -431,8 +437,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 to 4 instances, idle
-     * timeout 60 s, compile cache on.
+     * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 instances growing to
+     * the processor count (at least {@code poolMin}), idle timeout 60 s, compile cache on.
      */
     public static final class Builder {
         private ValidationMode validationMode = ValidationMode.STRICT;
@@ -472,8 +478,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         /**
-         * Sets the most WASM instances the pool grows to under sustained contention (default 4,
-         * or {@code poolMin} when that is larger). The pool grows by one instance when a caller
+         * Sets the most WASM instances the pool grows to under sustained contention. The
+         * default is {@code Runtime.availableProcessors()}, which honours container CPU limits,
+         * and at least {@code poolMin}: 2 on a single-CPU host with the default minimum. The pool grows by one instance when a caller
          * has waited 50 µs for a free instance.
          *
          * @param poolMax at least {@code poolMin}
@@ -543,7 +550,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * @return a new {@link FlagEvaluator}
          */
         public FlagEvaluator build() {
-            int max = poolMax != null ? poolMax : Math.max(DEFAULT_POOL_MAX, poolMin);
+            int max = poolMax != null ? poolMax : Math.max(defaultPoolMax(), poolMin);
             return new FlagEvaluator(validationMode, poolMin, max, idleTimeout, compileCache, compileCacheLimit,
                     bytecode);
         }
@@ -768,22 +775,34 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Evaluates a flag with the given context JSON string.
      *
+     * <p>The value is converted to {@code type}: {@code Boolean} and {@code String} must match,
+     * {@code Integer} accepts a number without a fractional part that fits an {@code int}
+     * ({@code 2.0}, not {@code 2.5}), {@code Double} accepts any number (an integer beyond 2^53
+     * loses precision), and {@code Value} wraps any value, objects included. Any other class
+     * accepts a value that is an instance of it, so {@code Object} returns the value as decoded.
+     * A value that does not fit gives a result with reason {@code ERROR} and error code
+     * {@code TYPE_MISMATCH} instead of a value.
+     *
      * @param <T>         the type of the flag value
-     * @param type        the class of the expected flag value type
+     * @param type        the type the flag value is converted to
      * @param flagKey     the key of the flag to evaluate
      * @param contextJson the evaluation context as JSON (use null or "" for empty context)
      * @return the evaluation result containing value, variant, reason, and metadata
      * @throws EvaluatorException if the evaluation fails
      */
-    @SuppressWarnings("unchecked")
     public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, String contextJson) throws EvaluatorException {
+        return coerceResult(type, evaluateRaw(flagKey, contextJson));
+    }
+
+    /** {@link #evaluateFlag(Class, String, String)} with the value as decoded, not converted. */
+    private EvaluationResult<Object> evaluateRaw(String flagKey, String contextJson) throws EvaluatorException {
         // Load cache snapshot (lock-free volatile read)
         CacheSnapshot snap = current.cache;
 
         // Fast path: return cached result for static/disabled flags
         EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
         if (cached != null) {
-            return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+            return cached;
         }
 
         // Sent as given: the WASM module adds $flagd (replacing a caller's) and targetingKey.
@@ -795,7 +814,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (entry == null) {
                 return flagNotFound(snap, flagKey);
             }
-            return evaluateCached(type, snap, flagKey, entry, null, contextBytes);
+            return evaluateCached(snap, flagKey, entry, null, contextBytes);
         }
         if (contextBytes.length > MAX_CONTEXT_SIZE) {
             throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
@@ -815,7 +834,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+                    return cached;
                 }
             }
             FlagPlan plan = snap.plans.get(flagKey);
@@ -956,15 +975,27 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Evaluates a flag with an EvaluationContext.
      *
+     * <p>The value is converted to {@code type}: {@code Boolean} and {@code String} must match,
+     * {@code Integer} accepts a number without a fractional part that fits an {@code int}
+     * ({@code 2.0}, not {@code 2.5}), {@code Double} accepts any number (an integer beyond 2^53
+     * loses precision), and {@code Value} wraps any value, objects included. Any other class
+     * accepts a value that is an instance of it, so {@code Object} returns the value as decoded.
+     * A value that does not fit gives a result with reason {@code ERROR} and error code
+     * {@code TYPE_MISMATCH} instead of a value.
+     *
      * @param <T>     the type of the flag value
-     * @param type    the class of the expected flag value type
+     * @param type    the type the flag value is converted to
      * @param flagKey the key of the flag to evaluate
      * @param context the evaluation context
      * @return the evaluation result containing value, variant, reason, and metadata
      * @throws EvaluatorException if the evaluation or serialization fails
      */
-    @SuppressWarnings("unchecked")
     public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, EvaluationContext context) throws EvaluatorException {
+        return coerceResult(type, evaluateRaw(flagKey, context));
+    }
+
+    /** {@link #evaluateFlag(Class, String, EvaluationContext)} with the value as decoded, not converted. */
+    private EvaluationResult<Object> evaluateRaw(String flagKey, EvaluationContext context) throws EvaluatorException {
         try {
             // Load cache snapshot (lock-free volatile read)
             CacheSnapshot snap = current.cache;
@@ -972,7 +1003,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             // Fast path: return cached result for static/disabled flags
             EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
             if (cached != null) {
-                return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+                return cached;
             }
 
             // Compile-cache mode (after the first successful update): host-held state
@@ -981,7 +1012,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 if (entry == null) {
                     return flagNotFound(snap, flagKey);
                 }
-                return evaluateCached(type, snap, flagKey, entry, context, null);
+                return evaluateCached(snap, flagKey, entry, context, null);
             }
 
             // Unknown flags have no index: answered on the host
@@ -997,7 +1028,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     snap = inst.generation.cache;
                     cached = snap.preEvaluated.get(flagKey);
                     if (cached != null) {
-                        return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+                        return cached;
                     }
                 }
                 FlagPlan plan = snap.plans.get(flagKey);
@@ -1161,9 +1192,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Compile-cache evaluation on a pooled instance. The context is either an
      * {@link EvaluationContext} or, when that is null, raw JSON bytes.
      */
-    @SuppressWarnings("unchecked")
-    private <T> EvaluationResult<T> evaluateCached(
-            Class<T> type, CacheSnapshot snap, String flagKey, CompiledFlagEntry entry,
+    private EvaluationResult<Object> evaluateCached(
+            CacheSnapshot snap, String flagKey, CompiledFlagEntry entry,
             EvaluationContext context, byte[] rawContext) throws EvaluatorException {
         if (rawContext != null && rawContext.length > MAX_CONTEXT_SIZE) {
             throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
@@ -1175,7 +1205,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return (EvaluationResult<T>) (EvaluationResult<?>) cached;
+                    return cached;
                 }
                 entry = snap.cacheFlags != null ? snap.cacheFlags.get(flagKey) : null;
                 if (entry == null) {
@@ -1320,6 +1350,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return pool.size();
     }
 
+    /** The most instances the pool grows to (tests). */
+    int getPoolMax() {
+        return pool.max();
+    }
+
     /** Retires every instance and spawns {@code poolMin} new ones from the current generation (tests). */
     void respawnAll() throws EvaluatorException {
         for (WasmInstance inst : drainPool()) {
@@ -1444,9 +1479,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private <T> ProviderEvaluation<T> resolveTyped(
             Class<T> type, String flagKey, T defaultValue, EvaluationContext ctx) {
-        final EvaluationResult<T> result;
+        final EvaluationResult<Object> result;
         try {
-            result = evaluateFlag(type, flagKey, ctx);
+            result = evaluateRaw(flagKey, ctx);
         } catch (EvaluatorException e) {
             return errorEvaluation(defaultValue, e);
         }
@@ -1494,7 +1529,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Converts an untyped resolved value to the requested type, throwing {@link TypeMismatch}
      * when the value is incompatible. Numbers are converted between Integer and Double (as the
-     * flagd spec allows); object values are wrapped as an SDK {@link Value}.
+     * flagd spec allows); the conversion to Double is not checked, so an integer beyond 2^53 loses
+     * precision. Object values are wrapped as an SDK {@link Value}. Any other class accepts a
+     * value that is an instance of it.
      */
     @SuppressWarnings("unchecked")
     private static <T> T coerceValue(Object raw, Class<T> type) {
@@ -1531,12 +1568,49 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throw new TypeMismatch("expected Integer but got " + raw.getClass().getSimpleName());
         }
         if (type == Double.class) {
+            if (raw instanceof Double) {
+                return (T) raw;
+            }
             if (raw instanceof Number) {
                 return (T) Double.valueOf(((Number) raw).doubleValue());
             }
             throw new TypeMismatch("expected Double but got " + raw.getClass().getSimpleName());
         }
-        return (T) raw;
+        if (type.isInstance(raw)) {
+            return (T) raw;
+        }
+        throw new TypeMismatch("expected " + type.getSimpleName() + " but got " + raw.getClass().getSimpleName());
+    }
+
+    /**
+     * Converts the value of a raw result to the requested type for {@code evaluateFlag}. An error
+     * result, a result without a value and a value that already has the type are returned as they
+     * are; a converted value comes in a copy, because pre-evaluated results are shared between
+     * callers. A value that does not fit gives reason {@code ERROR} with error code
+     * {@code TYPE_MISMATCH}, no value, and the flag metadata.
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> EvaluationResult<T> coerceResult(Class<T> type, EvaluationResult<Object> raw) {
+        Object rawValue = raw.getValue();
+        if (rawValue == null || raw.getErrorCode() != null) {
+            return (EvaluationResult<T>) (EvaluationResult<?>) raw;
+        }
+        EvaluationResult<T> result = new EvaluationResult<>();
+        result.setFlagMetadata(raw.getFlagMetadata());
+        try {
+            T value = coerceValue(rawValue, type);
+            if (value == rawValue) {
+                return (EvaluationResult<T>) (EvaluationResult<?>) raw;
+            }
+            result.setValue(value);
+            result.setVariant(raw.getVariant());
+            result.setReason(raw.getReason());
+        } catch (TypeMismatch e) {
+            result.setReason("ERROR");
+            result.setErrorCode("TYPE_MISMATCH");
+            result.setErrorMessage(e.getMessage());
+        }
+        return result;
     }
 
     /**
