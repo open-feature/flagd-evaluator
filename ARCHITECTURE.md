@@ -346,7 +346,7 @@ releases ship the committed file. The other wrappers build or copy the module th
 
 `fractional`, `sem_ver`, `starts_with`, `ends_with` and `resolve` are implemented in
 `src/operators/` and registered in `create_evaluator()` (`src/operators/mod.rs`). The
-[README](README.md#custom-operators) describes their behavior; the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/)
+[operators reference](docs/operators.md) describes their behavior; the [flagd custom operations spec](https://flagd.dev/reference/specifications/custom-operations/)
 defines them.
 
 `resolve` returns an arena object whose only key is a string private to `src/operators/resolve.rs`,
