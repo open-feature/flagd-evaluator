@@ -236,10 +236,8 @@ cd dotnet && make bench
 
 ### Python
 ```bash
-cd python
-uv sync --group dev && maturin develop
-pytest benchmarks/ --benchmark-only -v               # all benchmarks
-pytest benchmarks/ --benchmark-only --benchmark-json=results.json  # export
+benchmarks/run-python.sh [variant]             # writes benchmarks/results/python-<variant>.json
+BENCH_SMOKE=1 benchmarks/run-python.sh smoke   # quick sanity run, not for published numbers
 ```
 
 ## Reporting Results
