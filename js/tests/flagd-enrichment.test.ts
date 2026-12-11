@@ -41,9 +41,11 @@ const CONFIG = JSON.stringify({
 describe("$flagd enrichment in the core", () => {
   it("takes the filtered and the full-context path", async () => {
     const ev = await FlagEvaluator.create(WASM_PATH);
-    const state = ev.updateState(CONFIG);
-    expect(state.requiredContextKeys?.filtered).toBeDefined();
-    expect(state.requiredContextKeys?.full).toBeUndefined();
+    ev.updateState(CONFIG);
+    const keys = (ev as unknown as { cache: { requiredContextKeys: Map<string, Set<string>> } }).cache
+      .requiredContextKeys;
+    expect(keys.get("filtered")).toBeDefined();
+    expect(keys.get("full")).toBeUndefined();
     ev.dispose();
   });
 

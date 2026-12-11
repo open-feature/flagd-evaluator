@@ -155,8 +155,10 @@ describe("binary evaluation result", () => {
     const expected = GOLDEN.configs.find((c) => c.path === path)!.results["disabled"];
     expect(expected).toHaveLength(GOLDEN.contexts.length);
     const state = binary.updateState(readFileSync(resolve(ROOT, path), "utf8"));
-    expect(state.success, state.error).toBe(true);
-    expect(normalized(state.preEvaluated!["disabled"])).toEqual(normalized(expected[0]));
+    expect(state.success, state.error ?? undefined).toBe(true);
+    const pre = (binary as unknown as { cache: { preEvaluated: Map<string, EvaluationResult> } }).cache
+      .preEvaluated;
+    expect(normalized(pre.get("disabled")!)).toEqual(normalized(expected[0]));
 
     const internals = binary as unknown as { wasm: object };
     const real = internals.wasm;

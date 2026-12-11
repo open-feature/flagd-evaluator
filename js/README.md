@@ -57,7 +57,7 @@ evaluator.dispose();
 | `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
 | `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result. There are no typed helpers: read `value` |
-| `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState`, as a copy |
+| `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState` without `$`-prefixed keys, as a copy; `{}` before the first one |
 | `dispose(): void` | Release the pre-allocated context buffer. Idempotent; every other method throws `FlagEvaluator: evaluator is disposed` afterwards |
 
 ### `FlagEvaluatorOptions`
@@ -86,12 +86,8 @@ array values and metadata are copies), so callers may modify results.
 | Field | Type | Description |
 |-------|------|-------------|
 | `success` | `boolean` | Whether the configuration was loaded |
-| `error` | `string?` | The reason when `success` is `false` |
-| `changedFlags` | `string[]?` | Flags added, removed or changed relative to the previous state |
-| `preEvaluated` | `Record<string, EvaluationResult>?` | Results of static and disabled flags |
-| `requiredContextKeys` | `Record<string, string[]>?` | Context keys each targeting flag reads |
-| `flagIndices` | `Record<string, number>?` | WASM index per flag |
-| `flagSetMetadata` | `Record<string, unknown>?` | Flag-set metadata |
+| `error` | `string \| null` | The reason when `success` is `false`; `null` on success |
+| `changedFlags` | `string[]` | Flags added, removed or changed relative to the previous state; empty when `success` is `false` |
 
 ## Error Behaviour
 
