@@ -127,14 +127,50 @@ func TestResultIsolation(t *testing.T) {
 					if !reflect.DeepEqual(second, expected) {
 						t.Fatalf("after a caller's changes: got %+v, want %+v", second, expected)
 					}
-					// The typed methods and the flagd-api read the same cache.
+					// The flagd-api reads the same cache, and its results are
+					// the caller's too.
 					scribble(second)
-					v, _, _, md, _ := e.ResolveObjectValue(context.Background(), flag, ctx)
-					if !reflect.DeepEqual(md, metadata) || (flag != "disabled" && !reflect.DeepEqual(v, object)) {
-						t.Fatalf("flagd-api after a caller's changes: %v, %v", v, md)
+					for i := 0; i < 2; i++ {
+						v, _, _, md, _ := e.ResolveObjectValue(context.Background(), flag, ctx)
+						if !reflect.DeepEqual(md, metadata) || (flag != "disabled" && !reflect.DeepEqual(v, object)) {
+							t.Fatalf("flagd-api after a caller's changes (%d): %v, %v", i, v, md)
+						}
+						if flag != "disabled" {
+							scribble(&EvaluationResult{Value: v})
+						}
+						scribble(&EvaluationResult{FlagMetadata: md})
+					}
+					if third, _ := e.EvaluateFlag(flag, ctx); !reflect.DeepEqual(third, expected) {
+						t.Fatalf("after changes to a flagd-api result: got %+v, want %+v", third, expected)
 					}
 				})
 			}
+
+			// A value that is an array at the top level, which only
+			// permissive validation accepts.
+			t.Run("static array value", func(t *testing.T) {
+				const config = `{"flags": {"list": {"state": "ENABLED", "defaultVariant": "l",
+				  "variants": {"l": [{"a": 1}, 2], "m": []}}}}`
+				e, state := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
+				want := []interface{}{map[string]interface{}{"a": 1.0}, 2.0}
+				scribbleList := func(v interface{}) {
+					t.Helper()
+					list, ok := v.([]interface{})
+					if !ok || !reflect.DeepEqual(list, want) {
+						t.Fatalf("got %v, want %v", v, want)
+					}
+					list[0].(map[string]interface{})["a"] = 99.0
+					list[1] = "scribbled"
+				}
+				scribbleList(state.PreEvaluated["list"].Value)
+				for i := 0; i < 3; i++ {
+					r, err := e.EvaluateFlag("list", nil)
+					if err != nil || r.Reason != ReasonStatic {
+						t.Fatalf("got %+v, %v", r, err)
+					}
+					scribbleList(r.Value)
+				}
+			})
 
 			t.Run("UpdateState result", func(t *testing.T) {
 				e, state := newIsolationEvaluator(t, isolationConfig, m.opts...)
@@ -196,7 +232,10 @@ func TestResultIsolation(t *testing.T) {
 			t.Run("nested metadata", func(t *testing.T) {
 				const config = `{"metadata": {"set": {"a": 1}}, "flags": {
 				  "static": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on",
-				    "metadata": {"nested": {"a": 1}}}}}`
+				    "metadata": {"nested": {"a": 1}}},
+				  "indexed": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
+				    "metadata": {"nested": {"a": 1}},
+				    "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", "off"]}}}}`
 				e, state := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
 				nested := map[string]interface{}{"nested": map[string]interface{}{"a": 1.0},
 					"set": map[string]interface{}{"a": 1.0}}
@@ -226,7 +265,24 @@ func TestResultIsolation(t *testing.T) {
 					t.Fatalf("after flagd-api metadata changes: %v", got.FlagMetadata)
 				}
 
+				// A targeting flag's metadata comes from the variant table.
+				gold := map[string]interface{}{"tier": "gold"}
+				for i := 0; i < 2; i++ {
+					r, err := e.EvaluateFlag("indexed", gold)
+					if err != nil || r.Variant != "on" || !reflect.DeepEqual(r.FlagMetadata, nested) {
+						t.Fatalf("indexed (%d): got %+v, %v", i, r, err)
+					}
+					scribbleNested(r.FlagMetadata, "nested")
+					_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "indexed", gold)
+					if !reflect.DeepEqual(md, nested) {
+						t.Fatalf("indexed flagd-api (%d): %v", i, md)
+					}
+					scribbleNested(md, "nested")
+				}
+
 				scribbleNested(e.GetFlagSetMetadata(), "set")
+				_, _, _, apiMD, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
+				scribbleNested(apiMD, "set")
 				missing, _ := e.EvaluateFlag("missing", nil)
 				scribbleNested(missing.FlagMetadata, "set")
 				if got := e.GetFlagSetMetadata(); !reflect.DeepEqual(got, set) {
@@ -236,6 +292,30 @@ func TestResultIsolation(t *testing.T) {
 					t.Fatalf("FLAG_NOT_FOUND metadata: %v", got.FlagMetadata)
 				}
 			})
+		})
+	}
+}
+
+// Flag-set metadata with nested values under $ keys only: a FLAG_NOT_FOUND
+// result has no metadata (nil, not an empty map), and the flagd-api returns
+// the flag-set metadata.
+func TestResultIsolationNotFoundWithoutVisibleMetadata(t *testing.T) {
+	for _, m := range isolationModes {
+		t.Run(m.name, func(t *testing.T) {
+			e, _ := newIsolationEvaluator(t, `{"metadata": {"$x": {"a": 1}}, "flags": {}}`,
+				append([]Option{WithPermissiveValidation()}, m.opts...)...)
+			r, err := e.EvaluateFlag("missing", nil)
+			if err != nil || r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata != nil {
+				t.Fatalf("got %+v, %v", r, err)
+			}
+			want := map[string]interface{}{"$x": map[string]interface{}{"a": 1.0}}
+			for i := 0; i < 2; i++ {
+				_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
+				if !reflect.DeepEqual(md, want) {
+					t.Fatalf("flagd-api metadata (%d): %v", i, md)
+				}
+				md["$x"].(map[string]interface{})["a"] = 99.0
+			}
 		})
 	}
 }

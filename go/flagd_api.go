@@ -121,9 +121,9 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 
 // ownMetadata returns md as a caller-owned, non-nil map without nil values.
 // A fresh map (built for this call only) is handed over as is when it
-// already qualifies; the metadata of a shared cached result (shared non-nil)
-// is copied, as is anything else (cloneMetadata).
-func ownMetadata(md map[string]any, shared *preEvaluatedFlag) map[string]any {
+// already qualifies; metadata that is the snapshot's (shared non-nil) is
+// copied, as is anything else (cloneMetadata).
+func ownMetadata(md map[string]any, shared *sharedResult) map[string]any {
 	if shared != nil {
 		out := cloneMetadata(md)
 		if shared.deepMeta {

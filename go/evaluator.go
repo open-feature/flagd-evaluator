@@ -48,7 +48,7 @@ type wasmInstance struct {
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
 type cacheSnapshot struct {
 	generation      uint64
-	preEvaluated    map[string]*preEvaluatedFlag
+	preEvaluated    map[string]*sharedResult
 	requiredCtxKey  map[string]*contextPlan // flag -> how to write its filtered context; present = filter
 	flagIndex       map[string]uint32
 	binTable        []*binaryFlag // per flag index
@@ -57,6 +57,7 @@ type cacheSnapshot struct {
 	cacheFlags      map[string]cacheEntry  // compile-cache mode only
 	hashes          map[string]string      // compile-cache mode only
 	notFoundMeta    map[string]interface{} // flag-set metadata without $ keys, for FLAG_NOT_FOUND
+	notFound        *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
 	loaded          bool                   // built from a successful configuration: unknown flags are answered on the host
 	image           *image                 // the instances' snapshot for this generation
 	// recyclePages is the recycle reference in pages: the image's pages
@@ -175,7 +176,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	}
 	first.image = img
 	e.cache.Store(&cacheSnapshot{
-		preEvaluated:   make(map[string]*preEvaluatedFlag),
+		preEvaluated:   make(map[string]*sharedResult),
 		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
 		image:          img,
@@ -326,25 +327,30 @@ func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte)
 	return &result, nil
 }
 
-// preEvaluatedFlag is the cached result of a static or disabled flag. It is
-// shared by all evaluations and never handed out: callers get copyResult.
-type preEvaluatedFlag struct {
+// sharedResult describes what of a result belongs to the snapshot, shared by
+// all evaluations and never handed out. For a static or disabled flag it is
+// the cached result itself (res). For FLAG_NOT_FOUND (cacheSnapshot.notFound)
+// res is unused: the result is built per call and only its FlagMetadata is
+// the snapshot's.
+type sharedResult struct {
 	res       EvaluationResult
 	copyValue bool // Value is an object or array
 	deepMeta  bool // FlagMetadata has an object or array value
 }
 
-// copyResult returns a copy of the cached result the caller may modify: a
-// new result, an object or array value deep-copied, and a copy of the
-// metadata. Primitive values (the common case) need no copy.
-func (p *preEvaluatedFlag) copyResult() *EvaluationResult {
-	out := new(EvaluationResult)
-	*out = p.res
-	if p.copyValue {
-		out.Value = deepCopyJSON(out.Value)
+// own returns res as a result the caller may modify: a new result when res
+// is the cached one, an object or array value deep-copied, and a copy of
+// the metadata. Primitive values (the common case) need no copy.
+func (s *sharedResult) own(res *EvaluationResult) *EvaluationResult {
+	if res == &s.res {
+		res = new(EvaluationResult)
+		*res = s.res
 	}
-	out.FlagMetadata = copyMetadata(out.FlagMetadata, p.deepMeta)
-	return out
+	if s.copyValue {
+		res.Value = deepCopyJSON(res.Value)
+	}
+	res.FlagMetadata = copyMetadata(res.FlagMetadata, s.deepMeta)
+	return res
 }
 
 // isContainer reports whether a JSON value is an object or array: one a
@@ -372,6 +378,9 @@ func hasContainer(md map[string]interface{}) bool {
 // copyMetadata returns a copy of a metadata map (nil for nil): shallow when
 // its values are primitives, deep when it has nested ones (hasContainer).
 func copyMetadata(md map[string]interface{}, deep bool) map[string]interface{} {
+	if md == nil {
+		return nil
+	}
 	if deep {
 		return deepCopyJSON(md).(map[string]interface{})
 	}
@@ -383,18 +392,18 @@ func copyMetadata(md map[string]interface{}, deep bool) map[string]interface{} {
 // caller, who may modify it.
 func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	snap := &cacheSnapshot{
-		preEvaluated:   make(map[string]*preEvaluatedFlag),
+		preEvaluated:   make(map[string]*sharedResult),
 		requiredCtxKey: make(map[string]*contextPlan),
 		flagIndex:      make(map[string]uint32),
 		loaded:         true,
 	}
 
 	if result.PreEvaluated != nil {
-		snap.preEvaluated = make(map[string]*preEvaluatedFlag, len(result.PreEvaluated))
+		snap.preEvaluated = make(map[string]*sharedResult, len(result.PreEvaluated))
 		for key, r := range result.PreEvaluated {
 			// In place: the returned UpdateStateResult reports the same reasons.
 			r.Reason = publicReason(r.Reason)
-			p := &preEvaluatedFlag{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
+			p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
 			if p.copyValue {
 				p.res.Value = deepCopyJSON(r.Value)
 			}
@@ -437,6 +446,9 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 			snap.notFoundMeta = map[string]interface{}{}
 		}
 		snap.notFoundMeta[k] = v
+	}
+	if snap.notFoundMeta != nil {
+		snap.notFound = &sharedResult{deepMeta: hasContainer(snap.notFoundMeta)}
 	}
 
 	return snap

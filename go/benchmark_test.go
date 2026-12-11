@@ -431,6 +431,29 @@ func BenchmarkE12_UnknownFlag(b *testing.B) {
 				}
 			})
 		}
+		// With flag-set metadata, which a FLAG_NOT_FOUND result carries: a
+		// copy for EvaluateFlag and the flagd-api, none for the typed methods.
+		if _, err := e.UpdateState(`{"metadata": {"flagSetId": "set-1", "version": "v1"}, "flags": {}}`); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(m.name+"/metadata/EvaluateFlag", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e.EvaluateFlag("nonexistent", smallCtx)
+			}
+		})
+		b.Run(m.name+"/metadata/EvaluateBool", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e.EvaluateBool("nonexistent", smallCtx, false)
+			}
+		})
+		b.Run(m.name+"/metadata/ResolveBooleanValue", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e.ResolveBooleanValue(context.Background(), "nonexistent", smallCtx)
+			}
+		})
 	}
 }
 

@@ -14,8 +14,8 @@ import (
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
 	res, shared, err := e.evaluateFlagInto(flagKey, ctx, nil)
 	if shared != nil {
-		// Answered from the snapshot: hand out a copy, never the cached result.
-		return shared.copyResult(), nil
+		// Answered from the snapshot: hand out copies, never what it holds.
+		return shared.own(res), nil
 	}
 	return res, err
 }
@@ -77,11 +77,12 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 
 // evaluateFlagInto evaluates a flag. A result produced by WASM is written to
 // out (allocated when nil), so a caller that only reads the result can keep
-// it on its stack. A static or disabled flag is answered with the snapshot's
-// cached result, which is shared and read-only: shared is then its cache
-// entry, and callers that hand the result out copy it (copyResult). With a
-// nil shared the result, its Value and its FlagMetadata are the caller's.
-func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *preEvaluatedFlag, err error) {
+// it on its stack. Results answered on the host are the snapshot's in whole
+// (the cached result of a static or disabled flag) or in part (the metadata
+// of FLAG_NOT_FOUND), and read-only: shared then says which, and callers
+// that hand the result out copy those parts (sharedResult.own). With a nil
+// shared the result, its Value and its FlagMetadata are the caller's.
+func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, err error) {
 	// Load caches atomically (lock-free)
 	snap := e.cache.Load()
 
@@ -96,11 +97,11 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	if snap.cacheFlags != nil {
 		var ok bool
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
-			return flagNotFound(snap, flagKey, out), nil, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, nil
 		}
 	} else if _, ok := snap.flagIndex[flagKey]; !ok {
 		// Stateful mode: every flag of the configuration has an index.
-		return flagNotFound(snap, flagKey, out), nil, nil
+		return flagNotFound(snap, flagKey, out), snap.notFound, nil
 	}
 
 	// Acquire an instance of the snapshot's generation. If an UpdateState
@@ -130,7 +131,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		}
 		if _, ok := snap.flagIndex[flagKey]; !ok {
 			e.pool.put(inst)
-			return flagNotFound(snap, flagKey, out), nil, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, nil
 		}
 	}
 	// A trapped instance is retired here, never pooled.
@@ -171,7 +172,8 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 
 // flagNotFound is the ERROR/FLAG_NOT_FOUND result of the core for a flag that is
 // not in the configuration, written to out (allocated when nil). Its
-// FlagMetadata is a copy of the snapshot's. Before the first configuration
+// FlagMetadata is the snapshot's shared map (snap.notFound says how to copy
+// it). Before the first configuration
 // it is the core's error for an evaluation without state.
 func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *EvaluationResult {
 	if out == nil {
@@ -184,7 +186,7 @@ func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *E
 	}
 	*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,
 		ErrorMessage: "Flag '" + flagKey + "' not found in configuration",
-		FlagMetadata: copyMetadata(snap.notFoundMeta, snap.deepSetMeta)}
+		FlagMetadata: snap.notFoundMeta}
 	return out
 }
 
