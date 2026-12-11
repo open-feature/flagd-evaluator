@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 )
 
@@ -69,7 +68,7 @@ func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) 
 // FlagSetMetadata returns a copy of the flag-set (top-level) metadata of the
 // current configuration (flagd-api). It is never nil.
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
-	md := maps.Clone(e.GetFlagSetMetadata())
+	md := e.GetFlagSetMetadata() // a copy
 	if md == nil {
 		md = map[string]any{}
 	}
@@ -85,7 +84,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// The result is read here only, so it can live on this stack frame; a
 	// fresh result's metadata map is already caller-owned.
 	var buf EvaluationResult
-	res, fresh, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
+	res, shared, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	if werr != nil {
 		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
 	}
@@ -97,7 +96,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		// The core sets FLAG_NOT_FOUND on disabled flags; a disabled flag
 		// resolves successfully and the caller's default applies (testbed
 		// disabled.feature).
-		return nil, "", ReasonDisabled, ownMetadata(res.FlagMetadata, fresh), false, nil
+		return nil, "", ReasonDisabled, ownMetadata(res.FlagMetadata, shared), false, nil
 	case res.ErrorCode != "":
 		md := res.FlagMetadata
 		if md == nil {
@@ -105,7 +104,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 			// (flagd providers spec, Flag Metadata).
 			return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 		}
-		return nil, "", ReasonError, ownMetadata(md, fresh), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+		return nil, "", ReasonError, ownMetadata(md, shared), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 	case res.Variant == "":
 		// No variant (the core's FALLBACK, which the evaluator's results
 		// report as DEFAULT): the flagd-api contract uses ReasonFallback for
@@ -115,16 +114,26 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		if res.ruleReason {
 			reason = res.Reason
 		}
-		return nil, "", reason, ownMetadata(res.FlagMetadata, fresh), false, nil
+		return nil, "", reason, ownMetadata(res.FlagMetadata, shared), false, nil
 	}
-	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, fresh), true, nil
+	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, shared), true, nil
 }
 
 // ownMetadata returns md as a caller-owned, non-nil map without nil values.
-// A fresh map (parsed for this call only) is handed over as is when it
-// already qualifies; anything else is copied (cloneMetadata).
-func ownMetadata(md map[string]any, fresh bool) map[string]any {
-	if !fresh || md == nil {
+// A fresh map (built for this call only) is handed over as is when it
+// already qualifies; the metadata of a shared cached result (shared non-nil)
+// is copied, as is anything else (cloneMetadata).
+func ownMetadata(md map[string]any, shared *preEvaluatedFlag) map[string]any {
+	if shared != nil {
+		out := cloneMetadata(md)
+		if shared.deepMeta {
+			for k, v := range out {
+				out[k] = deepCopyJSON(v)
+			}
+		}
+		return out
+	}
+	if md == nil {
 		return cloneMetadata(md)
 	}
 	for _, v := range md {
