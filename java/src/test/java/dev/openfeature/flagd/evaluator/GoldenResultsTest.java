@@ -74,7 +74,9 @@ class GoldenResultsTest {
                     skipped = true;
                     continue;
                 }
-                evaluator.updateState(new String(Files.readAllBytes(path), StandardCharsets.UTF_8));
+                byte[] bytes = Files.readAllBytes(path);
+                JsonNode definitions = MAPPER.readTree(bytes).path("flags");
+                evaluator.updateState(new String(bytes, StandardCharsets.UTF_8));
                 if (spawned) {
                     // Serve from an instance spawned from the generation's memory copy, not from
                     // the instance that loaded the configuration.
@@ -98,7 +100,10 @@ class GoldenResultsTest {
                         // A resolve rule's own reason, decoded from the binary result's extras.
                         boolean custom = !CORE_REASONS.contains(reason)
                                 || ("FALLBACK".equals(reason) && want.get("variant") != null)
-                                || ("DISABLED".equals(reason) && want.get("variant") != null)
+                                // The core's DISABLED comes from a disabled flag only; any other
+                                // DISABLED is a resolve rule's reason, with or without a variant.
+                                || ("DISABLED".equals(reason)
+                                        && !"DISABLED".equals(definitions.path(key).path("state").asText()))
                                 || ("ERROR".equals(reason) && want.get("errorCode") == null);
                         outcomes.add((custom ? "CUSTOM" : reason) + "/" + want.get("errorCode") + "/"
                                 + (want.get("variant") != null));
@@ -205,6 +210,16 @@ class GoldenResultsTest {
             assertThat(resolved.getVariant()).isNull();
             assertThat(resolved.getErrorCode()).isNull();
             assertThat(resolved.getFlagMetadata().getString("owner")).isEqualTo("a");
+
+            // Proof that the host answered: a sentinel planted in the host cache (the update
+            // result's preEvaluated is the cache's map) comes back; WASM could not produce it.
+            EvaluationResult<Object> sentinel = new EvaluationResult<>();
+            sentinel.setReason("HOST_SENTINEL");
+            update.getPreEvaluated().put("disabled", sentinel);
+            assertThat(evaluator.evaluateFlag(Object.class, "disabled", new MutableContext()).getReason())
+                    .isEqualTo("HOST_SENTINEL");
+            assertThat(evaluator.evaluateFlag(Object.class, "disabled", "{}").getReason())
+                    .isEqualTo("HOST_SENTINEL");
         }
     }
 
@@ -340,6 +355,25 @@ class GoldenResultsTest {
         assertThat(parseError.getErrorCode()).isEqualTo("PARSE_ERROR");
         assertThat(parseError.getFlagMetadata()).isNull();
         assertThat(BinaryResult.hasMessage(error)).isTrue();
+
+        // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
+        int disabledCode = BinaryResult.NO_VARIANT | (3 << 24);
+        EvaluationResult<Object> disabled = BinaryResult.decode(disabledCode, flag);
+        assertThat(disabled.getValue()).isNull();
+        assertThat(disabled.getVariant()).isNull();
+        assertThat(disabled.getReason()).isEqualTo("DISABLED");
+        assertThat(disabled.getErrorCode()).isNull();
+        assertThat(disabled.getErrorMessage()).isNull();
+        assertThat(disabled.getFlagMetadata().getString("team")).isEqualTo("x");
+        assertThat(BinaryResult.hasMessage(disabledCode)).isFalse();
+
+        int invalidContextCode = BinaryResult.NO_VARIANT | (4 << 24) | (5 << 27) | BinaryResult.HAS_MESSAGE;
+        EvaluationResult<Object> invalidContext = BinaryResult.decode(invalidContextCode, flag);
+        assertThat(invalidContext.getValue()).isNull();
+        assertThat(invalidContext.getReason()).isEqualTo("ERROR");
+        assertThat(invalidContext.getErrorCode()).isEqualTo("INVALID_CONTEXT");
+        assertThat(invalidContext.getFlagMetadata()).isNull();
+        assertThat(BinaryResult.hasMessage(invalidContextCode)).isTrue();
 
         assertThat(BinaryResult.<Object>decode(BinaryResult.CACHE_MISS, flag)).isNull();
         assertThat(BinaryResult.<Object>decode(5, flag)).isNull(); // index past the table

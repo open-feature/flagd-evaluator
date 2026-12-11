@@ -289,7 +289,7 @@ public class CompileCacheTests : IDisposable
                     {
                         "missing" => r.ErrorCode == "FLAG_NOT_FOUND",
                         // removed by NextConfig: either still there or not found
-                        "off" => r.Reason == "DISABLED" || r.ErrorCode == "FLAG_NOT_FOUND",
+                        "off" => (r.Reason == "DISABLED" && r.ErrorCode == null) || (r.Reason == "ERROR" && r.ErrorCode == "FLAG_NOT_FOUND"),
                         // either definition, but never a mix: value must match the variant
                         "targeted" => (r.Variant == "granted" && r.Value!.Value.GetBoolean())
                             || (r.Variant == "denied" && !r.Value!.Value.GetBoolean()),

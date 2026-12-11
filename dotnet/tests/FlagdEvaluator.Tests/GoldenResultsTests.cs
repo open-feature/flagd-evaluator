@@ -340,4 +340,34 @@ public class GoldenResultsTests(ITestOutputHelper output)
         var bad = () => BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry, () => "nope");
         bad.Should().Throw<EvaluatorException>();
     }
+
+    [Fact]
+    public void DecodesADisabledResultAndInvalidContext()
+    {
+        var entry = new FlagTableEntry(["off", "on"],
+            [JsonDocument.Parse("false").RootElement.Clone(), JsonDocument.Parse("true").RootElement.Clone()],
+            new Dictionary<string, JsonElement> { ["team"] = JsonDocument.Parse("\"x\"").RootElement.Clone() });
+        Func<string> noMessage = () => throw new InvalidOperationException("no message to read");
+
+        // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
+        var r = BinaryResult.Decode(BinaryResult.NoVariant | (3 << 24), entry, noMessage);
+        r.Reason.Should().Be("DISABLED");
+        r.Value.Should().BeNull();
+        r.Variant.Should().BeEmpty();
+        r.ErrorCode.Should().BeNull();
+        r.ErrorMessage.Should().BeNull();
+        r.IsError.Should().BeFalse();
+        r.FlagMetadata!["team"].GetString().Should().Be("x");
+
+        // INVALID_CONTEXT is error code 5, with its message and no metadata.
+        r = BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (5 << 27) | BinaryResult.HasMessage, entry,
+            () => "too big");
+        r.Reason.Should().Be("ERROR");
+        r.ErrorCode.Should().Be("INVALID_CONTEXT");
+        r.ErrorMessage.Should().Be("too big");
+        r.FlagMetadata.Should().BeNull();
+
+        var unassigned = () => BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (6 << 27), entry, noMessage);
+        unassigned.Should().Throw<EvaluatorException>();
+    }
 }

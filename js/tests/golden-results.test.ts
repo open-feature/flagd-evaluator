@@ -264,6 +264,16 @@ describe("binary evaluation result", () => {
     expect(
       decodeBinaryResult(NO_VARIANT | (4 << 24) | (2 << 27) | HAS_MESSAGE, table[0], message),
     ).toEqual({ value: null, reason: "ERROR", errorCode: "PARSE_ERROR", errorMessage: "boom" });
+    // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
+    expect(decodeBinaryResult(NO_VARIANT | (3 << 24), table[0], message)).toEqual({
+      value: null,
+      reason: "DISABLED",
+      flagMetadata: { team: "x" },
+    });
+    expect(
+      decodeBinaryResult(NO_VARIANT | (4 << 24) | (5 << 27) | HAS_MESSAGE, table[0], message),
+    ).toEqual({ value: null, reason: "ERROR", errorCode: "INVALID_CONTEXT", errorMessage: "boom" });
+    expect(decodeBinaryResult(NO_VARIANT | (4 << 24) | (6 << 27), table[0], message)).toBeUndefined(); // unassigned error
     expect(decodeBinaryResult(0x07ffffff, table[0], message)).toBeUndefined(); // CACHE_MISS
     expect(decodeBinaryResult(5, table[0], message)).toBeUndefined(); // index past the table
   });

@@ -371,5 +371,38 @@ func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
 		if err != nil || value || variant != "" || reason != ReasonDisabled || md["owner"] != "a" {
 			t.Errorf("compileCache=%v: ResolveBooleanValue = %v %q %q %v %v", cache, value, variant, reason, md, err)
 		}
+
+		// Proof that the host answered: a sentinel planted in the host cache
+		// comes back; WASM could not produce it.
+		e.cache.Load().preEvaluated[key] = &sharedResult{res: EvaluationResult{Reason: "HOST_SENTINEL"}}
+		if got, err := e.EvaluateFlag(key, golden.Contexts[1]); err != nil || got.Reason != "HOST_SENTINEL" {
+			t.Errorf("compileCache=%v: not answered from the host cache: %+v %v", cache, got, err)
+		}
+	}
+}
+
+// The binary results the core now returns: a disabled flag evaluated in WASM
+// (no variant, no error, no message, the table metadata) and INVALID_CONTEXT
+// (error code 5, with its message, no metadata).
+func TestDecodeDisabledAndInvalidContext(t *testing.T) {
+	f := newBinaryFlag([]string{"off", "on"}, []interface{}{false, true}, map[string]interface{}{"team": "x"})
+	var r EvaluationResult
+	if !decodeCode(3<<binReasonShift|binNoVariant, "", f, &r) {
+		t.Fatal("disabled rejected")
+	}
+	want := EvaluationResult{Reason: ReasonDisabled, FlagMetadata: map[string]interface{}{"team": "x"}}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("disabled: got %+v, want %+v", r, want)
+	}
+	r = EvaluationResult{}
+	if !decodeCode(4<<binReasonShift|5<<binErrorShift|binNoVariant|binHasMessage, "too big", f, &r) {
+		t.Fatal("INVALID_CONTEXT rejected")
+	}
+	want = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorInvalidContext, ErrorMessage: "too big"}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("INVALID_CONTEXT: got %+v, want %+v", r, want)
+	}
+	if decodeCode(4<<binReasonShift|6<<binErrorShift|binNoVariant, "", f, &r) {
+		t.Fatal("unassigned error code 6 accepted")
 	}
 }
