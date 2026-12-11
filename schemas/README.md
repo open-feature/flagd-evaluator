@@ -12,24 +12,30 @@ against them in strict mode.
 
 ## Version
 
-| File | Upstream commit | Notes |
-|------|-----------------|-------|
-| `flags.json` | `f295aae` (json-schema v0.2.15, 2026-12-10) | Identical to upstream `f295aae`, and to upstream `93e05b7`. |
-| `targeting.json` | `93e05b7` (2026-11-27, flagd-schemas #238, resolve operator) | Does not include upstream `f295aae` (#239, tightened targeting argument validation). |
+| File | Upstream state | Notes |
+|------|----------------|-------|
+| `flags.json` | upstream `main` at `f295aae` (json-schema v0.2.15, 2026-12-10) | Identical to upstream `f295aae` and to `93e05b7`. |
+| `targeting.json` | upstream `main` at `f295aae` plus the unmerged additions of [flagd-schemas#238](https://github.com/open-feature/flagd-schemas/pull/238) (head `93e05b7`) | Keeps the resolve definitions (`resolveRule`, `terminalIfRule`, `terminalFractionalRule`) that #238 adds. Does not include upstream #239 (tightened targeting argument validation), which is on `main`. |
+
+`targeting.json` therefore differs from upstream `main`. Keep these additions locally until #238
+merges. After it merges, re-vendor `targeting.json` from `main` and drop the local-only parts.
 
 ## Local modifications
 
-- `targeting.json` matches upstream `93e05b7` in content, with four wording-only differences: two
+- `targeting.json` matches #238's head `93e05b7` in content, with four wording-only differences: two
   `$comment` strings about ajv strict mode, the description of a fractional bucket `variant`, and
   the description of boolean coercion in rule results. The local copy keeps the older wording.
-- The resolve definitions come from upstream #238, added in #172 (b1ded22).
+- The resolve definitions come from the unmerged upstream #238, added locally in #172 (b1ded22).
+  They are not on upstream `main`.
 - Because of the missing #239, strict mode accepts some targeting arguments that upstream HEAD
   rejects.
 
 ## Updating
 
-1. Pick the upstream commit to vendor. Check the release state with
-   `gh api repos/open-feature/flagd-schemas/commits?path=json/flags.json`.
+1. Pick the upstream commit to vendor. Use `main` for `flags.json`. For `targeting.json`, use
+   `main` unless #238 has merged or you need its additions. Check the state with
+   `gh api repos/open-feature/flagd-schemas/pulls/238 --jq .state` and
+   `gh api repos/open-feature/flagd-schemas/commits?path=json/targeting.json`.
 2. Fetch both files at that commit:
    ```bash
    gh api "repos/open-feature/flagd-schemas/contents/json/flags.json?ref=<sha>" --jq .content | base64 -d > /tmp/flags.json
