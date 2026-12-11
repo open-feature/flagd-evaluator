@@ -1,6 +1,5 @@
 package dev.openfeature.flagd.evaluator;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Map;
 
@@ -72,7 +71,7 @@ public class UpdateStateResult {
      * Gets the pre-evaluated results for static and disabled flags.
      *
      * <p>These flags don't require targeting evaluation, so their results are
-     * computed during {@code updateState()} to allow host-side caching.
+     * computed during {@code updateState()}; the host answers them without calling the module.
      *
      * @return map of flag key to pre-evaluated result, or null if none
      */
@@ -85,10 +84,10 @@ public class UpdateStateResult {
     }
 
     /**
-     * Gets the required context keys per flag for host-side filtering.
+     * Gets the required context keys per flag, used to filter the context on the host.
      *
      * <p>When present for a flag, the host should only serialize these context keys
-     * (plus {@code $flagd.*} enrichment and {@code targetingKey}) before calling evaluate.
+     * before calling evaluate; the module adds {@code $flagd.*} and a default {@code targetingKey}.
      * If a flag is absent from this map, send the full context.
      *
      * @return map of flag key to required context keys, or null if not available

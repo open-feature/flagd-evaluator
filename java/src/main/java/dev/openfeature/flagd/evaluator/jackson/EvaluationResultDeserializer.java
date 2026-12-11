@@ -98,7 +98,7 @@ public class EvaluationResultDeserializer<T> extends JsonDeserializer<Evaluation
         // Deserialize and intern reason
         if (node.has("reason") && !node.get("reason").isNull()) {
             // The core's FALLBACK is reported as DEFAULT, as Java's flagd-core does
-            // (FlagEvaluator.normalizeReason): pre-evaluated and JSON results alike.
+            // (FlagEvaluator.normalizeReason): the pre-evaluated results.
             String reason = node.get("reason").asText();
             result.setReason(intern("FALLBACK".equals(reason) ? "DEFAULT" : reason));
         }

@@ -6,7 +6,6 @@ import run.endive.runtime.Memory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
-import dev.openfeature.flagd.evaluator.jackson.EvaluationContextSerializer;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationResultDeserializer;
 import dev.openfeature.flagd.evaluator.jackson.ImmutableMetadataDeserializer;
 import dev.openfeature.contrib.tools.flagd.api.Evaluator;
@@ -77,7 +76,6 @@ import java.util.concurrent.locks.ReentrantLock;
 public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final EvaluationContextSerializer CONTEXT_SERIALIZER = new EvaluationContextSerializer();
     private static final EvaluationContext EMPTY_CONTEXT = new ImmutableContext();
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -89,7 +87,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Register custom serializers/deserializers with the ObjectMapper
         SimpleModule module = new SimpleModule();
         module.addDeserializer(ImmutableMetadata.class, new ImmutableMetadataDeserializer());
-        module.addSerializer(EvaluationContext.class, CONTEXT_SERIALIZER);
         module.addDeserializer(EvaluationResult.class, new EvaluationResultDeserializer<>());
         OBJECT_MAPPER.registerModule(module);
     }
@@ -204,8 +201,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * every flag with known required keys): everything the hot path needs, in one lookup.
          */
         final Map<String, FlagPlan> plans;
-        /** Variant table entries by flag key; null before the first update. */
-        final Map<String, BinaryResult.Flag> binaryFlags;
         /** Flag-set metadata without internal {@code $} keys, returned with FLAG_NOT_FOUND. */
         final ImmutableMetadata notFoundMetadata;
 
@@ -238,7 +233,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.flagIndices = flagIndices;
             this.flagSetMetadata = flagSetMetadata;
             this.plans = buildPlans(requiredContextKeys, flagIndices, binaryFlags);
-            this.binaryFlags = binaryFlags;
             this.cacheFlags = cacheFlags;
             this.hashes = hashes;
             this.notFoundMetadata = notFoundMetadata;
@@ -691,8 +685,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             inst.memory.write((int) configPtr, configBytes);
             long packedResult = inst.updateStateFunction.apply(configPtr, configBytes.length)[0];
-            int resultPtr = (int) (packedResult >>> 32);
-            int resultLen = (int) (packedResult & 0xFFFFFFFFL);
+            int resultPtr = ptr(packedResult);
+            int resultLen = len(packedResult);
             String resultJson = inst.memory.readString(resultPtr, resultLen);
             inst.deallocFunction.apply(resultPtr, resultLen);
             UpdateStateResult result = OBJECT_MAPPER.readValue(resultJson, UpdateStateResult.class);
@@ -757,8 +751,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private static Map<String, BinaryResult.Flag> readVariantTable(WasmInstance inst) throws EvaluatorException {
         try {
             long packed = inst.variantTableFunction.apply()[0];
-            int ptr = (int) (packed >>> 32);
-            int len = (int) (packed & 0xFFFFFFFFL);
+            int ptr = ptr(packed);
+            int len = len(packed);
             byte[] bytes = inst.memory.readBytes(ptr, len);
             inst.deallocFunction.apply(ptr, len);
             JsonNode table = OBJECT_MAPPER.readTree(bytes);
@@ -905,11 +899,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return result;
     }
 
+    /** The pointer in the upper 32 bits of a packed {@code (ptr << 32) | len} export result. */
+    private static int ptr(long packed) {
+        return (int) (packed >>> 32);
+    }
+
+    /** The length in the lower 32 bits of a packed export result. */
+    private static int len(long packed) {
+        return (int) (packed & 0xFFFFFFFFL);
+    }
+
     /** The message of the last binary result: a module-owned buffer, not freed. */
     private static String readBinaryMessage(WasmInstance inst) {
         long packed = inst.binaryMessageFunction.apply()[0];
-        int ptr = (int) (packed >>> 32);
-        int len = (int) (packed & 0xFFFFFFFFL);
+        int ptr = ptr(packed);
+        int len = len(packed);
         return new String(readInto(inst, ptr, len), 0, len, StandardCharsets.UTF_8);
     }
 
@@ -1080,8 +1084,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             try {
                 inst.memory.write((int) configPtr, configBytes);
                 long packed = inst.prepareFlagsFunction.apply(configPtr, configBytes.length)[0];
-                int resultPtr = (int) (packed >>> 32);
-                int resultLen = (int) (packed & 0xFFFFFFFFL);
+                int resultPtr = ptr(packed);
+                int resultLen = len(packed);
                 byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
                 inst.deallocFunction.apply(resultPtr, resultLen);
                 prepared = OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
@@ -1177,8 +1181,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Writes the context into the instance's WASM context buffer, enriched on the host: filtered
-     * to the flag's required keys when they are known, else in full.
+     * Writes the context into the instance's WASM context buffer: filtered to the flag's
+     * required keys when they are known, else in full. The module adds {@code $flagd} and a
+     * default {@code targetingKey}.
      *
      * @return the context length in bytes
      */
@@ -1417,11 +1422,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     private UpdateStateResult updateStateAndHandleErrors(String flagConfigurationJson) throws FlagStoreException {
         try {
-            UpdateStateResult result = updateState(flagConfigurationJson);
-            if (!result.isSuccess()) {
-                throw new FlagStoreException(result.getError() != null ? result.getError() : "Failed to set flags");
-            }
-            return result;
+            return updateState(flagConfigurationJson);
         } catch (EvaluatorException e) {
             throw new FlagStoreException(e.getMessage(), e);
         }

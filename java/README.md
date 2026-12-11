@@ -40,20 +40,13 @@ import dev.openfeature.flagd.evaluator.UpdateStateResult;
 import dev.openfeature.sdk.MutableContext;
 
 try (FlagEvaluator evaluator = new FlagEvaluator()) {
-    UpdateStateResult update = evaluator.updateState("""
-        {
-          "flags": {
-            "premium-feature": {
-              "state": "ENABLED",
-              "defaultVariant": "standard",
-              "variants": { "standard": false, "premium": true },
-              "targeting": {
-                "if": [{ "==": [{ "var": "email" }, "premium@example.com"] }, "premium", null]
-              }
-            }
-          }
-        }
-        """);
+    UpdateStateResult update = evaluator.updateState(
+        "{\"flags\": {\"premium-feature\": {"
+        + "\"state\": \"ENABLED\","
+        + "\"defaultVariant\": \"standard\","
+        + "\"variants\": {\"standard\": false, \"premium\": true},"
+        + "\"targeting\": {\"if\": [{\"==\": [{\"var\": \"email\"}, \"premium@example.com\"]}, \"premium\", null]}"
+        + "}}}");
     System.out.println("Changed: " + update.getChangedFlags());
 
     EvaluationResult<Boolean> result = evaluator.evaluateFlag(Boolean.class, "premium-feature",
@@ -229,6 +222,9 @@ cd java
 The build runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh), copies the module into the
 classes, compiles it with the `endive-compiler-maven-plugin` (bytecode plus Redline native code),
 compiles the Java sources, runs the tests and packages the jar.
+
+To reuse an already built module (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`) and
+skip the cargo build, pass `-Dexec.skip=true`.
 
 Notable tests: `GoldenResultsTest` compares every result with the core's golden results
 (`tests/fixtures/evaluation-golden.jsonl`, see

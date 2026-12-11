@@ -1,6 +1,5 @@
 package dev.openfeature.flagd.evaluator;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
 import dev.openfeature.sdk.ImmutableMetadata;
 
 import java.util.Map;
