@@ -13,8 +13,8 @@ var wasmBytes []byte
 
 // Pre-allocated buffer sizes matching Java implementation
 const (
-	maxContextSize = 1024 * 1024        // 1MB
-	maxConfigSize  = 100 * 1024 * 1024  // 100MB
+	maxContextSize = 1024 * 1024       // 1MB
+	maxConfigSize  = 100 * 1024 * 1024 // 100MB
 )
 
 // unpackPtrLen unpacks a u64 return value into pointer (upper 32) and length (lower 32).

@@ -269,6 +269,12 @@ contexts. The results are identical except:
   `NewJSON` returns empty metadata.
 - **Other errors** carry the flag-set metadata only (same spec text); `NewJSON` returns the
   flag's merged metadata.
+- **Arithmetic on a missing context value.** `+ - * / %` on a value the context lacks: the core
+  takes `null` as 0 (JSON Logic); `NewJSON` fails the flag with `PARSE_ERROR`. The testbed
+  scenarios always set the values.
+- **The `resolve` operator.** It is in the flagd custom operations spec (testbed `@resolve`
+  scenarios) but not in flagd/core v0.19.3, whose `NewJSON` fails those flags; the core resolves
+  them.
 - **No `targetingKey` in the context.** The core injects `targetingKey: ""`, so a rule reading
   `{"var": "targetingKey"}` (e.g. `fractional`) sees `""` instead of `null`. Open question, not
   covered by the testbed.

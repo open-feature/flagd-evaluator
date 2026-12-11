@@ -285,5 +285,3 @@ func TestConfigAcceptance(t *testing.T) {
 		}
 	}
 }
-
-var _ = fmt.Sprint
