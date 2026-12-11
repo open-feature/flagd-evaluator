@@ -29,8 +29,8 @@
 //!
 //! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
 //!
-//! The WASM module is built with `panic = "abort"`: a panic is a trap that fails the call, and
-//! the host retires the instance. Nothing catches a panic, so exports return errors instead.
+//! The WASM module is built with `panic = "abort"`: a panic is a trap that fails the call, and the
+//! host retires the instance. In the WASM module nothing catches a panic, so exports return errors.
 
 // Provide a custom getrandom backend for WASM so ahash's runtime-rng feature
 // (which XORs a runtime-random value into the compile-time seed) doesn't panic.
