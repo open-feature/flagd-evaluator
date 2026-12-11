@@ -71,7 +71,11 @@ func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) 
 // never nil (empty before the first successful UpdateState), and only a
 // successful UpdateState replaces it.
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
-	snap := e.cache.Load()
+	return flagSetMetadataOf(e.cache.Load())
+}
+
+// flagSetMetadataOf is FlagSetMetadata for a given snapshot.
+func flagSetMetadataOf(snap *cacheSnapshot) map[string]any {
 	if snap == nil || snap.notFoundMeta == nil {
 		return map[string]any{}
 	}
@@ -87,9 +91,9 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// The result is read here only, so it can live on this stack frame; a
 	// fresh result's metadata map is already caller-owned.
 	var buf EvaluationResult
-	res, shared, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
+	res, shared, snap, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	if werr != nil {
-		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
+		return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(ErrorGeneral, werr.Error())
 	}
 	// Reasons never decide the outcome on their own: a targeting rule's
 	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
@@ -100,7 +104,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		if md == nil {
 			// "erroneous flags return the metadata of the associated flag set"
 			// (flagd providers spec, Flag Metadata).
-			return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+			return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 		}
 		return nil, "", ReasonError, ownMetadata(md, shared), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 	case res.Variant == "":

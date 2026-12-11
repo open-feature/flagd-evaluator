@@ -74,6 +74,26 @@ class UpdateResultContractTest {
 
     @ParameterizedTest(name = "compileCache={0}")
     @CsvSource({"false", "true"})
+    @SuppressWarnings("unchecked")
+    void nestedMetadataIsReadOnlyToo(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder()
+                .compileCache(compileCache)
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .build()) {
+            evaluator.updateState("{\"metadata\": {\"tags\": {\"team\": \"a\"}, \"list\": [1, {\"x\": 2}]},"
+                    + " \"flags\": {}}");
+            Map<String, Object> tags = (Map<String, Object>) evaluator.getFlagSetMetadata().get("tags");
+            assertThatThrownBy(() -> tags.put("team", "x")).isInstanceOf(UnsupportedOperationException.class);
+            List<Object> list = (List<Object>) evaluator.getFlagSetMetadata().get("list");
+            assertThatThrownBy(() -> list.add(3)).isInstanceOf(UnsupportedOperationException.class);
+            assertThatThrownBy(() -> ((Map<String, Object>) list.get(1)).put("x", 9))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            assertThat(evaluator.getFlagSetMetadata().get("tags")).isEqualTo(Map.of("team", "a"));
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
     void setFlagsAndGetChangedKeysReturnsAList(boolean compileCache) throws Exception {
         try (FlagEvaluator evaluator = evaluator(compileCache)) {
             assertThat(evaluator.setFlagsAndGetChangedKeys(CONFIG)).containsExactlyInAnyOrder("static", "targeted");

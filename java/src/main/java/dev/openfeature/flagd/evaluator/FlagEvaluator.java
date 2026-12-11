@@ -733,7 +733,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 notFoundMetadata(flagSetMeta), binaryFlags);
     }
 
-    /** The flag-set metadata without {@code $} keys, unmodifiable (empty when there is none). */
+    /**
+     * The flag-set metadata without {@code $} keys, unmodifiable all the way down: nested objects
+     * and arrays (which permissive validation lets through) are frozen copies too. Empty when there
+     * is none.
+     */
     private static Map<String, Object> visibleMetadata(Map<String, Object> flagSetMetadata) {
         if (flagSetMetadata == null || flagSetMetadata.isEmpty()) {
             return Collections.emptyMap();
@@ -741,10 +745,29 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, Object> visible = new HashMap<>();
         for (Map.Entry<String, Object> e : flagSetMetadata.entrySet()) {
             if (!e.getKey().startsWith("$")) {
-                visible.put(e.getKey(), e.getValue());
+                visible.put(e.getKey(), frozen(e.getValue()));
             }
         }
         return visible.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(visible);
+    }
+
+    /** An unmodifiable deep copy of a JSON value (maps and lists; scalars are immutable). */
+    private static Object frozen(Object value) {
+        if (value instanceof Map) {
+            Map<String, Object> copy = new HashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet()) {
+                copy.put(String.valueOf(e.getKey()), frozen(e.getValue()));
+            }
+            return Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof List) {
+            List<Object> copy = new ArrayList<>();
+            for (Object item : (List<?>) value) {
+                copy.add(frozen(item));
+            }
+            return Collections.unmodifiableList(copy);
+        }
+        return value;
     }
 
     /** The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without {@code $} keys. */
@@ -1143,6 +1166,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                         f.getHash().longValue(), f.getPayload().getBytes(StandardCharsets.UTF_8), binary));
             }
         }
+
+        // Compile-cache instances hold no flag table: no index-based calls, whatever the module sends.
+        prepared.setFlagIndices(null);
 
         long gen = oldGen.id + 1;
         CacheSnapshot base;
