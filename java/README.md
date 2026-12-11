@@ -262,14 +262,12 @@ java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
 | JMH class | What it measures |
 |---|---|
 | `ComparisonBenchmark` | Unified scenarios U1-U7 and L1, this evaluator vs flagd-core, via the flagd-api `Evaluator` interface |
-| `EvaluationBenchmark` | Evaluation scenarios E3, E6, E7, E10, E11 |
-| `ContextSizeBenchmark` | Effect of context size on evaluation |
+| `EvaluationBenchmark` | Disabled and missing flags, E10 and E11 |
+| `ContextSizeBenchmark` | Effect of context size and targeting complexity on evaluation, E1-E7 |
 | `MixedContextBenchmark` | A rule reading scalars, a nested path and an array from a larger context |
 | `OperatorBenchmark` | Custom operators (fractional, sem_ver, starts_with, ends_with), O1-O6 |
 | `StateManagementBenchmark` | `updateState()` cost |
-| `ConcurrencyBenchmark` | Concurrent evaluation, C1-C6 |
-| `ConcurrencyJmhBenchmark` | Throughput ceiling under contention, C7-C10 |
-| `ConcurrentFlagEvaluatorBenchmark` | Thread scaling (1/2/4/8), read/write contention |
+| `ConcurrencyBenchmark` | One evaluator shared by 1-16 threads, with read/write contention, C1-C10; sweep the instance pool with `-p poolSize=1,4,16` |
 
 ## License
 
