@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using BenchmarkDotNet.Attributes;
 using Wasmtime;
@@ -33,7 +32,6 @@ public class BoundaryBreakdownBenchmarks
     private int _code;
     private Eval.FlagTableEntry _entry = null!;
     private readonly Func<string> _noMessage = () => "";
-    private BlockingCollection<object> _pool = null!;
     private Eval.InstancePool _instancePool = null!;
 
     [GlobalSetup]
@@ -76,9 +74,6 @@ public class BoundaryBreakdownBenchmarks
         var first = Eval.WasmInstance.Create(_runtime, false, false);
         _instancePool = new Eval.InstancePool(first.CaptureSnapshot(0, null),
             s => Eval.WasmInstance.Spawn(_runtime, s, false), 1, 1, TimeSpan.FromSeconds(60), first);
-
-        _pool = new BlockingCollection<object>(4);
-        for (int i = 0; i < 4; i++) _pool.Add(new object());
     }
 
     private Eval.ContextFilter _required = null!;
@@ -161,16 +156,7 @@ public class BoundaryBreakdownBenchmarks
     [Benchmark]
     public Eval.EvaluationResult Step4_Decode() => Eval.BinaryResult.Decode(_code, _entry, _noMessage);
 
-    /// <summary>Step 6 before: BlockingCollection Take + Add, uncontended.</summary>
-    [Benchmark]
-    public object Step6_PoolTakeAdd()
-    {
-        var o = _pool.Take();
-        _pool.Add(o);
-        return o;
-    }
-
-    /// <summary>Step 6 after: InstancePool Take + Return, uncontended.</summary>
+    /// <summary>Step 6: InstancePool Take + Return, uncontended.</summary>
     [Benchmark]
     public object Step6_InstancePoolTakeReturn()
     {

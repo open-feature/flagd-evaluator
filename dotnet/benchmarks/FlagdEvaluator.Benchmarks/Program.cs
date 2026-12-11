@@ -38,8 +38,6 @@ public class Program
 
         BenchmarkSwitcher
             .FromTypes([
-                typeof(EvaluationBenchmarks),
-                typeof(ConcurrencyBenchmarks),
                 typeof(ComparisonBenchmarks),
                 typeof(ComparisonLoadBenchmarks),
                 typeof(BoundaryBreakdownBenchmarks),
