@@ -49,9 +49,9 @@ class TestOptimizations:
                 }
             }
         })
-        # Pre-evaluated cache should contain static flags
-        assert "preEvaluated" in result
-        assert "staticFlag" in result["preEvaluated"]
+        # The pre-evaluated host cache contains static flags
+        assert set(result) == {"success", "error", "changedFlags"}
+        assert "staticFlag" in evaluator._pre_evaluated
 
         # Evaluation should still return correct value
         value = evaluator.evaluate_bool("staticFlag", {}, False)
@@ -77,10 +77,8 @@ class TestOptimizations:
                 }
             }
         })
-        assert "requiredContextKeys" in result
-        assert "targetedFlag" in result["requiredContextKeys"]
-        keys = result["requiredContextKeys"]["targetedFlag"]
-        assert "tier" in keys
+        assert result["success"]
+        assert "tier" in evaluator._required_context_keys["targetedFlag"]
         evaluator.close()
 
     def test_flag_indices(self):
@@ -107,7 +105,8 @@ class TestOptimizations:
                 },
             }
         })
-        assert "flagIndices" in result
+        assert result["success"]
+        assert set(evaluator._flag_indices) == {"flag1", "flag2"}
         evaluator.close()
 
     def test_close(self):
@@ -618,7 +617,8 @@ class TestBinaryResult:
                 },
             }
         })
-        assert response["preEvaluated"]["static"]["reason"] == "DEFAULT"
+        assert response["success"], response
+        assert golden_evaluator._pre_evaluated["static"]["reason"] == "DEFAULT"
         assert golden_evaluator.evaluate("static", {}) == {
             "value": None, "reason": "DEFAULT", "flagMetadata": {"team": "a"},
         }

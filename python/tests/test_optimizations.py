@@ -7,7 +7,7 @@ import time
 
 
 def test_update_state_returns_pre_evaluated():
-    """Static/disabled flags should appear in preEvaluated response."""
+    """Static/disabled flags are pre-evaluated into the host cache."""
     from flagd_evaluator import FlagEvaluator
 
     evaluator = FlagEvaluator()
@@ -39,8 +39,7 @@ def test_update_state_returns_pre_evaluated():
     }))
 
     assert result["success"] is True
-    pre_evaluated = result.get("preEvaluated", {})
-    assert pre_evaluated is not None
+    pre_evaluated = evaluator._host_caches()["preEvaluated"]
 
     # Static flag should be pre-evaluated
     assert "staticFlag" in pre_evaluated
@@ -117,7 +116,7 @@ def test_disabled_flag_bool_returns_default():
 
 
 def test_update_state_returns_required_context_keys():
-    """Targeted flags should have requiredContextKeys in the response."""
+    """Targeted flags have required context keys in the host cache."""
     from flagd_evaluator import FlagEvaluator
 
     evaluator = FlagEvaluator()
@@ -139,8 +138,7 @@ def test_update_state_returns_required_context_keys():
     }))
 
     assert result["success"] is True
-    req_keys = result.get("requiredContextKeys", {})
-    assert req_keys is not None
+    req_keys = evaluator._host_caches()["requiredContextKeys"]
     assert "targetedFlag" in req_keys
     keys_list = req_keys["targetedFlag"]
     assert "role" in keys_list
@@ -148,7 +146,7 @@ def test_update_state_returns_required_context_keys():
 
 
 def test_update_state_returns_flag_indices():
-    """All flags should have numeric indices in the response."""
+    """All flags have numeric indices in the host cache."""
     from flagd_evaluator import FlagEvaluator
 
     evaluator = FlagEvaluator()
@@ -168,8 +166,7 @@ def test_update_state_returns_flag_indices():
     }))
 
     assert result["success"] is True
-    indices = result.get("flagIndices", {})
-    assert indices is not None
+    indices = evaluator._host_caches()["flagIndices"]
     # Indices are assigned in sorted order
     assert indices["flagA"] == 0
     assert indices["flagB"] == 1
@@ -421,7 +418,8 @@ def test_static_flags_not_in_required_context_keys():
         }
     }))
 
-    req_keys = result.get("requiredContextKeys", {})
+    assert result["success"] is True
+    req_keys = evaluator._host_caches()["requiredContextKeys"]
     # Static flags should not appear in required context keys
     assert "staticFlag" not in req_keys
     # Targeted flags should
@@ -524,14 +522,15 @@ def test_update_state_returns_flag_set_metadata():
         },
     }
     result = evaluator.update_state(json.dumps(config))
-    meta = result["flagSetMetadata"]
+    assert set(result) == {"success", "error", "changedFlags"}
+    meta = evaluator.get_flag_set_metadata()
     assert meta["flagSet"] == "my-flag-set"
     assert meta["version"] == "1.0.0"
     assert meta["environment"] == "production"
 
 
 def test_update_state_no_flag_set_metadata_when_absent():
-    """update_state does not include flag_set_metadata when the config has no top-level 'metadata'."""
+    """The flag-set metadata is empty when the config has no top-level 'metadata'."""
     from flagd_evaluator import FlagEvaluator
     evaluator = FlagEvaluator()
     config = {
@@ -545,7 +544,7 @@ def test_update_state_no_flag_set_metadata_when_absent():
     }
     result = evaluator.update_state(json.dumps(config))
     assert result["success"] is True
-    assert result.get("flagSetMetadata") is None
+    assert evaluator.get_flag_set_metadata() == {}
 
 
 def test_get_flag_set_metadata_returns_cached_value():

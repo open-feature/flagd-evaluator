@@ -22,20 +22,17 @@ class EvaluationResult(TypedDict):
     flagMetadata: NotRequired[dict[str, Any]]
 
 @type_check_only
-class UpdateStateResponse(TypedDict):
-    """Response of `FlagEvaluator.update_state()`.
+class UpdateStateResult(TypedDict):
+    """Result of `FlagEvaluator.update_state()`.
 
-    A rejected configuration is reported here, not raised: `success` is False
-    and `error` holds the message.
+    A rejected configuration is reported here, not raised: `success` is False,
+    `error` holds the message and `changedFlags` is empty. The flag-set
+    metadata is read with `get_flag_set_metadata()`.
     """
 
     success: bool
-    error: NotRequired[str]
-    changedFlags: NotRequired[list[str]]
-    preEvaluated: NotRequired[dict[str, EvaluationResult]]
-    requiredContextKeys: NotRequired[dict[str, list[str]]]
-    flagIndices: NotRequired[dict[str, int]]
-    flagSetMetadata: NotRequired[dict[str, Any]]
+    error: str | None
+    changedFlags: list[str]
 
 @type_check_only
 class TargetingResult(TypedDict):
@@ -73,7 +70,7 @@ class FlagEvaluator:
         """
         ...
 
-    def update_state(self, config: str) -> UpdateStateResponse:
+    def update_state(self, config: str) -> UpdateStateResult:
         """
         Update the flag configuration state.
 
@@ -82,10 +79,10 @@ class FlagEvaluator:
                 starting with `{` is read as JSON, anything else as YAML.
 
         Returns:
-            Update response with the changed flag keys, pre-evaluated results,
-            required context keys and flag indices. An invalid configuration
-            does not raise: `success` is False and `error` holds the message,
-            so check `success`.
+            `success`, `error` (None on success) and `changedFlags`. An invalid
+            configuration does not raise: `success` is False, `error` holds the
+            message and the current configuration keeps serving, so check
+            `success`.
 
         Raises:
             ValueError: If the YAML cannot be parsed
@@ -176,10 +173,12 @@ class FlagEvaluator:
 
     def get_flag_set_metadata(self) -> dict[str, Any]:
         """
-        Get the flag-set level metadata from the most recent update_state() call.
+        Get the flag-set metadata of the current configuration.
 
         Returns:
-            Dict containing flag-set metadata, or empty dict if not present.
+            A copy of the flag-set metadata without `$`-prefixed keys: empty
+            before the first successful update_state(), and replaced only by a
+            successful one.
         """
         ...
 

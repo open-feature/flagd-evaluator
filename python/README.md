@@ -6,7 +6,7 @@ provides the module `flagd_evaluator`, a native extension built with [PyO3](http
 no WASM runtime.
 
 The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same methods,
-signatures and results as `FlagEvaluator` (the tests run against both), except that there is no `get_flag_set_metadata`. It
+signatures and results as `FlagEvaluator` (the tests run against both). It
 runs the shared `flagd_evaluator.wasm` on [wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
 It is not part of the package: it exists for the WASM tests and the benchmark comparison.
 
@@ -41,10 +41,10 @@ schema; permissive validation accepts them.
 
 | Method | Returns |
 |--------|---------|
-| `update_state(config: str)` | The `update_state` response as a dict (`success`, `error`, `changedFlags`, `preEvaluated`, `requiredContextKeys`, `flagIndices`, `flagSetMetadata`). `config` is JSON or YAML text (JSON when it starts with `{`). An invalid configuration does not raise: `success` is `False` and `error` holds the message. Only YAML that cannot be parsed raises `ValueError`. |
+| `update_state(config: str)` | The `update_state` response as a dict (`success`, `error`, `changedFlags`). `config` is JSON or YAML text (JSON when it starts with `{`). An invalid configuration does not raise: `success` is `False` and `error` holds the message. Only YAML that cannot be parsed raises `ValueError`. |
 | `evaluate(flag_key, context: dict)` | The result dict: `value`, `reason` and, when set, `variant`, `errorCode`, `errorMessage`, `flagMetadata`. Errors (unknown flag, rule errors) are results, not exceptions. |
 | `evaluate_bool` / `evaluate_string` / `evaluate_int` / `evaluate_float` `(flag_key, context, default_value)` | The value, or `default_value` when the result has an error or a value of another type. |
-| `get_flag_set_metadata()` | The flag-set metadata of the last `update_state`. |
+| `get_flag_set_metadata()` | A copy of the flag-set metadata of the last successful `update_state`, without `$`-prefixed keys (`{}` before the first). |
 
 `reason` is the core's reason, except that the core's `FALLBACK` (no variant, no value) is
 reported as `DEFAULT`. A `resolve` rule's reason is passed through as is, even when spelled like
