@@ -229,7 +229,7 @@ that is only active outside the timed loops.
 cd java
 ./mvnw -DskipTests package
 java -jar target/benchmarks.jar                              # all benchmarks
-java -jar target/benchmarks.jar ConcurrentFlagEvaluatorBenchmark  # concurrent only
+java -jar target/benchmarks.jar ConcurrencyBenchmark  # concurrent only
 java -jar target/benchmarks.jar -prof gc                     # with GC profiling
 ```
 
