@@ -9,8 +9,8 @@
 //! - [`prepare_flags`]: validates and parses a configuration once and returns
 //!   the payloads and hashes plus the usual host caches (pre-evaluated
 //!   results, required context keys, flag-set metadata).
-//! - [`eval_cached`]: evaluates a cached flag, or reports a miss.
-//! - [`eval_compile`]: compiles a payload, caches it, evaluates it.
+//! - [`eval_cached_bin`]: evaluates a cached flag, or reports a miss.
+//! - [`eval_compile_bin`]: compiles a payload, caches it, evaluates it.
 //! - [`clear_cache`]: drops every cached flag (on configuration change).
 //!
 //! The hash covers everything evaluation reads, so a stale hit is impossible.
@@ -201,14 +201,9 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     }
 }
 
-/// A compiled flag with its binary result plan.
-struct CachedFlag {
-    flag: FeatureFlag,
-    plan: BinaryPlan,
-}
-
 struct Cache {
-    flags: HashMap<u64, Arc<CachedFlag>>,
+    /// The binary result plan of each compiled flag, by payload hash.
+    flags: HashMap<u64, Arc<BinaryPlan>>,
     evaluator: FlagEvaluator,
 }
 
@@ -219,21 +214,9 @@ thread_local! {
     });
 }
 
-/// Evaluates the cached flag `hash`, or `None` on a miss.
-pub fn eval_cached(hash: u64, context: &str) -> Option<EvaluationResult> {
-    CACHE.with(|c| {
-        let c = c.borrow();
-        let cached = c.flags.get(&hash)?.clone();
-        let key = cached.flag.key.as_deref().unwrap_or("");
-        Some(
-            c.evaluator
-                .evaluate_detached_str(&cached.flag, key, context),
-        )
-    })
-}
-
-/// [`eval_cached`] as a binary result (see [`crate::binary_result`]), the
-/// context always enriched with `$flagd.timestamp` = `timestamp` (see
+/// Evaluates the cached flag `hash` as a binary result (see
+/// [`crate::binary_result`]), or `None` on a miss. The context is always
+/// enriched with `$flagd.timestamp` = `timestamp` (see
 /// `FlagEvaluator::evaluate_flag_by_index_bin`).
 pub fn eval_cached_bin(hash: u64, context: &str, timestamp: i64) -> Option<BinaryResult> {
     let mut message = String::new();
@@ -250,29 +233,17 @@ pub(crate) fn eval_cached_into(
 ) -> Option<u32> {
     CACHE.with(|c| {
         let c = c.borrow();
-        let cached = c.flags.get(&hash)?;
+        let plan = c.flags.get(&hash)?;
         Some(
             c.evaluator
-                .evaluate_plan_into(&cached.plan, context, timestamp, message),
+                .evaluate_plan_into(plan, context, timestamp, message),
         )
     })
 }
 
-/// Compiles the flag `payload`, caches it under `hash` and evaluates it.
-pub fn eval_compile(hash: u64, payload: &str, context: &str) -> EvaluationResult {
-    match compile(hash, payload) {
-        Ok(cached) => CACHE.with(|c| {
-            let key = cached.flag.key.as_deref().unwrap_or("");
-            c.borrow()
-                .evaluator
-                .evaluate_detached_str(&cached.flag, key, context)
-        }),
-        Err(e) => e,
-    }
-}
-
-/// [`eval_compile`] as a binary result (see [`crate::binary_result`]), the
-/// context always enriched as in [`eval_cached_bin`].
+/// Compiles the flag `payload`, caches it under `hash` and evaluates it as a
+/// binary result (see [`crate::binary_result`]), the context always enriched
+/// as in [`eval_cached_bin`].
 pub fn eval_compile_bin(hash: u64, payload: &str, context: &str, timestamp: i64) -> BinaryResult {
     let mut message = String::new();
     let code = eval_compile_into(hash, payload, context, timestamp, &mut message);
@@ -288,10 +259,10 @@ pub(crate) fn eval_compile_into(
     message: &mut String,
 ) -> u32 {
     match compile(hash, payload) {
-        Ok(cached) => CACHE.with(|c| {
+        Ok(plan) => CACHE.with(|c| {
             c.borrow()
                 .evaluator
-                .evaluate_plan_into(&cached.plan, context, timestamp, message)
+                .evaluate_plan_into(&plan, context, timestamp, message)
         }),
         Err(e) => {
             let result = BinaryResult::from_variantless(e);
@@ -311,9 +282,10 @@ fn with_message(code: u32, message: String) -> BinaryResult {
     }
 }
 
-/// Compiles the flag `payload` and caches it under `hash`.
+/// Compiles the flag `payload` and caches its binary result plan under `hash`
+/// (the flag itself is not kept: the plan is all evaluation needs).
 #[allow(clippy::result_large_err)]
-fn compile(hash: u64, payload: &str) -> Result<Arc<CachedFlag>, EvaluationResult> {
+fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult> {
     let mut flag: FeatureFlag = match serde_json::from_str(payload) {
         Ok(f) => f,
         Err(e) => {
@@ -342,10 +314,9 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<CachedFlag>, EvaluationResult
         }
     }
     let key = flag.key.as_deref().unwrap_or("");
-    let plan = BinaryPlan::new(engine(), &flag, key);
-    let cached = Arc::new(CachedFlag { flag, plan });
-    CACHE.with(|c| c.borrow_mut().flags.insert(hash, cached.clone()));
-    Ok(cached)
+    let plan = Arc::new(BinaryPlan::new(engine(), &flag, key));
+    CACHE.with(|c| c.borrow_mut().flags.insert(hash, plan.clone()));
+    Ok(plan)
 }
 
 /// Drops every cached flag; returns how many there were.

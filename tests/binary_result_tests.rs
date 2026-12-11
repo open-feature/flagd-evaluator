@@ -9,7 +9,9 @@
 
 use flagd_evaluator::binary_result::{self, VariantTableEntry};
 use flagd_evaluator::compile_cache;
-use flagd_evaluator::{EvaluationResult, FlagEvaluator, ResolutionReason, ValidationMode};
+use flagd_evaluator::{
+    ErrorCode, EvaluationResult, FlagEvaluator, ResolutionReason, ValidationMode,
+};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -238,8 +240,11 @@ fn variant_table_lists_sorted_variants_and_merged_metadata() {
     assert!(ev.variant_table().is_empty());
 }
 
+/// The compile cache's binary results, rebuilt with the table entry a host
+/// builds from the payload, match the stateful evaluator's JSON results for
+/// the same flag (both enrich a context unless it carries `$flagd`).
 #[test]
-fn compile_cache_binary_results_match_json_results() {
+fn compile_cache_binary_results_match_stateful_json_results() {
     for (name, config) in configs() {
         let prepared = compile_cache::prepare_flags(&config, ValidationMode::Permissive);
         assert!(
@@ -247,6 +252,12 @@ fn compile_cache_binary_results_match_json_results() {
             "{name}: {:?}",
             prepared.update.error
         );
+        let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+        let indices = stateful
+            .update_state(&config)
+            .unwrap()
+            .flag_indices
+            .unwrap();
         compile_cache::clear_cache();
         for (key, flag) in prepared.cache_flags.unwrap_or_default() {
             // The host builds the table entry from the payload: `variants`
@@ -272,23 +283,17 @@ fn compile_cache_binary_results_match_json_results() {
             assert!(miss.is_none(), "{name} {key}: cached before compile");
             for (i, context) in context_texts(&key).into_iter().enumerate() {
                 let what = format!("{name} {key} {context}");
-                let (json_result, bin) = if i == 0 {
+                let json_result = stateful.evaluate_flag_by_index_str(indices[&key], &context);
+                let bin = if i == 0 {
                     compile_cache::clear_cache();
-                    let bin = compile_cache::eval_compile_bin(
+                    compile_cache::eval_compile_bin(
                         flag.hash,
                         &flag.payload,
                         &context,
                         ts_for(&context),
-                    );
-                    compile_cache::clear_cache();
-                    let json = compile_cache::eval_compile(flag.hash, &flag.payload, &context);
-                    (json, bin)
-                } else {
-                    (
-                        compile_cache::eval_cached(flag.hash, &context).unwrap(),
-                        compile_cache::eval_cached_bin(flag.hash, &context, ts_for(&context))
-                            .unwrap(),
                     )
+                } else {
+                    compile_cache::eval_cached_bin(flag.hash, &context, ts_for(&context)).unwrap()
                 };
                 assert_parity(&what, &json_result, &bin, &entry);
             }
@@ -298,12 +303,20 @@ fn compile_cache_binary_results_match_json_results() {
 
 #[test]
 fn compile_errors_have_binary_results() {
-    let json_result = compile_cache::eval_compile(1, "{not a flag", "{}");
     let bin = compile_cache::eval_compile_bin(1, "{not a flag", "{}", TS);
     let empty = VariantTableEntry {
         key: "",
         variants: vec![],
         flag_metadata: None,
     };
-    assert_parity("bad payload", &json_result, &bin, &empty);
+    let rebuilt = binary_result::decode(bin.code, bin.message.as_deref(), &empty)
+        .unwrap_or_else(|| panic!("code {:#010x} does not decode", bin.code));
+    assert_eq!(rebuilt.reason, ResolutionReason::Error);
+    assert_eq!(rebuilt.error_code, Some(ErrorCode::ParseError));
+    let message = rebuilt.error_message.unwrap_or_default();
+    assert!(
+        message.starts_with("Failed to parse flag payload: "),
+        "{message}"
+    );
+    assert_eq!(compile_cache::cache_len(), 0, "a bad payload is not cached");
 }

@@ -1595,33 +1595,6 @@ impl FlagEvaluator {
             .collect()
     }
 
-    /// Evaluates a standalone flag (not part of this evaluator's state) against
-    /// a context given as JSON text, enriched unless it carries `$flagd`.
-    /// The flag's metadata is used as-is (callers merge flag-set metadata into
-    /// it beforehand). Used by the per-instance compile cache
-    /// ([`crate::compile_cache`]).
-    pub fn evaluate_detached_str(
-        &self,
-        flag: &FeatureFlag,
-        flag_key: &str,
-        context: &str,
-    ) -> EvaluationResult {
-        let no_flag_set_metadata = HashMap::new();
-        with_arena(|arena| {
-            let (data, needs_enrichment) = match parse_context(context, false, arena) {
-                Ok(parsed) => parsed,
-                Err(e) => return e,
-            };
-            self.evaluate_flag_core(
-                flag,
-                flag_key,
-                Ctx::Data(data, arena),
-                needs_enrichment,
-                &no_flag_set_metadata,
-            )
-        })
-    }
-
     /// Builds required_context_keys and flag_indices maps from parsed flag config.
     ///
     /// Returns (required_context_keys, flag_indices, index_to_key_vec).

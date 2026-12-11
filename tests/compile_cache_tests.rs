@@ -1,9 +1,13 @@
 //! Spike: per-instance compile cache matches the stateful evaluator.
+use flagd_evaluator::binary_result::{self, VariantTableEntry};
 use flagd_evaluator::compile_cache::{
-    cache_len, clear_cache, eval_cached, eval_compile, prepare_flags,
+    cache_len, clear_cache, eval_cached_bin, eval_compile_bin, prepare_flags,
 };
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
-use serde_json::json;
+use serde_json::{json, Map, Value};
+
+/// `$flagd.timestamp` for the binary path (no rule here reads it).
+const TS: i64 = 1_700_000_000;
 
 const CONFIG: &str = r#"{
   "$evaluators": {"isAdmin": {"==": [{"var": "role"}, "admin"]}},
@@ -45,20 +49,44 @@ fn cache_matches_stateful() {
         json!({"targetingKey": "u3", "$flagd": {"flagKey": "ab", "timestamp": 1}}),
     ];
     for (key, pf) in &cache_flags {
+        // The host builds the variant table entry from the payload: `variants`
+        // in payload order (sorted), `metadata` absent when empty.
+        let payload: Value = serde_json::from_str(&pf.payload).unwrap();
+        let variants: Vec<(String, Value)> = payload["variants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let metadata: Map<String, Value> = payload["metadata"].as_object().unwrap().clone();
+        let entry = VariantTableEntry {
+            key,
+            variants: variants.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+            flag_metadata: if metadata.is_empty() {
+                None
+            } else {
+                Some(metadata.into_iter().collect())
+            },
+        };
         for (i, ctx) in contexts.iter().enumerate() {
             let ctx = ctx.to_string();
-            let expected = stateful
-                .evaluate_flag_by_index_str(idx[key], &ctx)
-                .to_json_string();
-            let got = if i == 0 {
-                assert!(eval_cached(pf.hash, &ctx).is_none(), "miss before compile");
-                eval_compile(pf.hash, &pf.payload, &ctx)
+            let expected = stateful.evaluate_flag_by_index_str(idx[key], &ctx);
+            let bin = if i == 0 {
+                assert!(
+                    eval_cached_bin(pf.hash, &ctx, TS).is_none(),
+                    "miss before compile"
+                );
+                eval_compile_bin(pf.hash, &pf.payload, &ctx, TS)
             } else {
-                eval_cached(pf.hash, &ctx).expect("hit")
+                eval_cached_bin(pf.hash, &ctx, TS).expect("hit")
             };
-            let got: serde_json::Value = serde_json::from_str(&got.to_json_string()).unwrap();
-            let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
-            assert_eq!(got, expected, "{key} {ctx}");
+            let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry)
+                .unwrap_or_else(|| panic!("{key} {ctx}: code {:#010x} does not decode", bin.code));
+            assert_eq!(
+                serde_json::to_value(got).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{key} {ctx}"
+            );
         }
     }
     assert_eq!(cache_len(), cache_flags.len());
