@@ -72,7 +72,7 @@ evaluator.dispose();
 |-------|------|-------------|
 | `value` | `unknown` | The resolved value; `null` for errors |
 | `variant` | `string?` | The resolved variant name |
-| `reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED` or `ERROR` |
+| `reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED` or `ERROR`; a `resolve` rule can set its own reason |
 | `errorCode` | `string?` | Set with `ERROR`, e.g. `FLAG_NOT_FOUND`, `GENERAL` |
 | `errorMessage` | `string?` | Set with `ERROR` |
 | `flagMetadata` | `Record<string, unknown>?` | Flag metadata merged over the flag-set metadata |
@@ -101,13 +101,13 @@ Evaluation errors are returned, not thrown:
 - A WASM trap during evaluation: `errorCode: "GENERAL"`; the instance is replaced from the snapshot, so the next evaluation works.
 - A failed `updateState` (invalid configuration, or a trap while loading) returns `success: false` with `error`; the previous configuration keeps serving.
 
-Thrown errors: `create` for a missing file, a module without the required exports or an invalid validation mode; `updateState` for a configuration over the size limit; `evaluateFlag` for a serialized context over the size limit.
+Thrown errors: `create` for a missing file, a module without the required exports; `updateState` for a configuration over the size limit; `evaluateFlag` for a targeting flag whose serialized context (the flag's required keys only) is over the size limit.
 
 ## Limits
 
 | Input | Maximum |
 |-------|---------|
-| Evaluation context (serialized JSON, UTF-8) | 1 MiB |
+| Serialized context sent for a targeting flag (its required keys only; static, disabled and unknown flags are never serialized) | 1 MiB |
 | Flag configuration | 100 MiB |
 
 ## How It Works
