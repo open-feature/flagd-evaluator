@@ -191,7 +191,7 @@ describe("binary evaluation result", () => {
     }
   });
 
-  it("hands out fresh object values and metadata, like the JSON path", () => {
+  it("hands out fresh object values and metadata, like the other paths", () => {
     const config = readFileSync(
       resolve(ROOT, "tests/fixtures/binary-result-edge-flags.json"),
       "utf8",

@@ -244,4 +244,22 @@ describe("dispose", () => {
     expect(() => ev.dispose()).not.toThrow();
     expect(deallocs).toBe(1);
   });
+
+  it("stays disposed and never frees twice when dealloc throws", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    ev.updateState(config("x"));
+    let deallocs = 0;
+    const inner = internals(ev);
+    inner.wasm = {
+      ...inner.wasm,
+      dealloc: () => {
+        deallocs++;
+        throw new Error("dealloc failed");
+      },
+    };
+    expect(() => ev.dispose()).toThrow("dealloc failed");
+    expect(() => ev.dispose()).not.toThrow();
+    expect(deallocs).toBe(1);
+    expect(() => ev.evaluateFlag("s")).toThrow(/evaluator is disposed/);
+  });
 });

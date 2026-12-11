@@ -58,7 +58,7 @@ evaluator.dispose();
 | `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result. There are no typed helpers: read `value` |
 | `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState`, as a copy |
-| `dispose(): void` | Release the pre-allocated context buffer. Idempotent; every other method throws `evaluator is disposed` afterwards |
+| `dispose(): void` | Release the pre-allocated context buffer. Idempotent; every other method throws `FlagEvaluator: evaluator is disposed` afterwards |
 
 ### `FlagEvaluatorOptions`
 

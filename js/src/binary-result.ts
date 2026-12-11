@@ -68,7 +68,7 @@ export interface VariantTableEntry {
 
 /**
  * A flag's variant table, ready to build results. Object and array values
- * are deep-copied per result, as the JSON path hands out a fresh object per
+ * are deep-copied per result, like the other paths, hands out a fresh object per
  * evaluation: callers may mutate results without corrupting the table.
  */
 export interface BinaryFlag {
