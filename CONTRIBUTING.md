@@ -288,7 +288,7 @@ git commit -m "docs: update API examples in README"
    git push origin feature/my-feature
    ```
 
-2. Create a Pull Request against `main`
+2. Create a Pull Request against `main`. Stacked PRs (a base branch other than `main`) are supported and get the full CI, including the wheel matrix.
 
 3. **Important: Format your PR title using Conventional Commits**
    
