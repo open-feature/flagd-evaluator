@@ -4,19 +4,15 @@ import json
 import pytest
 
 
-def test_flag_evaluator_init():
+def test_flag_evaluator_init(make_evaluator):
     """Test FlagEvaluator initialization."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     assert evaluator is not None
 
 
-def test_flag_evaluator_update_state():
+def test_flag_evaluator_update_state(make_evaluator):
     """Test FlagEvaluator state update."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     result = evaluator.update_state(json.dumps({
         "flags": {
             "myFlag": {
@@ -29,11 +25,9 @@ def test_flag_evaluator_update_state():
     assert result["success"] is True
 
 
-def test_flag_evaluator_bool():
+def test_flag_evaluator_bool(make_evaluator):
     """Test boolean flag evaluation."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "boolFlag": {
@@ -48,11 +42,9 @@ def test_flag_evaluator_bool():
     assert result is True
 
 
-def test_flag_evaluator_string():
+def test_flag_evaluator_string(make_evaluator):
     """Test string flag evaluation."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "stringFlag": {
@@ -67,11 +59,9 @@ def test_flag_evaluator_string():
     assert result == "color-red"
 
 
-def test_flag_evaluator_int():
+def test_flag_evaluator_int(make_evaluator):
     """Test integer flag evaluation."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "intFlag": {
@@ -86,11 +76,9 @@ def test_flag_evaluator_int():
     assert result == 10
 
 
-def test_flag_evaluator_float():
+def test_flag_evaluator_float(make_evaluator):
     """Test float flag evaluation."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "floatFlag": {
@@ -105,11 +93,9 @@ def test_flag_evaluator_float():
     assert result == 1.5
 
 
-def test_flag_evaluator_no_state():
+def test_flag_evaluator_no_state(make_evaluator):
     """Test that evaluating without state returns the default value."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
 
     # Should return default value when no state is loaded
     result = evaluator.evaluate_bool("myFlag", {}, False)
@@ -119,11 +105,9 @@ def test_flag_evaluator_no_state():
     assert result2 == True
 
 
-def test_flag_evaluator_flag_not_found():
+def test_flag_evaluator_flag_not_found(make_evaluator):
     """Test that evaluating non-existent flag returns the default value."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "existingFlag": {
@@ -140,3 +124,59 @@ def test_flag_evaluator_flag_not_found():
 
     result2 = evaluator.evaluate_string("nonExistentFlag", {}, "fallback")
     assert result2 == "fallback"
+
+
+def _typed_flags(make_evaluator):
+    evaluator = make_evaluator()
+    evaluator.update_state(json.dumps({
+        "flags": {
+            "bool": {"state": "ENABLED", "variants": {"on": True}, "defaultVariant": "on"},
+            "int": {"state": "ENABLED", "variants": {"v": 7}, "defaultVariant": "v"},
+            "float": {"state": "ENABLED", "variants": {"v": 2.5}, "defaultVariant": "v"},
+            "whole": {"state": "ENABLED", "variants": {"v": 3.0}, "defaultVariant": "v"},
+            "str": {"state": "ENABLED", "variants": {"v": "s"}, "defaultVariant": "v"},
+        }
+    }))
+    return evaluator
+
+
+def test_default_value_keyword(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    assert evaluator.evaluate_bool("nope", {}, default_value=True) is True
+    assert evaluator.evaluate_string("nope", {}, default_value="d") == "d"
+    assert evaluator.evaluate_int("nope", {}, default_value=4) == 4
+    assert evaluator.evaluate_float("nope", {}, default_value=0.5) == 0.5
+
+
+def test_int_and_float_reject_bool(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    assert evaluator.evaluate_int("bool", {}, 42) == 42
+    assert evaluator.evaluate_float("bool", {}, 4.5) == 4.5
+
+
+def test_int_of_float_gives_default(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    assert evaluator.evaluate_int("float", {}, 42) == 42
+    assert evaluator.evaluate_int("whole", {}, 42) == 42
+
+
+def test_float_of_int(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    result = evaluator.evaluate_float("int", {}, 0.0)
+    assert result == 7.0 and isinstance(result, float)
+
+
+def test_type_mismatch_gives_default(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    assert evaluator.evaluate_bool("str", {}, False) is False
+    assert evaluator.evaluate_string("int", {}, "d") == "d"
+
+
+def test_update_state_rejects_invalid_config_in_the_result(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    for config in ("{not json", json.dumps({"flags": {"t": "not a flag"}})):
+        result = evaluator.update_state(config)
+        assert result["success"] is False
+        assert result["error"]
+    # The previous configuration keeps serving.
+    assert evaluator.evaluate_int("int", {}, 0) == 7

@@ -422,8 +422,10 @@ class WasmFlagEvaluator:
     def update_state(self, config: str) -> dict:
         """Update flag configuration from a JSON string; returns the result dict.
 
-        Like the native ``FlagEvaluator.update_state``, it raises ``ValueError``
-        when the configuration is rejected. Unlike it, YAML is not accepted.
+        Like the native ``FlagEvaluator.update_state``, a rejected configuration
+        is reported in the result (``success`` False, ``error``), and an internal
+        failure (a trap while loading) raises ``ValueError``. Unlike it, YAML is
+        not accepted.
 
         The configuration is loaded and validated in a fresh instance spawned
         from the current snapshot, so the changed flags are relative to the
@@ -431,7 +433,7 @@ class WasmFlagEvaluator:
         host-side caches (pre-evaluated flags, required context keys, flag
         indices, variant table) replace the current ones together. On failure
         (a rejected configuration, or a trap while loading), the current
-        instance keeps serving and ``ValueError`` is raised.
+        instance keeps serving.
         """
         config_bytes = config.encode("utf-8")
         with self._update_lock:
@@ -446,7 +448,7 @@ class WasmFlagEvaluator:
                 result = inst.take_result(packed)
                 if not result.get("success"):
                     # The loading instance is dropped; the current one keeps serving.
-                    raise ValueError(f"Failed to update state: {result.get('error')}")
+                    return result
                 binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()
             except _TRAPS as e:

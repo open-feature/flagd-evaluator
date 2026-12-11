@@ -35,8 +35,7 @@ def _wasm():
     evaluator = WasmFlagEvaluator(permissive=True)
 
     def load(path, text):
-        state = evaluator.update_state(json.loads(text))
-        assert state["success"], f"{path}: {state.get('error')}"
+        assert evaluator.update_state(text)["success"], path
 
     yield load, evaluator.evaluate, evaluator
     evaluator.close()

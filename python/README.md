@@ -5,7 +5,9 @@ provides the module `flagd_evaluator`, a native extension built with [PyO3](http
 [maturin](https://www.maturin.rs) (abi3, Python 3.10 or later). It calls the Rust core directly:
 no WASM runtime.
 
-The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same API that
+The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same methods,
+signatures and results as `FlagEvaluator` (the tests run against both), except that
+`update_state` takes JSON only, no YAML, and there is no `get_flag_set_metadata`. It
 runs the shared `flagd_evaluator.wasm` on [wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
 It is not part of the package: it exists for the WASM tests and the benchmark comparison.
 
