@@ -658,9 +658,9 @@ func TestTypedEvaluators(t *testing.T) {
 // TestGenerationGuard exercises the race between cache.Load() and pool acquire.
 //
 // Without the generation check, this sequence causes wrong results:
-//   1. Goroutine loads cache snap V1 (flag indices: probe=0, padA=1, padB=2)
-//   2. UpdateState swaps to V2 (flag indices shift: padC=0, padD=1, probe=2)
-//   3. Goroutine gets V2 instance but uses V1 index 0 → evaluates padC instead of probe
+//  1. Goroutine loads cache snap V1 (flag indices: probe=0, padA=1, padB=2)
+//  2. UpdateState swaps to V2 (flag indices shift: padC=0, padD=1, probe=2)
+//  3. Goroutine gets V2 instance but uses V1 index 0 → evaluates padC instead of probe
 //
 // The test alternates between two configs with different flag sets, causing
 // indices to shift. Evaluator goroutines verify the result is always valid
@@ -820,9 +820,9 @@ func assertContains(t *testing.T, slice interface{}, item interface{}) {
 }
 
 func TestFlagSetMetadata(t *testing.T) {
-e := newTestEvaluator(t)
+	e := newTestEvaluator(t)
 
-config := `{
+	config := `{
 "metadata": {
 "flagSet": "my-flag-set",
 "version": "1.0.0",
@@ -837,37 +837,37 @@ config := `{
 }
 }`
 
-result, err := e.UpdateState(config)
-if err != nil {
-t.Fatalf("UpdateState failed: %v", err)
-}
-if !result.Success {
-t.Fatalf("UpdateState not successful")
-}
-if result.FlagSetMetadata == nil {
-t.Fatal("expected FlagSetMetadata to be non-nil")
-}
-if result.FlagSetMetadata["flagSet"] != "my-flag-set" {
-t.Errorf("expected flagSet = 'my-flag-set', got %v", result.FlagSetMetadata["flagSet"])
-}
-if result.FlagSetMetadata["version"] != "1.0.0" {
-t.Errorf("expected version = '1.0.0', got %v", result.FlagSetMetadata["version"])
-}
+	result, err := e.UpdateState(config)
+	if err != nil {
+		t.Fatalf("UpdateState failed: %v", err)
+	}
+	if !result.Success {
+		t.Fatalf("UpdateState not successful")
+	}
+	if result.FlagSetMetadata == nil {
+		t.Fatal("expected FlagSetMetadata to be non-nil")
+	}
+	if result.FlagSetMetadata["flagSet"] != "my-flag-set" {
+		t.Errorf("expected flagSet = 'my-flag-set', got %v", result.FlagSetMetadata["flagSet"])
+	}
+	if result.FlagSetMetadata["version"] != "1.0.0" {
+		t.Errorf("expected version = '1.0.0', got %v", result.FlagSetMetadata["version"])
+	}
 
-// GetFlagSetMetadata should return the cached metadata
-meta := e.GetFlagSetMetadata()
-if meta == nil {
-t.Fatal("expected GetFlagSetMetadata to return non-nil")
-}
-if meta["flagSet"] != "my-flag-set" {
-t.Errorf("expected cached flagSet = 'my-flag-set', got %v", meta["flagSet"])
-}
+	// GetFlagSetMetadata should return the cached metadata
+	meta := e.GetFlagSetMetadata()
+	if meta == nil {
+		t.Fatal("expected GetFlagSetMetadata to return non-nil")
+	}
+	if meta["flagSet"] != "my-flag-set" {
+		t.Errorf("expected cached flagSet = 'my-flag-set', got %v", meta["flagSet"])
+	}
 }
 
 func TestFlagSetMetadataAbsent(t *testing.T) {
-e := newTestEvaluator(t)
+	e := newTestEvaluator(t)
 
-config := `{
+	config := `{
 "flags": {
 "someFlag": {
 "state": "ENABLED",
@@ -877,19 +877,19 @@ config := `{
 }
 }`
 
-result, err := e.UpdateState(config)
-if err != nil {
-t.Fatalf("UpdateState failed: %v", err)
-}
-if !result.Success {
-t.Fatalf("UpdateState not successful")
-}
-if result.FlagSetMetadata != nil {
-t.Errorf("expected FlagSetMetadata to be nil, got %v", result.FlagSetMetadata)
-}
-if e.GetFlagSetMetadata() != nil {
-t.Errorf("expected GetFlagSetMetadata() to return nil, got %v", e.GetFlagSetMetadata())
-}
+	result, err := e.UpdateState(config)
+	if err != nil {
+		t.Fatalf("UpdateState failed: %v", err)
+	}
+	if !result.Success {
+		t.Fatalf("UpdateState not successful")
+	}
+	if result.FlagSetMetadata != nil {
+		t.Errorf("expected FlagSetMetadata to be nil, got %v", result.FlagSetMetadata)
+	}
+	if e.GetFlagSetMetadata() != nil {
+		t.Errorf("expected GetFlagSetMetadata() to return nil, got %v", e.GetFlagSetMetadata())
+	}
 }
 
 // set_validation_mode returns a status: 0 for a valid mode, 1 for an invalid
