@@ -202,45 +202,23 @@ fn validate_with_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
 /// assert!(result.is_ok());
 /// ```
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
-    // Catch any panics in validation and convert to errors
-    let result = std::panic::catch_unwind(|| {
-        // First, try to parse the JSON
-        let config: Value = match serde_json::from_str(json_str) {
-            Ok(v) => v,
-            Err(e) => {
-                let error = ValidationError::new("", format!("Invalid JSON: {}", e));
-                return Err(ValidationResult::failure(vec![error]));
-            }
-        };
-
-        // Ensure the schema is compiled (cached after first use)
-        if let Err(e) = get_compiled_schema() {
-            let error = ValidationError::new("", e);
+    // First, try to parse the JSON
+    let config: Value = match serde_json::from_str(json_str) {
+        Ok(v) => v,
+        Err(e) => {
+            let error = ValidationError::new("", format!("Invalid JSON: {}", e));
             return Err(ValidationResult::failure(vec![error]));
         }
+    };
 
-        // Validate the configuration using the cached schema
-        match validate_with_schema(&config) {
-            Ok(()) => Ok(()),
-            Err(errors) => Err(ValidationResult::failure(errors)),
-        }
-    });
-
-    match result {
-        Ok(validation_result) => validation_result,
-        Err(panic_err) => {
-            // A panic occurred during validation
-            let msg = if let Some(s) = panic_err.downcast_ref::<&str>() {
-                format!("Validation panic: {}", s)
-            } else if let Some(s) = panic_err.downcast_ref::<String>() {
-                format!("Validation panic: {}", s)
-            } else {
-                "Validation panic: unknown error".to_string()
-            };
-            let error = ValidationError::new("", msg);
-            Err(ValidationResult::failure(vec![error]))
-        }
+    // Ensure the schema is compiled (cached after first use)
+    if let Err(e) = get_compiled_schema() {
+        let error = ValidationError::new("", e);
+        return Err(ValidationResult::failure(vec![error]));
     }
+
+    // Validate the configuration using the cached schema
+    validate_with_schema(&config).map_err(ValidationResult::failure)
 }
 
 #[cfg(test)]

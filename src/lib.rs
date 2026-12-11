@@ -28,11 +28,9 @@
 //!   per-instance compile cache
 //!
 //! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
-
-use std::panic;
-use std::sync::Once;
-
-static PANIC_HOOK_INIT: Once = Once::new();
+//!
+//! The WASM module is built with `panic = "abort"`: a panic is a trap that fails the call, and the
+//! host retires the instance. In the WASM module nothing catches a panic, so exports return errors.
 
 // Provide a custom getrandom backend for WASM so ahash's runtime-rng feature
 // (which XORs a runtime-random value into the compile-time seed) doesn't panic.
@@ -97,41 +95,12 @@ mod wasm_evaluator {
         let mutex = WASM_EVALUATOR
             .get_or_init(|| Mutex::new(evaluator::FlagEvaluator::new(ValidationMode::Strict)));
         // Recover from a poisoned mutex by reclaiming the inner value.
-        // Mutex poisoning only occurs if a thread panicked while holding the lock;
-        // since WASM exports use catch_unwind, poisoning should not happen in practice,
-        // but we handle it gracefully for robustness in native/test contexts.
+        // Mutex poisoning only occurs if a thread panicked while holding the lock.
+        // That needs an unwinding build (native tests): one thread's panic must
+        // not fail every later test that uses the evaluator.
         let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
-}
-
-/// Initialize panic hook to prevent unreachable instructions in WASM
-fn init_panic_hook() {
-    PANIC_HOOK_INIT.call_once(|| {
-        panic::set_hook(Box::new(|panic_info| {
-            let msg = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-                *s
-            } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-                s.as_str()
-            } else {
-                "Unknown panic"
-            };
-
-            let location = if let Some(location) = panic_info.location() {
-                format!(
-                    " at {}:{}:{}",
-                    location.file(),
-                    location.line(),
-                    location.column()
-                )
-            } else {
-                String::new()
-            };
-
-            // This will be visible in the host runtime's error output
-            eprintln!("PANIC in WASM module: {}{}", msg, location);
-        }));
-    });
 }
 
 pub mod binary_result;
@@ -268,9 +237,6 @@ pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
 
 /// Internal implementation of update_state.
 fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
-    // Initialize panic hook for better error messages
-    init_panic_hook();
-
     // Reject oversized payloads before touching memory
     if config_len as usize > MAX_CONFIG_BYTES {
         return serde_json::json!({
@@ -329,21 +295,12 @@ thread_local! {
 
 /// Runs a binary evaluation: `f` returns the code and writes the message, if
 /// any, into the [`binary_result_message`] buffer (cleared first, reused
-/// across calls). A panic becomes a GENERAL error.
+/// across calls).
 fn run_binary(f: impl FnOnce(&mut String) -> u32) -> u32 {
-    init_panic_hook();
     BINARY_MESSAGE.with(|m| {
         let mut m = m.borrow_mut();
         m.clear();
-        let message = &mut *m;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(message))).unwrap_or_else(|_| {
-            let e = binary_result::BinaryResult::error(
-                &ResolutionReason::Error,
-                &ErrorCode::General,
-                "Evaluation panic".to_string(),
-            );
-            emit_binary(&e, &mut m)
-        })
+        f(&mut m)
     })
 }
 
@@ -464,19 +421,16 @@ pub extern "C" fn variant_table() -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
-    init_panic_hook();
-    let response = std::panic::catch_unwind(|| {
-        // SAFETY: The caller guarantees valid memory regions
-        let config = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
-            Ok(s) => s,
-            Err(e) => return serde_json::json!({"success": false, "error": e}).to_string(),
-        };
-        let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-        serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
-            serde_json::json!({"success": false, "error": e.to_string()}).to_string()
-        })
-    })
-    .unwrap_or_else(|_| r#"{"success":false,"error":"prepare_flags panic"}"#.to_string());
+    // SAFETY: The caller guarantees valid memory regions
+    let response = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => {
+            let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
+            serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
+                serde_json::json!({"success": false, "error": e.to_string()}).to_string()
+            })
+        }
+        Err(e) => serde_json::json!({"success": false, "error": e}).to_string(),
+    };
     string_to_memory(&response)
 }
 

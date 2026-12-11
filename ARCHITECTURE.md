@@ -287,7 +287,7 @@ calls, so the host re-reads the memory view after every call that can allocate.
 
 Rules for exports:
 
-1. **Never panic**: return a JSON error response or a binary error code.
+1. **Never panic**: return a JSON error response or a binary error code. The module is built with `panic = "abort"`, so a panic is a trap: nothing catches it, the call fails and the host retires the instance.
 2. **Validate UTF-8**: read inputs with `string_from_memory()` / `str_from_memory()`, which return `Result`.
 3. **Safety comments**: every `unsafe` block has a `// SAFETY:` comment.
 

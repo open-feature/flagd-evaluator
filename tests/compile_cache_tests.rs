@@ -162,3 +162,27 @@ fn prepare_flags_json_errors_unchanged() {
         assert_eq!(Some(error), expected);
     }
 }
+
+/// Hosts key their compile cache by `hash`, a hash of `payload`: a change to
+/// either makes every host recompile every flag on its next sync.
+#[test]
+fn prepare_flags_payload_and_hash_are_pinned() {
+    let config = r#"{
+      "metadata": {"version": 3, "flagSetId": "set-1", "$internal": "hidden"},
+      "flags": {
+        "pinned": {"state": "ENABLED", "defaultVariant": "medium",
+          "variants": {"medium": {"size": 2}, "large": 3, "small": "s", "extra": [1, null]},
+          "metadata": {"owner": "team-a", "cost": 1.5, "beta": true},
+          "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "large", null]}}
+      }
+    }"#;
+    let prepared = prepare_flags(config, ValidationMode::Permissive);
+    assert!(prepared.update.success, "{:?}", prepared.update.error);
+    let flag = &prepared.cache_flags.unwrap()["pinned"];
+    assert_eq!(
+        flag.payload,
+        r#"{"defaultVariant":"medium","key":"pinned","metadata":{"beta":true,"cost":1.5,"flagSetId":"set-1","owner":"team-a","version":3},"state":"ENABLED","targeting":{"if":[{"==":[{"var":"tier"},"premium"]},"large",null]},"variants":{"extra":[1,null],"large":3,"medium":{"size":2},"small":"s"}}"#
+    );
+    assert_eq!(flag.hash, 11987786144402723181);
+    assert_eq!(prepared.hashes.unwrap()["pinned"], "cebbdc0c42dd50f3");
+}
