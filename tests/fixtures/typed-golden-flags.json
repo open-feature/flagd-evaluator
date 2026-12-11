@@ -1,0 +1,164 @@
+{
+  "metadata": {
+    "flagSetId": "typed",
+    "version": 1
+  },
+  "flags": {
+    "float-1-5": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 1.5
+      },
+      "defaultVariant": "v",
+      "metadata": {
+        "owner": "t"
+      }
+    },
+    "float-2-0": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2.0
+      },
+      "defaultVariant": "v"
+    },
+    "int-2": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2
+      },
+      "defaultVariant": "v"
+    },
+    "int-2-pow-31": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2147483648
+      },
+      "defaultVariant": "v"
+    },
+    "int-neg-2-pow-31": {
+      "state": "ENABLED",
+      "variants": {
+        "v": -2147483648
+      },
+      "defaultVariant": "v"
+    },
+    "int-2-pow-53": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 9007199254740992
+      },
+      "defaultVariant": "v"
+    },
+    "int-2-pow-63": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 9223372036854775808
+      },
+      "defaultVariant": "v"
+    },
+    "bool-true": {
+      "state": "ENABLED",
+      "variants": {
+        "v": true
+      },
+      "defaultVariant": "v"
+    },
+    "string-hello": {
+      "state": "ENABLED",
+      "variants": {
+        "v": "hello"
+      },
+      "defaultVariant": "v"
+    },
+    "string-number-like": {
+      "state": "ENABLED",
+      "variants": {
+        "v": "1"
+      },
+      "defaultVariant": "v"
+    },
+    "array-value": {
+      "state": "ENABLED",
+      "variants": {
+        "v": [
+          1,
+          2
+        ]
+      },
+      "defaultVariant": "v"
+    },
+    "object-value": {
+      "state": "ENABLED",
+      "variants": {
+        "v": {
+          "a": 1,
+          "b": [
+            true
+          ]
+        }
+      },
+      "defaultVariant": "v",
+      "metadata": {
+        "owner": "t",
+        "n": 1
+      }
+    },
+    "disabled": {
+      "state": "DISABLED",
+      "variants": {
+        "v": 2
+      },
+      "defaultVariant": "v",
+      "metadata": {
+        "owner": "t"
+      }
+    },
+    "no-default-variant": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2
+      }
+    },
+    "targeting-null": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2
+      },
+      "defaultVariant": "v",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "never"
+              },
+              "x"
+            ]
+          },
+          "v",
+          null
+        ]
+      }
+    },
+    "targeting-null-no-default": {
+      "state": "ENABLED",
+      "variants": {
+        "v": 2
+      },
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "var": "never"
+              },
+              "x"
+            ]
+          },
+          "v",
+          null
+        ]
+      }
+    }
+  }
+}

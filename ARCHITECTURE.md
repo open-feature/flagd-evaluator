@@ -279,6 +279,20 @@ variant, so a golden `FALLBACK` with a variant is a rule's reason, which wrapper
 `python/tests/test_golden_results.py` (the native binding and the WASM wrapper); at the core level,
 `tests/binary_result_tests.rs` also covers malformed context JSON.
 
+#### Typed-evaluation golden fixture
+
+`tests/fixtures/typed-golden.jsonl` ([#252](https://github.com/open-feature/flagd-evaluator/issues/252)) holds the
+details a typed method returns, for every flag of `tests/fixtures/typed-golden-flags.json` (plus one unknown key)
+and every requested type, with no context. JSON Lines: a header `{"description", "path", "missingFlag", "defaults"}`
+(`defaults` maps `boolean`, `string`, `integer`, `float`, `object` to the caller's default), then one line per case,
+`{"flag", "type", "default", "expected"}`, by flag key, then in the order `boolean`, `string`, `integer`, `float`,
+`object`. A runner loads the file in `path`, calls its typed method for `type` with `default`, and compares with
+`expected`: `value`, `variant` (absent = none), `reason`, `errorCode` (absent = none) and `flagMetadata` (absent = `{}`;
+compare as maps). Don't compare `errorMessage`. `expected.value` is the caller's default on an error or when there is
+no value. Integers are the `i64` results: a binding with a narrower integer type (Java, .NET) expects `TYPE_MISMATCH`
+with the default for an integer outside its range. Some flags (e.g. an array variant) are not valid flagd schema, so
+load the file in permissive mode. Regenerate with `UPDATE_GOLDEN=1 cargo test --test typed_golden_tests`.
+
 ## Memory Model
 
 The host allocates input buffers with `alloc`, writes UTF-8 JSON into them and frees them with
