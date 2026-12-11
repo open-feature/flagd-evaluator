@@ -361,10 +361,6 @@ final class InstancePool<T> {
         }
     }
 
-    int min() {
-        return min;
-    }
-
     int max() {
         return max;
     }

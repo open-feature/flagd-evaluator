@@ -58,10 +58,6 @@ final class BinaryResult {
         /** The metadata as bound from JSON, the base of a {@code resolve} result's metadata. */
         final Map<String, Object> rawMetadata;
 
-        Flag(List<String> names, List<Object> values, ImmutableMetadata flagMetadata) {
-            this(names, values, flagMetadata, null);
-        }
-
         Flag(List<String> names, List<Object> values, ImmutableMetadata flagMetadata,
              Map<String, Object> rawMetadata) {
             this.names = names.toArray(new String[0]);
@@ -76,8 +72,8 @@ final class BinaryResult {
 
         /**
          * An entry of the {@code variant_table} export: {@code {"key", "variants": [[name, value],
-         * ...], "flagMetadata"?}}. Values and metadata are bound exactly as the JSON result
-         * decoder binds them, so both paths return equal results.
+         * ...], "flagMetadata"?}}. Values and metadata are bound exactly as the pre-evaluated
+         * results are, so both kinds of result are equal for equal flags.
          */
         static Flag fromTableEntry(ObjectMapper mapper, JsonNode entry) throws JsonProcessingException {
             JsonNode variants = entry.path("variants");
@@ -133,10 +129,9 @@ final class BinaryResult {
     }
 
     /**
-     * Rebuilds the result a code stands for, equal field for field to the JSON result of the same
-     * evaluation, except the error message: when {@link #hasMessage} is true, the caller sets it
+     * Rebuilds the result a code stands for, except the error message: when {@link #hasMessage} is true, the caller sets it
      * from {@code binary_result_message}. Returns null for a code that does not fit the layout or
-     * the table (the caller then uses the JSON path).
+     * the table (the caller then reports a GENERAL error).
      */
     @SuppressWarnings("unchecked")
     static <T> EvaluationResult<T> decode(int code, Flag flag) {
