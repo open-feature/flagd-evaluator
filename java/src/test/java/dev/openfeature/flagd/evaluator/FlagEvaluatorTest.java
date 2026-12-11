@@ -195,7 +195,8 @@ class FlagEvaluatorTest {
     }
 
     /** Static flags (answered on the host) and one targeting flag (answered by WASM). */
-    private static final String TYPED_CONFIG = "{\"flags\": {"
+    private static final String TYPED_CONFIG = "{\"metadata\": {\"team\": \"flags\"}, \"flags\": {"
+            + "\"none\": {\"state\": \"ENABLED\", \"defaultVariant\": null, \"variants\": {\"a\": 1}},"
             + "\"two\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 2.0}},"
             + "\"half\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 2.5}},"
             + "\"answer\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 42}},"
@@ -258,7 +259,8 @@ class FlagEvaluatorTest {
             mismatches.add(typed.evaluateFlag(Boolean.class, "text", "{}"));
             mismatches.add(typed.evaluateFlag(String.class, "answer", new MutableContext()));
             mismatches.add(typed.evaluateFlag(Integer.class, "targeted", "{\"tier\": \"silver\"}"));
-            mismatches.add(typed.evaluateFlag(Map.class, "text", "{}")); // not one of the value types
+            mismatches.add(typed.evaluateFlag(Map.class, "text", "{}")); // a String is not a Map
+            mismatches.add(typed.evaluateFlag(Long.class, "answer", "{}")); // 42 is decoded as an Integer
             for (EvaluationResult<?> result : mismatches) {
                 assertThat(result.isError()).isTrue();
                 assertThat(result.getReason()).isEqualTo("ERROR");
@@ -266,6 +268,7 @@ class FlagEvaluatorTest {
                 assertThat(result.getErrorMessage()).startsWith("expected ");
                 assertThat(result.getValue()).isNull();
                 assertThat(result.getVariant()).isNull();
+                assertThat(result.getFlagMetadata().getString("team")).isEqualTo("flags");
             }
             // An error of the evaluation itself is passed through, whatever the type
             assertThat(typed.evaluateFlag(Integer.class, "missing", "{}").getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
@@ -292,6 +295,16 @@ class FlagEvaluatorTest {
             assertThat(typed.evaluateFlag(Double.class, "two", "{}")).isSameAs(raw);
             String text = typed.evaluateFlag(String.class, "text", "{}").getValue();
             assertThat(text).isEqualTo("hello");
+            // Any other class accepts a value that is an instance of it
+            Number answer = typed.evaluateFlag(Number.class, "answer", "{}").getValue();
+            assertThat(answer).isEqualTo(42);
+            // No value (no default variant) is not a mismatch, whatever the type
+            for (Class<?> type : new Class<?>[] {Value.class, Boolean.class}) {
+                EvaluationResult<?> none = typed.evaluateFlag(type, "none", "{}");
+                assertThat(none.getValue()).isNull();
+                assertThat(none.isError()).isFalse();
+                assertThat(none.getReason()).isEqualTo("DEFAULT");
+            }
 
             // A conversion or a mismatch answers with a copy and leaves the shared result alone
             assertThat(typed.evaluateFlag(Integer.class, "two", "{}")).isNotSameAs(raw);

@@ -436,9 +436,13 @@ class EvaluatorPoolTest {
             assertThat(byConstructor.getPoolMax()).isEqualTo(Math.max(cpus, FlagEvaluator.DEFAULT_POOL_MIN));
             assertThat(byBuilder.getPoolMax()).isEqualTo(Math.max(cpus, FlagEvaluator.DEFAULT_POOL_MIN));
         }
-        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(cpus + 1).build()) {
-            assertThat(evaluator.getPoolSize()).isEqualTo(cpus + 1); // poolMax follows a larger poolMin
-            assertThat(evaluator.getPoolMax()).isEqualTo(cpus + 1);
+        // poolMax follows a larger poolMin (a small one, so that no host spawns many instances)
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(3).build()) {
+            assertThat(evaluator.getPoolSize()).isEqualTo(3);
+            assertThat(evaluator.getPoolMax()).isEqualTo(Math.max(cpus, 3));
+        }
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).build()) {
+            assertThat(evaluator.getPoolMax()).isEqualTo(cpus);
         }
         try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).poolMax(3).build()) {
             assertThat(evaluator.getPoolMax()).isEqualTo(3); // an explicit maximum wins

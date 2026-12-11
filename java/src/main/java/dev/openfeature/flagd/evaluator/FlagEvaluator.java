@@ -306,9 +306,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** Default {@link Builder#poolMin(int)}. */
     static final int DEFAULT_POOL_MIN = 2;
     /**
-     * Default {@link Builder#poolMax(int)}: the number of processors available to the JVM, read
-     * when the evaluator is built. It honours container CPU limits and
-     * {@code -XX:ActiveProcessorCount}.
+     * Default {@link Builder#poolMax(int)}, before it is raised to {@code poolMin}: the number of
+     * processors available to the JVM, read when the evaluator is built. It honours container CPU
+     * limits and {@code -XX:ActiveProcessorCount}.
      */
     static int defaultPoolMax() {
         return Runtime.getRuntime().availableProcessors();
@@ -438,7 +438,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 instances growing to
-     * the processor count, idle timeout 60 s, compile cache on.
+     * the processor count (at least {@code poolMin}), idle timeout 60 s, compile cache on.
      */
     public static final class Builder {
         private ValidationMode validationMode = ValidationMode.STRICT;
@@ -478,9 +478,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         /**
-         * Sets the most WASM instances the pool grows to under sustained contention (default
-         * {@code Runtime.availableProcessors()}, which honours container CPU limits, or
-         * {@code poolMin} when that is larger). The pool grows by one instance when a caller
+         * Sets the most WASM instances the pool grows to under sustained contention. The
+         * default is {@code Runtime.availableProcessors()}, which honours container CPU limits,
+         * and at least {@code poolMin}: 2 on a single-CPU host with the default minimum. The pool grows by one instance when a caller
          * has waited 50 µs for a free instance.
          *
          * @param poolMax at least {@code poolMin}
@@ -776,10 +776,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Evaluates a flag with the given context JSON string.
      *
      * <p>The value is converted to {@code type}: {@code Boolean} and {@code String} must match,
-     * {@code Integer} and {@code Double} accept any number that fits without loss ({@code 2.0} is
-     * an {@code Integer}, {@code 2.5} is not), {@code Value} wraps any value, objects included,
-     * and {@code Object} returns it as decoded. A value that does not fit gives a result with
-     * reason {@code ERROR} and error code {@code TYPE_MISMATCH} instead of a value.
+     * {@code Integer} accepts a number without a fractional part that fits an {@code int}
+     * ({@code 2.0}, not {@code 2.5}), {@code Double} accepts any number (an integer beyond 2^53
+     * loses precision), and {@code Value} wraps any value, objects included. Any other class
+     * accepts a value that is an instance of it, so {@code Object} returns the value as decoded.
+     * A value that does not fit gives a result with reason {@code ERROR} and error code
+     * {@code TYPE_MISMATCH} instead of a value.
      *
      * @param <T>         the type of the flag value
      * @param type        the type the flag value is converted to
@@ -974,10 +976,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Evaluates a flag with an EvaluationContext.
      *
      * <p>The value is converted to {@code type}: {@code Boolean} and {@code String} must match,
-     * {@code Integer} and {@code Double} accept any number that fits without loss ({@code 2.0} is
-     * an {@code Integer}, {@code 2.5} is not), {@code Value} wraps any value, objects included,
-     * and {@code Object} returns it as decoded. A value that does not fit gives a result with
-     * reason {@code ERROR} and error code {@code TYPE_MISMATCH} instead of a value.
+     * {@code Integer} accepts a number without a fractional part that fits an {@code int}
+     * ({@code 2.0}, not {@code 2.5}), {@code Double} accepts any number (an integer beyond 2^53
+     * loses precision), and {@code Value} wraps any value, objects included. Any other class
+     * accepts a value that is an instance of it, so {@code Object} returns the value as decoded.
+     * A value that does not fit gives a result with reason {@code ERROR} and error code
+     * {@code TYPE_MISMATCH} instead of a value.
      *
      * @param <T>     the type of the flag value
      * @param type    the type the flag value is converted to
@@ -1525,7 +1529,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Converts an untyped resolved value to the requested type, throwing {@link TypeMismatch}
      * when the value is incompatible. Numbers are converted between Integer and Double (as the
-     * flagd spec allows); object values are wrapped as an SDK {@link Value}.
+     * flagd spec allows); the conversion to Double is not checked, so an integer beyond 2^53 loses
+     * precision. Object values are wrapped as an SDK {@link Value}. Any other class accepts a
+     * value that is an instance of it.
      */
     @SuppressWarnings("unchecked")
     private static <T> T coerceValue(Object raw, Class<T> type) {
