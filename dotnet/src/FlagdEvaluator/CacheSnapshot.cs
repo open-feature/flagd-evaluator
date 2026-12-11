@@ -1,9 +1,12 @@
+using System.Collections.ObjectModel;
 using System.Text.Json;
 
 namespace FlagdEvaluator;
 
 /// <summary>
 /// Immutable snapshot of host-side caches. Replaced atomically via volatile reference on UpdateState.
+/// It shares no mutable object with callers: the pre-evaluated results and the flag-set metadata
+/// are its own copies of the <see cref="UpdateStateResult"/>'s, and evaluations hand out copies.
 /// </summary>
 internal sealed class CacheSnapshot
 {
@@ -37,16 +40,21 @@ internal sealed class CacheSnapshot
     }
 
     /// <summary>
-    /// Builds a cache snapshot from an UpdateStateResult.
+    /// Builds a cache snapshot from an UpdateStateResult. The result is returned to the caller,
+    /// who may modify it: the snapshot copies what it keeps.
     /// </summary>
     internal static CacheSnapshot Build(UpdateStateResult result, ulong generation, FlagTableEntry[]? variantTable = null)
     {
-        var preEvaluated = result.PreEvaluated != null
-            ? new Dictionary<string, EvaluationResult>(result.PreEvaluated)
-            : new Dictionary<string, EvaluationResult>();
-        // In place, so the UpdateStateResult's preEvaluated reports the same reasons.
-        foreach (var r in preEvaluated.Values)
-            r.Reason = BinaryResult.ReportedReason(r.Reason);
+        var preEvaluated = new Dictionary<string, EvaluationResult>(result.PreEvaluated?.Count ?? 0);
+        if (result.PreEvaluated != null)
+        {
+            foreach (var (flagKey, r) in result.PreEvaluated)
+            {
+                // In place, so the UpdateStateResult's preEvaluated reports the same reasons.
+                r.Reason = BinaryResult.ReportedReason(r.Reason);
+                preEvaluated[flagKey] = r.Copy();
+            }
+        }
 
         var filters = new Dictionary<string, ContextFilter>();
         if (result.RequiredContextKeys != null)
@@ -68,7 +76,10 @@ internal sealed class CacheSnapshot
             ContextFilters = filters,
             FlagIndices = flagIndices,
             VariantTable = variantTable ?? Array.Empty<FlagTableEntry>(),
-            FlagSetMetadata = result.FlagSetMetadata,
+            // Read-only over the snapshot's own copy (its values are immutable JsonElements).
+            FlagSetMetadata = result.FlagSetMetadata != null
+                ? new ReadOnlyDictionary<string, object>(new Dictionary<string, object>(result.FlagSetMetadata))
+                : null,
             NotFoundMetadata = NotFoundMetadataOf(result.FlagSetMetadata),
         };
     }

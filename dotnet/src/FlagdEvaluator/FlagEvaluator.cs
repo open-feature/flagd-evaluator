@@ -143,21 +143,40 @@ public sealed partial class FlagEvaluator : IDisposable
 
     /// <summary>
     /// Returns the flag-set level metadata from the most recent UpdateState call.
-    /// Returns null if no metadata was present or UpdateState has not been called.
+    /// Returns null if no metadata was present or UpdateState has not been called. The dictionary
+    /// is read-only and the evaluator's own: changes to the <see cref="UpdateStateResult"/> don't show in it.
     /// </summary>
     public IReadOnlyDictionary<string, object>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
 
     /// <summary>
-    /// Evaluates a flag and returns the full result.
+    /// Evaluates a flag and returns the full result. The result is the caller's: it and its
+    /// metadata may be modified without affecting later evaluations.
     /// </summary>
     public EvaluationResult EvaluateFlag(string flagKey, Dictionary<string, object?>? context = null)
     {
+        var result = Evaluate(flagKey, context, out var shared);
+        // Answered from the snapshot: hand out a copy, never the cached result.
+        return shared ? result.Copy() : result;
+    }
+
+    /// <summary>
+    /// Evaluates a flag. A static or disabled flag is answered with the snapshot's cached result,
+    /// which is shared and read-only (<paramref name="shared"/>): callers that hand the result
+    /// out copy it. Every other result is the caller's.
+    /// </summary>
+    private EvaluationResult Evaluate(string flagKey, Dictionary<string, object?>? context, out bool shared)
+    {
+        shared = false;
+
         // Load cache snapshot (volatile read, lock-free)
         var snap = _cache;
 
         // Fast path: pre-evaluated cache hit (static/disabled flags)
         if (snap.PreEvaluated.TryGetValue(flagKey, out var cached))
+        {
+            shared = true;
             return cached;
+        }
 
         // Compile-cache mode (after the first successful update): host-held state
         if (snap.CacheFlags != null)
@@ -179,7 +198,10 @@ public sealed partial class FlagEvaluator : IDisposable
                 snap = own;
                 // Re-check pre-eval cache — flag may now be static, or gone
                 if (snap.PreEvaluated.TryGetValue(flagKey, out cached))
+                {
+                    shared = true;
                     return cached;
+                }
                 if (!snap.FlagIndices.ContainsKey(flagKey))
                     return FlagNotFound(snap, flagKey);
             }
@@ -253,7 +275,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <summary>Evaluates a boolean flag. Returns defaultValue on error or type mismatch.</summary>
     public bool EvaluateBool(string flagKey, Dictionary<string, object?>? context, bool defaultValue)
     {
-        var result = EvaluateFlag(flagKey, context);
+        var result = Evaluate(flagKey, context, out _); // read only: no copy
         if (result.IsError || result.Value == null)
             return defaultValue;
 
@@ -265,7 +287,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <summary>Evaluates a string flag. Returns defaultValue on error or type mismatch.</summary>
     public string EvaluateString(string flagKey, Dictionary<string, object?>? context, string defaultValue)
     {
-        var result = EvaluateFlag(flagKey, context);
+        var result = Evaluate(flagKey, context, out _); // read only: no copy
         if (result.IsError || result.Value == null)
             return defaultValue;
 
@@ -277,7 +299,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <summary>Evaluates an integer flag. Returns defaultValue on error or type mismatch.</summary>
     public int EvaluateInt(string flagKey, Dictionary<string, object?>? context, int defaultValue)
     {
-        var result = EvaluateFlag(flagKey, context);
+        var result = Evaluate(flagKey, context, out _); // read only: no copy
         if (result.IsError || result.Value == null)
             return defaultValue;
 
@@ -290,7 +312,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <summary>Evaluates a double flag. Returns defaultValue on error or type mismatch.</summary>
     public double EvaluateDouble(string flagKey, Dictionary<string, object?>? context, double defaultValue)
     {
-        var result = EvaluateFlag(flagKey, context);
+        var result = Evaluate(flagKey, context, out _); // read only: no copy
         if (result.IsError || result.Value == null)
             return defaultValue;
 
