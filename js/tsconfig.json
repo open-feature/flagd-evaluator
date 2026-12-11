@@ -6,10 +6,7 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "outDir": "dist",
-    "rootDir": ".",
-    "declaration": true,
-    "sourceMap": true,
+    "noEmit": true,
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "benchmarks/**/*.ts"]

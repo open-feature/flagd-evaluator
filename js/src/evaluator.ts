@@ -128,7 +128,7 @@ export class FlagEvaluator {
     if (missing.length > 0) {
       throw new Error(
         `WASM module ${wasmPath} lacks the exports ${missing.join(", ")}: ` +
-          "use the flagd_evaluator.wasm of this package version",
+          "use a flagd_evaluator.wasm built from the same revision as this wrapper (cd js && make wasm)",
       );
     }
 
