@@ -135,7 +135,7 @@ pub fn get_current_time() -> u64 {
 }
 
 pub mod limits;
-use limits::{MAX_CONFIG_BYTES, MAX_CONTEXT_BYTES};
+use limits::MAX_CONTEXT_BYTES;
 
 pub use error::{ErrorType, EvaluatorError};
 pub use evaluator::{FlagEvaluator, ValidationMode};
@@ -238,13 +238,10 @@ pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
 /// Internal implementation of update_state.
 fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
     // Reject oversized payloads before touching memory
-    if config_len as usize > MAX_CONFIG_BYTES {
+    if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return serde_json::json!({
             "success": false,
-            "error": format!(
-                "Config size ({} bytes) exceeds the maximum allowed size of {} bytes (100 MB)",
-                config_len, MAX_CONFIG_BYTES
-            ),
+            "error": error,
             "changedFlags": null
         })
         .to_string();
@@ -421,8 +418,17 @@ pub extern "C" fn variant_table() -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
+    string_to_memory(&prepare_flags_internal(config_ptr, config_len))
+}
+
+/// Internal implementation of prepare_flags.
+fn prepare_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
+    // Reject oversized payloads before touching memory
+    if let Err(error) = limits::check_config_size("Config", config_len as usize) {
+        return serde_json::json!({"success": false, "error": error}).to_string();
+    }
     // SAFETY: The caller guarantees valid memory regions
-    let response = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+    match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
             serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
@@ -430,8 +436,7 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
             })
         }
         Err(e) => serde_json::json!({"success": false, "error": e}).to_string(),
-    };
-    string_to_memory(&response)
+    }
 }
 
 /// Evaluates the cached flag `hash` (see [`compile_cache::eval_cached_bin`])
@@ -479,6 +484,17 @@ pub extern "C" fn eval_compile_bin(
     timestamp: i64,
 ) -> u32 {
     run_binary(|message| {
+        // Reject oversized payloads before touching memory
+        if let Err(error) = limits::check_config_size("Flag payload", flag_len as usize) {
+            return emit_binary(
+                &binary_result::BinaryResult::error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::ParseError,
+                    error,
+                ),
+                message,
+            );
+        }
         // SAFETY: The caller guarantees valid memory regions
         let payload = match unsafe { memory::str_from_memory(flag_ptr, flag_len) } {
             Ok(s) => s,
@@ -1973,6 +1989,60 @@ mod adversarial_wasm_tests {
             error.contains("exceeds") || error.contains("size"),
             "Error should describe size limit: {error}"
         );
+    }
+
+    /// Verifies that `prepare_flags` applies the same `MAX_CONFIG_BYTES` check as
+    /// `update_state`: a claimed length above the limit is rejected before the
+    /// one-byte buffer behind the pointer is read.
+    #[test]
+    fn test_oversized_config_rejected_by_prepare_flags() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tiny_config = b"{";
+        let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
+        let response_str = prepare_flags_internal(tiny_config.as_ptr(), over_limit);
+        let response: serde_json::Value = serde_json::from_str(&response_str)
+            .expect("prepare_flags_internal must return valid JSON");
+
+        assert_eq!(
+            response["success"].as_bool(),
+            Some(false),
+            "Expected success=false for oversized config, got: {response}"
+        );
+        let error = response["error"].as_str().expect("Expected error message");
+        assert!(error.contains("Config size"), "{error}");
+    }
+
+    /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding
+    /// `MAX_CONFIG_BYTES` with a deterministic PARSE_ERROR, before the one-byte
+    /// buffer behind the pointer is read.
+    #[test]
+    fn test_oversized_flag_payload_rejected() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tiny_payload = b"{";
+        let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
+
+        let code = eval_compile_bin(
+            1,
+            tiny_payload.as_ptr(),
+            over_limit,
+            std::ptr::null(),
+            0,
+            crate::get_current_time() as i64,
+        );
+        let message = BINARY_MESSAGE.with(|m| m.borrow().clone());
+
+        assert_eq!(
+            (code >> binary_result::REASON_SHIFT) & binary_result::FIELD_MASK,
+            binary_result::reason_code(&types::ResolutionReason::Error),
+            "Expected ERROR reason for oversized flag payload, got: {code:#010x} {message}"
+        );
+        assert_eq!(
+            (code >> binary_result::ERROR_SHIFT) & binary_result::FIELD_MASK,
+            binary_result::error_code(Some(&types::ErrorCode::ParseError)),
+            "Expected PARSE_ERROR for oversized flag payload, got: {code:#010x} {message}"
+        );
+        assert!(message.contains("Flag payload size"), "{message}");
+        assert_eq!(compile_cache::cache_len(), 0, "nothing may be cached");
     }
 
     /// Verifies that a context payload length exceeding `MAX_CONTEXT_BYTES` (1 MB)
