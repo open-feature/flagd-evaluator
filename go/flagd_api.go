@@ -66,14 +66,16 @@ func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) 
 	return res.ChangedFlags, nil
 }
 
-// FlagSetMetadata returns a copy of the flag-set (top-level) metadata of the
-// current configuration (flagd-api). It is never nil.
+// FlagSetMetadata returns the flag-set (top-level) metadata of the current
+// configuration, without $-prefixed keys. It is a copy the caller may modify,
+// never nil (empty before the first successful UpdateState), and only a
+// successful UpdateState replaces it.
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
-	md := e.GetFlagSetMetadata() // a copy
-	if md == nil {
-		md = map[string]any{}
+	snap := e.cache.Load()
+	if snap == nil || snap.notFoundMeta == nil {
+		return map[string]any{}
 	}
-	return md
+	return copyMetadata(snap.notFoundMeta, snap.notFound.deepMeta)
 }
 
 // resolveAPI evaluates a flag and maps the result onto the flagd-api

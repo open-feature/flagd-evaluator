@@ -48,19 +48,17 @@ type wasmInstance struct {
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
 type cacheSnapshot struct {
-	generation      uint64
-	preEvaluated    map[string]*sharedResult
-	requiredCtxKey  map[string]*contextPlan // flag -> how to write its filtered context; present = filter
-	flagIndex       map[string]uint32
-	binTable        []*binaryFlag // per flag index
-	flagSetMetadata map[string]interface{}
-	deepSetMeta     bool                   // flagSetMetadata has an object or array value
-	cacheFlags      map[string]cacheEntry  // compile-cache mode only
-	hashes          map[string]string      // compile-cache mode only
-	notFoundMeta    map[string]interface{} // flag-set metadata without $ keys, for FLAG_NOT_FOUND
-	notFound        *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
-	loaded          bool                   // built from a successful configuration: unknown flags are answered on the host
-	image           *image                 // the instances' snapshot for this generation
+	generation     uint64
+	preEvaluated   map[string]*sharedResult
+	requiredCtxKey map[string]*contextPlan // flag -> how to write its filtered context; present = filter
+	flagIndex      map[string]uint32
+	binTable       []*binaryFlag          // per flag index
+	cacheFlags     map[string]cacheEntry  // compile-cache mode only
+	hashes         map[string]string      // compile-cache mode only
+	notFoundMeta   map[string]interface{} // flag-set metadata without $ keys: FlagSetMetadata and FLAG_NOT_FOUND
+	notFound       *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
+	loaded         bool                   // built from a successful configuration: unknown flags are answered on the host
+	image          *image                 // the instances' snapshot for this generation
 	// recyclePages is the recycle reference in pages: the image's pages
 	// (stateful), or the larger of the setup image's pages and the pages
 	// prepare_flags needed for this generation (compile cache).
@@ -215,17 +213,6 @@ func (e *FlagEvaluator) Close() error {
 	return e.rt.Close(e.ctx)
 }
 
-// GetFlagSetMetadata returns the flag-set level metadata from the most recent
-// UpdateState call. Returns nil if no metadata was present or UpdateState has
-// not been called yet. The map is a copy the caller may modify.
-func (e *FlagEvaluator) GetFlagSetMetadata() map[string]interface{} {
-	snap := e.cache.Load()
-	if snap == nil {
-		return nil
-	}
-	return copyMetadata(snap.flagSetMetadata, snap.deepSetMeta)
-}
-
 // UpdateState validates and applies a flag configuration.
 // Returns information about changed flags and populates internal caches. A
 // rejected configuration returns a result with Success false and a nil error;
@@ -263,7 +250,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 		// its host-side caches (pre-evaluated results, indices, flag-set
 		// metadata) instead of the empty ones of a failed result.
 		discard()
-		return result, nil
+		return result.public(), nil
 	}
 
 	// Variant table for binary results, read from the loader.
@@ -297,11 +284,11 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	}
 	_ = e.pool.fill() // a failed spawn is retried on demand
 
-	return result, nil
+	return result.public(), nil
 }
 
 // updateInstance calls update_state on a single WASM instance.
-func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*UpdateStateResult, error) {
+func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*updateResponse, error) {
 	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
@@ -321,7 +308,7 @@ func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(resultPtr), uint64(resultLen))
 
-	var result UpdateStateResult
+	var result updateResponse
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal update_state result: %w", err)
 	}
@@ -388,10 +375,9 @@ func copyMetadata(md map[string]interface{}, deep bool) map[string]interface{} {
 	return maps.Clone(md)
 }
 
-// buildCacheSnapshot constructs a cacheSnapshot from an UpdateStateResult.
-// The snapshot shares no map with the result, which is returned to the
-// caller, who may modify it.
-func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
+// buildCacheSnapshot constructs a cacheSnapshot from the module's update
+// output (stateful or compile-cache mode).
+func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
 	snap := &cacheSnapshot{
 		preEvaluated:   make(map[string]*sharedResult),
 		requiredCtxKey: make(map[string]*contextPlan),
@@ -402,7 +388,6 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 	if result.PreEvaluated != nil {
 		snap.preEvaluated = make(map[string]*sharedResult, len(result.PreEvaluated))
 		for key, r := range result.PreEvaluated {
-			// In place: the returned UpdateStateResult reports the same reasons.
 			r.Reason = publicReason(r.Reason)
 			p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
 			if p.copyValue {
@@ -435,11 +420,9 @@ func buildCacheSnapshot(result *UpdateStateResult) *cacheSnapshot {
 		snap.flagIndex = maps.Clone(result.FlagIndices)
 	}
 
-	snap.deepSetMeta = hasContainer(result.FlagSetMetadata)
-	snap.flagSetMetadata = copyMetadata(result.FlagSetMetadata, snap.deepSetMeta)
-	// FLAG_NOT_FOUND carries the flag-set metadata without $ keys, as in the
-	// core (nil when empty).
-	for k, v := range snap.flagSetMetadata {
+	// The flag-set metadata without $ keys: what FlagSetMetadata returns,
+	// and what FLAG_NOT_FOUND carries, as in the core (nil when empty).
+	for k, v := range result.FlagSetMetadata {
 		if len(k) > 0 && k[0] == '$' {
 			continue
 		}
