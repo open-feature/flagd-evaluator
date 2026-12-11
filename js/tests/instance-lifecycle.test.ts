@@ -208,3 +208,58 @@ describe("recycle", () => {
     expect(evaluator.evaluateFlag("t", { x: true }).value).toBe("v1");
   });
 });
+
+describe("dispose", () => {
+  async function disposed(): Promise<FlagEvaluator> {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    ev.updateState(config("x"));
+    ev.dispose();
+    return ev;
+  }
+
+  it("makes every method throw", async () => {
+    const ev = await disposed();
+    expect(() => ev.evaluateFlag("t", { x: true })).toThrow(/evaluator is disposed/);
+    expect(() => ev.evaluateFlag("s")).toThrow(/evaluator is disposed/);
+    expect(() => ev.updateState(config("y"))).toThrow(/evaluator is disposed/);
+    expect(() => ev.getFlagSetMetadata()).toThrow(/evaluator is disposed/);
+  });
+
+  it("is idempotent: a second call frees nothing", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    ev.updateState(config("x"));
+    let deallocs = 0;
+    const inner = internals(ev);
+    const real = inner.wasm;
+    // The exports object is read-only: swap in a copy that counts deallocs.
+    inner.wasm = {
+      ...real,
+      dealloc: (...a: Parameters<typeof real.dealloc>) => {
+        deallocs++;
+        return real.dealloc(...a);
+      },
+    };
+    ev.dispose();
+    expect(deallocs).toBe(1);
+    expect(() => ev.dispose()).not.toThrow();
+    expect(deallocs).toBe(1);
+  });
+
+  it("stays disposed and never frees twice when dealloc throws", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    ev.updateState(config("x"));
+    let deallocs = 0;
+    const inner = internals(ev);
+    inner.wasm = {
+      ...inner.wasm,
+      dealloc: () => {
+        deallocs++;
+        throw new Error("dealloc failed");
+      },
+    };
+    expect(() => ev.dispose()).toThrow("dealloc failed");
+    expect(() => ev.dispose()).not.toThrow();
+    expect(deallocs).toBe(1);
+    expect(() => ev.evaluateFlag("s")).toThrow(/evaluator is disposed/);
+  });
+});

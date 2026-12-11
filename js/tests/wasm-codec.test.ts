@@ -71,9 +71,6 @@ function legacyEvaluate(
   context?: Record<string, unknown>,
 ): EvaluationResult {
   const { wasm, cache, contextBuf } = evaluator as unknown as Internals;
-  const cached = cache.preEvaluated.get(flagKey);
-  if (cached) return cached;
-
   const flagIndex = cache.flagIndices.get(flagKey);
   if (flagIndex === undefined) {
     return {

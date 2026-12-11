@@ -24,13 +24,3 @@ export interface UpdateStateResult {
   flagIndices?: Record<string, number>;
   flagSetMetadata?: Record<string, unknown>;
 }
-
-/** Host-side cache built from UpdateStateResult. */
-export interface CacheSnapshot {
-  preEvaluated: Map<string, EvaluationResult>;
-  requiredContextKeys: Map<string, Set<string>>;
-  flagIndices: Map<string, number>;
-  flagSetMetadata: Record<string, unknown>;
-  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata without `$` keys. */
-  notFoundMetadata: Record<string, unknown> | undefined;
-}

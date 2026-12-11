@@ -8,14 +8,14 @@
 import type { EvaluationResult } from "./types.js";
 
 /** Bits 0–23: the variant index. */
-export const VARIANT_MASK = 0xffffff;
+const VARIANT_MASK = 0xffffff;
 /** Variant index meaning "no variant" (value null, no variant). */
 export const NO_VARIANT = 0xffffff;
 /** Bits 24–26: the reason. */
-export const REASON_SHIFT = 24;
+const REASON_SHIFT = 24;
 /** Bits 27–29: the error code. */
-export const ERROR_SHIFT = 27;
-export const FIELD_MASK = 0x7;
+const ERROR_SHIFT = 27;
+const FIELD_MASK = 0x7;
 /**
  * Bit 30: the result has a message (`binary_result_message`): the error
  * message with an error code, the `resolve` extras without one.
@@ -23,7 +23,7 @@ export const FIELD_MASK = 0x7;
 export const HAS_MESSAGE = 1 << 30;
 
 /** Reason codes 0–5; 6 is unassigned, 7 is not a reason (CACHE_MISS). */
-export const REASONS: readonly (string | undefined)[] = [
+const REASONS: readonly (string | undefined)[] = [
   "STATIC",
   "DEFAULT",
   "TARGETING_MATCH",
@@ -35,7 +35,7 @@ export const REASONS: readonly (string | undefined)[] = [
 ];
 
 /** Error codes 1–4; 0 is "no error", 5–7 are unassigned. */
-export const ERROR_CODES: readonly (string | undefined)[] = [
+const ERROR_CODES: readonly (string | undefined)[] = [
   undefined,
   "FLAG_NOT_FOUND",
   "PARSE_ERROR",
@@ -68,7 +68,7 @@ export interface VariantTableEntry {
 
 /**
  * A flag's variant table, ready to build results. Object and array values
- * are deep-copied per result, as the JSON path hands out a fresh object per
+ * are deep-copied per result, like the other paths, hands out a fresh object per
  * evaluation: callers may mutate results without corrupting the table.
  */
 export interface BinaryFlag {
@@ -113,7 +113,7 @@ interface ResolveExtras {
  * Rebuilds the result a code stands for. `readMessage` is called only when
  * the code has a message. Returns `undefined` for a code that doesn't fit
  * the layout or the table, or extras that aren't the documented JSON (the
- * caller then uses the JSON path).
+ * caller then reports a GENERAL error).
  *
  * A message without an error code is the extras of a `resolve` result: its
  * reason replaces the reported reason as is, and its metadata is merged over
