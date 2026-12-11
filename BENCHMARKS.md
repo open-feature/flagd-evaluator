@@ -16,8 +16,10 @@ The latest cross-language results are posted on
 [issue #61](https://github.com/open-feature/flagd-evaluator/issues/61), with the hardware, run
 conditions and harness settings of each run: the quiet re-runs of main @ `09d3a26` (2026-12-08,
 Java 2026-12-09) on an Intel Core Ultra X9 388H laptop (16 cores, 62 GiB, Arch Linux). They
-predate the binary-only exports (#150), `BinaryPlan` (#151), the cache-hot Go pool (#152) and the
-core-side `$flagd` injection (#153); a fresh measurement of the current main is pending.
+predate the binary-only exports (#150), `BinaryPlan` (#151), the cache-hot Go pool (#152), the
+core-side `$flagd` injection (#153), the compile-cache default in Go, Java and .NET (#177), and the
+default pool maximums of Go (`GOMAXPROCS`, #179) and .NET (processor count, #180); a fresh
+measurement of the current main is pending.
 
 ## Evaluation Scenarios
 
@@ -62,20 +64,26 @@ Every language implementation should benchmark the following scenarios. The comb
 | S6 | Update state (1,000 flags) | Large-scale config parse + validate |
 | S7 | Update state (10,000 flags) | Very large config scaling |
 | S8 | Update state (100,000 flags) | Stress-test config scaling |
-| S9 | Update state (1,000,000 flags) | Maximum-scale config load |
-| S10 | Evaluate from 1M-flag store (static) | Lookup performance at scale |
-| S11 | Evaluate from 1M-flag store (targeting) | Targeting evaluation at scale |
+| S9 | Update state (1,000,000 flags) | Maximum-scale config load (**not implemented**) |
+| S10 | Evaluate from 10K-flag store (static) | Lookup performance at scale |
+| S11 | Evaluate from 10K-flag store (targeting) | Targeting evaluation at scale |
+
+`benches/scale.rs` implements S6-S8, S10 and S11. S9 and evaluation from a 1M-flag store are not
+implemented; the 1M rows in the targets below are unmeasured.
 
 ### Memory Profiling Benchmarks
 
+These IDs are `MEM1`-`MEM6` so they do not clash with `M1` of the unified suite (retained heap
+after loading 10,000 flags, roughly `MEM2`).
+
 | ID | Scenario | What it measures |
 |----|----------|------------------|
-| M1 | Heap after loading 1,000 flags | Baseline memory footprint |
-| M2 | Heap after loading 10,000 flags | Memory scaling at medium scale |
-| M3 | Heap after loading 100,000 flags | Memory scaling at large scale |
-| M4 | Heap after loading 1,000,000 flags | Maximum-scale memory consumption |
-| M5 | Per-evaluate memory overhead | Transient allocations per evaluation call |
-| M6 | Leak check (10K evaluations) | Memory stability over sustained use |
+| MEM1 | Heap after loading 1,000 flags | Baseline memory footprint |
+| MEM2 | Heap after loading 10,000 flags | Memory scaling at medium scale |
+| MEM3 | Heap after loading 100,000 flags | Memory scaling at large scale |
+| MEM4 | Heap after loading 1,000,000 flags | Maximum-scale memory consumption |
+| MEM5 | Per-evaluate memory overhead | Transient allocations per evaluation call |
+| MEM6 | Leak check (10K evaluations) | Memory stability over sustained use |
 
 ### Concurrency Benchmarks
 
@@ -209,8 +217,9 @@ benchmarks/run-rust.sh smoke --quick  # fast sanity run
 ```
 
 `benches/unified.rs` covers U1-U7, L1 and M1 for the native `FlagEvaluator` (no flagd-core
-exists for Rust). Each op is `evaluate_flag(key, ctx.clone())` (the API takes an owned context,
-so the clone is part of the op). U6/U7 build one evaluator per thread, as a multi-threaded
+exists for Rust). Each op is `evaluate_flag(key, ctx.clone())`: `evaluate_flag` takes an owned
+`Value`, so the clone is part of the op (`evaluate_flag_ref` borrows the context and would skip
+it, but is not what the bench measures). U6/U7 build one evaluator per thread, as a multi-threaded
 native host would, and report per-thread ns/op plus aggregate ops/s. bytes/op and M1 (retained
 live heap after loading 10k flags) come from a counting global allocator in the bench binary
 that is only active outside the timed loops.
@@ -299,7 +308,7 @@ Per-flag overhead should decrease at scale due to amortized data structure costs
 
 ## Scale Test Flag Generation
 
-For benchmarks at 1K+ scale, generate flags programmatically using a seeded RNG for reproducibility. The distribution should approximate production workloads:
+For benchmarks at 1K+ scale, generate flags programmatically using a seeded RNG for reproducibility. The distribution should approximate production workloads. This is the recommended shape for new generators; `benches/scale.rs` is simpler: a deterministic `i % 20` split of 70% static, 25% simple targeting and 5% disabled flags, with no complex targeting and no RNG.
 
 | Category | Proportion | Description |
 |----------|------------|-------------|
