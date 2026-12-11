@@ -170,11 +170,14 @@ jobs:
             echo "gofmt needed on:"; echo "$unformatted"; exit 1
           fi
 
-      - name: Vet and race-test the Go package
+      # Only the concurrency tests run under -race: every test compiles the
+      # WASM module again with race instrumentation (~12 s each), so the full
+      # suite is too slow for a PR job.
+      - name: Vet and race-test the concurrency tests
         run: |
           cd go
           go vet ./...
-          go test -race -short -count=1 -timeout 25m ./...
+          go test -race -short -count=1 -timeout 15m -run 'Pool|Concurrent|DuringUpdate|Race' ./...
 
       # Separate module (replace => ../../go): vet compiles its tests, so the
       # unified benchmark harness cannot rot unnoticed.
