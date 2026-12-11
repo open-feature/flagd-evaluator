@@ -7,13 +7,13 @@ between the PyO3 (FlagEvaluator) and WASM (WasmFlagEvaluator) implementations.
 import json
 import time
 import threading
-from pathlib import Path
 
 import pytest
 import wasmtime
 
 import flagd_evaluator_wasm
 from flagd_evaluator_wasm import WasmFlagEvaluator
+from golden import ROOT, golden_mismatches, min_checks, testbed_present
 
 
 # ---------------------------------------------------------------------------
@@ -773,38 +773,6 @@ class TestFlagdEnrichment:
 # Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md)
 # ---------------------------------------------------------------------------
 
-_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load_golden() -> dict:
-    """Read the JSON Lines golden file (a header with the contexts, then one
-    result per line, in configuration order, then by flag, then by context) into
-    {"contexts": [...], "configs": [{"path", "results": {flag: [result per context]}}]}."""
-    header, *lines = (_ROOT / "tests" / "fixtures" / "evaluation-golden.jsonl").read_text().splitlines()
-    golden = {**json.loads(header), "configs": []}
-    for text in lines:
-        line = json.loads(text)
-        if not golden["configs"] or golden["configs"][-1]["path"] != line["path"]:
-            golden["configs"].append({"path": line["path"], "results": {}})
-        golden["configs"][-1]["results"].setdefault(line["flag"], []).append(line["result"])
-    return golden
-
-
-_GOLDEN = _load_golden()
-
-
-def _canonical(result: dict) -> str:
-    """The JSON text with sorted keys, an empty flagMetadata dropped.
-
-    Metadata is compared as a dict (the core serializes it from a hash map in
-    no fixed order); the JSON text tells apart values Python's == does not
-    (True vs 1, 1 vs 1.0).
-    """
-    if result.get("flagMetadata") == {}:
-        result = {k: v for k, v in result.items() if k != "flagMetadata"}
-    return json.dumps(result, sort_keys=True)
-
-
 _STANDARD_REASONS = frozenset(
     ("STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK")
 )
@@ -837,32 +805,18 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
             decoded.add(outcome)
         return result
 
-    mismatches = []
-    checked = 0
+    def load(path, text):
+        state = evaluator.update_state(json.loads(text))
+        assert state["success"], f"{path}: {state.get('error')}"
+        if spawned:
+            loader = evaluator._inst
+            with evaluator._lock:
+                evaluator._respawn()
+            assert evaluator._inst is not loader
+
     flagd_evaluator_wasm._decode_binary_result = recording_decode
     try:
-        for config in _GOLDEN["configs"]:
-            path = _ROOT / config["path"]
-            if not path.exists():
-                continue
-            state = evaluator.update_state(json.loads(path.read_text()))
-            assert state["success"], f"{config['path']}: {state.get('error')}"
-            if spawned:
-                loader = evaluator._inst
-                with evaluator._lock:
-                    evaluator._respawn()
-                assert evaluator._inst is not loader
-            for key, expected in config["results"].items():
-                for context, want in zip(_GOLDEN["contexts"], expected):
-                    # The wrapper reports the core's FALLBACK as DEFAULT. The
-                    # core's own FALLBACK never has a variant; a FALLBACK with
-                    # one is a `resolve` rule's reason, passed through.
-                    if want["reason"] == "FALLBACK" and "variant" not in want:
-                        want = {**want, "reason": "DEFAULT"}
-                    got = evaluator.evaluate(key, context or {})
-                    if _canonical(got) != _canonical(want):
-                        mismatches.append((config["path"], key, context, got, want))
-                    checked += 1
+        mismatches, checked = golden_mismatches(load, evaluator.evaluate)
     finally:
         flagd_evaluator_wasm._decode_binary_result = decode
     return mismatches, checked, decoded
@@ -880,8 +834,8 @@ class TestBinaryResult:
     def test_matches_the_golden_results(self, golden_evaluator, spawned):
         mismatches, checked, decoded = _golden_mismatches(golden_evaluator, spawned)
         assert not mismatches, mismatches[:5]
-        testbed = all((_ROOT / c["path"]).exists() for c in _GOLDEN["configs"])
-        assert checked > (1000 if testbed else 50)
+        testbed = testbed_present()
+        assert checked > min_checks()
         # Static and disabled flags are answered from preEvaluated on the host,
         # so the binary path sees the outcomes of flags with targeting.
         for expected in (
@@ -994,7 +948,7 @@ class TestBinaryResult:
     def test_hands_out_fresh_values_and_metadata(self, golden_evaluator):
         binary = golden_evaluator
         config = json.loads(
-            (_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
+            (ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
         )
         binary.update_state(config)
         assert binary.evaluate("objects-and-metadata", {"color": "blue"})["variant"] == "neg"
@@ -1280,7 +1234,7 @@ class TestSnapshotAssumption:
         assert evaluator.update_state({"flags": {"t": "not a flag"}})["success"] is False
         assert_idle()
         config = json.loads(
-            (_ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
+            (ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
         )
         assert evaluator.update_state(config)["success"] is True
         for key in config["flags"]:

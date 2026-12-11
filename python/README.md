@@ -86,13 +86,15 @@ The WASM tests need the module next to the wrapper:
 ```bash
 ../scripts/build-wasm.sh
 cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm flagd_evaluator_wasm/
-pytest tests/test_wasm_evaluator.py -v
+pytest tests/test_wasm_evaluator.py tests/test_golden_results.py -v
 ```
 
-`tests/test_wasm_evaluator.py` compares `WasmFlagEvaluator` with the golden results
-(`tests/fixtures/evaluation-golden.jsonl`, see
-[Golden results](../ARCHITECTURE.md#golden-results-per-wrapper)) and checks that the module has
-no imports. CI (`.github/workflows/ci.yml`) runs the native and the WASM tests as separate jobs;
+`tests/test_golden_results.py` compares both evaluators, the native `FlagEvaluator` and
+`WasmFlagEvaluator`, with the golden results (`tests/fixtures/evaluation-golden.jsonl`, see
+[Golden results](../ARCHITECTURE.md#golden-results-per-wrapper)); an evaluator that isn't built
+is skipped, and without the `testbed` submodule only the edge-case fixture is compared.
+`tests/test_wasm_evaluator.py` also checks the binary results behind the golden comparison and
+that the module has no imports. CI (`.github/workflows/ci.yml`) runs the native and the WASM tests as separate jobs;
 `python-wheels.yml` builds the wheels and the sdist.
 
 ## Benchmarks
