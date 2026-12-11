@@ -429,8 +429,19 @@ class EvaluatorPoolTest {
         try (FlagEvaluator evaluator = new FlagEvaluator()) {
             assertThat(evaluator.getPoolSize()).isEqualTo(FlagEvaluator.DEFAULT_POOL_MIN);
         }
-        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(5).build()) {
-            assertThat(evaluator.getPoolSize()).isEqualTo(5); // poolMax follows a larger poolMin
+        // The default maximum is the processor count (at least poolMin), as in Go and .NET.
+        int cpus = Runtime.getRuntime().availableProcessors();
+        try (FlagEvaluator byConstructor = new FlagEvaluator();
+             FlagEvaluator byBuilder = FlagEvaluator.builder().build()) {
+            assertThat(byConstructor.getPoolMax()).isEqualTo(Math.max(cpus, FlagEvaluator.DEFAULT_POOL_MIN));
+            assertThat(byBuilder.getPoolMax()).isEqualTo(Math.max(cpus, FlagEvaluator.DEFAULT_POOL_MIN));
+        }
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(cpus + 1).build()) {
+            assertThat(evaluator.getPoolSize()).isEqualTo(cpus + 1); // poolMax follows a larger poolMin
+            assertThat(evaluator.getPoolMax()).isEqualTo(cpus + 1);
+        }
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).poolMax(3).build()) {
+            assertThat(evaluator.getPoolMax()).isEqualTo(3); // an explicit maximum wins
         }
         assertThatThrownBy(() -> FlagEvaluator.builder().poolMin(0).build())
                 .isInstanceOf(IllegalArgumentException.class);

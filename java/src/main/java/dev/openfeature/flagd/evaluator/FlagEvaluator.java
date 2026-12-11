@@ -305,8 +305,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** Default {@link Builder#poolMin(int)}. */
     static final int DEFAULT_POOL_MIN = 2;
-    /** Default {@link Builder#poolMax(int)}. */
-    static final int DEFAULT_POOL_MAX = 4;
+    /**
+     * Default {@link Builder#poolMax(int)}: the number of processors available to the JVM, read
+     * when the evaluator is built. It honours container CPU limits and
+     * {@code -XX:ActiveProcessorCount}.
+     */
+    static int defaultPoolMax() {
+        return Runtime.getRuntime().availableProcessors();
+    }
     /** Default {@link Builder#compileCache(boolean)}. */
     static final boolean DEFAULT_COMPILE_CACHE = true;
     /** Default {@link Builder#idleTimeout(Duration)}. */
@@ -347,8 +353,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param validationMode the validation mode to use
      */
     public FlagEvaluator(ValidationMode validationMode) {
-        this(validationMode, DEFAULT_POOL_MIN, DEFAULT_POOL_MAX, DEFAULT_IDLE_TIMEOUT, DEFAULT_COMPILE_CACHE, 0,
-                false);
+        this(validationMode, DEFAULT_POOL_MIN, Math.max(defaultPoolMax(), DEFAULT_POOL_MIN), DEFAULT_IDLE_TIMEOUT,
+                DEFAULT_COMPILE_CACHE, 0, false);
     }
 
     private FlagEvaluator(ValidationMode validationMode, int poolMin, int poolMax, Duration idleTimeout,
@@ -431,8 +437,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 to 4 instances, idle
-     * timeout 60 s, compile cache on.
+     * Builder for {@link FlagEvaluator}. Defaults: strict validation, 2 instances growing to
+     * the processor count, idle timeout 60 s, compile cache on.
      */
     public static final class Builder {
         private ValidationMode validationMode = ValidationMode.STRICT;
@@ -472,8 +478,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
 
         /**
-         * Sets the most WASM instances the pool grows to under sustained contention (default 4,
-         * or {@code poolMin} when that is larger). The pool grows by one instance when a caller
+         * Sets the most WASM instances the pool grows to under sustained contention (default
+         * {@code Runtime.availableProcessors()}, which honours container CPU limits, or
+         * {@code poolMin} when that is larger). The pool grows by one instance when a caller
          * has waited 50 µs for a free instance.
          *
          * @param poolMax at least {@code poolMin}
@@ -543,7 +550,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * @return a new {@link FlagEvaluator}
          */
         public FlagEvaluator build() {
-            int max = poolMax != null ? poolMax : Math.max(DEFAULT_POOL_MAX, poolMin);
+            int max = poolMax != null ? poolMax : Math.max(defaultPoolMax(), poolMin);
             return new FlagEvaluator(validationMode, poolMin, max, idleTimeout, compileCache, compileCacheLimit,
                     bytecode);
         }
@@ -1318,6 +1325,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     public int getPoolSize() {
         return pool.size();
+    }
+
+    /** The most instances the pool grows to (tests). */
+    int getPoolMax() {
+        return pool.max();
     }
 
     /** Retires every instance and spawns {@code poolMin} new ones from the current generation (tests). */
