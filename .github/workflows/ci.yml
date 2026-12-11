@@ -235,6 +235,12 @@ jobs:
           source .venv/bin/activate
           maturin develop
 
+      - name: Check the type stub against the built module
+        run: |
+          cd python
+          source .venv/bin/activate
+          python -m mypy.stubtest flagd_evaluator --allowlist stubtest-allowlist.txt
+
       - name: Run native tests
         run: |
           cd python

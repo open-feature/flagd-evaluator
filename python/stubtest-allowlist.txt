@@ -1,0 +1,4 @@
+# maturin packages the extension as flagd_evaluator/flagd_evaluator.abi3.so and
+# re-exports it from flagd_evaluator/__init__.py. The stub describes the
+# package; the inner native module has no stub of its own.
+flagd_evaluator.flagd_evaluator

@@ -33,4 +33,5 @@ dev = [
     "pytest-benchmark>=5.2",
     "wasmtime>=51.0",
     "openfeature-flagd-core>=2.0.0",
+    "mypy>=2.4.1",
 ]
