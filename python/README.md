@@ -77,7 +77,7 @@ snapshot.
 cd python
 uv sync --group dev                  # creates .venv with maturin, pytest, wasmtime, openfeature-flagd-core
 source .venv/bin/activate
-maturin develop                      # build and install the extension
+maturin develop                      # build and install the extension (release-py profile, panic = unwind)
 pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 ```
 
