@@ -224,7 +224,7 @@ classes, compiles it with the `endive-compiler-maven-plugin` (bytecode plus Redl
 compiles the Java sources, runs the tests and packages the jar.
 
 To reuse an already built module (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`) and
-skip the cargo build, pass `-DskipWasmBuild=true`.
+skip the cargo build, pass `-Dexec.skip=true`.
 
 Notable tests: `GoldenResultsTest` compares every result with the core's golden results
 (`tests/fixtures/evaluation-golden.jsonl`, see

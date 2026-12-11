@@ -153,7 +153,8 @@ final class ContextWriter {
         string(tk != null ? tk : "");
     }
 
-    // Mirrors the test-side EvaluationContextSerializer.writeValue (and Jackson's defaults) exactly.
+    // Mirrors Jackson's defaults exactly: WasmBoundaryTest and EvaluationContextSerializerTest assert
+    // equality with the reference EvaluationContextSerializer in src/test.
     private void value(Value value) {
         if (value == null || value.isNull()) {
             put(NULL);

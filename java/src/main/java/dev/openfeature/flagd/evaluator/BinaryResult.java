@@ -129,9 +129,9 @@ final class BinaryResult {
     }
 
     /**
-     * Rebuilds the result a code stands for, except the error message: when {@link #hasMessage} is true, the caller sets it
-     * from {@code binary_result_message}. Returns null for a code that does not fit the layout or
-     * the table (the caller then reports a GENERAL error).
+     * Rebuilds the result a code stands for, except the error message: when {@link #hasMessage}
+     * is true, the caller sets it from {@code binary_result_message}. Returns null for a code that
+     * does not fit the layout or the table (the caller then reports a GENERAL error).
      */
     @SuppressWarnings("unchecked")
     static <T> EvaluationResult<T> decode(int code, Flag flag) {

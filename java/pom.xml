@@ -46,10 +46,6 @@
         <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
         <build-helper-maven-plugin.version>3.9.0</build-helper-maven-plugin.version>
         <maven-assembly-plugin.version>3.8.0</maven-assembly-plugin.version>
-
-        <!-- -DskipWasmBuild=true reuses an existing ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
-             instead of running scripts/build-wasm.sh (a cargo build) on every Maven invocation. -->
-        <skipWasmBuild>false</skipWasmBuild>
     </properties>
 
     <!-- ===================== -->
@@ -242,7 +238,8 @@
                 <version>${maven-surefire-plugin.version}</version>
             </plugin>
 
-            <!-- Build WASM -->
+            <!-- Build WASM. -Dexec.skip=true skips it and uses an existing
+                 ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm (CI and release do). -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
@@ -256,7 +253,6 @@
                         </goals>
                         <configuration>
                             <!-- Remaps local paths out of the binary; see the script. -->
-                            <skip>${skipWasmBuild}</skip>
                             <executable>bash</executable>
                             <workingDirectory>${project.basedir}/..</workingDirectory>
                             <arguments>
