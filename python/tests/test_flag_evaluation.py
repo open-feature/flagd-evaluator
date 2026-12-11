@@ -4,11 +4,9 @@ import json
 import pytest
 
 
-def test_flag_with_targeting():
+def test_flag_with_targeting(make_evaluator):
     """Test flag evaluation with targeting rules."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "targetedFlag": {
@@ -37,11 +35,9 @@ def test_flag_with_targeting():
     assert result2["variant"] == "user"
 
 
-def test_disabled_flag():
+def test_disabled_flag(make_evaluator):
     """Test that disabled flags are handled correctly."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "disabledFlag": {
@@ -56,11 +52,9 @@ def test_disabled_flag():
     assert result["reason"] == "DISABLED"
 
 
-def test_flag_with_metadata():
+def test_flag_with_metadata(make_evaluator):
     """Test flag evaluation with metadata."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "metadata": {
             "environment": "production",
@@ -83,11 +77,9 @@ def test_flag_with_metadata():
     assert "flagMetadata" in result or "flag_metadata" in result
 
 
-def test_multiple_flags():
+def test_multiple_flags(make_evaluator):
     """Test evaluating multiple different flags."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "flag1": {
@@ -118,11 +110,9 @@ def test_multiple_flags():
     assert result3 == 100
 
 
-def test_evaluate_full_result():
+def test_evaluate_full_result(make_evaluator):
     """Test that evaluate method returns full result with all fields."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "testFlag": {
@@ -146,11 +136,9 @@ def test_evaluate_full_result():
     assert result["reason"] in ["STATIC", "TARGETING_MATCH", "DEFAULT"]
 
 
-def test_flag_with_fractional_targeting():
+def test_flag_with_fractional_targeting(make_evaluator):
     """Test flag evaluation with fractional operator in targeting."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "abTestFlag": {
@@ -179,11 +167,9 @@ def test_flag_with_fractional_targeting():
     ]
 
 
-def test_complex_targeting_rule():
+def test_complex_targeting_rule(make_evaluator):
     """Test flag with complex targeting rule combining multiple operators."""
-    from flagd_evaluator import FlagEvaluator
-
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {
             "complexFlag": {
@@ -228,12 +214,11 @@ def test_complex_targeting_rule():
     assert result3["value"] == "basic-feature"
 
 
-def test_no_default_variant_reports_default_without_value():
+def test_no_default_variant_reports_default_without_value(make_evaluator):
     """The core's FALLBACK (no variant, no value) is reported as DEFAULT;
     an unknown flag is ERROR with FLAG_NOT_FOUND."""
-    from flagd_evaluator import FlagEvaluator
 
-    evaluator = FlagEvaluator(permissive=True)
+    evaluator = make_evaluator(permissive=True)
     response = evaluator.update_state(json.dumps({
         "flags": {
             "static": {
@@ -264,13 +249,12 @@ def test_no_default_variant_reports_default_without_value():
     assert missing["errorCode"] == "FLAG_NOT_FOUND"
 
 
-def test_resolve_rule_reasons_and_metadata_pass_through():
+def test_resolve_rule_reasons_and_metadata_pass_through(make_evaluator):
     """A `resolve` rule's reason is passed through as is (a rule's FALLBACK
     stays FALLBACK, only the core's own FALLBACK becomes DEFAULT) and never
     decides the outcome; its metadata is merged over the flag's."""
-    from flagd_evaluator import FlagEvaluator
 
-    evaluator = FlagEvaluator()
+    evaluator = make_evaluator()
     response = evaluator.update_state(json.dumps({
         "metadata": {"flagSetId": "set", "team": "set"},
         "flags": {
@@ -305,3 +289,42 @@ def test_resolve_rule_reasons_and_metadata_pass_through():
     assert result["value"] is None
     assert "variant" not in result and "errorCode" not in result
     assert result["flagMetadata"]["details"] == "none"
+
+
+def test_context_enrichment(make_evaluator):
+    """The core adds targetingKey, $flagd.flagKey and $flagd.timestamp."""
+    evaluator = make_evaluator()
+    evaluator.update_state(json.dumps({
+        "flags": {
+            "keyFlag": {
+                "state": "ENABLED",
+                "variants": {"match": "matched", "no": "nope"},
+                "defaultVariant": "no",
+                "targeting": {
+                    "if": [
+                        {"==": [{"var": "targetingKey"}, "user-abc"]},
+                        "match",
+                        "no",
+                    ]
+                },
+            },
+            "selfFlag": {
+                "state": "ENABLED",
+                "variants": {"match": "matched", "no": "nope"},
+                "defaultVariant": "no",
+                "targeting": {
+                    "if": [
+                        {"and": [
+                            {"==": [{"var": "$flagd.flagKey"}, "selfFlag"]},
+                            {">": [{"var": "$flagd.timestamp"}, 0]},
+                        ]},
+                        "match",
+                        "no",
+                    ]
+                },
+            },
+        }
+    }))
+    assert evaluator.evaluate("keyFlag", {"targetingKey": "user-abc"})["value"] == "matched"
+    assert evaluator.evaluate("keyFlag", {"targetingKey": "other"})["value"] == "nope"
+    assert evaluator.evaluate("selfFlag", {})["value"] == "matched"

@@ -1,7 +1,8 @@
-"""Tests for the WASM-based flag evaluator (wasmtime).
+"""Tests of the WASM wrapper's internals (wasmtime): caches, buffers, the
+binary result, snapshots and instance recycling.
 
-Mirrors test_basic.py and test_flag_evaluation.py to ensure API parity
-between the PyO3 (FlagEvaluator) and WASM (WasmFlagEvaluator) implementations.
+The API tests, which run against both evaluators, are in test_basic.py and
+test_flag_evaluation.py.
 """
 
 import json
@@ -16,307 +17,18 @@ from flagd_evaluator_wasm import WasmFlagEvaluator
 from golden import ROOT, golden_mismatches, min_checks, has_testbed
 
 
-# ---------------------------------------------------------------------------
-# Basic tests (mirrors test_basic.py)
-# ---------------------------------------------------------------------------
+def test_update_state_rejects_non_str_and_non_json():
+    ev = WasmFlagEvaluator()
+    try:
+        with pytest.raises(TypeError):
+            ev.update_state({"flags": {}})
+    finally:
+        ev.close()
 
 
-class TestBasic:
-    def test_init(self):
-        evaluator = WasmFlagEvaluator()
-        assert evaluator is not None
-        evaluator.close()
-
-    def test_update_state(self):
-        evaluator = WasmFlagEvaluator()
-        result = evaluator.update_state({
-            "flags": {
-                "myFlag": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                }
-            }
-        })
-        assert result["success"] is True
-        evaluator.close()
-
-    def test_bool_flag(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "boolFlag": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                }
-            }
-        })
-        result = evaluator.evaluate_bool("boolFlag", {}, False)
-        assert result is True
-        evaluator.close()
-
-    def test_string_flag(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "stringFlag": {
-                    "state": "ENABLED",
-                    "variants": {"red": "color-red", "blue": "color-blue"},
-                    "defaultVariant": "red",
-                }
-            }
-        })
-        result = evaluator.evaluate_string("stringFlag", {}, "default")
-        assert result == "color-red"
-        evaluator.close()
-
-    def test_int_flag(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "intFlag": {
-                    "state": "ENABLED",
-                    "variants": {"small": 10, "large": 100},
-                    "defaultVariant": "small",
-                }
-            }
-        })
-        result = evaluator.evaluate_int("intFlag", {}, 0)
-        assert result == 10
-        evaluator.close()
-
-    def test_float_flag(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "floatFlag": {
-                    "state": "ENABLED",
-                    "variants": {"low": 1.5, "high": 9.9},
-                    "defaultVariant": "low",
-                }
-            }
-        })
-        result = evaluator.evaluate_float("floatFlag", {}, 0.0)
-        assert result == 1.5
-        evaluator.close()
-
-    def test_flag_not_found(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "existingFlag": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                }
-            }
-        })
-        # Should return default value for non-existent flag
-        result = evaluator.evaluate_bool("nonExistentFlag", {}, False)
-        assert result is False
-        result2 = evaluator.evaluate_string("nonExistentFlag", {}, "fallback")
-        assert result2 == "fallback"
-        evaluator.close()
-
-    def test_no_state(self):
-        evaluator = WasmFlagEvaluator()
-        result = evaluator.evaluate_bool("myFlag", {}, False)
-        assert result is False
-        result2 = evaluator.evaluate_bool("myFlag", {}, True)
-        assert result2 is True
-        evaluator.close()
-
-
-# ---------------------------------------------------------------------------
-# Flag evaluation tests (mirrors test_flag_evaluation.py)
-# ---------------------------------------------------------------------------
-
-
-class TestFlagEvaluation:
-    def test_targeting_rule(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "targetedFlag": {
-                    "state": "ENABLED",
-                    "variants": {"admin": "admin-view", "user": "user-view"},
-                    "defaultVariant": "user",
-                    "targeting": {
-                        "if": [
-                            {"==": [{"var": "role"}, "admin"]},
-                            "admin",
-                            "user",
-                        ]
-                    },
-                }
-            }
-        })
-
-        result = evaluator.evaluate("targetedFlag", {"role": "admin"})
-        assert result["value"] == "admin-view"
-        assert result["variant"] == "admin"
-
-        result2 = evaluator.evaluate("targetedFlag", {"role": "user"})
-        assert result2["value"] == "user-view"
-        assert result2["variant"] == "user"
-        evaluator.close()
-
-    def test_disabled_flag(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "disabledFlag": {
-                    "state": "DISABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                }
-            }
-        })
-        result = evaluator.evaluate("disabledFlag", {})
-        assert result["reason"] == "DISABLED"
-        evaluator.close()
-
-    def test_multiple_flags(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "flag1": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                },
-                "flag2": {
-                    "state": "ENABLED",
-                    "variants": {"red": "color-red", "blue": "color-blue"},
-                    "defaultVariant": "blue",
-                },
-                "flag3": {
-                    "state": "ENABLED",
-                    "variants": {"small": 10, "large": 100},
-                    "defaultVariant": "large",
-                },
-            }
-        })
-        assert evaluator.evaluate_bool("flag1", {}, False) is True
-        assert evaluator.evaluate_string("flag2", {}, "default") == "color-blue"
-        assert evaluator.evaluate_int("flag3", {}, 0) == 100
-        evaluator.close()
-
-    def test_evaluate_full_result(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "testFlag": {
-                    "state": "ENABLED",
-                    "variants": {"on": True, "off": False},
-                    "defaultVariant": "on",
-                }
-            }
-        })
-        result = evaluator.evaluate("testFlag", {})
-        assert "value" in result
-        assert "variant" in result
-        assert "reason" in result
-        assert result["value"] is True
-        assert result["variant"] == "on"
-        assert result["reason"] in ["STATIC", "TARGETING_MATCH", "DEFAULT"]
-        evaluator.close()
-
-    def test_fractional_targeting(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "abTestFlag": {
-                    "state": "ENABLED",
-                    "variants": {
-                        "control": {"color": "blue", "size": "medium"},
-                        "treatment": {"color": "green", "size": "large"},
-                    },
-                    "defaultVariant": "control",
-                    "targeting": {
-                        "fractional": [
-                            {"var": "userId"},
-                            ["control", 50],
-                            ["treatment", 50],
-                        ]
-                    },
-                }
-            }
-        })
-        result = evaluator.evaluate("abTestFlag", {"userId": "user123"})
-        assert result["variant"] in ["control", "treatment"]
-        evaluator.close()
-
-    def test_context_enrichment(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "keyFlag": {
-                    "state": "ENABLED",
-                    "variants": {"match": "matched", "no": "nope"},
-                    "defaultVariant": "no",
-                    "targeting": {
-                        "if": [
-                            {"==": [{"var": "targetingKey"}, "user-abc"]},
-                            "match",
-                            "no",
-                        ]
-                    },
-                }
-            }
-        })
-        result = evaluator.evaluate("keyFlag", {"targetingKey": "user-abc"})
-        assert result["value"] == "matched"
-        evaluator.close()
-
-    def test_complex_targeting(self):
-        evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
-            "flags": {
-                "complexFlag": {
-                    "state": "ENABLED",
-                    "variants": {
-                        "premium": "premium-feature",
-                        "basic": "basic-feature",
-                    },
-                    "defaultVariant": "basic",
-                    "targeting": {
-                        "if": [
-                            {
-                                "and": [
-                                    {">": [{"var": "age"}, 18]},
-                                    {
-                                        "starts_with": [
-                                            {"var": "email"},
-                                            "premium@",
-                                        ]
-                                    },
-                                ]
-                            },
-                            "premium",
-                            "basic",
-                        ]
-                    },
-                }
-            }
-        })
-
-        result = evaluator.evaluate(
-            "complexFlag", {"age": 25, "email": "premium@example.com"}
-        )
-        assert result["value"] == "premium-feature"
-
-        result2 = evaluator.evaluate(
-            "complexFlag", {"age": 25, "email": "user@example.com"}
-        )
-        assert result2["value"] == "basic-feature"
-
-        result3 = evaluator.evaluate(
-            "complexFlag", {"age": 16, "email": "premium@example.com"}
-        )
-        assert result3["value"] == "basic-feature"
-        evaluator.close()
+def update(evaluator, config: dict) -> dict:
+    """``update_state`` with a configuration given as a dict."""
+    return evaluator.update_state(json.dumps(config))
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +40,7 @@ class TestOptimizations:
     def test_pre_evaluated_cache(self):
         """Static flags should be served from the pre-evaluated cache."""
         evaluator = WasmFlagEvaluator()
-        result = evaluator.update_state({
+        result = update(evaluator, {
             "flags": {
                 "staticFlag": {
                     "state": "ENABLED",
@@ -349,7 +61,7 @@ class TestOptimizations:
     def test_required_context_keys(self):
         """Targeting flags should have required context keys populated."""
         evaluator = WasmFlagEvaluator()
-        result = evaluator.update_state({
+        result = update(evaluator, {
             "flags": {
                 "targetedFlag": {
                     "state": "ENABLED",
@@ -374,7 +86,7 @@ class TestOptimizations:
     def test_flag_indices(self):
         """Flag indices should be returned by update_state."""
         evaluator = WasmFlagEvaluator()
-        result = evaluator.update_state({
+        result = update(evaluator, {
             "flags": {
                 "flag1": {
                     "state": "ENABLED",
@@ -401,7 +113,7 @@ class TestOptimizations:
     def test_close(self):
         """Close should work without error."""
         evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
+        update(evaluator, {
             "flags": {
                 "flag": {
                     "state": "ENABLED",
@@ -416,7 +128,7 @@ class TestOptimizations:
 
     def test_rejects_use_after_close(self):
         evaluator = WasmFlagEvaluator()
-        evaluator.update_state(_lifecycle_config("on"))
+        update(evaluator, _lifecycle_config("on"))
         assert evaluator.evaluate("s", {})["value"] == "on"
         evaluator.close()
         assert evaluator._inst is None and evaluator._snapshot is None
@@ -434,12 +146,12 @@ class TestOptimizations:
         with pytest.raises(RuntimeError, match="evaluator is closed"):
             evaluator.evaluate_float("s", {}, 0.0)
         with pytest.raises(RuntimeError, match="evaluator is closed"):
-            evaluator.update_state(_lifecycle_config("on"))
+            update(evaluator, _lifecycle_config("on"))
         evaluator.close()
 
     def test_close_during_evaluations(self):
         evaluator = WasmFlagEvaluator()
-        evaluator.update_state(_lifecycle_config("on"))
+        update(evaluator, _lifecycle_config("on"))
         errors = []
         start = threading.Barrier(5)
 
@@ -469,7 +181,7 @@ class TestOptimizations:
 
     def test_cached_results_are_fresh_per_call(self):
         evaluator = WasmFlagEvaluator()
-        evaluator.update_state({
+        update(evaluator, {
             "flags": {
                 "staticObject": {
                     "state": "ENABLED",
@@ -526,7 +238,7 @@ _BOUNDS_CONFIG = {
 @pytest.fixture
 def bounded_evaluator():
     evaluator = WasmFlagEvaluator()
-    evaluator.update_state(_BOUNDS_CONFIG)
+    update(evaluator, _BOUNDS_CONFIG)
     yield evaluator
     evaluator.close()
 
@@ -571,7 +283,7 @@ class TestBufferBounds:
     def test_context_over_limit_unfiltered_path(self, bounded_evaluator):
         """A flag without requiredContextKeys gets the full context."""
         config = _host_config(int(time.time()))
-        assert bounded_evaluator.update_state(config)["success"] is True
+        assert update(bounded_evaluator, config)["success"] is True
         assert "dynamic" not in bounded_evaluator._required_context_keys
         blob = {"blob": "é" * (_MAX_CONTEXT // 2 + 1)}
         with pytest.raises(ValueError, match=self.context_error):
@@ -594,7 +306,7 @@ class TestBufferBounds:
                 }
             }
         }
-        bounded_evaluator.update_state(config)
+        update(bounded_evaluator, config)
         assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 1000}, "x") == "hit"
         assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 999}, "x") == "miss"
 
@@ -621,7 +333,7 @@ class TestBufferBounds:
                 "defaultVariant": "off",
                 "targeting": {"if": [{"==": [{"var": "email"}, f"u{i}"]}, "on", "off"]},
             }
-        assert bounded_evaluator.update_state({"flags": flags})["success"] is True
+        assert update(bounded_evaluator, {"flags": flags})["success"] is True
         # The instance that loaded the configuration (and grew) now serves.
         assert _memory_size(bounded_evaluator) > size_before
         _assert_still_usable(bounded_evaluator)
@@ -685,7 +397,7 @@ def _host_config(now: int) -> dict:
 @pytest.fixture
 def host_evaluator():
     evaluator = WasmFlagEvaluator()
-    assert evaluator.update_state(_host_config(int(time.time())))["success"] is True
+    assert update(evaluator, _host_config(int(time.time())))["success"] is True
     yield evaluator
     evaluator.close()
 
@@ -693,7 +405,7 @@ def host_evaluator():
 def _assert_host_evaluator_usable(evaluator):
     """The instance still evaluates and accepts new state."""
     _assert_still_usable(evaluator)
-    assert evaluator.update_state(_host_config(int(time.time())))["success"] is True
+    assert update(evaluator, _host_config(int(time.time())))["success"] is True
     _assert_still_usable(evaluator)
     assert evaluator.evaluate_bool("timestamp-window", {}, False) is True
 
@@ -746,7 +458,7 @@ class TestFlagdEnrichment:
     def test_replaces_a_callers_flagd_on_the_filtered_path(self):
         evaluator = WasmFlagEvaluator()
         now = int(time.time())
-        assert evaluator.update_state({"flags": {"f": {
+        assert update(evaluator, {"flags": {"f": {
             "state": "ENABLED",
             "variants": {"on": "on", "off": "off"},
             "defaultVariant": "off",
@@ -806,8 +518,7 @@ def _golden_mismatches(evaluator: WasmFlagEvaluator, spawned: bool = False):
         return result
 
     def load(path, text):
-        state = evaluator.update_state(json.loads(text))
-        assert state["success"], f"{path}: {state.get('error')}"
+        assert evaluator.update_state(text)["success"], path
         if spawned:
             loader = evaluator._inst
             with evaluator._lock:
@@ -896,7 +607,7 @@ class TestBinaryResult:
     def test_reports_fallback_as_default(self, golden_evaluator):
         """The core's FALLBACK (no variant, no value) is reported as DEFAULT,
         from the host cache and from a binary result."""
-        response = golden_evaluator.update_state({
+        response = update(golden_evaluator, {
             "flags": {
                 "static": {"state": "ENABLED", "variants": {"on": True}, "metadata": {"team": "a"}},
                 "targeted": {
@@ -927,7 +638,7 @@ class TestBinaryResult:
         evaluator.close()
 
     def test_replaces_a_callers_flagd_for_flags_with_unknown_context_keys(self, golden_evaluator):
-        golden_evaluator.update_state({
+        update(golden_evaluator, {
             "flags": {
                 "whole": {
                     "state": "ENABLED",
@@ -950,7 +661,7 @@ class TestBinaryResult:
         config = json.loads(
             (ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
         )
-        binary.update_state(config)
+        update(binary, config)
         assert binary.evaluate("objects-and-metadata", {"color": "blue"})["variant"] == "neg"
         result = binary.evaluate("objects-and-metadata", {"tier": "premium"})
         assert result["value"] == [1, 2, 3]
@@ -1052,7 +763,7 @@ class TestBinaryResult:
         assert decode(targeting_match | 1 | has_message, flag, message("not json")) is None
 
     def test_a_rule_reason_never_decides_the_outcome(self, golden_evaluator):
-        response = golden_evaluator.update_state({
+        response = update(golden_evaluator, {
             "flags": {
                 "f": {
                     "state": "ENABLED",
@@ -1105,7 +816,7 @@ _OUT_OF_BOUNDS = 0xFFFF_FF00
 @pytest.fixture
 def lifecycle_evaluator():
     evaluator = WasmFlagEvaluator()
-    assert evaluator.update_state(_lifecycle_config("v1"))["success"] is True
+    assert update(evaluator, _lifecycle_config("v1"))["success"] is True
     yield evaluator
     evaluator.close()
 
@@ -1226,17 +937,17 @@ class TestSnapshotAssumption:
                 assert stack_pointer(inst) == initial
 
         assert_idle()  # after setup
-        assert evaluator.update_state(_lifecycle_config("v1"))["success"] is True
+        assert update(evaluator, _lifecycle_config("v1"))["success"] is True
         assert_idle()
         assert evaluator.evaluate("t", {"x": True})["value"] == "v1"
         assert evaluator.evaluate("t", {})["value"] == "off"
         # Rejected in both validation modes.
-        assert evaluator.update_state({"flags": {"t": "not a flag"}})["success"] is False
+        assert update(evaluator, {"flags": {"t": "not a flag"}})["success"] is False
         assert_idle()
         config = json.loads(
             (ROOT / "tests" / "fixtures" / "binary-result-edge-flags.json").read_text()
         )
-        assert evaluator.update_state(config)["success"] is True
+        assert update(evaluator, config)["success"] is True
         for key in config["flags"]:
             evaluator.evaluate(key, {"color": "blue", "tier": "premium"})
         assert_idle()
@@ -1260,7 +971,7 @@ class TestUpdate:
     ):
         ev = lifecycle_evaluator
         before = (ev._inst, ev._snapshot)
-        result = ev.update_state(_lifecycle_config("v2"))
+        result = update(ev, _lifecycle_config("v2"))
         assert result["success"] is True
         assert sorted(result["changedFlags"]) == ["s", "t"]
         assert ev._inst is not before[0]
@@ -1278,7 +989,7 @@ class TestUpdate:
         assert ev.evaluate("t", {"x": True})["value"] == "v1"
         assert ev.evaluate("s", {})["value"] == "v1"
         # The next configuration's changed flags are relative to the one serving.
-        following = ev.update_state(_lifecycle_config("v1", "other"))
+        following = update(ev, _lifecycle_config("v1", "other"))
         assert following["success"] is True
         assert following["changedFlags"] == ["t"]
 
@@ -1296,12 +1007,15 @@ class TestUpdate:
     ):
         ev = lifecycle_evaluator
         before = self._state(ev)
-        result = ev.update_state(_INVALID)
+        result = update(ev, _INVALID)
         assert result["success"] is False
         assert result["error"]
         self._assert_unchanged(ev, before)
 
-    def test_keeps_the_current_instance_serving_when_loading_traps(self, lifecycle_evaluator):
+    def test_keeps_the_current_instance_serving_when_loading_traps(
+        self, lifecycle_evaluator, monkeypatch
+    ):
+        """A trap while loading raises ValueError (as native does for an internal failure)."""
         ev = lifecycle_evaluator
         before = self._state(ev)
         spawn = ev._spawn
@@ -1312,11 +1026,10 @@ class TestUpdate:
             inst.update_state = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
             return inst
 
-        ev._spawn = trapping_spawn
-        result = ev.update_state(_lifecycle_config("v2"))
-        del ev._spawn
-        assert result["success"] is False
-        assert "out of bounds" in result["error"]
+        monkeypatch.setattr(ev, "_spawn", trapping_spawn)
+        with pytest.raises(ValueError, match="out of bounds"):
+            update(ev, _lifecycle_config("v2"))
+        monkeypatch.undo()
         self._assert_unchanged(ev, before)
 
     def test_concurrent_evaluations_see_whole_generations(self):
@@ -1344,7 +1057,7 @@ class TestUpdate:
             return config
 
         ev = WasmFlagEvaluator()
-        assert ev.update_state(generation(0))["success"] is True
+        assert update(ev, generation(0))["success"] is True
         done = threading.Event()
         errors = []
         seen = set()
@@ -1371,10 +1084,10 @@ class TestUpdate:
             worker.start()
         try:
             for g in range(1, 21):
-                assert ev.update_state(generation(g))["success"] is True
+                assert update(ev, generation(g))["success"] is True
                 # Every evaluation after the update returns sees the new generation.
                 assert ev.evaluate("f0", {"x": True})["value"] == f"{g}:f0"
-                assert ev.update_state(_INVALID)["success"] is False
+                assert update(ev, _INVALID)["success"] is False
         finally:
             done.set()
             for worker in workers:
@@ -1409,7 +1122,7 @@ class TestRecovery:
         assert ev.evaluate_string("t", {"x": True}, "default") == "default"
         assert ev.evaluate_string("t", {"x": True}, "default") == "v1"
         # The fresh instance is a copy of the snapshot: a later update works too.
-        assert ev.update_state(_lifecycle_config("v2"))["success"] is True
+        assert update(ev, _lifecycle_config("v2"))["success"] is True
         assert ev.evaluate("t", {"x": True})["value"] == "v2"
 
     def test_retires_the_trapped_instance_whose_state_is_broken(self, lifecycle_evaluator):

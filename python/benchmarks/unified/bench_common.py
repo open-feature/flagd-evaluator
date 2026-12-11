@@ -208,31 +208,15 @@ class EvaluatorImpl(Impl):
         )
 
 
-class EvaluatorWasmImpl(Impl):
+class EvaluatorWasmImpl(EvaluatorImpl):
+    """Same API as the native evaluator: only construction and notes differ."""
+
     name = "evaluator-wasm"
 
     def __init__(self) -> None:
         from flagd_evaluator_wasm import WasmFlagEvaluator
 
         self._cls = WasmFlagEvaluator
-
-    def new(self):
-        return self._cls()
-
-    def payload(self, json_str):
-        return json.loads(json_str)  # WasmFlagEvaluator.update_state takes a dict
-
-    def load(self, inst, payload):
-        return inst.update_state(payload)
-
-    def context(self, name):
-        return EvaluatorImpl.context(self, name)  # same dict shape
-
-    def call(self, inst, sc, ctx):
-        return inst.evaluate, (sc.flag, ctx)
-
-    def value(self, result):
-        return result["value"]
 
     def version(self):
         return f"{_evaluator_version()} (wasmtime-py {metadata.version('wasmtime')})"

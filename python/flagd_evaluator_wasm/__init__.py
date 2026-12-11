@@ -419,8 +419,13 @@ class WasmFlagEvaluator:
     # Public API
     # ------------------------------------------------------------------
 
-    def update_state(self, config: dict) -> dict:
-        """Update flag configuration. Accepts a dict, returns result dict.
+    def update_state(self, config: str) -> dict:
+        """Update flag configuration from a JSON string; returns the result dict.
+
+        JSON or YAML, as the native ``FlagEvaluator.update_state``. A rejected
+        configuration is reported in the result (``success`` False, ``error``);
+        text that does not parse as YAML, and an internal failure (a trap while
+        loading), raise ``ValueError``.
 
         The configuration is loaded and validated in a fresh instance spawned
         from the current snapshot, so the changed flags are relative to the
@@ -428,9 +433,11 @@ class WasmFlagEvaluator:
         host-side caches (pre-evaluated flags, required context keys, flag
         indices, variant table) replace the current ones together. On failure
         (a rejected configuration, or a trap while loading), the current
-        instance keeps serving and the result reports the error.
+        instance keeps serving.
         """
-        config_bytes = json.dumps(config, separators=(",", ":")).encode("utf-8")
+        if not isinstance(config, str):
+            raise TypeError(f"config must be a str, not {type(config).__name__}")
+        config_bytes = config.encode("utf-8")
         with self._update_lock:
             # close() takes the update lock first, so the evaluator stays open
             # until this update has swapped its generation in.
@@ -443,12 +450,14 @@ class WasmFlagEvaluator:
                 result = inst.take_result(packed)
                 if not result.get("success"):
                     # The loading instance is dropped; the current one keeps serving.
+                    if str(result.get("error", "")).startswith("Failed to parse YAML"):
+                        raise ValueError(f"Failed to update state: {result['error']}")
                     return result
                 binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()
             except _TRAPS as e:
                 # The loading instance is dropped; the current one keeps serving.
-                return {"success": False, "error": f"update_state failed: {_trap_message(e)}"}
+                raise ValueError(f"Failed to update state: {_trap_message(e)}") from e
 
             pre_evaluated = {
                 k: _report_fallback_as_default(v)
@@ -481,50 +490,52 @@ class WasmFlagEvaluator:
         with self._lock:
             return self._evaluate_locked(flag_key, context)
 
-    def evaluate_bool(self, flag_key: str, context: dict, default: bool) -> bool:
-        """Evaluate a boolean flag. Returns default on error (an error code:
+    def evaluate_bool(self, flag_key: str, context: dict, default_value: bool) -> bool:
+        """Evaluate a boolean flag. Returns default_value on error (an error code:
         the reason never decides, a `resolve` rule may report any reason)."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
         if result.get("errorCode"):
-            return default
+            return default_value
         value = result.get("value")
         if isinstance(value, bool):
             return value
-        return default
+        return default_value
 
-    def evaluate_string(self, flag_key: str, context: dict, default: str) -> str:
-        """Evaluate a string flag. Returns default on error."""
+    def evaluate_string(self, flag_key: str, context: dict, default_value: str) -> str:
+        """Evaluate a string flag. Returns default_value on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
         if result.get("errorCode"):
-            return default
+            return default_value
         value = result.get("value")
         if isinstance(value, str):
             return value
-        return default
+        return default_value
 
-    def evaluate_int(self, flag_key: str, context: dict, default: int) -> int:
-        """Evaluate an integer flag. Returns default on error."""
+    def evaluate_int(self, flag_key: str, context: dict, default_value: int) -> int:
+        """Evaluate an integer flag. Returns default_value on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
         if result.get("errorCode"):
-            return default
+            return default_value
         value = result.get("value")
-        if isinstance(value, (int, float)):
-            return int(value)
-        return default
+        # bool is an int in Python, and a float value is not an integer: both
+        # give the default, as in the native binding.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return default_value
 
-    def evaluate_float(self, flag_key: str, context: dict, default: float) -> float:
-        """Evaluate a float flag. Returns default on error."""
+    def evaluate_float(self, flag_key: str, context: dict, default_value: float) -> float:
+        """Evaluate a float flag. Returns default_value on error."""
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
         if result.get("errorCode"):
-            return default
+            return default_value
         value = result.get("value")
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
-        return default
+        return default_value
 
     def close(self):
         """Release the instance, the snapshot and the host-side caches.
