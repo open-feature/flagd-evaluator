@@ -93,7 +93,6 @@ export class WasmBuffer {
   }
 }
 
-/** Compile the WASM module once; every instance is instantiated from it. */
 /** Set the validation mode (0 strict, 1 permissive); throws if the module rejects it. */
 export function setValidationMode(wasm: WasmExports, mode: number): void {
   const status = wasm.set_validation_mode(mode);
@@ -102,6 +101,7 @@ export function setValidationMode(wasm: WasmExports, mode: number): void {
   }
 }
 
+/** Compile the WASM module once; every instance is instantiated from it. */
 export async function compileWasm(wasmPath: string): Promise<WebAssembly.Module> {
   return WebAssembly.compile(readFileSync(wasmPath));
 }

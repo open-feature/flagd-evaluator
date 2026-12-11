@@ -11,7 +11,8 @@ public class WasmRuntimeTests
     public void TheModuleImportsNothing()
     {
         using var stream = typeof(FlagEvaluator).Assembly.GetManifestResourceStream("flagd_evaluator.wasm");
-        stream.Should().NotBeNull();
+        stream.Should().NotBeNull(
+            "the library embeds flagd_evaluator.wasm: build it with scripts/build-wasm.sh and copy it to dotnet/src/FlagdEvaluator/");
         using var ms = new MemoryStream();
         stream!.CopyTo(ms);
 
