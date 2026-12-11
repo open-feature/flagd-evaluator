@@ -92,6 +92,9 @@ evaluator.update_state(&config).unwrap();
 let result = evaluator.evaluate_bool_ref("my-flag", &context);
 ```
 
+For a runnable example with `$evaluators` and `$ref`, see
+[examples/evaluators_demo.rs](examples/evaluators_demo.rs): `cargo run --example evaluators_demo`.
+
 All wrappers accept a [flagd flag definition](https://flagd.dev/reference/flag-definitions/) config:
 
 ```json
