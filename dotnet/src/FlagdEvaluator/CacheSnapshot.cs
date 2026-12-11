@@ -17,7 +17,7 @@ internal sealed class CacheSnapshot
     internal IReadOnlyDictionary<string, uint> FlagIndices { get; init; }
     /// <summary>Stateful mode: the variant table, by flag index (empty otherwise).</summary>
     internal FlagTableEntry[] VariantTable { get; init; }
-    internal IReadOnlyDictionary<string, object>? FlagSetMetadata { get; init; }
+    internal IReadOnlyDictionary<string, JsonElement>? FlagSetMetadata { get; init; }
 
     // Compile-cache mode only (null otherwise): the host-held "cold storage".
     /// <summary>Targeting flags by key: content hash plus the payload an instance compiles on a miss.</summary>
@@ -78,14 +78,14 @@ internal sealed class CacheSnapshot
             VariantTable = variantTable ?? Array.Empty<FlagTableEntry>(),
             // Read-only over the snapshot's own copy (its values are immutable JsonElements).
             FlagSetMetadata = result.FlagSetMetadata != null
-                ? new ReadOnlyDictionary<string, object>(new Dictionary<string, object>(result.FlagSetMetadata))
+                ? new ReadOnlyDictionary<string, JsonElement>(new Dictionary<string, JsonElement>(result.FlagSetMetadata))
                 : null,
             NotFoundMetadata = NotFoundMetadataOf(result.FlagSetMetadata),
         };
     }
 
     /// <summary>The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without <c>$</c> keys.</summary>
-    private static Dictionary<string, JsonElement>? NotFoundMetadataOf(IReadOnlyDictionary<string, object>? flagSetMetadata)
+    private static Dictionary<string, JsonElement>? NotFoundMetadataOf(IReadOnlyDictionary<string, JsonElement>? flagSetMetadata)
     {
         Dictionary<string, JsonElement>? notFoundMeta = null;
         if (flagSetMetadata != null)
@@ -95,7 +95,7 @@ internal sealed class CacheSnapshot
                 if (key.StartsWith('$'))
                     continue;
                 notFoundMeta ??= new Dictionary<string, JsonElement>();
-                notFoundMeta[key] = value is JsonElement je ? je.Clone() : JsonSerializer.SerializeToElement(value);
+                notFoundMeta[key] = value.Clone();
             }
         }
         return notFoundMeta;

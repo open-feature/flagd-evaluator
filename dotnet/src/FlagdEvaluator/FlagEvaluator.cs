@@ -88,6 +88,17 @@ public sealed partial class FlagEvaluator : IDisposable
     };
 
     /// <summary>
+    /// The result of a call that failed without a trap (an oversized context, a binary result
+    /// that doesn't fit the variant table): the instance is intact and goes back to the pool.
+    /// </summary>
+    private static EvaluationResult Failed(string message) => new()
+    {
+        Reason = "ERROR",
+        ErrorCode = "GENERAL",
+        ErrorMessage = $"Evaluation failed: {message}",
+    };
+
+    /// <summary>
     /// Loads a new flag configuration. One instance, spawned from the current generation, loads
     /// and validates it; on success its memory becomes the snapshot of a new generation, which
     /// the pool serves from then on, and instances of the old one are retired. On failure the
@@ -118,6 +129,10 @@ public sealed partial class FlagEvaluator : IDisposable
                 {
                     return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
                 }
+                catch (Exception e) when (e is EvaluatorException or JsonException)
+                {
+                    return new UpdateStateResult { Success = false, Error = $"update_state failed: {e.Message}" };
+                }
 
                 var gen = ++_generation;
                 var cache = CacheSnapshot.Build(result, gen, table);
@@ -146,7 +161,7 @@ public sealed partial class FlagEvaluator : IDisposable
     /// Returns null if no metadata was present or UpdateState has not been called. The dictionary
     /// is read-only and the evaluator's own: changes to the <see cref="UpdateStateResult"/> don't show in it.
     /// </summary>
-    public IReadOnlyDictionary<string, object>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
+    public IReadOnlyDictionary<string, JsonElement>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
 
     /// <summary>
     /// Evaluates a flag and returns the full result. The result is the caller's: it and its
@@ -212,7 +227,7 @@ public sealed partial class FlagEvaluator : IDisposable
             var flagIndex = snap.FlagIndices[flagKey];
             var table = snap.VariantTable;
             if (flagIndex >= table.Length)
-                throw new EvaluatorException($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
+                return Failed($"Flag index {flagIndex} of '{flagKey}' is not in the variant table");
             BeforeEvaluate?.Invoke(inst);
             return Observed(inst.CallEvaluateByIndexBinary(flagIndex, contextBytes, table[flagIndex]));
         }
@@ -222,6 +237,11 @@ public sealed partial class FlagEvaluator : IDisposable
             _pool.Retire(inst);
             inst = null;
             return Trapped(e);
+        }
+        catch (EvaluatorException e)
+        {
+            // Not a trap: the instance is intact and goes back to the pool in the finally block.
+            return Failed(e.Message);
         }
         finally
         {

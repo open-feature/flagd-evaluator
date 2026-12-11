@@ -65,7 +65,7 @@ public class PoolTests
         inst.SetValidationMode(1);
         inst.SetValidationMode(0);
         var act = () => inst.SetValidationMode(2);
-        act.Should().Throw<InvalidOperationException>().WithMessage("*invalid mode*");
+        act.Should().Throw<EvaluatorException>().WithMessage("*invalid mode*");
     }
 
     [Fact]

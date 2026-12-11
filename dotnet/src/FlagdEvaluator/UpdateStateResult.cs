@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace FlagdEvaluator;
@@ -26,5 +27,5 @@ public sealed class UpdateStateResult
     public Dictionary<string, uint>? FlagIndices { get; set; }
 
     [JsonPropertyName("flagSetMetadata")]
-    public Dictionary<string, object>? FlagSetMetadata { get; set; }
+    public Dictionary<string, JsonElement>? FlagSetMetadata { get; set; }
 }
