@@ -125,8 +125,10 @@ public sealed partial class FlagEvaluator
             return FlagNotFound(snap, flagKey);
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
-        var call = new CachedCall(this, snap, entry, filter, context);
-        return RunOnPooledInstance(ref call);
+        // Serialized before the take, so the instance isn't held while the context is built.
+        var contextBytes = SerializeContext(filter, context);
+        var call = new CachedCall(this, snap, entry);
+        return RunOnPooledInstance(ref call, contextBytes);
     }
 
     private readonly struct CachedCall : IPooledCall
@@ -134,21 +136,16 @@ public sealed partial class FlagEvaluator
         private readonly FlagEvaluator _owner;
         private readonly CacheSnapshot _snap;
         private readonly CompiledFlagEntry _entry;
-        private readonly ContextFilter? _filter;
-        private readonly Dictionary<string, object?>? _context;
 
-        internal CachedCall(FlagEvaluator owner, CacheSnapshot snap, CompiledFlagEntry entry, ContextFilter? filter, Dictionary<string, object?>? context)
+        internal CachedCall(FlagEvaluator owner, CacheSnapshot snap, CompiledFlagEntry entry)
         {
             _owner = owner;
             _snap = snap;
             _entry = entry;
-            _filter = filter;
-            _context = context;
         }
 
-        public EvaluationResult Run(WasmInstance inst)
+        public EvaluationResult Run(WasmInstance inst, ReadOnlySpan<byte> contextBytes)
         {
-            var contextBytes = SerializeContext(_filter, _context);
             _owner.BeforeEvaluate?.Invoke(inst);
             return _owner.Observed(inst.CallEvaluateCachedBinary(_entry, contextBytes, _snap.Generation, _owner._compileCacheLimit));
         }

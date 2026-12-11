@@ -207,10 +207,13 @@ public sealed partial class FlagEvaluator : IDisposable
         return result;
     }
 
-    /// <summary>The body of an evaluation that runs on a checked-out pool instance.</summary>
+    /// <summary>
+    /// The body of an evaluation that runs on a checked-out pool instance. <c>context</c> is the
+    /// serialized context when the caller produced it before the take, else empty.
+    /// </summary>
     private interface IPooledCall
     {
-        EvaluationResult Run(WasmInstance inst);
+        EvaluationResult Run(WasmInstance inst, ReadOnlySpan<byte> context);
     }
 
     /// <summary>
@@ -218,12 +221,12 @@ public sealed partial class FlagEvaluator : IDisposable
     /// results (the exception contract: nothing is thrown). A struct-generic call avoids a
     /// delegate allocation per evaluation.
     /// </summary>
-    private EvaluationResult RunOnPooledInstance<TCall>(ref TCall call) where TCall : struct, IPooledCall
+    private EvaluationResult RunOnPooledInstance<TCall>(ref TCall call, ReadOnlySpan<byte> context = default) where TCall : struct, IPooledCall
     {
         WasmInstance? inst = _pool.Take();
         try
         {
-            return call.Run(inst);
+            return call.Run(inst, context);
         }
         catch (Wasmtime.WasmtimeException e)
         {
@@ -262,7 +265,7 @@ public sealed partial class FlagEvaluator : IDisposable
             _context = context;
         }
 
-        public EvaluationResult Run(WasmInstance inst)
+        public EvaluationResult Run(WasmInstance inst, ReadOnlySpan<byte> _)
         {
             var snap = _snap;
             var flagKey = _flagKey;
