@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test
@@ -106,7 +109,7 @@ jobs:
         run: ./scripts/build-wasm.sh
 
       - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: flagd_evaluator.wasm
           path: target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
@@ -124,7 +127,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: ${{ runner.temp }}/built
@@ -143,7 +146,7 @@ jobs:
           submodules: true
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache-dependency-path: |
@@ -151,7 +154,7 @@ jobs:
             go/internal/conformance/go.sum
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: go/
@@ -191,7 +194,7 @@ jobs:
           node-version: '26'
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: js/
@@ -222,7 +225,7 @@ jobs:
           dotnet-version: '8.0'
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: dotnet/src/FlagdEvaluator/
@@ -292,7 +295,7 @@ jobs:
           enable-cache: true
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: python/flagd_evaluator_wasm/
@@ -321,14 +324,14 @@ jobs:
           submodules: true
 
       - name: Set up JDK 11
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: '11'
           distribution: 'temurin'
           cache: 'maven'
 
       - name: Download WASM artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: flagd_evaluator.wasm
           path: target/wasm32-unknown-unknown/release/
@@ -341,14 +344,14 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: java-test-results
           path: java/target/surefire-reports/
           retention-days: 30
 
       - name: Upload Java JAR artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: java-library
           path: |
@@ -372,13 +375,14 @@ jobs:
       - test-java
     runs-on: ubuntu-latest
     steps:
-      - name: Check all jobs passed
+      - name: Check all jobs succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          results="${{ join(needs.*.result, ' ') }}"
-          for result in $results; do
-            if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
-              echo "One or more CI jobs failed or were cancelled: $results"
-              exit 1
-            fi
-          done
-          echo "All CI jobs passed: $results"
+          # Only "success" passes: a skipped, failed or cancelled job fails the gate.
+          bad=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"')
+          if [ -n "$bad" ]; then
+            echo "Jobs that did not succeed:"
+            echo "$bad"
+            exit 1
+          fi
