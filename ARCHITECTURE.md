@@ -304,7 +304,7 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 
 ### Where limits are enforced
 
-- **Config size** (`MAX_CONFIG_BYTES`): Checked in `update_state_internal` (WASM boundary) before reading memory. A host passing an oversized `config_len` gets a JSON error without any memory access.
+- **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` at the WASM boundary, before reading memory, in `update_state`, `prepare_flags` and, for the flag payload, `eval_compile_bin`. A host passing an oversized length gets an error without any memory access.
 - **Context size** (`MAX_CONTEXT_BYTES`): Checked in `context_from_memory` (every evaluation export) before reading context bytes.
 - **JSON depth** (`MAX_JSON_DEPTH`): Pre-parse byte scan in `FlagEvaluator::update_state` (see `limits::check_json_depth`). Fires before `serde_json` recursion, preventing stack overflows from adversarial nesting. Also covers YAML configs, since `update_state_from_yaml` converts to JSON first.
 - **`$ref` depth** (`MAX_REF_DEPTH`): Depth counter in `resolve_refs` (see `feature_flag.rs`). Counts only `$ref` hops — JSON structural traversal does not consume the budget.
@@ -315,7 +315,7 @@ All limit violations return deterministic errors — no panics, no crashes:
 - Config size violation → `{"success": false, "error": "Config size (...) exceeds the maximum allowed size ..."}`
 - JSON depth violation → `{"success": false, "error": "JSON nesting depth exceeds ..."}`
 - `$ref` depth violation → `{"success": false, "error": "$ref resolution depth limit of 64 exceeded ..."}`
-- Evaluation with oversized context → reason `ERROR`, error code `PARSE_ERROR`, with a message
+- Evaluation with oversized context or flag payload → reason `ERROR`, error code `PARSE_ERROR`, with a message
 
 ## WASM Build
 

@@ -3,11 +3,27 @@
 //! These constants define the maximum sizes and depths accepted by the evaluator
 //! to prevent resource exhaustion from adversarial or accidentally oversized inputs.
 
-/// Maximum size of a flag configuration payload passed to `update_state`.
+/// Maximum size of a flag configuration payload passed to `update_state` or
+/// `prepare_flags`, and of the flag payload passed to `eval_compile_bin`.
 ///
 /// 100 MB covers ~125,000 complex flags at ~800 bytes each — far more than any
 /// real-world deployment. The limit prevents accidental or adversarial OOM.
 pub const MAX_CONFIG_BYTES: usize = 100 * 1024 * 1024;
+
+/// Checks a payload length against [`MAX_CONFIG_BYTES`]; `what` names the
+/// payload in the error message ("Config", "Flag payload").
+///
+/// Takes only the length, so an export can reject an oversized payload before
+/// it reads any memory.
+pub fn check_config_size(what: &str, len: usize) -> Result<(), String> {
+    if len > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{} size ({} bytes) exceeds the maximum allowed size of {} bytes (100 MB)",
+            what, len, MAX_CONFIG_BYTES
+        ));
+    }
+    Ok(())
+}
 
 /// Maximum size of an evaluation context payload passed to `evaluate`.
 ///
