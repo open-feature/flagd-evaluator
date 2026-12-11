@@ -15,7 +15,7 @@ Thin wrapper libraries expose the evaluator through WASM runtimes or native bind
 | **Go** | [wazero](https://wazero.io/) (pure Go) | `github.com/open-feature/flagd-evaluator/go` | [go/README.md](go/README.md) |
 | **.NET** | [Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet) | `FlagdEvaluator` | [dotnet/README.md](dotnet/README.md) |
 | **Python** | PyO3 (native) | `openfeature-flagd-evaluator` | [python/README.md](python/README.md) |
-| **JavaScript** | Node.js `WebAssembly` | `@openfeature/flagd-wasm-evaluator` | [below](#javascript) |
+| **JavaScript** | Node.js `WebAssembly` | `@openfeature/flagd-wasm-evaluator` | [js/README.md](js/README.md) |
 | **Rust** | Native library | `flagd-evaluator` crate | [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ## Quick Start
@@ -71,7 +71,7 @@ const result = evaluator.evaluateFlag("my-flag", context);
 evaluator.dispose();
 ```
 
-The TypeScript wrapper lives in `js/` (Node.js 22.12+, entry `src/evaluator.ts`); it uses one WASM
+See [js/README.md](js/README.md) for the API, limits and build steps. The TypeScript wrapper lives in `js/` (Node.js 22.12+, entry `src/evaluator.ts`); it uses one WASM
 instance per `FlagEvaluator` and has no compile-cache mode. `updateState` loads and validates a
 configuration in a fresh instance spawned from a snapshot of the current one's memory, and swaps it
 in only on success; an evaluation that traps returns a `GENERAL` error and the instance is replaced
@@ -235,6 +235,7 @@ The WASM file is written to `target/wasm32-unknown-unknown/release/flagd_evaluat
 | Java package | [java/README.md](java/README.md) |
 | Go package | [go/README.md](go/README.md) |
 | .NET package | [dotnet/README.md](dotnet/README.md) |
+| JavaScript package | [js/README.md](js/README.md) |
 | Python bindings | [python/README.md](python/README.md) |
 
 **External specs:**
