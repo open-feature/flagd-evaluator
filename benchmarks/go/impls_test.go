@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/open-feature/flagd/core/pkg/evaluator"
 	"github.com/open-feature/flagd/core/pkg/logger"
@@ -40,9 +41,14 @@ var implFactories = []implFactory{
 	{name: "flagd-core", new: newFlagdCoreImpl},
 }
 
+// Pool set explicitly to the defaults the result notes quote: min 2, max GOMAXPROCS.
+func benchPoolOptions() []flagdevaluator.Option {
+	return []flagdevaluator.Option{flagdevaluator.WithPoolMin(2), flagdevaluator.WithPoolMax(runtime.GOMAXPROCS(0))}
+}
+
 // evaluator-cache: same wrapper in compile-cache mode (the default).
 func newEvaluatorCacheImpl() (impl, error) {
-	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))
+	e, err := flagdevaluator.NewFlagEvaluator(append(benchPoolOptions(), flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(true))...)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +58,7 @@ func newEvaluatorCacheImpl() (impl, error) {
 // ---------------------------------------------------------------------------
 // evaluator: this repo's wazero-based flagd-evaluator wrapper in stateful mode
 // (WithCompileCache(false)).
-// Production API path: NewFlagEvaluator with default pool size (NumCPU) and
+// Production API path: NewFlagEvaluator with pool min 2 / max GOMAXPROCS (set explicitly) and
 // permissive validation (matches flagd-core, which only warns on schema
 // errors), then UpdateState + EvaluateFlag. EvaluateFlag is the full-detail
 // path a provider uses (value + variant + reason), and it internally applies
@@ -64,7 +70,7 @@ type evaluatorImpl struct {
 }
 
 func newEvaluatorImpl() (impl, error) {
-	e, err := flagdevaluator.NewFlagEvaluator(flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(false))
+	e, err := flagdevaluator.NewFlagEvaluator(append(benchPoolOptions(), flagdevaluator.WithPermissiveValidation(), flagdevaluator.WithCompileCache(false))...)
 	if err != nil {
 		return nil, err
 	}

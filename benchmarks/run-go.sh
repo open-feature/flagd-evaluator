@@ -99,7 +99,7 @@ for (scenario, impl), metrics in sorted(samples.items()):
     notes = [f"mean of {n_samples} samples"]
     version = core_ver if impl == "flagd-core" else eval_ver
     if impl.startswith("evaluator"):
-        notes.append(f"wazero {wazero_ver}, pool=NumCPU, permissive validation, EvaluateFlag")
+        notes.append(f"wazero {wazero_ver}, pool min 2 / max GOMAXPROCS, permissive validation, EvaluateFlag")
         if impl == "evaluator-cache":
             notes.append("WithCompileCache")
     else:
@@ -128,7 +128,7 @@ for (scenario, impl), metrics in sorted(samples.items()):
         row["bytes_per_op"] = mean(metrics, "B/op")
         notes.append("reload of 1000 generated flags into a live instance")
         if impl == "evaluator":
-            notes.append("updates every pool instance (NumCPU), wall time")
+            notes.append("loads on one loader instance, then refreshes the pool (min 2, max GOMAXPROCS); wall time")
     elif scenario == "M1":
         row["mb"] = mean(metrics, "MB-heap")
         notes.append("mb = Go HeapAlloc delta after GC (construct + load 10000 flags)")

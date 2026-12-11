@@ -301,9 +301,10 @@ func BenchmarkU7(b *testing.B) { benchScenario(b, "U7") }
 // already-constructed implementation (the provider's sync-update path:
 // evaluator.UpdateState / flagd-core SetState). The same config is reloaded
 // every iteration; both implementations fully parse + validate it each time.
-// Note the evaluator updates every WASM instance in its pool (NumCPU
-// instances; the first serially, the rest in parallel goroutines), so its
-// wall time is reported while its CPU cost is ~poolSize x one instance.
+// Note the evaluator loads and validates the config on one loader instance
+// outside the pool (go/evaluator.go UpdateState). Stateful mode then refreshes
+// the pool (min 2, max GOMAXPROCS) from it; cache mode parses once and the
+// instances compile lazily. Wall time is reported.
 func BenchmarkL1(b *testing.B) {
 	cfg := generateFlags(b, loadFlags(b), 1000)
 	for _, f := range implFactories {
@@ -341,7 +342,7 @@ func BenchmarkL1(b *testing.B) {
 //	          in a fresh process, run-go.sh runs M1 one process per sample)
 //
 // The delta includes the implementation's empty footprint (for the evaluator:
-// wazero runtime + NumCPU instances); MB-empty-heap reports that part alone.
+// wazero runtime + the pool's min 2 instances); MB-empty-heap reports that part alone.
 // Run with -benchtime=1x.
 func BenchmarkM1(b *testing.B) {
 	cfg := generateFlags(b, loadFlags(b), 10000)
