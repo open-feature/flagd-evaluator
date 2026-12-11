@@ -22,6 +22,7 @@ classifiers = [
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
+profile = "release-py"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

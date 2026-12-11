@@ -333,6 +333,11 @@ toolchain pinned in `rust-toolchain.toml`. The release profile in `Cargo.toml` u
 without `wasm-opt`. `.cargo/config.toml` disables SIMD and selects the custom getrandom backend
 for the WASM target.
 
+The native Python extension does not use this profile. `python/pyproject.toml` selects `release-py`,
+which inherits `release` but sets `panic = "unwind"`, so a panic in the core raises PyO3's
+`PanicException` instead of aborting the interpreter. `maturin develop` and `maturin build` use it
+without extra flags; do not pass `--release`, which would select the WASM profile.
+
 `flagd_evaluator.wasm` (repository root) and `go/flagd_evaluator.wasm` are committed; the
 `wasm-staleness` job of the CI workflow fails when they differ from a fresh build. Rebuild and
 copy both whenever the Rust code, a dependency, the build flags or the pinned toolchain changes;

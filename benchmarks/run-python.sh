@@ -6,7 +6,7 @@
 #   UV_PYTHON=3.14 pick another interpreter for the venv (default: uv's choice for python/)
 #
 # Writes benchmarks/results/python-<variant>.json. Compares:
-#   evaluator       PyO3 native bindings (release build via maturin develop --release)
+#   evaluator       PyO3 native bindings (release-py profile via maturin develop)
 #   evaluator-wasm  wasmtime-py + flagd_evaluator.wasm (informative extra column)
 #   flagd-core      PyPI openfeature-flagd-core (version pinned in python/uv.lock)
 set -euo pipefail
@@ -25,7 +25,7 @@ echo "==> syncing venv and building release extension"
 cd "$PY_DIR"
 uv sync --group dev
 # `uv run` would re-sync and replace the release build with a debug one, so call the venv directly.
-.venv/bin/maturin develop --release
+.venv/bin/maturin develop  # profile release-py from pyproject.toml (do not pass --release: it overrides it)
 
 export PYTHONPATH="$PY_DIR"
 FLAGD_EVALUATOR_GIT_SHA="$(git -C "$ROOT" rev-parse --short HEAD)"
