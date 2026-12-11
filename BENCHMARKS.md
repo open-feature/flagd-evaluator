@@ -7,8 +7,8 @@ There are two kinds of benchmarks:
   comparing each wrapper with the published flagd-core of that language. Go, Java and .NET are
   measured in both modes: `evaluator` is stateful mode, `evaluator-cache` the default
   compile-cache mode. Run with `benchmarks/run-<lang>.sh`.
-- **Language-specific suites**: Criterion (Rust), JMH (Java), BenchmarkDotNet (.NET),
-  `go test -bench` (Go) and pytest-benchmark (Python), following the matrix below.
+- **Language-specific suites**: Criterion (Rust), JMH (Java), BenchmarkDotNet (.NET) and
+  `go test -bench` (Go), following the matrix below. Python has only the unified suite.
 
 ## Results
 
@@ -235,10 +235,8 @@ cd dotnet && make bench
 ```
 
 ### Python
-```bash
-benchmarks/run-python.sh [variant]             # writes benchmarks/results/python-<variant>.json
-BENCH_SMOKE=1 benchmarks/run-python.sh smoke   # quick sanity run, not for published numbers
-```
+Python has no language-specific suite: run the unified suite with `benchmarks/run-python.sh`
+(see above and [python/README.md](python/README.md#benchmarks)).
 
 ## Reporting Results
 

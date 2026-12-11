@@ -23,7 +23,11 @@ class EvaluationResult(TypedDict):
 
 @type_check_only
 class UpdateStateResponse(TypedDict):
-    """Response of `FlagEvaluator.update_state()`."""
+    """Response of `FlagEvaluator.update_state()`.
+
+    A rejected configuration is reported here, not raised: `success` is False
+    and `error` holds the message.
+    """
 
     success: bool
     error: NotRequired[str]
@@ -79,10 +83,12 @@ class FlagEvaluator:
 
         Returns:
             Update response with the changed flag keys, pre-evaluated results,
-            required context keys and flag indices.
+            required context keys and flag indices. An invalid configuration
+            does not raise: `success` is False and `error` holds the message,
+            so check `success`.
 
         Raises:
-            ValueError: If parsing fails or the configuration is invalid
+            ValueError: If the YAML cannot be parsed
         """
         ...
 
@@ -92,6 +98,8 @@ class FlagEvaluator:
 
         Evaluation errors (for example an unknown flag) do not raise: they are
         reported in the result's `reason`, `errorCode` and `errorMessage`.
+        A context value that cannot be converted to JSON raises; this also
+        holds for the typed `evaluate_*` methods.
 
         Args:
             flag_key: The flag key to evaluate
