@@ -154,10 +154,13 @@ def test_int_and_float_reject_bool(make_evaluator):
     assert evaluator.evaluate_float("bool", {}, 4.5) == 4.5
 
 
-def test_int_of_float_gives_default(make_evaluator):
+def test_int_of_float_gives_default(make_evaluator, request):
     evaluator = _typed_flags(make_evaluator)
     assert evaluator.evaluate_int("float", {}, 42) == 42
-    assert evaluator.evaluate_int("whole", {}, 42) == 42
+    # An integral float converts losslessly (contract coercion rule). Native
+    # follows it (#251); the WASM wrapper still gives the default until #258.
+    expected = 3 if request.node.callspec.id == "native" else 42
+    assert evaluator.evaluate_int("whole", {}, 42) == expected
 
 
 def test_float_of_int(make_evaluator):
@@ -212,3 +215,73 @@ def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
     assert result["errorMessage"] == "Flag state not initialized. Call update_state first."
     assert result["value"] is None
     assert "variant" not in result
+
+
+# The native binding gets the size limits from the core's FlagEvaluator (#251).
+# The WASM wrapper's handling of an oversized context is changed in #258.
+_MAX_CONTEXT_BYTES = 1024 * 1024
+_MAX_CONFIG_BYTES = 100 * 1024 * 1024
+_TARGETED = json.dumps({"flags": {"targeted": {
+    "state": "ENABLED", "variants": {"on": True, "off": False}, "defaultVariant": "off",
+    "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]},
+}}})
+
+
+def test_native_oversized_context_is_invalid_context():
+    from conftest import native_class
+
+    evaluator = native_class()()
+    evaluator.update_state(_TARGETED)
+    big = "x" * _MAX_CONTEXT_BYTES
+    result = evaluator.evaluate("targeted", {"role": big})
+    assert result["reason"] == "ERROR"
+    assert result["errorCode"] == "INVALID_CONTEXT"
+    # Keys the rule does not read are filtered out before the size is checked.
+    result = evaluator.evaluate("targeted", {"role": "admin", "other": big})
+    assert result["value"] is True
+    assert "errorCode" not in result
+
+
+def test_native_oversized_config_is_rejected():
+    from conftest import native_class
+
+    evaluator = native_class()()
+    evaluator.update_state(_TARGETED)
+    result = evaluator.update_state(_TARGETED + " " * _MAX_CONFIG_BYTES)
+    assert result["success"] is False
+    assert "exceeds the maximum" in result["error"]
+    # The loaded state keeps serving.
+    assert evaluator.evaluate("targeted", {"role": "admin"})["value"] is True
+
+
+def test_native_evaluate_int_is_lossless():
+    """Python native follows the core's integer rule: 2.0 is 2; 1.5,
+    out-of-range values and booleans give the default, never a truncation."""
+    from conftest import native_class
+
+    values = {"two": 2.0, "neg": -3.0, "half": 1.5, "big": 1e19, "u64": 18446744073709551615,
+              "max": 9223372036854775807, "flag": True}
+    evaluator = native_class()(permissive=True)
+    evaluator.update_state(json.dumps({"flags": {
+        k: {"state": "ENABLED", "variants": {"v": v}, "defaultVariant": "v"}
+        for k, v in values.items()
+    }}))
+    assert evaluator.evaluate_int("two", {}, 7) == 2
+    assert evaluator.evaluate_int("neg", {}, 7) == -3
+    assert evaluator.evaluate_int("max", {}, 7) == 9223372036854775807
+    for key in ("half", "big", "u64", "flag"):
+        assert evaluator.evaluate_int(key, {}, 7) == 7, key
+    assert evaluator.evaluate_float("two", {}, 0.5) == 2.0
+
+
+def test_native_context_limit_matches_wasm_boundary():
+    """Measured like the bytes a WASM host sends: the filtered context, before
+    $flagd and the default targetingKey. {"role":"…"} is 11 bytes plus the value."""
+    from conftest import native_class
+
+    evaluator = native_class()()
+    evaluator.update_state(_TARGETED)
+    at_limit = evaluator.evaluate("targeted", {"role": "x" * (_MAX_CONTEXT_BYTES - 11)})
+    assert "errorCode" not in at_limit
+    over = evaluator.evaluate("targeted", {"role": "x" * (_MAX_CONTEXT_BYTES - 10)})
+    assert over["errorCode"] == "INVALID_CONTEXT"

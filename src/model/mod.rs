@@ -57,3 +57,19 @@ pub struct UpdateStateResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag_set_metadata: Option<HashMap<String, serde_json::Value>>,
 }
+
+impl UpdateStateResponse {
+    /// The response of a rejected update: `success: false` with `error`; the
+    /// state that was loaded keeps serving.
+    pub fn rejected(error: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            error: Some(error.into()),
+            changed_flags: None,
+            pre_evaluated: None,
+            required_context_keys: None,
+            flag_indices: None,
+            flag_set_metadata: None,
+        }
+    }
+}

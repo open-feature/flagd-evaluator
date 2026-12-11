@@ -5,7 +5,7 @@
 //! in the same process without global state issues.
 
 use crate::binary_result::{self, BinaryResult, VariantTableEntry};
-use crate::limits::check_json_depth;
+use crate::limits::{check_config_size, check_context_size, check_json_depth, ContextSize};
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
@@ -388,17 +388,12 @@ impl FlagEvaluator {
     /// * `Ok(UpdateStateResponse)` - If successful, with changed flag keys
     /// * `Err(String)` - If there was an error
     pub fn update_state(&mut self, json_config: &str) -> Result<UpdateStateResponse, String> {
-        // Validate JSON nesting depth before parsing to prevent stack overflows
-        if let Err(e) = check_json_depth(json_config) {
-            return Ok(UpdateStateResponse {
-                success: false,
-                error: Some(e),
-                changed_flags: None,
-                pre_evaluated: None,
-                required_context_keys: None,
-                flag_indices: None,
-                flag_set_metadata: None,
-            });
+        // Reject oversized and too deeply nested configurations before parsing;
+        // the state that is loaded keeps serving.
+        if let Err(e) = check_config_size("Config", json_config.len())
+            .and_then(|()| check_json_depth(json_config))
+        {
+            return Ok(UpdateStateResponse::rejected(e));
         }
 
         // Validate the configuration
@@ -407,15 +402,9 @@ impl FlagEvaluator {
         match self.validation_mode {
             ValidationMode::Strict => {
                 if let Err(validation_error) = validation_result {
-                    return Ok(UpdateStateResponse {
-                        success: false,
-                        error: Some(validation_error.to_json_string()),
-                        changed_flags: None,
-                        pre_evaluated: None,
-                        required_context_keys: None,
-                        flag_indices: None,
-                        flag_set_metadata: None,
-                    });
+                    return Ok(UpdateStateResponse::rejected(
+                        validation_error.to_json_string(),
+                    ));
                 }
             }
             ValidationMode::Permissive => {
@@ -432,15 +421,7 @@ impl FlagEvaluator {
         let new_parsing_result = match ParsingResult::parse(json_config) {
             Ok(result) => result,
             Err(e) => {
-                return Ok(UpdateStateResponse {
-                    success: false,
-                    error: Some(e),
-                    changed_flags: None,
-                    pre_evaluated: None,
-                    required_context_keys: None,
-                    flag_indices: None,
-                    flag_set_metadata: None,
-                });
+                return Ok(UpdateStateResponse::rejected(e));
             }
         };
 
@@ -515,6 +496,10 @@ impl FlagEvaluator {
         &mut self,
         yaml_config: &str,
     ) -> Result<UpdateStateResponse, String> {
+        // Checked before conversion: the limit applies to the payload given.
+        if let Err(e) = check_config_size("Config", yaml_config.len()) {
+            return Ok(UpdateStateResponse::rejected(e));
+        }
         let json = crate::yaml::yaml_to_json(yaml_config)?;
         self.update_state(&json)
     }
@@ -576,6 +561,12 @@ impl FlagEvaluator {
     /// are kept; the rest of `context` is dropped.
     /// When the keys cannot be determined statically the full context is used.
     /// To avoid cloning a large context, use [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    ///
+    /// A context over [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES)
+    /// or nested deeper than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH)
+    /// is INVALID_CONTEXT. It is measured after filtering, like the bytes a
+    /// WASM host sends: a large value the rule does not read does not count.
+    /// [`evaluate_flag_str`](Self::evaluate_flag_str) measures its text as given.
     ///
     /// # Arguments
     /// * `flag_key` - The key of the flag to evaluate
@@ -895,8 +886,11 @@ impl FlagEvaluator {
 
         let selected = match self.run_targeting(flag, flag_key, context, needs_enrichment) {
             Ok(selected) => selected,
-            Err(e) => {
+            Err(TargetingError::Rule(e)) => {
                 return Resolution::Error(ErrorCode::ParseError, format!("Evaluation error: {}", e))
+            }
+            Err(TargetingError::InvalidContext(message)) => {
+                return Resolution::Error(ErrorCode::InvalidContext, message)
             }
         };
 
@@ -980,13 +974,19 @@ impl FlagEvaluator {
     }
 
     /// Evaluates the flag's targeting rule and reads the selected variant.
+    ///
+    /// A parsed (`serde_json`) context that the core enriches is measured
+    /// while it is filtered ([`Self::build_eval_context`]). A pre-enriched
+    /// context (it carries `$flagd`) comes from a host that filtered, enriched
+    /// and measured it, as a WASM host does, and is not measured again. A
+    /// context given as text was checked on its length when it was parsed.
     fn run_targeting(
         &self,
         flag: &FeatureFlag,
         flag_key: &str,
         context: Ctx<'_>,
         needs_enrichment: bool,
-    ) -> Result<Selected, String> {
+    ) -> Result<Selected, TargetingError> {
         let engine = self.logic.engine();
         // Fallback: compile at runtime (for flags created without pre-compilation)
         let compiled_now;
@@ -1005,6 +1005,7 @@ impl FlagEvaluator {
                 let eval_context = if needs_enrichment {
                     let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
                     Self::build_eval_context(flag_key, context, required_keys)
+                        .map_err(TargetingError::InvalidContext)?
                 } else {
                     context.into_owned()
                 };
@@ -1029,7 +1030,12 @@ impl FlagEvaluator {
         }
     }
 
-    /// Applies type checking to an evaluation result.
+    /// Applies the typed-evaluation coercion rule (ARCHITECTURE.md, "Coercion
+    /// rule") to an evaluation result.
+    ///
+    /// Integers are converted losslessly or not at all: `2.0` becomes `2`;
+    /// `1.5`, values outside the `i64` range and non-numbers are a
+    /// `TYPE_MISMATCH`. A mismatch keeps the flag's metadata.
     fn apply_type_check(
         &self,
         mut result: EvaluationResult,
@@ -1045,92 +1051,63 @@ impl FlagEvaluator {
             return result;
         }
 
-        match expected {
-            ExpectedType::Boolean => {
-                if result.value.is_boolean() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected boolean, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
+        let accepted = match expected {
+            ExpectedType::Boolean => result.value.is_boolean(),
+            ExpectedType::String => result.value.is_string(),
+            ExpectedType::Integer => match crate::types::as_lossless_i64(&result.value) {
+                Some(i) => {
+                    result.value = JsonValue::Number(i.into());
+                    true
                 }
-            }
-            ExpectedType::String => {
-                if result.value.is_string() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected string, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
-            ExpectedType::Integer => {
-                // Type coercion: float to integer (Java-compatible behavior)
-                if result.value.is_f64() {
-                    if let Some(f) = result.value.as_f64() {
-                        result.value = JsonValue::Number(serde_json::Number::from(f as i64));
-                        return result;
-                    }
-                }
-                if result.value.is_i64() || result.value.is_u64() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected integer, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
+                None => false,
+            },
             ExpectedType::Float => {
-                // Type coercion: integer to float (Java-compatible behavior)
-                if result.value.is_i64() || result.value.is_u64() {
-                    if let Some(i) = result.value.as_i64() {
-                        if let Some(num) = serde_json::Number::from_f64(i as f64) {
-                            result.value = JsonValue::Number(num);
-                        }
-                    } else if let Some(u) = result.value.as_u64() {
-                        if let Some(num) = serde_json::Number::from_f64(u as f64) {
-                            result.value = JsonValue::Number(num);
-                        }
-                    }
-                    return result;
+                // An integer becomes a float (above 2^53 precision follows IEEE double).
+                if let Some(num) = result
+                    .value
+                    .as_f64()
+                    .filter(|_| !result.value.is_f64())
+                    .and_then(serde_json::Number::from_f64)
+                {
+                    result.value = JsonValue::Number(num);
                 }
-                if result.value.is_number() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected float, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
+                result.value.is_number()
             }
-            ExpectedType::Object => {
-                if result.value.is_object() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected object, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
+            ExpectedType::Object => result.value.is_object(),
+        };
+
+        if accepted {
+            result
+        } else {
+            Self::type_mismatch(result, expected)
+        }
+    }
+
+    /// The `TYPE_MISMATCH` result for `result`: reason ERROR, no value, no
+    /// variant, and still the flag's metadata.
+    fn type_mismatch(result: EvaluationResult, expected: ExpectedType) -> EvaluationResult {
+        let expected_name = match expected {
+            ExpectedType::Boolean => "boolean",
+            ExpectedType::String => "string",
+            ExpectedType::Integer => "integer",
+            ExpectedType::Float => "float",
+            ExpectedType::Object => "object",
+        };
+        let message = if expected == ExpectedType::Integer && result.value.is_number() {
+            format!(
+                "Flag value has incorrect type. Expected integer, got {} (not an integer in the i64 range)",
+                result.value
+            )
+        } else {
+            format!(
+                "Flag value has incorrect type. Expected {}, got {}",
+                expected_name,
+                Self::type_name(&result.value)
+            )
+        };
+        EvaluationResult {
+            flag_metadata: result.flag_metadata,
+            ..EvaluationResult::error(ErrorCode::TypeMismatch, message)
         }
     }
 
@@ -1232,27 +1209,52 @@ impl FlagEvaluator {
     /// fields are then added: `$flagd.flagKey`, `$flagd.timestamp`, and
     /// `targetingKey` (empty string unless provided).
     ///
-    /// This mirrors the filtering the WASM wrappers do on the host side.
+    /// This mirrors the filtering the WASM wrappers do on the host side, and
+    /// like the WASM exports it measures what a host would send: the filtered
+    /// context, before `$flagd` and the default `targetingKey` are added. The
+    /// size is summed while filtering (see [`ContextSize`]), so a typical
+    /// context costs no extra walk. Over
+    /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) or nested deeper
+    /// than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH), the error message
+    /// is returned (INVALID_CONTEXT).
     fn build_eval_context(
         flag_key: &str,
         context: ContextArg<'_>,
         required_keys: Option<&[String]>,
-    ) -> Value {
+    ) -> Result<Value, String> {
         let mut enriched = match (context, required_keys) {
-            (ContextArg::Owned(Value::Object(obj)), None) => obj,
-            (ContextArg::Borrowed(Value::Object(obj)), None) => obj.clone(),
+            (ContextArg::Owned(Value::Object(obj)), None) => {
+                ContextSize::check_map(&obj)?;
+                obj
+            }
+            (ContextArg::Borrowed(Value::Object(obj)), None) => {
+                // Measured before the copy: an oversized context is not cloned.
+                ContextSize::check_map(obj)?;
+                obj.clone()
+            }
             (ContextArg::Owned(Value::Object(mut obj)), Some(keys)) => {
                 // Filter in place: no new map or key allocations.
-                obj.retain(|key, _| keys.iter().any(|required| required == key));
+                let mut size = ContextSize::new();
+                obj.retain(|key, value| {
+                    let keep = keys.iter().any(|required| required == key);
+                    if keep {
+                        size.add_entry(key, value);
+                    }
+                    keep
+                });
+                size.finish(&obj)?;
                 obj
             }
             (ContextArg::Borrowed(Value::Object(obj)), Some(keys)) => {
                 let mut filtered = Map::new();
+                let mut size = ContextSize::new();
                 for key in keys {
                     if let Some(value) = obj.get(key.as_str()) {
+                        size.add_entry(key, value);
                         filtered.insert(key.clone(), value.clone());
                     }
                 }
+                size.finish(&filtered)?;
                 filtered
             }
             _ => Map::new(),
@@ -1274,7 +1276,7 @@ impl FlagEvaluator {
             enriched.insert("targetingKey".to_string(), Value::String(String::new()));
         }
 
-        Value::Object(enriched)
+        Ok(Value::Object(enriched))
     }
 
     /// [`Self::build_eval_context`] (unfiltered) for an arena context: a new top-level object
@@ -1376,6 +1378,8 @@ impl FlagEvaluator {
     ///
     /// This is a fast path that avoids flag key string handling by using O(1) Vec lookup.
     /// The context is expected to be pre-enriched with `$flagd.*` and `targetingKey` by the host.
+    /// A pre-enriched context is not measured against the context limits: the host measured
+    /// it while filtering, as a WASM host does (see [`ContextSize`]).
     pub fn evaluate_flag_by_index(&self, index: u32, context: Value) -> EvaluationResult {
         let flag_key = match self.flag_index_map.get(index as usize) {
             Some(key) => key.clone(),
@@ -1393,8 +1397,10 @@ impl FlagEvaluator {
     /// Evaluates a flag with a pre-enriched context (skips enrichment if `$flagd` is present).
     ///
     /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey`,
-    /// and to have filtered the context to the flag's required keys. A context without `$flagd`
-    /// is filtered and enriched like in [`evaluate_flag`](Self::evaluate_flag).
+    /// and to have filtered the context to the flag's required keys, and to have measured it
+    /// against the context limits with [`ContextSize`] (as a WASM host does), so it is not
+    /// measured again. A context without `$flagd` is filtered, measured and enriched like in
+    /// [`evaluate_flag`](Self::evaluate_flag).
     pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: Value) -> EvaluationResult {
         // If context already has $flagd, skip enrichment
         let is_pre_enriched = context
@@ -1426,6 +1432,11 @@ impl FlagEvaluator {
     /// no context). With `always_enrich` the context is always enriched with
     /// `$flagd` / `targetingKey` (like [`Self::evaluate_flag`]); otherwise
     /// only when it has no `$flagd` (like [`Self::evaluate_flag_pre_enriched`]).
+    ///
+    /// The text stands for what a host sends, already filtered: its length is
+    /// checked against [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES)
+    /// as given (INVALID_CONTEXT), before parsing. Unlike
+    /// [`Self::evaluate_flag`], keys the rule does not read are not dropped first.
     pub fn evaluate_flag_str(
         &self,
         flag_key: &str,
@@ -1690,8 +1701,22 @@ impl Default for FlagEvaluator {
     }
 }
 
+/// Why a targeting rule could not be evaluated.
+enum TargetingError {
+    /// The rule failed (PARSE_ERROR).
+    Rule(String),
+    /// The context is over the size or depth limit (INVALID_CONTEXT).
+    InvalidContext(String),
+}
+
+impl From<String> for TargetingError {
+    fn from(message: String) -> Self {
+        TargetingError::Rule(message)
+    }
+}
+
 /// Expected type for type-checked evaluation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedType {
     Boolean,
     String,
@@ -1716,6 +1741,9 @@ fn parse_context<'a>(
     always_enrich: bool,
     arena: &'a Bump,
 ) -> Result<(&'a DataValue<'a>, bool), EvaluationResult> {
+    if let Err(e) = check_context_size(context.len()) {
+        return Err(EvaluationResult::error(ErrorCode::InvalidContext, e));
+    }
     let data: &DataValue<'_> = if context.is_empty() {
         arena.null()
     } else {
@@ -2027,12 +2055,14 @@ mod tests {
             "f",
             ContextArg::Borrowed(&context),
             Some(required.as_slice()),
-        );
+        )
+        .unwrap();
         let owned = FlagEvaluator::build_eval_context(
             "f",
             ContextArg::Owned(context.clone()),
             Some(required.as_slice()),
-        );
+        )
+        .unwrap();
         for built in [&borrowed, &owned] {
             assert_eq!(context_keys(built), vec!["$flagd", "targetingKey", "tier"]);
             assert_eq!(built["tier"], json!("gold"));
@@ -2044,7 +2074,8 @@ mod tests {
     #[test]
     fn eval_context_without_required_keys_is_the_full_context() {
         let context = json!({"tier": "gold", "other": [1, 2]});
-        let built = FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None);
+        let built =
+            FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None).unwrap();
         assert_eq!(
             context_keys(&built),
             vec!["$flagd", "other", "targetingKey", "tier"]
@@ -2060,9 +2091,11 @@ mod tests {
                 "f",
                 ContextArg::Borrowed(&context),
                 Some(required.as_slice()),
-            );
+            )
+            .unwrap();
             assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
-            let built = FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None);
+            let built =
+                FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None).unwrap();
             assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
         }
     }

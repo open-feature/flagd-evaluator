@@ -134,13 +134,12 @@ pub fn get_current_time() -> u64 {
 }
 
 pub mod limits;
-use limits::MAX_CONTEXT_BYTES;
 
 pub use evaluator::{FlagEvaluator, ValidationMode};
 use memory::{pack_ptr_len, string_from_memory, string_to_memory, wasm_alloc, wasm_dealloc};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
-pub use types::{ErrorCode, EvaluationResult, ResolutionReason};
+pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
 pub use validation::{validate_flags_config, ValidationError, ValidationResult};
 
 /// Re-exports for external access to allocation functions.
@@ -548,14 +547,9 @@ unsafe fn context_from_memory<'a>(
 
     // The limit applies to the bytes the host sends: the context after
     // filtering to the flag's required keys, serialized.
-    if context_len as usize > MAX_CONTEXT_BYTES {
-        return Err(EvaluationResult::error(
-            ErrorCode::InvalidContext,
-            format!(
-                "Context size ({} bytes) exceeds the maximum allowed size of {} bytes (1 MB)",
-                context_len, MAX_CONTEXT_BYTES
-            ),
-        ));
+    // Checked before reading memory; the evaluator checks the text again.
+    if let Err(e) = limits::check_context_size(context_len as usize) {
+        return Err(EvaluationResult::error(ErrorCode::InvalidContext, e));
     }
 
     // SAFETY: The caller guarantees valid memory regions
@@ -1043,25 +1037,242 @@ mod tests {
         assert_eq!(result.reason, ResolutionReason::Error);
     }
 
+    /// An evaluator with one static flag per value: flag `f<i>` resolves to
+    /// `values[i]` (given as JSON text, so number forms like `2.0` stay as written).
+    fn evaluator_with_values(values: &[&str]) -> FlagEvaluator {
+        let flags: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                format!(
+                    r#""f{i}": {{"state": "ENABLED", "variants": {{"v": {v}}}, "defaultVariant": "v",
+                        "metadata": {{"team": "core"}}}}"#
+                )
+            })
+            .collect();
+        let config = format!(r#"{{"flags": {{{}}}}}"#, flags.join(","));
+        // Permissive: the schema does not allow every value tested here (arrays).
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+        let response = evaluator.update_state(&config).unwrap();
+        assert!(response.success, "{:?}", response.error);
+        evaluator
+    }
+
+    /// Integers convert losslessly or not at all (ARCHITECTURE.md, "Coercion rule").
     #[test]
-    fn test_evaluator_type_checking_int() {
+    fn test_evaluator_type_checking_int_lossless() {
+        let accepted = [
+            ("2", json!(2)),
+            ("2.0", json!(2)),
+            ("-3.0", json!(-3)),
+            ("9223372036854775807", json!(i64::MAX)),
+            ("-9223372036854775808", json!(i64::MIN)),
+            // -2^63 as a float is exactly i64::MIN.
+            ("-9.223372036854775808e18", json!(i64::MIN)),
+            ("-0.0", json!(0)),
+            // The largest f64 below 2^63.
+            ("9.223372036854775e18", json!(9223372036854774784i64)),
+        ];
+        let rejected = [
+            "1.5",
+            "3.14",
+            "-0.5",
+            // 2^63: just past i64::MAX.
+            "9.223372036854775808e18",
+            // i64::MAX as f64 rounds to 2^63: rejected too.
+            "9.223372036854775807e18",
+            // The next f64 below -2^63.
+            "-9.223372036854777e18",
+            "1e19",
+            "18446744073709551615",
+            "true",
+            "\"2\"",
+            "[1]",
+            "{\"a\": 1}",
+        ];
+        let values: Vec<&str> = accepted
+            .iter()
+            .map(|(v, _)| *v)
+            .chain(rejected.iter().copied())
+            .collect();
+        let evaluator = evaluator_with_values(&values);
+
+        for (i, (text, expected)) in accepted.iter().enumerate() {
+            let result = evaluator.evaluate_int(&format!("f{i}"), json!({}));
+            assert_eq!(
+                result.error_code, None,
+                "{text}: {:?}",
+                result.error_message
+            );
+            assert_eq!(&result.value, expected, "{text}");
+            assert_eq!(result.variant.as_deref(), Some("v"), "{text}");
+            assert_eq!(result.reason, ResolutionReason::Static, "{text}");
+        }
+        for (j, text) in rejected.iter().enumerate() {
+            let i = accepted.len() + j;
+            let result = evaluator.evaluate_int(&format!("f{i}"), json!({}));
+            assert_eq!(result.error_code, Some(ErrorCode::TypeMismatch), "{text}");
+            assert_eq!(result.reason, ResolutionReason::Error, "{text}");
+            assert_eq!(result.value, Value::Null, "{text}");
+            assert_eq!(result.variant, None, "{text}");
+            // A mismatch keeps the flag's metadata.
+            assert_eq!(
+                result.flag_metadata.as_ref().and_then(|m| m.get("team")),
+                Some(&json!("core")),
+                "{text}"
+            );
+        }
+    }
+
+    /// Floats accept any number; objects only a JSON object.
+    #[test]
+    fn test_evaluator_type_checking_float_and_object_rule() {
+        let evaluator = evaluator_with_values(&[
+            "2",
+            "18446744073709551615",
+            "true",
+            "[1, 2]",
+            "{\"a\": 1}",
+            "\"x\"",
+        ]);
+
+        assert_eq!(evaluator.evaluate_float("f0", json!({})).value, json!(2.0));
+        assert_eq!(
+            evaluator.evaluate_float("f1", json!({})).value,
+            json!(18446744073709551615u64 as f64)
+        );
+        let not_a_number = evaluator.evaluate_float("f2", json!({}));
+        assert_eq!(not_a_number.error_code, Some(ErrorCode::TypeMismatch));
+
+        let array = evaluator.evaluate_object("f3", json!({}));
+        assert_eq!(array.error_code, Some(ErrorCode::TypeMismatch));
+        assert!(array.flag_metadata.is_some());
+        assert_eq!(
+            evaluator.evaluate_object("f4", json!({})).value,
+            json!({"a": 1})
+        );
+        assert_eq!(
+            evaluator.evaluate_object("f5", json!({})).error_code,
+            Some(ErrorCode::TypeMismatch)
+        );
+        // No conversion between strings and booleans.
+        assert_eq!(
+            evaluator.evaluate_bool("f5", json!({})).error_code,
+            Some(ErrorCode::TypeMismatch)
+        );
+        assert_eq!(
+            evaluator.evaluate_string("f0", json!({})).error_code,
+            Some(ErrorCode::TypeMismatch)
+        );
+    }
+
+    /// The Rust API rejects a configuration over `MAX_CONFIG_BYTES`, JSON or
+    /// YAML, with `success: false`, and keeps serving the loaded state.
+    #[test]
+    fn test_rust_api_rejects_oversized_config() {
+        let mut evaluator = evaluator_with_values(&["1"]);
+        let padding = " ".repeat(limits::MAX_CONFIG_BYTES);
+
+        let json = format!(r#"{{"flags": {{}}}}{padding}"#);
+        let response = evaluator.update_state(&json).unwrap();
+        assert!(!response.success);
+        assert!(response.error.unwrap().contains("exceeds the maximum"));
+
+        let yaml = format!("flags: {{}}\n{padding}");
+        let response = evaluator.update_state_from_yaml(&yaml).unwrap();
+        assert!(!response.success);
+
+        let response = evaluator.update_state_json_or_yaml(&yaml).unwrap();
+        assert!(!response.success);
+
+        // The loaded state is unchanged.
+        assert_eq!(evaluator.evaluate_int("f0", json!({})).value, json!(1));
+    }
+
+    /// The Rust API answers a context over `MAX_CONTEXT_BYTES` with
+    /// INVALID_CONTEXT, measured on what the targeting rule is evaluated
+    /// against: keys the rule does not read are filtered out first.
+    #[test]
+    fn test_rust_api_rejects_oversized_context() {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-
-        let config = r#"{
-            "flags": {
-                "floatFlag": {
-                    "state": "ENABLED",
-                    "variants": {"val": 3.14, "alt": 2.71},
-                    "defaultVariant": "val"
-                }
-            }
-        }"#;
-
+        let config = r#"{"flags": {
+            "targeted": {"state": "ENABLED", "variants": {"on": true, "off": false},
+                "defaultVariant": "off",
+                "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]}},
+            "static": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}
+        }}"#;
         evaluator.update_state(config).unwrap();
 
-        // Integer evaluation should accept floats via coercion
-        let result = evaluator.evaluate_int("floatFlag", json!({}));
-        assert_eq!(result.value, json!(3));
+        let big = "x".repeat(limits::MAX_CONTEXT_BYTES);
+
+        // The large value is read by the rule: rejected.
+        let result = evaluator.evaluate_flag("targeted", json!({"role": big}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+        assert_eq!(result.reason, ResolutionReason::Error);
+        let result = evaluator.evaluate_flag_ref("targeted", &json!({"role": big}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+        // A pre-enriched context was measured by its host; a context without
+        // `$flagd` is measured like in evaluate_flag.
+        let result = evaluator.evaluate_flag_pre_enriched("targeted", json!({"role": big}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+
+        // Too deeply nested: INVALID_CONTEXT, without recursing past the limit.
+        let deep = (0..limits::MAX_JSON_DEPTH).fold(json!(null), |v, _| json!([v]));
+        let result = evaluator.evaluate_flag("targeted", json!({"role": deep}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+        assert!(result.error_message.unwrap().contains("depth"));
+
+        // Over the limit only after escaping: the exact length decides.
+        let escaped = "\n".repeat(limits::MAX_CONTEXT_BYTES / 2 + 1);
+        let result = evaluator.evaluate_flag("targeted", json!({"role": escaped}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+
+        // Within the limit even though the upper bound is not: evaluated.
+        let near = "\n".repeat(limits::MAX_CONTEXT_BYTES / 4);
+        let result = evaluator.evaluate_flag("targeted", json!({"role": near}));
+        assert_eq!(result.error_code, None, "{:?}", result.error_message);
+
+        // The large value is filtered out: evaluated.
+        let result = evaluator.evaluate_flag("targeted", json!({"role": "admin", "other": big}));
+        assert_eq!(result.error_code, None, "{:?}", result.error_message);
+        assert_eq!(result.value, json!(true));
+
+        // A static flag never reads the context.
+        let result = evaluator.evaluate_flag("static", json!({"role": big}));
+        assert_eq!(result.error_code, None);
+
+        // The text form is checked on its length.
+        let text = format!(r#"{{"role": "{big}"}}"#);
+        let result = evaluator.evaluate_flag_str("targeted", &text, true);
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+    }
+
+    /// The Rust API and the WASM path agree at the boundary: both measure the
+    /// filtered context before `$flagd` and the default `targetingKey` are
+    /// added, so a context of exactly `MAX_CONTEXT_BYTES` is evaluated by both
+    /// and one byte more is INVALID_CONTEXT in both.
+    #[test]
+    fn test_context_limit_boundary_matches_wasm() {
+        let config = r#"{"flags": {"a-flag-with-a-long-key-name": {"state": "ENABLED",
+            "variants": {"on": true, "off": false}, "defaultVariant": "off",
+            "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]}}}}"#;
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        evaluator.update_state(config).unwrap();
+        // {"role":"…"} is 11 bytes plus the string.
+        for (len, expected) in [
+            (limits::MAX_CONTEXT_BYTES - 11, None),
+            (
+                limits::MAX_CONTEXT_BYTES - 9,
+                Some(ErrorCode::InvalidContext),
+            ),
+        ] {
+            let context = json!({"role": "x".repeat(len)});
+            let text = serde_json::to_string(&context).unwrap();
+            let native = evaluator.evaluate_flag("a-flag-with-a-long-key-name", context);
+            let wasm = evaluator.evaluate_flag_str("a-flag-with-a-long-key-name", &text, true);
+            assert_eq!(native.error_code, expected, "native, {} bytes", text.len());
+            assert_eq!(wasm.error_code, expected, "text, {} bytes", text.len());
+        }
     }
 
     #[test]
