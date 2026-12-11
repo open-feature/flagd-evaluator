@@ -45,7 +45,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the generation's memory copy, through the {@link EvaluationContext} and the raw-JSON entry points. The
  * results must equal the core's field for field; metadata is compared as a map. The testbed
  * configurations need the flagd-testbed submodule ({@code git submodule update --init testbed});
- * without it, the test runs over the edge-case fixture alone.
+ * without it, the test runs over the edge-case fixture alone locally and fails in CI (when the
+ * {@code CI} environment variable is {@code true}).
  */
 class GoldenResultsTest {
 
@@ -107,6 +108,10 @@ class GoldenResultsTest {
             }
         }
         if (skipped) {
+            // In CI a missing testbed means a broken checkout, not a reduced local run.
+            assertThat(System.getenv("CI"))
+                    .as("testbed submodule not checked out in CI: check out with submodules")
+                    .isNotEqualTo("true");
             System.err.println("GoldenResultsTest: testbed submodule not checked out, "
                     + "running over tests/fixtures only (git submodule update --init testbed)");
         } else {
