@@ -1,7 +1,8 @@
-//! Scale benchmarks for large flag stores (S6-S11).
+//! Scale benchmarks for large flag stores (S6-S8, S10, S11).
 //!
 //! Tests update_state performance at 1K, 10K, and 100K flags, and verifies
 //! O(1) evaluation lookup from a 10K-flag store for both static and targeting flags.
+//! S9 (1M flags) and evaluation from a 1M-flag store are not implemented.
 //! Flag distributions approximate production workloads: 70% static, 25% targeting, 5% disabled.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};

@@ -5,10 +5,10 @@
 //! library for Rust, so this is the only Rust implementation in the comparison.
 //!
 //! Design notes:
-//! - Every timed op is `evaluator.evaluate_flag(key, ctx.clone())`. The public API
-//!   takes the context by value, so a host must hand over an owned `Value` per
-//!   call; the clone of the pre-built context is therefore part of the op (and of
-//!   bytes/op). Contexts themselves are built once in setup.
+//! - Every timed op is `evaluator.evaluate_flag(key, ctx.clone())`. `evaluate_flag`
+//!   takes the context by value, so the clone of the pre-built context is part of
+//!   the op (and of bytes/op). `evaluate_flag_ref` borrows instead; it is not
+//!   what this bench measures. Contexts themselves are built once in setup.
 //! - U6/U7: `FlagEvaluator` is not shared across threads (the library's global
 //!   instance is thread-local / mutex-guarded). As a multi-threaded native host
 //!   would, every worker thread builds and loads its own evaluator. Threads are
