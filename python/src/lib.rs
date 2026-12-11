@@ -2,7 +2,10 @@
 // which clippy flags as "useless conversion" when used with the ? operator.
 #![allow(clippy::useless_conversion)]
 
-use ::flagd_evaluator::{EvaluationResult, ResolutionReason, ValidationMode};
+use ::flagd_evaluator::limits::ContextSize;
+use ::flagd_evaluator::{
+    as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason, ValidationMode,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::{Map, Value};
@@ -72,12 +75,19 @@ impl FlagEvaluator {
     ///
     /// Only the values of the required keys are read from the Python dict and
     /// converted, so the cost is independent of the total context size.
+    ///
+    /// The filtered context is measured against the context limits while it
+    /// is built, before `$flagd` and a default `targetingKey` are added: the
+    /// same bytes a WASM host would send. The core does not measure a
+    /// pre-enriched context again. `Err(message)` (INVALID_CONTEXT) when it is
+    /// over the limits.
     fn build_filtered_context(
         flag_key: &str,
         context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
-    ) -> PyResult<Value> {
+    ) -> PyResult<Result<Value, String>> {
         let mut filtered = Map::new();
+        let mut size = ContextSize::new();
 
         // Copy only the required keys from the original context
         for key in required_keys {
@@ -85,17 +95,27 @@ impl FlagEvaluator {
                 continue;
             }
             if let Some(val) = context.get_item(key.as_str())? {
-                filtered.insert(key.clone(), pythonize::depythonize(&val)?);
+                let value: Value = pythonize::depythonize(&val)?;
+                size.add_entry(key, &value);
+                filtered.insert(key.clone(), value);
             }
+        }
+
+        // The caller's targetingKey is sent; a default one is not.
+        if !filtered.contains_key("targetingKey") {
+            if let Some(val) = context.get_item("targetingKey")? {
+                let value: Value = pythonize::depythonize(&val)?;
+                size.add_entry("targetingKey", &value);
+                filtered.insert("targetingKey".to_string(), value);
+            }
+        }
+        if let Err(message) = size.finish(&filtered) {
+            return Ok(Err(message));
         }
 
         // Ensure targetingKey is always present (default to empty string)
         if !filtered.contains_key("targetingKey") {
-            let targeting_key = match context.get_item("targetingKey")? {
-                Some(val) => pythonize::depythonize(&val)?,
-                None => Value::String(String::new()),
-            };
-            filtered.insert("targetingKey".to_string(), targeting_key);
+            filtered.insert("targetingKey".to_string(), Value::String(String::new()));
         }
 
         // Add $flagd enrichment
@@ -105,7 +125,7 @@ impl FlagEvaluator {
         flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
         filtered.insert("$flagd".to_string(), Value::Object(flagd_props));
 
-        Ok(Value::Object(filtered))
+        Ok(Ok(Value::Object(filtered)))
     }
 
     /// Prepares an evaluation: checks the pre-evaluated cache first, then converts
@@ -120,7 +140,15 @@ impl FlagEvaluator {
 
         // Filtered path: only convert the context keys the targeting rule references
         if let Some(required_keys) = self.required_context_keys.get(flag_key) {
-            let context = Self::build_filtered_context(flag_key, context, required_keys)?;
+            let context = match Self::build_filtered_context(flag_key, context, required_keys)? {
+                Ok(context) => context,
+                Err(message) => {
+                    return Ok(PreparedEvaluation::Done(EvaluationResult::error(
+                        ErrorCode::InvalidContext,
+                        message,
+                    )))
+                }
+            };
             let index = self.flag_indices.get(flag_key).copied();
             return Ok(PreparedEvaluation::Filtered { index, context });
         }
@@ -367,10 +395,9 @@ impl FlagEvaluator {
             return Ok(default_value);
         }
 
-        match result.value {
-            Value::Number(n) => Ok(n.as_i64().unwrap_or(default_value)),
-            _ => Ok(default_value),
-        }
+        // Lossless or the default: 2.0 is 2; 1.5, out-of-range values and
+        // non-numbers are a type mismatch (the core's coercion rule).
+        Ok(as_lossless_i64(&result.value).unwrap_or(default_value))
     }
 
     /// Evaluate a float flag

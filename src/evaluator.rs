@@ -5,9 +5,7 @@
 //! in the same process without global state issues.
 
 use crate::binary_result::{self, BinaryResult, VariantTableEntry};
-use crate::limits::{
-    check_config_size, check_context_size, check_context_value_size, check_json_depth,
-};
+use crate::limits::{check_config_size, check_context_size, check_json_depth, ContextSize};
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
@@ -564,6 +562,12 @@ impl FlagEvaluator {
     /// When the keys cannot be determined statically the full context is used.
     /// To avoid cloning a large context, use [`evaluate_flag_ref`](Self::evaluate_flag_ref).
     ///
+    /// A context over [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES)
+    /// or nested deeper than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH)
+    /// is INVALID_CONTEXT. It is measured after filtering, like the bytes a
+    /// WASM host sends: a large value the rule does not read does not count.
+    /// [`evaluate_flag_str`](Self::evaluate_flag_str) measures its text as given.
+    ///
     /// # Arguments
     /// * `flag_key` - The key of the flag to evaluate
     /// * `context` - The evaluation context (JSON object)
@@ -885,7 +889,7 @@ impl FlagEvaluator {
             Err(TargetingError::Rule(e)) => {
                 return Resolution::Error(ErrorCode::ParseError, format!("Evaluation error: {}", e))
             }
-            Err(TargetingError::ContextTooLarge(message)) => {
+            Err(TargetingError::InvalidContext(message)) => {
                 return Resolution::Error(ErrorCode::InvalidContext, message)
             }
         };
@@ -971,10 +975,11 @@ impl FlagEvaluator {
 
     /// Evaluates the flag's targeting rule and reads the selected variant.
     ///
-    /// A parsed (`serde_json`) context is checked against
-    /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) after filtering
-    /// and enrichment, so the limit applies to what the rule is evaluated
-    /// against. A context given as text was checked when it was parsed.
+    /// A parsed (`serde_json`) context that the core enriches is measured
+    /// while it is filtered ([`Self::build_eval_context`]). A pre-enriched
+    /// context (it carries `$flagd`) comes from a host that filtered, enriched
+    /// and measured it, as a WASM host does, and is not measured again. A
+    /// context given as text was checked on its length when it was parsed.
     fn run_targeting(
         &self,
         flag: &FeatureFlag,
@@ -1000,10 +1005,10 @@ impl FlagEvaluator {
                 let eval_context = if needs_enrichment {
                     let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
                     Self::build_eval_context(flag_key, context, required_keys)
+                        .map_err(TargetingError::InvalidContext)?
                 } else {
                     context.into_owned()
                 };
-                check_context_value_size(&eval_context).map_err(TargetingError::ContextTooLarge)?;
                 with_arena(|arena| {
                     let result = engine
                         .evaluate(compiled, &eval_context, arena)
@@ -1049,7 +1054,7 @@ impl FlagEvaluator {
         let accepted = match expected {
             ExpectedType::Boolean => result.value.is_boolean(),
             ExpectedType::String => result.value.is_string(),
-            ExpectedType::Integer => match Self::as_lossless_i64(&result.value) {
+            ExpectedType::Integer => match crate::types::as_lossless_i64(&result.value) {
                 Some(i) => {
                     result.value = JsonValue::Number(i.into());
                     true
@@ -1075,26 +1080,6 @@ impl FlagEvaluator {
             result
         } else {
             Self::type_mismatch(result, expected)
-        }
-    }
-
-    /// The `i64` a JSON number stands for exactly: an integer in the `i64`
-    /// range, or a float with an integral value inside it. `None` otherwise.
-    fn as_lossless_i64(value: &JsonValue) -> Option<i64> {
-        // 2^63 as f64: the exclusive upper bound of i64.
-        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-        if let Some(i) = value.as_i64() {
-            return Some(i);
-        }
-        if !value.is_f64() {
-            // A u64 above i64::MAX, or not a number at all.
-            return None;
-        }
-        let f = value.as_f64()?;
-        if f.is_finite() && f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&f) {
-            Some(f as i64)
-        } else {
-            None
         }
     }
 
@@ -1224,27 +1209,52 @@ impl FlagEvaluator {
     /// fields are then added: `$flagd.flagKey`, `$flagd.timestamp`, and
     /// `targetingKey` (empty string unless provided).
     ///
-    /// This mirrors the filtering the WASM wrappers do on the host side.
+    /// This mirrors the filtering the WASM wrappers do on the host side, and
+    /// like the WASM exports it measures what a host would send: the filtered
+    /// context, before `$flagd` and the default `targetingKey` are added. The
+    /// size is summed while filtering (see [`ContextSize`]), so a typical
+    /// context costs no extra walk. Over
+    /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) or nested deeper
+    /// than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH), the error message
+    /// is returned (INVALID_CONTEXT).
     fn build_eval_context(
         flag_key: &str,
         context: ContextArg<'_>,
         required_keys: Option<&[String]>,
-    ) -> Value {
+    ) -> Result<Value, String> {
         let mut enriched = match (context, required_keys) {
-            (ContextArg::Owned(Value::Object(obj)), None) => obj,
-            (ContextArg::Borrowed(Value::Object(obj)), None) => obj.clone(),
+            (ContextArg::Owned(Value::Object(obj)), None) => {
+                ContextSize::check_map(&obj)?;
+                obj
+            }
+            (ContextArg::Borrowed(Value::Object(obj)), None) => {
+                // Measured before the copy: an oversized context is not cloned.
+                ContextSize::check_map(obj)?;
+                obj.clone()
+            }
             (ContextArg::Owned(Value::Object(mut obj)), Some(keys)) => {
                 // Filter in place: no new map or key allocations.
-                obj.retain(|key, _| keys.iter().any(|required| required == key));
+                let mut size = ContextSize::new();
+                obj.retain(|key, value| {
+                    let keep = keys.iter().any(|required| required == key);
+                    if keep {
+                        size.add_entry(key, value);
+                    }
+                    keep
+                });
+                size.finish(&obj)?;
                 obj
             }
             (ContextArg::Borrowed(Value::Object(obj)), Some(keys)) => {
                 let mut filtered = Map::new();
+                let mut size = ContextSize::new();
                 for key in keys {
                     if let Some(value) = obj.get(key.as_str()) {
+                        size.add_entry(key, value);
                         filtered.insert(key.clone(), value.clone());
                     }
                 }
+                size.finish(&filtered)?;
                 filtered
             }
             _ => Map::new(),
@@ -1266,7 +1276,7 @@ impl FlagEvaluator {
             enriched.insert("targetingKey".to_string(), Value::String(String::new()));
         }
 
-        Value::Object(enriched)
+        Ok(Value::Object(enriched))
     }
 
     /// [`Self::build_eval_context`] (unfiltered) for an arena context: a new top-level object
@@ -1368,6 +1378,8 @@ impl FlagEvaluator {
     ///
     /// This is a fast path that avoids flag key string handling by using O(1) Vec lookup.
     /// The context is expected to be pre-enriched with `$flagd.*` and `targetingKey` by the host.
+    /// A pre-enriched context is not measured against the context limits: the host measured
+    /// it while filtering, as a WASM host does (see [`ContextSize`]).
     pub fn evaluate_flag_by_index(&self, index: u32, context: Value) -> EvaluationResult {
         let flag_key = match self.flag_index_map.get(index as usize) {
             Some(key) => key.clone(),
@@ -1385,8 +1397,10 @@ impl FlagEvaluator {
     /// Evaluates a flag with a pre-enriched context (skips enrichment if `$flagd` is present).
     ///
     /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey`,
-    /// and to have filtered the context to the flag's required keys. A context without `$flagd`
-    /// is filtered and enriched like in [`evaluate_flag`](Self::evaluate_flag).
+    /// and to have filtered the context to the flag's required keys, and to have measured it
+    /// against the context limits with [`ContextSize`] (as a WASM host does), so it is not
+    /// measured again. A context without `$flagd` is filtered, measured and enriched like in
+    /// [`evaluate_flag`](Self::evaluate_flag).
     pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: Value) -> EvaluationResult {
         // If context already has $flagd, skip enrichment
         let is_pre_enriched = context
@@ -1418,6 +1432,11 @@ impl FlagEvaluator {
     /// no context). With `always_enrich` the context is always enriched with
     /// `$flagd` / `targetingKey` (like [`Self::evaluate_flag`]); otherwise
     /// only when it has no `$flagd` (like [`Self::evaluate_flag_pre_enriched`]).
+    ///
+    /// The text stands for what a host sends, already filtered: its length is
+    /// checked against [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES)
+    /// as given (INVALID_CONTEXT), before parsing. Unlike
+    /// [`Self::evaluate_flag`], keys the rule does not read are not dropped first.
     pub fn evaluate_flag_str(
         &self,
         flag_key: &str,
@@ -1686,8 +1705,8 @@ impl Default for FlagEvaluator {
 enum TargetingError {
     /// The rule failed (PARSE_ERROR).
     Rule(String),
-    /// The context is over the size limit (INVALID_CONTEXT).
-    ContextTooLarge(String),
+    /// The context is over the size or depth limit (INVALID_CONTEXT).
+    InvalidContext(String),
 }
 
 impl From<String> for TargetingError {
@@ -2036,12 +2055,14 @@ mod tests {
             "f",
             ContextArg::Borrowed(&context),
             Some(required.as_slice()),
-        );
+        )
+        .unwrap();
         let owned = FlagEvaluator::build_eval_context(
             "f",
             ContextArg::Owned(context.clone()),
             Some(required.as_slice()),
-        );
+        )
+        .unwrap();
         for built in [&borrowed, &owned] {
             assert_eq!(context_keys(built), vec!["$flagd", "targetingKey", "tier"]);
             assert_eq!(built["tier"], json!("gold"));
@@ -2053,7 +2074,8 @@ mod tests {
     #[test]
     fn eval_context_without_required_keys_is_the_full_context() {
         let context = json!({"tier": "gold", "other": [1, 2]});
-        let built = FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None);
+        let built =
+            FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None).unwrap();
         assert_eq!(
             context_keys(&built),
             vec!["$flagd", "other", "targetingKey", "tier"]
@@ -2069,9 +2091,11 @@ mod tests {
                 "f",
                 ContextArg::Borrowed(&context),
                 Some(required.as_slice()),
-            );
+            )
+            .unwrap();
             assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
-            let built = FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None);
+            let built =
+                FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None).unwrap();
             assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
         }
     }

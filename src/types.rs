@@ -256,6 +256,30 @@ impl EvaluationResult {
     }
 }
 
+/// The `i64` a JSON number stands for exactly: an integer in the `i64`
+/// range, or a float with an integral value inside it. `None` otherwise.
+///
+/// The integer half of the typed-evaluation coercion rule (ARCHITECTURE.md,
+/// "Coercion rule"): lossless or not at all, never truncated or saturated.
+/// `2.0` is `2`; `1.5`, values outside the `i64` range and non-numbers are `None`.
+pub fn as_lossless_i64(value: &Value) -> Option<i64> {
+    // 2^63 as f64: the exclusive upper bound of i64.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if let Some(i) = value.as_i64() {
+        return Some(i);
+    }
+    if !value.is_f64() {
+        // A u64 above i64::MAX, or not a number at all.
+        return None;
+    }
+    let f = value.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&f) {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

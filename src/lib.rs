@@ -139,7 +139,7 @@ pub use evaluator::{FlagEvaluator, ValidationMode};
 use memory::{pack_ptr_len, string_from_memory, string_to_memory, wasm_alloc, wasm_dealloc};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
-pub use types::{ErrorCode, EvaluationResult, ResolutionReason};
+pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
 pub use validation::{validate_flags_config, ValidationError, ValidationResult};
 
 /// Re-exports for external access to allocation functions.
@@ -1069,6 +1069,9 @@ mod tests {
             ("-9223372036854775808", json!(i64::MIN)),
             // -2^63 as a float is exactly i64::MIN.
             ("-9.223372036854775808e18", json!(i64::MIN)),
+            ("-0.0", json!(0)),
+            // The largest f64 below 2^63.
+            ("9.223372036854775e18", json!(9223372036854774784i64)),
         ];
         let rejected = [
             "1.5",
@@ -1076,6 +1079,10 @@ mod tests {
             "-0.5",
             // 2^63: just past i64::MAX.
             "9.223372036854775808e18",
+            // i64::MAX as f64 rounds to 2^63: rejected too.
+            "9.223372036854775807e18",
+            // The next f64 below -2^63.
+            "-9.223372036854777e18",
             "1e19",
             "18446744073709551615",
             "true",
@@ -1204,11 +1211,16 @@ mod tests {
         assert_eq!(result.reason, ResolutionReason::Error);
         let result = evaluator.evaluate_flag_ref("targeted", &json!({"role": big}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
-        let result = evaluator.evaluate_flag_pre_enriched(
-            "targeted",
-            json!({"role": big, "$flagd": {"flagKey": "targeted", "timestamp": 0}}),
-        );
+        // A pre-enriched context was measured by its host; a context without
+        // `$flagd` is measured like in evaluate_flag.
+        let result = evaluator.evaluate_flag_pre_enriched("targeted", json!({"role": big}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+
+        // Too deeply nested: INVALID_CONTEXT, without recursing past the limit.
+        let deep = (0..limits::MAX_JSON_DEPTH).fold(json!(null), |v, _| json!([v]));
+        let result = evaluator.evaluate_flag("targeted", json!({"role": deep}));
+        assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+        assert!(result.error_message.unwrap().contains("depth"));
 
         // Over the limit only after escaping: the exact length decides.
         let escaped = "\n".repeat(limits::MAX_CONTEXT_BYTES / 2 + 1);
@@ -1233,6 +1245,34 @@ mod tests {
         let text = format!(r#"{{"role": "{big}"}}"#);
         let result = evaluator.evaluate_flag_str("targeted", &text, true);
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+    }
+
+    /// The Rust API and the WASM path agree at the boundary: both measure the
+    /// filtered context before `$flagd` and the default `targetingKey` are
+    /// added, so a context of exactly `MAX_CONTEXT_BYTES` is evaluated by both
+    /// and one byte more is INVALID_CONTEXT in both.
+    #[test]
+    fn test_context_limit_boundary_matches_wasm() {
+        let config = r#"{"flags": {"a-flag-with-a-long-key-name": {"state": "ENABLED",
+            "variants": {"on": true, "off": false}, "defaultVariant": "off",
+            "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]}}}}"#;
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        evaluator.update_state(config).unwrap();
+        // {"role":"…"} is 11 bytes plus the string.
+        for (len, expected) in [
+            (limits::MAX_CONTEXT_BYTES - 11, None),
+            (
+                limits::MAX_CONTEXT_BYTES - 9,
+                Some(ErrorCode::InvalidContext),
+            ),
+        ] {
+            let context = json!({"role": "x".repeat(len)});
+            let text = serde_json::to_string(&context).unwrap();
+            let native = evaluator.evaluate_flag("a-flag-with-a-long-key-name", context);
+            let wasm = evaluator.evaluate_flag_str("a-flag-with-a-long-key-name", &text, true);
+            assert_eq!(native.error_code, expected, "native, {} bytes", text.len());
+            assert_eq!(wasm.error_code, expected, "text, {} bytes", text.len());
+        }
     }
 
     #[test]
