@@ -181,6 +181,41 @@ public class GoldenResultsTests(ITestOutputHelper output)
         }
     }
 
+    /// A disabled flag is answered on the host from preEvaluated, without WASM, in both modes:
+    /// the cached entry and every evaluation of it equal the golden result (DISABLED, no error
+    /// code, no variant, the flag's metadata).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnswersADisabledFlagOnTheHostWithTheGoldenResult(bool cache)
+    {
+        const string file = "tests/fixtures/binary-result-edge-flags.json";
+        var root = RepoRoot();
+        var (goldenContexts, configs) = LoadGolden(root);
+        var expected = configs.Single(c => c.Path == file).Flags.Single(f => f.Flag == "disabled").Results
+            .Select(r => JsonSerializer.Deserialize<EvaluationResult>(r.GetRawText())!)
+            .ToList();
+        expected.Should().HaveCount(goldenContexts.Count);
+
+        using var ev = New(cache);
+        int wasmCalls = 0;
+        ev.BeforeEvaluate = _ => wasmCalls++;
+        var state = ev.UpdateState(File.ReadAllText(Path.Combine(root, file)));
+        state.Success.Should().BeTrue(state.Error);
+        state.PreEvaluated.Should().ContainKey("disabled");
+        Canonical(state.PreEvaluated!["disabled"]).Should().Be(Canonical(expected[0]));
+        for (int c = 0; c < goldenContexts.Count; c++)
+        {
+            expected[c].Reason.Should().Be("DISABLED");
+            expected[c].ErrorCode.Should().BeNull();
+            expected[c].ErrorMessage.Should().BeNull();
+            var actual = ev.EvaluateFlag("disabled", Context(goldenContexts[c]));
+            Canonical(actual).Should().Be(Canonical(expected[c]));
+            actual.IsError.Should().BeFalse();
+        }
+        wasmCalls.Should().Be(0, "a disabled flag is answered on the host");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

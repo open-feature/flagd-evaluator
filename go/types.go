@@ -109,8 +109,9 @@ func publicReason(reason string) string {
 
 // Error codes
 const (
-	ErrorFlagNotFound = "FLAG_NOT_FOUND"
-	ErrorParseError   = "PARSE_ERROR"
-	ErrorTypeMismatch = "TYPE_MISMATCH"
-	ErrorGeneral      = "GENERAL"
+	ErrorFlagNotFound   = "FLAG_NOT_FOUND"
+	ErrorParseError     = "PARSE_ERROR"
+	ErrorTypeMismatch   = "TYPE_MISMATCH"
+	ErrorGeneral        = "GENERAL"
+	ErrorInvalidContext = "INVALID_CONTEXT"
 )

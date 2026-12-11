@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -317,5 +318,58 @@ func TestDecodeResolveExtras(t *testing.T) {
 
 	if decodeCode(targetingMatch|1|binHasMessage, "not json", f, &r) {
 		t.Fatal("malformed extras accepted")
+	}
+}
+
+// A disabled flag is answered on the host from the pre-evaluated cache,
+// without WASM, in both modes; that answer must be the golden result
+// (DISABLED, no error code, no variant, the flag's metadata), and the
+// flagd-api methods return the caller's default with reason DISABLED.
+func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
+	const path, key = "tests/fixtures/binary-result-edge-flags.json", "disabled"
+	golden := loadGolden(t)
+	var want []*EvaluationResult
+	for _, cfg := range golden.Configs {
+		if cfg.Path == path {
+			want = cfg.Results[key]
+		}
+	}
+	if len(want) != len(golden.Contexts) {
+		t.Fatalf("%s %s: %d golden results", path, key, len(want))
+	}
+	b, err := os.ReadFile(filepath.Join("..", path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cache := range []bool{false, true} {
+		e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(cache))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer e.Close()
+		if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
+			t.Fatalf("compileCache=%v: update failed: %+v %v", cache, r, err)
+		}
+		cached, ok := e.cache.Load().preEvaluated[key]
+		if !ok {
+			t.Fatalf("compileCache=%v: %s not in the host cache", cache, key)
+		}
+		if got := normalized(&cached.res); !reflect.DeepEqual(got, normalized(want[0])) {
+			t.Errorf("compileCache=%v: cached\n got  %+v\n want %+v", cache, got, normalized(want[0]))
+		}
+		for i, ctx := range golden.Contexts {
+			got, err := e.EvaluateFlag(key, ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Reason != ReasonDisabled || got.ErrorCode != "" || got.ErrorMessage != "" || got.Variant != "" ||
+				!reflect.DeepEqual(normalized(got), normalized(want[i])) {
+				t.Errorf("compileCache=%v ctx %d:\n got  %+v\n want %+v", cache, i, got, want[i])
+			}
+		}
+		value, variant, reason, md, err := e.ResolveBooleanValue(context.Background(), key, nil)
+		if err != nil || value || variant != "" || reason != ReasonDisabled || md["owner"] != "a" {
+			t.Errorf("compileCache=%v: ResolveBooleanValue = %v %q %q %v %v", cache, value, variant, reason, md, err)
+		}
 	}
 }

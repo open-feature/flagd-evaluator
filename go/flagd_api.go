@@ -17,7 +17,8 @@ import (
 )
 
 // ResolutionError is the error the Resolve*Value methods return. ErrorCode is
-// a flagd error code: FLAG_NOT_FOUND, PARSE_ERROR, TYPE_MISMATCH, GENERAL, or
+// a flagd error code: FLAG_NOT_FOUND, PARSE_ERROR, TYPE_MISMATCH, GENERAL,
+// INVALID_CONTEXT, or
 // another code the core reports.
 type ResolutionError struct {
 	code    string
@@ -92,11 +93,6 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
 	// still a successful result.
 	switch {
-	case res.Reason == ReasonDisabled && res.ErrorCode == ErrorFlagNotFound:
-		// The core sets FLAG_NOT_FOUND on disabled flags; a disabled flag
-		// resolves successfully and the caller's default applies (testbed
-		// disabled.feature).
-		return nil, "", ReasonDisabled, ownMetadata(res.FlagMetadata, shared), false, nil
 	case res.ErrorCode != "":
 		md := res.FlagMetadata
 		if md == nil {
@@ -110,8 +106,10 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		// report as DEFAULT): the flagd-api contract uses ReasonFallback for
 		// "no value, the caller's default applies", so the adapter returns it,
 		// unless a resolve rule gave its own reason, which is kept.
+		// A disabled flag (reason DISABLED, no error, no variant) keeps its
+		// reason too: the caller's default applies (testbed disabled.feature).
 		reason := ReasonFallback
-		if res.ruleReason {
+		if res.ruleReason || res.Reason == ReasonDisabled {
 			reason = res.Reason
 		}
 		return nil, "", reason, ownMetadata(res.FlagMetadata, shared), false, nil

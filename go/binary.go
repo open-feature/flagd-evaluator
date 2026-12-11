@@ -35,9 +35,9 @@ var binReasons = [8]string{
 	ReasonError, ReasonFallback, "", "",
 }
 
-// binErrorCodes maps error codes 1-4; 0 is "no error", 5-7 are unassigned.
+// binErrorCodes maps error codes 1-5; 0 is "no error", 6-7 are unassigned.
 var binErrorCodes = [8]string{
-	"", ErrorFlagNotFound, ErrorParseError, ErrorTypeMismatch, ErrorGeneral, "", "", "",
+	"", ErrorFlagNotFound, ErrorParseError, ErrorTypeMismatch, ErrorGeneral, ErrorInvalidContext, "", "",
 }
 
 // binaryFlag is one flag's variant table, ready to build results. It is
