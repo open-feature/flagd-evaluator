@@ -48,6 +48,7 @@ type binaryFlag struct {
 	values   []interface{}
 	copy     []bool // value is an object or array
 	metadata map[string]interface{}
+	deepMeta bool // metadata has an object or array value (permissive validation)
 }
 
 // variantTableEntry is one entry of the variant_table export's JSON array.
@@ -68,6 +69,7 @@ func newBinaryFlag(names []string, values []interface{}, metadata map[string]int
 	}
 	if len(metadata) > 0 {
 		f.metadata = metadata
+		f.deepMeta = hasContainer(metadata)
 	}
 	return f
 }
@@ -174,7 +176,7 @@ func decodeCode(code uint32, message string, f *binaryFlag, out *EvaluationResul
 	if f.metadata != nil {
 		switch reason {
 		case ReasonStatic, ReasonDefault, ReasonTargetingMatch, ReasonDisabled, ReasonFallback:
-			out.FlagMetadata = maps.Clone(f.metadata) // flat: string, number, bool
+			out.FlagMetadata = copyMetadata(f.metadata, f.deepMeta)
 		}
 	}
 	out.Reason = publicReason(reason)

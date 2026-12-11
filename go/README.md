@@ -77,6 +77,11 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 `FlagEvaluator` is safe for concurrent use. It also implements the flagd-api methods described
 [below](#using-with-the-go-flagd-provider-experimental).
 
+Results are the caller's: `EvaluateFlag` returns a new `EvaluationResult` on every call, also
+for static and disabled flags, with its own `FlagMetadata` map and a copy of an object or array
+value, and `GetFlagSetMetadata` returns a copy. The typed `Evaluate*` methods read the cached
+result without copying it. The evaluator shares no map with the `UpdateStateResult` it returns.
+
 ### Options
 
 | Option | Effect |
