@@ -7,13 +7,13 @@ wasm:
 	../scripts/build-wasm.sh
 	cp $(WASM_SRC) $(WASM_DST)
 
-build:
+build: wasm
 	dotnet build dotnet.sln -c Release
 
-test:
+test: wasm
 	dotnet test dotnet.sln -c Release --logger "console;verbosity=detailed"
 
-bench:
+bench: wasm
 	dotnet run --project benchmarks/FlagdEvaluator.Benchmarks/FlagdEvaluator.Benchmarks.csproj -c Release
 
 clean:
