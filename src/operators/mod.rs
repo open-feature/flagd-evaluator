@@ -59,8 +59,8 @@ pub fn engine() -> &'static Engine {
     ENGINE.get_or_init(build_engine)
 }
 
-/// Handle to the shared engine, keeping the datalogic-rs 4.x style
-/// `evaluate_json(rule, data)` entry point used by benches and bindings.
+/// Handle to the shared engine, with an `evaluate_json(rule, data)` entry
+/// point for evaluating a standalone rule (used by benches and bindings).
 #[derive(Clone, Copy)]
 pub struct FlagdLogic {
     engine: &'static Engine,
@@ -84,11 +84,6 @@ impl FlagdLogic {
     pub fn engine(&self) -> &'static Engine {
         self.engine
     }
-}
-
-/// Gets a handle to the global engine (lazily initialized).
-pub fn get_evaluator() -> FlagdLogic {
-    create_evaluator()
 }
 
 /// Returns a handle to the engine with all flagd custom operators registered:

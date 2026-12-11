@@ -117,6 +117,13 @@ fn compile_cache_results_match_the_host_enriched_json_path() {
     for (name, config) in configs() {
         let prepared = compile_cache::prepare_flags(&config, ValidationMode::Permissive);
         assert!(prepared.update.success, "{name}");
+        // The host-enriched JSON path of the stateful evaluator, same flags.
+        let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+        let indices = stateful
+            .update_state(&config)
+            .unwrap()
+            .flag_indices
+            .unwrap();
         for (key, flag) in prepared.cache_flags.unwrap_or_default() {
             let payload: Value = serde_json::from_str(&flag.payload).unwrap();
             let variants: Vec<(String, Value)> = payload["variants"]
@@ -136,19 +143,12 @@ fn compile_cache_results_match_the_host_enriched_json_path() {
                 },
             };
             for (i, (new, old)) in pairs(&key).into_iter().enumerate() {
-                let (bin, json) = if i == 0 {
+                let json = stateful.evaluate_flag_by_index_str(indices[&key], &old);
+                let bin = if i == 0 {
                     compile_cache::clear_cache();
-                    let bin = compile_cache::eval_compile_bin(flag.hash, &flag.payload, &new, TS);
-                    compile_cache::clear_cache();
-                    (
-                        bin,
-                        compile_cache::eval_compile(flag.hash, &flag.payload, &old),
-                    )
+                    compile_cache::eval_compile_bin(flag.hash, &flag.payload, &new, TS)
                 } else {
-                    (
-                        compile_cache::eval_cached_bin(flag.hash, &new, TS).unwrap(),
-                        compile_cache::eval_cached(flag.hash, &old).unwrap(),
-                    )
+                    compile_cache::eval_cached_bin(flag.hash, &new, TS).unwrap()
                 };
                 assert_eq!(rebuilt(&bin, &entry), as_json(&json), "{name} {key} {new}");
             }

@@ -105,9 +105,8 @@ mod wasm_evaluator {
 
 pub mod binary_result;
 pub mod compile_cache;
-pub mod error;
 pub mod evaluator;
-pub mod memory;
+pub(crate) mod memory;
 pub mod model;
 pub mod operators;
 pub mod types;
@@ -137,12 +136,8 @@ pub fn get_current_time() -> u64 {
 pub mod limits;
 use limits::MAX_CONTEXT_BYTES;
 
-pub use error::{ErrorType, EvaluatorError};
 pub use evaluator::{FlagEvaluator, ValidationMode};
-pub use memory::{
-    bytes_to_memory, pack_ptr_len, string_from_memory, string_to_memory, unpack_ptr_len,
-    wasm_alloc, wasm_dealloc,
-};
+use memory::{pack_ptr_len, string_from_memory, string_to_memory, wasm_alloc, wasm_dealloc};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{ErrorCode, EvaluationResult, ResolutionReason};
@@ -1240,6 +1235,7 @@ mod tests {
 #[cfg(test)]
 mod wasm_tests {
     use super::*;
+    use crate::memory::unpack_ptr_len;
     use serde_json::{json, Value};
     use std::sync::Mutex;
 

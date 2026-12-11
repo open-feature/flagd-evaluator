@@ -231,7 +231,6 @@ impl ParsingResult {
     /// materialised as a `serde_json::Value` (~20x the size of the JSON text).
     /// `None` on any error: the caller falls back to the document-based parser to
     /// report it with the usual message.
-    /// (Ported from feat/host-compiled-blobs.)
     fn parse_streaming(json_str: &str) -> Option<Self> {
         #[derive(Deserialize)]
         struct RawConfig<'a> {

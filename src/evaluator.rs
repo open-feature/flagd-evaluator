@@ -268,6 +268,35 @@ pub enum ValidationMode {
 /// This struct holds flag configuration and validation mode, allowing
 /// multiple independent evaluators without global state conflicts.
 ///
+/// # Evaluation entry points
+///
+/// The supported Rust API, by who prepares the context:
+///
+/// - **The evaluator enriches it** (adds `$flagd.flagKey`, `$flagd.timestamp`
+///   and a default `targetingKey`, replacing a caller's `$flagd`):
+///   [`evaluate_flag`](Self::evaluate_flag) (owned `serde_json::Value`),
+///   [`evaluate_flag_ref`](Self::evaluate_flag_ref) (borrowed; copies only
+///   the keys the rule reads), and the type-checked
+///   [`evaluate_bool`](Self::evaluate_bool),
+///   [`evaluate_string`](Self::evaluate_string),
+///   [`evaluate_int`](Self::evaluate_int),
+///   [`evaluate_float`](Self::evaluate_float) and
+///   [`evaluate_object`](Self::evaluate_object).
+/// - **The host may have enriched it** (enriched only when it has no
+///   `$flagd`): [`evaluate_flag_pre_enriched`](Self::evaluate_flag_pre_enriched),
+///   [`evaluate_flag_by_index`](Self::evaluate_flag_by_index) (by the index
+///   from `flagIndices`), and their JSON-text forms
+///   [`evaluate_flag_by_index_str`](Self::evaluate_flag_by_index_str) and
+///   [`evaluate_flag_str`](Self::evaluate_flag_str) (whose `always_enrich`
+///   picks either rule).
+/// - **Binary results** (what the WASM export `evaluate_by_index_bin` runs):
+///   [`evaluate_flag_by_index_bin`](Self::evaluate_flag_by_index_bin), rebuilt
+///   with [`variant_table`](Self::variant_table) and
+///   [`crate::binary_result::decode`].
+///
+/// The per-instance compile cache ([`crate::compile_cache`]) is separate:
+/// it evaluates host-held flag payloads without an evaluator state.
+///
 /// # Example
 ///
 /// ```
@@ -631,66 +660,6 @@ impl FlagEvaluator {
     /// ```
     pub fn evaluate_flag_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
         self.evaluate_with_type_check(flag_key, ContextArg::Borrowed(context), None, true)
-    }
-
-    /// Evaluates a boolean flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_bool_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Boolean),
-            true,
-        )
-    }
-
-    /// Evaluates a string flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_string_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::String),
-            true,
-        )
-    }
-
-    /// Evaluates an integer flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_int_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Integer),
-            true,
-        )
-    }
-
-    /// Evaluates a float flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_float_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Float),
-            true,
-        )
-    }
-
-    /// Evaluates an object flag with type checking against a borrowed context.
-    ///
-    /// See [`evaluate_flag_ref`](Self::evaluate_flag_ref).
-    pub fn evaluate_object_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Borrowed(context),
-            Some(ExpectedType::Object),
-            true,
-        )
     }
 
     // =========================================================================
@@ -1515,19 +1484,6 @@ impl FlagEvaluator {
                 message,
             );
         };
-        if self.state.is_none() {
-            // Unreachable: plans exist only with a state. Parse first, as
-            // the JSON path does, so a bad context still reports that.
-            return with_arena(|arena| match parse_context(context, true, arena) {
-                Err(e) => emit(&BinaryResult::from_variantless(e), message),
-                Ok(_) => emit_error(
-                    &ResolutionReason::Error,
-                    &ErrorCode::General,
-                    format_args!("No flag configuration loaded"),
-                    message,
-                ),
-            });
-        }
         self.evaluate_plan_into(plan, context, timestamp, message)
     }
 
@@ -1642,28 +1598,6 @@ impl FlagEvaluator {
         code | binary_result::HAS_MESSAGE
     }
 
-    /// [`Self::evaluate_detached_str`] as a binary result, given the flag's
-    /// sorted variant names and the `$flagd.timestamp` (the context is always
-    /// enriched, as in [`Self::evaluate_flag_by_index_bin`]). The compile cache keeps a [`BinaryPlan`] per
-    /// flag instead, which skips this per-call preparation.
-    pub fn evaluate_detached_bin(
-        &self,
-        flag: &FeatureFlag,
-        flag_key: &str,
-        variant_names: &[String],
-        context: &str,
-        timestamp: i64,
-    ) -> BinaryResult {
-        let plan =
-            BinaryPlan::with_names(self.logic.engine(), flag, flag_key, variant_names.into());
-        let mut message = String::new();
-        let code = self.evaluate_plan_into(&plan, context, timestamp, &mut message);
-        BinaryResult {
-            code,
-            message: (code & binary_result::HAS_MESSAGE != 0).then_some(message),
-        }
-    }
-
     /// The variant table of the current configuration: one entry per flag
     /// index, with the flag's variants sorted by name (the variant index of a
     /// binary result) and the metadata of its results without an error.
@@ -1688,33 +1622,6 @@ impl FlagEvaluator {
                 }
             })
             .collect()
-    }
-
-    /// Evaluates a standalone flag (not part of this evaluator's state) against
-    /// a context given as JSON text, enriched unless it carries `$flagd`.
-    /// The flag's metadata is used as-is (callers merge flag-set metadata into
-    /// it beforehand). Used by the per-instance compile cache
-    /// ([`crate::compile_cache`]).
-    pub fn evaluate_detached_str(
-        &self,
-        flag: &FeatureFlag,
-        flag_key: &str,
-        context: &str,
-    ) -> EvaluationResult {
-        let no_flag_set_metadata = HashMap::new();
-        with_arena(|arena| {
-            let (data, needs_enrichment) = match parse_context(context, false, arena) {
-                Ok(parsed) => parsed,
-                Err(e) => return e,
-            };
-            self.evaluate_flag_core(
-                flag,
-                flag_key,
-                Ctx::Data(data, arena),
-                needs_enrichment,
-                &no_flag_set_metadata,
-            )
-        })
     }
 
     /// Builds required_context_keys and flag_indices maps from parsed flag config.

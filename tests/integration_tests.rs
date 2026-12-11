@@ -3,9 +3,7 @@
 //! These tests verify the complete evaluation flow including memory management,
 //! JSON parsing, custom operators, and error handling.
 
-use flagd_evaluator::{
-    alloc, dealloc, pack_ptr_len, unpack_ptr_len, FlagEvaluator, ValidationMode,
-};
+use flagd_evaluator::{alloc, dealloc, FlagEvaluator, ValidationMode};
 
 // ============================================================================
 // Memory Management
@@ -37,18 +35,6 @@ fn test_multiple_allocations() {
     for (ptr, size) in pointers {
         dealloc(ptr, size);
     }
-}
-
-#[test]
-fn test_pack_unpack_ptr_len() {
-    let original_ptr = 0x12345678 as *const u8;
-    let original_len = 999u32;
-
-    let packed = pack_ptr_len(original_ptr, original_len);
-    let (unpacked_ptr, unpacked_len) = unpack_ptr_len(packed);
-
-    assert_eq!(unpacked_ptr, original_ptr);
-    assert_eq!(unpacked_len, original_len);
 }
 
 // ============================================================================

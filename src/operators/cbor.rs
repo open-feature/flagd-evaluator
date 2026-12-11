@@ -214,13 +214,6 @@ pub fn bucketing_hash_data(value: &DataValue<'_>) -> u32 {
     murmurhash3::murmurhash3_x86_32(&out, 0)
 }
 
-/// Encodes an arena value as deterministic CBOR; see [`encode`].
-pub fn encode_data(value: &DataValue<'_>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
-    encode_data_into(value, &mut out);
-    out
-}
-
 fn encode_data_into(value: &DataValue<'_>, out: &mut Vec<u8>) {
     match value {
         DataValue::Null => out.push(SIMPLE_NULL),
