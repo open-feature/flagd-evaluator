@@ -359,20 +359,34 @@ func (p *instancePool) toHandoff(inst *wasmInstance) {
 }
 
 // purgeHandoff retires the old-generation instances waiting in handoff, with
-// retire (drop or discard), and releases the others again. A blocked getter
-// loses nothing: discard spawns a replacement while getters are blocked.
+// retire (drop or discard). It takes the instances out with receives, which
+// synchronize with the sends (len(p.handoff) would not), so a sender and an
+// updater cannot miss each other. The instances of the current generation
+// are released again, first: a blocked getter may see one leave handoff and
+// come back, or get the replacement that discard spawns while getters are
+// blocked. An instance sent after the receives was sent after the update was
+// published: its sender sees the new generation.
 func (p *instancePool) purgeHandoff(retire func(*instancePool, *wasmInstance)) {
-	for n := len(p.handoff); n > 0; n-- {
+	var taken []*wasmInstance
+	for len(taken) < cap(p.handoff) { // bounded: senders may keep sending
 		select {
 		case inst := <-p.handoff:
-			if p.src.current(inst) {
-				p.release(inst)
-			} else {
-				retire(p, inst)
-			}
+			taken = append(taken, inst)
+			continue
 		default:
-			return // getters took the rest
 		}
+		break
+	}
+	var stale []*wasmInstance
+	for _, inst := range taken {
+		if p.src.current(inst) {
+			p.release(inst)
+		} else {
+			stale = append(stale, inst)
+		}
+	}
+	for _, inst := range stale {
+		retire(p, inst)
 	}
 }
 
