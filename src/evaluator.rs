@@ -5,7 +5,9 @@
 //! in the same process without global state issues.
 
 use crate::binary_result::{self, BinaryResult, VariantTableEntry};
-use crate::limits::check_json_depth;
+use crate::limits::{
+    check_config_size, check_context_size, check_context_value_size, check_json_depth,
+};
 use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
@@ -388,17 +390,12 @@ impl FlagEvaluator {
     /// * `Ok(UpdateStateResponse)` - If successful, with changed flag keys
     /// * `Err(String)` - If there was an error
     pub fn update_state(&mut self, json_config: &str) -> Result<UpdateStateResponse, String> {
-        // Validate JSON nesting depth before parsing to prevent stack overflows
-        if let Err(e) = check_json_depth(json_config) {
-            return Ok(UpdateStateResponse {
-                success: false,
-                error: Some(e),
-                changed_flags: None,
-                pre_evaluated: None,
-                required_context_keys: None,
-                flag_indices: None,
-                flag_set_metadata: None,
-            });
+        // Reject oversized and too deeply nested configurations before parsing;
+        // the state that is loaded keeps serving.
+        if let Err(e) = check_config_size("Config", json_config.len())
+            .and_then(|()| check_json_depth(json_config))
+        {
+            return Ok(UpdateStateResponse::rejected(e));
         }
 
         // Validate the configuration
@@ -407,15 +404,9 @@ impl FlagEvaluator {
         match self.validation_mode {
             ValidationMode::Strict => {
                 if let Err(validation_error) = validation_result {
-                    return Ok(UpdateStateResponse {
-                        success: false,
-                        error: Some(validation_error.to_json_string()),
-                        changed_flags: None,
-                        pre_evaluated: None,
-                        required_context_keys: None,
-                        flag_indices: None,
-                        flag_set_metadata: None,
-                    });
+                    return Ok(UpdateStateResponse::rejected(
+                        validation_error.to_json_string(),
+                    ));
                 }
             }
             ValidationMode::Permissive => {
@@ -432,15 +423,7 @@ impl FlagEvaluator {
         let new_parsing_result = match ParsingResult::parse(json_config) {
             Ok(result) => result,
             Err(e) => {
-                return Ok(UpdateStateResponse {
-                    success: false,
-                    error: Some(e),
-                    changed_flags: None,
-                    pre_evaluated: None,
-                    required_context_keys: None,
-                    flag_indices: None,
-                    flag_set_metadata: None,
-                });
+                return Ok(UpdateStateResponse::rejected(e));
             }
         };
 
@@ -515,6 +498,10 @@ impl FlagEvaluator {
         &mut self,
         yaml_config: &str,
     ) -> Result<UpdateStateResponse, String> {
+        // Checked before conversion: the limit applies to the payload given.
+        if let Err(e) = check_config_size("Config", yaml_config.len()) {
+            return Ok(UpdateStateResponse::rejected(e));
+        }
         let json = crate::yaml::yaml_to_json(yaml_config)?;
         self.update_state(&json)
     }
@@ -895,8 +882,11 @@ impl FlagEvaluator {
 
         let selected = match self.run_targeting(flag, flag_key, context, needs_enrichment) {
             Ok(selected) => selected,
-            Err(e) => {
+            Err(TargetingError::Rule(e)) => {
                 return Resolution::Error(ErrorCode::ParseError, format!("Evaluation error: {}", e))
+            }
+            Err(TargetingError::ContextTooLarge(message)) => {
+                return Resolution::Error(ErrorCode::InvalidContext, message)
             }
         };
 
@@ -980,13 +970,18 @@ impl FlagEvaluator {
     }
 
     /// Evaluates the flag's targeting rule and reads the selected variant.
+    ///
+    /// A parsed (`serde_json`) context is checked against
+    /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) after filtering
+    /// and enrichment, so the limit applies to what the rule is evaluated
+    /// against. A context given as text was checked when it was parsed.
     fn run_targeting(
         &self,
         flag: &FeatureFlag,
         flag_key: &str,
         context: Ctx<'_>,
         needs_enrichment: bool,
-    ) -> Result<Selected, String> {
+    ) -> Result<Selected, TargetingError> {
         let engine = self.logic.engine();
         // Fallback: compile at runtime (for flags created without pre-compilation)
         let compiled_now;
@@ -1008,6 +1003,7 @@ impl FlagEvaluator {
                 } else {
                     context.into_owned()
                 };
+                check_context_value_size(&eval_context).map_err(TargetingError::ContextTooLarge)?;
                 with_arena(|arena| {
                     let result = engine
                         .evaluate(compiled, &eval_context, arena)
@@ -1029,7 +1025,12 @@ impl FlagEvaluator {
         }
     }
 
-    /// Applies type checking to an evaluation result.
+    /// Applies the typed-evaluation coercion rule (ARCHITECTURE.md, "Coercion
+    /// rule") to an evaluation result.
+    ///
+    /// Integers are converted losslessly or not at all: `2.0` becomes `2`;
+    /// `1.5`, values outside the `i64` range and non-numbers are a
+    /// `TYPE_MISMATCH`. A mismatch keeps the flag's metadata.
     fn apply_type_check(
         &self,
         mut result: EvaluationResult,
@@ -1045,92 +1046,83 @@ impl FlagEvaluator {
             return result;
         }
 
-        match expected {
-            ExpectedType::Boolean => {
-                if result.value.is_boolean() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected boolean, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
+        let accepted = match expected {
+            ExpectedType::Boolean => result.value.is_boolean(),
+            ExpectedType::String => result.value.is_string(),
+            ExpectedType::Integer => match Self::as_lossless_i64(&result.value) {
+                Some(i) => {
+                    result.value = JsonValue::Number(i.into());
+                    true
                 }
-            }
-            ExpectedType::String => {
-                if result.value.is_string() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected string, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
-            ExpectedType::Integer => {
-                // Type coercion: float to integer (Java-compatible behavior)
-                if result.value.is_f64() {
-                    if let Some(f) = result.value.as_f64() {
-                        result.value = JsonValue::Number(serde_json::Number::from(f as i64));
-                        return result;
-                    }
-                }
-                if result.value.is_i64() || result.value.is_u64() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected integer, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
+                None => false,
+            },
             ExpectedType::Float => {
-                // Type coercion: integer to float (Java-compatible behavior)
-                if result.value.is_i64() || result.value.is_u64() {
-                    if let Some(i) = result.value.as_i64() {
-                        if let Some(num) = serde_json::Number::from_f64(i as f64) {
-                            result.value = JsonValue::Number(num);
-                        }
-                    } else if let Some(u) = result.value.as_u64() {
-                        if let Some(num) = serde_json::Number::from_f64(u as f64) {
-                            result.value = JsonValue::Number(num);
-                        }
-                    }
-                    return result;
+                // An integer becomes a float (above 2^53 precision follows IEEE double).
+                if let Some(num) = result
+                    .value
+                    .as_f64()
+                    .filter(|_| !result.value.is_f64())
+                    .and_then(serde_json::Number::from_f64)
+                {
+                    result.value = JsonValue::Number(num);
                 }
-                if result.value.is_number() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected float, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
+                result.value.is_number()
             }
-            ExpectedType::Object => {
-                if result.value.is_object() {
-                    result
-                } else {
-                    EvaluationResult::error(
-                        ErrorCode::TypeMismatch,
-                        format!(
-                            "Flag value has incorrect type. Expected object, got {}",
-                            Self::type_name(&result.value)
-                        ),
-                    )
-                }
-            }
+            ExpectedType::Object => result.value.is_object(),
+        };
+
+        if accepted {
+            result
+        } else {
+            Self::type_mismatch(result, expected)
+        }
+    }
+
+    /// The `i64` a JSON number stands for exactly: an integer in the `i64`
+    /// range, or a float with an integral value inside it. `None` otherwise.
+    fn as_lossless_i64(value: &JsonValue) -> Option<i64> {
+        // 2^63 as f64: the exclusive upper bound of i64.
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        if let Some(i) = value.as_i64() {
+            return Some(i);
+        }
+        if !value.is_f64() {
+            // A u64 above i64::MAX, or not a number at all.
+            return None;
+        }
+        let f = value.as_f64()?;
+        if f.is_finite() && f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&f) {
+            Some(f as i64)
+        } else {
+            None
+        }
+    }
+
+    /// The `TYPE_MISMATCH` result for `result`: reason ERROR, no value, no
+    /// variant, and still the flag's metadata.
+    fn type_mismatch(result: EvaluationResult, expected: ExpectedType) -> EvaluationResult {
+        let expected_name = match expected {
+            ExpectedType::Boolean => "boolean",
+            ExpectedType::String => "string",
+            ExpectedType::Integer => "integer",
+            ExpectedType::Float => "float",
+            ExpectedType::Object => "object",
+        };
+        let message = if expected == ExpectedType::Integer && result.value.is_number() {
+            format!(
+                "Flag value has incorrect type. Expected integer, got {} (not an integer in the i64 range)",
+                result.value
+            )
+        } else {
+            format!(
+                "Flag value has incorrect type. Expected {}, got {}",
+                expected_name,
+                Self::type_name(&result.value)
+            )
+        };
+        EvaluationResult {
+            flag_metadata: result.flag_metadata,
+            ..EvaluationResult::error(ErrorCode::TypeMismatch, message)
         }
     }
 
@@ -1690,8 +1682,22 @@ impl Default for FlagEvaluator {
     }
 }
 
+/// Why a targeting rule could not be evaluated.
+enum TargetingError {
+    /// The rule failed (PARSE_ERROR).
+    Rule(String),
+    /// The context is over the size limit (INVALID_CONTEXT).
+    ContextTooLarge(String),
+}
+
+impl From<String> for TargetingError {
+    fn from(message: String) -> Self {
+        TargetingError::Rule(message)
+    }
+}
+
 /// Expected type for type-checked evaluation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedType {
     Boolean,
     String,
@@ -1716,6 +1722,9 @@ fn parse_context<'a>(
     always_enrich: bool,
     arena: &'a Bump,
 ) -> Result<(&'a DataValue<'a>, bool), EvaluationResult> {
+    if let Err(e) = check_context_size(context.len()) {
+        return Err(EvaluationResult::error(ErrorCode::InvalidContext, e));
+    }
     let data: &DataValue<'_> = if context.is_empty() {
         arena.null()
     } else {

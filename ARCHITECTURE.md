@@ -306,8 +306,10 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 
 ### Where limits are enforced
 
-- **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` at the WASM boundary, before reading memory, in `update_state`, `prepare_flags` and, for the flag payload, `eval_compile_bin`. A host passing an oversized length gets an error without any memory access.
-- **Context size** (`MAX_CONTEXT_BYTES`): Checked in `context_from_memory` (every evaluation export) before reading context bytes.
+- **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` in `FlagEvaluator::update_state` and `update_state_from_yaml` (on the YAML text, before conversion), so the Rust API and Python native enforce it: `success: false`, and the loaded state keeps serving. The WASM exports `update_state`, `prepare_flags` and, for the flag payload, `eval_compile_bin` also check it at the boundary, before reading memory, so a host passing an oversized length gets an error without any memory access.
+- **Context size** (`MAX_CONTEXT_BYTES`): `ERROR` / `INVALID_CONTEXT`, measured on what the rule is evaluated against:
+  - a context given as JSON text (the evaluation exports, `evaluate_flag_str`, `evaluate_flag_by_index_str`) by its length, before parsing; the exports check it in `context_from_memory` before reading the bytes;
+  - a parsed context (`evaluate_flag`, `evaluate_flag_ref`, the typed methods, `evaluate_flag_pre_enriched`; Python native) after filtering to the flag's required keys and enrichment, by its compact JSON length. `limits::check_context_value_size` first adds up a cheap upper bound (6 bytes per string byte, 24 per number, no formatting), which accepts a typical context in about 13 ns; only when that bound passes 1 MB is the exact length counted, by serializing into a counter that stops at the limit. Static and disabled flags never read the context, so it is not checked for them.
 - **JSON depth** (`MAX_JSON_DEPTH`): Pre-parse byte scan in `FlagEvaluator::update_state` (see `limits::check_json_depth`). Fires before `serde_json` recursion, preventing stack overflows from adversarial nesting. Also covers YAML configs, since `update_state_from_yaml` converts to JSON first.
 - **`$ref` depth** (`MAX_REF_DEPTH`): Depth counter in `resolve_refs` (see `feature_flag.rs`). Counts only `$ref` hops — JSON structural traversal does not consume the budget.
 

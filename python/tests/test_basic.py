@@ -212,3 +212,40 @@ def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
     assert result["errorMessage"] == "Flag state not initialized. Call update_state first."
     assert result["value"] is None
     assert "variant" not in result
+
+
+# The native binding gets the size limits from the core's FlagEvaluator (#251).
+# The WASM wrapper's handling of an oversized context is changed in #258.
+_MAX_CONTEXT_BYTES = 1024 * 1024
+_MAX_CONFIG_BYTES = 100 * 1024 * 1024
+_TARGETED = json.dumps({"flags": {"targeted": {
+    "state": "ENABLED", "variants": {"on": True, "off": False}, "defaultVariant": "off",
+    "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]},
+}}})
+
+
+def test_native_oversized_context_is_invalid_context():
+    from conftest import native_class
+
+    evaluator = native_class()()
+    evaluator.update_state(_TARGETED)
+    big = "x" * _MAX_CONTEXT_BYTES
+    result = evaluator.evaluate("targeted", {"role": big})
+    assert result["reason"] == "ERROR"
+    assert result["errorCode"] == "INVALID_CONTEXT"
+    # Keys the rule does not read are filtered out before the size is checked.
+    result = evaluator.evaluate("targeted", {"role": "admin", "other": big})
+    assert result["value"] is True
+    assert "errorCode" not in result
+
+
+def test_native_oversized_config_is_rejected():
+    from conftest import native_class
+
+    evaluator = native_class()()
+    evaluator.update_state(_TARGETED)
+    result = evaluator.update_state(_TARGETED + " " * _MAX_CONFIG_BYTES)
+    assert result["success"] is False
+    assert "exceeds the maximum" in result["error"]
+    # The loaded state keeps serving.
+    assert evaluator.evaluate("targeted", {"role": "admin"})["value"] is True
