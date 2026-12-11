@@ -99,7 +99,7 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 ## Key Rules
 
 **Memory safety (WASM exports):**
-- Never panic — return JSON error responses or binary error codes
+- Never panic — return JSON error responses or binary error codes; the WASM build uses `panic = "abort"`, so a panic traps and the host retires the instance
 - Always validate UTF-8 via `string_from_memory()` / `str_from_memory()`
 - All `unsafe` blocks require `// SAFETY:` comments
 - Build WASM with `./scripts/build-wasm.sh`; after Rust changes, copy the result to `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (CI checks both)
