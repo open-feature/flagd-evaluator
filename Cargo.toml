@@ -88,3 +88,9 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# Native Python extension (maturin, see python/pyproject.toml). Same optimisations
+# as the WASM release profile, but panics unwind so PyO3 turns them into a
+# PanicException instead of aborting the interpreter.
+[profile.release-py]
+inherits = "release"
+panic = "unwind"
