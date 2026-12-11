@@ -338,6 +338,50 @@ func BenchmarkE10_DisabledFlag(b *testing.B) {
 	}
 }
 
+// E13: Static and disabled flags with flag metadata and an object value: the
+// most a host-answered result has to copy for the caller.
+func BenchmarkE13_PreEvaluatedWithMetadata(b *testing.B) {
+	const config = `{
+		"flags": {
+			"static-object": {
+				"state": "ENABLED",
+				"defaultVariant": "a",
+				"variants": { "a": {"nested": {"k": 1}, "list": [1, 2]}, "b": {} },
+				"metadata": { "owner": "team-a", "version": 1 }
+			},
+			"static-bool": {
+				"state": "ENABLED",
+				"defaultVariant": "on",
+				"variants": { "on": true, "off": false },
+				"metadata": { "owner": "team-a", "version": 1 }
+			},
+			"disabled": {
+				"state": "DISABLED",
+				"defaultVariant": "on",
+				"variants": { "on": true, "off": false },
+				"metadata": { "owner": "team-a", "version": 1 }
+			}
+		}
+	}`
+	e := newBenchEvaluator(b)
+	e.UpdateState(config)
+	for _, key := range []string{"static-bool", "static-object", "disabled"} {
+		b.Run(key, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e.EvaluateFlag(key, emptyCtx)
+			}
+		})
+	}
+	// The typed methods only read the result.
+	b.Run("EvaluateBool", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			e.EvaluateBool("static-bool", emptyCtx, false)
+		}
+	})
+}
+
 // E11: Missing flag
 func BenchmarkE11_MissingFlag(b *testing.B) {
 	e := newBenchEvaluator(b)

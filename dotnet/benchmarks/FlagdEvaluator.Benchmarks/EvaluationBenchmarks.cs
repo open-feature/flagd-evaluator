@@ -21,6 +21,18 @@ public class EvaluationBenchmarks
                 "defaultVariant": "on",
                 "variants": { "on": true, "off": false }
             },
+            "static-metadata": {
+                "state": "ENABLED",
+                "defaultVariant": "on",
+                "variants": { "on": true, "off": false },
+                "metadata": { "owner": "team-a", "version": 1 }
+            },
+            "disabled-metadata": {
+                "state": "DISABLED",
+                "defaultVariant": "on",
+                "variants": { "on": true, "off": false },
+                "metadata": { "owner": "team-a", "version": 1 }
+            },
             "simple-targeting": {
                 "state": "ENABLED",
                 "defaultVariant": "off",
@@ -88,6 +100,18 @@ public class EvaluationBenchmarks
     // E1: Simple flag, empty context (pre-eval baseline)
     [Benchmark(Description = "E1: PreEvaluated (static flag)")]
     public Eval.EvaluationResult E1_PreEvaluated() => _evaluator.EvaluateFlag("simple-flag", _emptyCtx);
+
+    // E1b: Static flag with flag metadata (the most a host-answered result copies for the caller)
+    [Benchmark(Description = "E1b: PreEvaluated with metadata")]
+    public Eval.EvaluationResult E1b_PreEvaluatedMetadata() => _evaluator.EvaluateFlag("static-metadata", _emptyCtx);
+
+    // E1c: The typed methods only read the result
+    [Benchmark(Description = "E1c: PreEvaluated EvaluateBool")]
+    public bool E1c_PreEvaluatedBool() => _evaluator.EvaluateBool("static-metadata", _emptyCtx, false);
+
+    // E10: Disabled flag with flag metadata
+    [Benchmark(Description = "E10: Disabled with metadata")]
+    public Eval.EvaluationResult E10_DisabledMetadata() => _evaluator.EvaluateFlag("disabled-metadata", _emptyCtx);
 
     // E4: Simple targeting, small context
     [Benchmark(Description = "E4: SimpleTargeting SmallCtx")]
