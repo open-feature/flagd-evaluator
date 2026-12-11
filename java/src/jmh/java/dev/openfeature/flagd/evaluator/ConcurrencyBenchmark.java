@@ -8,32 +8,32 @@ import org.openjdk.jmh.infra.Blackhole;
 import java.util.concurrent.TimeUnit;
 
 /**
- * JMH concurrency benchmarks C1-C6 for FlagEvaluator.
+ * JMH concurrency benchmarks C1-C10 for {@link FlagEvaluator}.
  *
- * <p>Measures the impact of {@code synchronized} methods on throughput as thread
- * count increases. All threads share a single {@link FlagEvaluator} instance,
- * matching the production deployment pattern.
+ * <p>All threads share one {@link FlagEvaluator}, as in production. Static and disabled flags are
+ * answered on the host without a WASM instance, so only the targeting evaluations (C4, C8 and the
+ * targeting third of C5/C9) use the instance pool. The {@code poolSize} param therefore only moves
+ * those; the other scenarios give the same numbers for every pool size. {@code 0} (default)
+ * keeps the library default, a positive value fixes the pool at that many instances, and setup
+ * prints the pool size in effect.
  *
- * <p><b>Benchmark matrix:</b>
+ * <p>JMH cannot take the thread count from a {@code @Param}, so each scenario fixes it with
+ * {@code @Threads} (C1/C2/C3/C7 are the simple-flag sweep at 1/4/8/16 threads). {@code -t N}
+ * overrides it for the plain scenarios only; it does not rescale the {@code @GroupThreads} of
+ * C6 and C10, and the names then no longer match the thread count.
+ *
  * <ul>
- *   <li>C1: Single thread, simple flag (baseline)</li>
- *   <li>C2: 4 threads, simple flag</li>
- *   <li>C3: 8 threads, simple flag</li>
- *   <li>C4: 4 threads, targeting flag with context</li>
- *   <li>C5: 4 threads, mixed workload (static, targeting, disabled flags)</li>
- *   <li>C6: 4 threads read/write contention (3 readers, 1 writer)</li>
+ *   <li>C1-C3, C7: simple flag at 1, 4, 8 and 16 threads</li>
+ *   <li>C4, C8: targeting flag at 4 and 16 threads</li>
+ *   <li>C5, C9: mixed workload (static, targeting, disabled) at 4 and 16 threads</li>
+ *   <li>C6, C10: read/write contention, readers evaluating while one writer calls
+ *       {@code updateState} (3+1 and 15+1 threads)</li>
  * </ul>
  *
- * <p><b>Running the benchmarks:</b>
  * <pre>
- * ./mvnw clean package
+ * ./mvnw -DskipTests package
  * java -jar target/benchmarks.jar ConcurrencyBenchmark
- *
- * # Run a specific scenario:
- * java -jar target/benchmarks.jar "ConcurrencyBenchmark.C1_.*"
- *
- * # Run C6 group benchmark:
- * java -jar target/benchmarks.jar "ConcurrencyBenchmark.C6_.*"
+ * java -jar target/benchmarks.jar "ConcurrencyBenchmark.C4_.*" -p poolSize=1,4,16
  * </pre>
  */
 @BenchmarkMode(Mode.Throughput)
@@ -43,100 +43,57 @@ import java.util.concurrent.TimeUnit;
 @Measurement(iterations = 5, time = 3)
 public class ConcurrencyBenchmark {
 
-    // Simple flag: static boolean, no targeting
-    private static final String SIMPLE_FLAG_CONFIG = "{" +
-        "\"flags\": {" +
-        "  \"simpleFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"on\": true, \"off\": false}," +
-        "    \"defaultVariant\": \"on\"" +
-        "  }" +
-        "}" +
+    private static final String CONFIG_TEMPLATE = "{\n" +
+        "  \"flags\": {\n" +
+        "    \"staticFlag\": {\n" +
+        "      \"state\": \"ENABLED\",\n" +
+        "      \"variants\": { \"on\": true, \"off\": false },\n" +
+        "      \"defaultVariant\": \"%s\"\n" +
+        "    },\n" +
+        "    \"targetingFlag\": {\n" +
+        "      \"state\": \"ENABLED\",\n" +
+        "      \"variants\": { \"blue\": \"blue\", \"red\": \"red\" },\n" +
+        "      \"defaultVariant\": \"red\",\n" +
+        "      \"targeting\": {\n" +
+        "        \"if\": [{ \"==\": [{ \"var\": \"color\" }, \"blue\"] }, \"blue\", \"red\"]\n" +
+        "      }\n" +
+        "    },\n" +
+        "    \"disabledFlag\": {\n" +
+        "      \"state\": \"DISABLED\",\n" +
+        "      \"variants\": { \"on\": true, \"off\": false },\n" +
+        "      \"defaultVariant\": \"off\"\n" +
+        "    }\n" +
+        "  }\n" +
         "}";
 
-    // Targeting flag: evaluates context to resolve variant
-    private static final String TARGETING_FLAG_CONFIG = "{" +
-        "\"flags\": {" +
-        "  \"targetingFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"blue\": \"blue\", \"red\": \"red\"}," +
-        "    \"defaultVariant\": \"red\"," +
-        "    \"targeting\": {" +
-        "      \"if\": [{\"==\": [{\"var\": \"color\"}, \"blue\"]}, \"blue\", \"red\"]" +
-        "    }" +
-        "  }" +
-        "}" +
-        "}";
+    // The writer alternates between these two so every update changes the state.
+    private static final String CONFIG = String.format(CONFIG_TEMPLATE, "on");
+    private static final String CONFIG_ALT = String.format(CONFIG_TEMPLATE, "off");
 
-    // Mixed config: static + targeting + disabled flags
-    private static final String MIXED_FLAG_CONFIG = "{" +
-        "\"flags\": {" +
-        "  \"staticFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"on\": true, \"off\": false}," +
-        "    \"defaultVariant\": \"on\"" +
-        "  }," +
-        "  \"targetingFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"blue\": \"blue\", \"red\": \"red\"}," +
-        "    \"defaultVariant\": \"red\"," +
-        "    \"targeting\": {" +
-        "      \"if\": [{\"==\": [{\"var\": \"color\"}, \"blue\"]}, \"blue\", \"red\"]" +
-        "    }" +
-        "  }," +
-        "  \"disabledFlag\": {" +
-        "    \"state\": \"DISABLED\"," +
-        "    \"variants\": {\"on\": true, \"off\": false}," +
-        "    \"defaultVariant\": \"off\"" +
-        "  }" +
-        "}" +
-        "}";
-
-    // Alternate config for C6 write contention (different default variant)
-    private static final String MIXED_FLAG_CONFIG_ALT = "{" +
-        "\"flags\": {" +
-        "  \"staticFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"on\": true, \"off\": false}," +
-        "    \"defaultVariant\": \"off\"" +
-        "  }," +
-        "  \"targetingFlag\": {" +
-        "    \"state\": \"ENABLED\"," +
-        "    \"variants\": {\"blue\": \"blue\", \"red\": \"red\"}," +
-        "    \"defaultVariant\": \"blue\"," +
-        "    \"targeting\": {" +
-        "      \"if\": [{\"==\": [{\"var\": \"color\"}, \"blue\"]}, \"blue\", \"red\"]" +
-        "    }" +
-        "  }," +
-        "  \"disabledFlag\": {" +
-        "    \"state\": \"DISABLED\"," +
-        "    \"variants\": {\"on\": true, \"off\": false}," +
-        "    \"defaultVariant\": \"off\"" +
-        "  }" +
-        "}" +
-        "}";
-
-    // Flag keys for C5 mixed workload rotation
     private static final String[] MIXED_FLAG_KEYS = {"staticFlag", "targetingFlag", "disabledFlag"};
 
-    // ========================================================================
-    // Shared State: single FlagEvaluator shared across all threads
-    // ========================================================================
-
+    /** One evaluator shared by all threads. */
     @State(Scope.Benchmark)
-    public static class SimpleState {
+    public static class SharedEvaluator {
+        /** Pool size; 0 keeps the library default. */
+        @Param({"0"})
+        int poolSize;
+
         FlagEvaluator evaluator;
 
         @Setup(Level.Trial)
-        public void setup() {
-            try {
-                evaluator = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
-                UpdateStateResult result = evaluator.updateState(SIMPLE_FLAG_CONFIG);
-                if (!result.isSuccess()) {
-                    throw new RuntimeException("Failed to load simple flag config: " + result.getError());
-                }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to setup SimpleState", e);
+        public void setup() throws Exception {
+            FlagEvaluator.Builder builder = FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE);
+            if (poolSize > 0) {
+                builder.poolMin(poolSize).poolMax(poolSize);
+            }
+            evaluator = builder.build();
+            System.out.println("ConcurrencyBenchmark: poolSize param=" + poolSize
+                + ", instances=" + evaluator.getPoolSize());
+            UpdateStateResult result = evaluator.updateState(CONFIG);
+            if (!result.isSuccess()) {
+                throw new RuntimeException("Failed to update flag state: " + result.getError());
             }
         }
 
@@ -148,235 +105,170 @@ public class ConcurrencyBenchmark {
         }
     }
 
-    @State(Scope.Benchmark)
-    public static class TargetingState {
-        FlagEvaluator evaluator;
-
-        @Setup(Level.Trial)
-        public void setup() {
-            try {
-                evaluator = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
-                UpdateStateResult result = evaluator.updateState(TARGETING_FLAG_CONFIG);
-                if (!result.isSuccess()) {
-                    throw new RuntimeException("Failed to load targeting flag config: " + result.getError());
-                }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to setup TargetingState", e);
-            }
-        }
-
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            if (evaluator != null) {
-                evaluator.close();
-            }
-        }
-    }
-
-    @State(Scope.Benchmark)
-    public static class MixedState {
-        FlagEvaluator evaluator;
-
-        @Setup(Level.Trial)
-        public void setup() {
-            try {
-                evaluator = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
-                UpdateStateResult result = evaluator.updateState(MIXED_FLAG_CONFIG);
-                if (!result.isSuccess()) {
-                    throw new RuntimeException("Failed to load mixed flag config: " + result.getError());
-                }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to setup MixedState", e);
-            }
-        }
-
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            if (evaluator != null) {
-                evaluator.close();
-            }
-        }
-    }
-
-    @State(Scope.Benchmark)
-    public static class ReadWriteState {
-        FlagEvaluator evaluator;
-
-        @Setup(Level.Trial)
-        public void setup() {
-            try {
-                evaluator = new FlagEvaluator(FlagEvaluator.ValidationMode.PERMISSIVE);
-                UpdateStateResult result = evaluator.updateState(MIXED_FLAG_CONFIG);
-                if (!result.isSuccess()) {
-                    throw new RuntimeException("Failed to load config for read/write state: " + result.getError());
-                }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to setup ReadWriteState", e);
-            }
-        }
-
-        @TearDown(Level.Trial)
-        public void tearDown() {
-            if (evaluator != null) {
-                evaluator.close();
-            }
-        }
-    }
-
-    // ========================================================================
-    // Thread-local State: per-thread context and rotation counter
-    // ========================================================================
-
+    /** Per-thread contexts and rotation counter. */
     @State(Scope.Thread)
     public static class ThreadContext {
-        EvaluationContext targetingContext;
+        EvaluationContext matchingContext;
+        EvaluationContext nonMatchingContext;
         String simpleContextJson;
         int counter;
+        int mixCounter;
 
         @Setup(Level.Trial)
         public void setup() {
-            targetingContext = new MutableContext()
-                .add("color", "blue")
-                .add("targetingKey", "user-123");
-
+            matchingContext = new MutableContext().add("color", "blue").add("targetingKey", "user-123");
+            nonMatchingContext = new MutableContext().add("color", "green").add("targetingKey", "user-456");
             simpleContextJson = "{\"targetingKey\": \"user-123\"}";
             counter = 0;
+            mixCounter = 0;
         }
     }
 
-    // ========================================================================
-    // C1: Single thread, simple flag (baseline)
-    // ========================================================================
+    // ------------------------------------------------------------------------
+    // Simple flag: C1 (1 thread), C2 (4), C3 (8), C7 (16)
+    // ------------------------------------------------------------------------
 
     @Benchmark
     @Threads(1)
-    public void C1_singleThread_simpleFlag(SimpleState state, ThreadContext ctx, Blackhole bh) {
-        try {
-            EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
-                Boolean.class, "simpleFlag", ctx.simpleContextJson);
-            bh.consume(result.getValue());
-            bh.consume(result.getVariant());
-        } catch (Exception e) {
-            throw new RuntimeException("C1 benchmark failed", e);
-        }
+    public void C1_1thread_simpleFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
     }
-
-    // ========================================================================
-    // C2: 4 threads, simple flag
-    // ========================================================================
 
     @Benchmark
     @Threads(4)
-    public void C2_4threads_simpleFlag(SimpleState state, ThreadContext ctx, Blackhole bh) {
-        try {
-            EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
-                Boolean.class, "simpleFlag", ctx.simpleContextJson);
-            bh.consume(result.getValue());
-            bh.consume(result.getVariant());
-        } catch (Exception e) {
-            throw new RuntimeException("C2 benchmark failed", e);
-        }
+    public void C2_4threads_simpleFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
     }
-
-    // ========================================================================
-    // C3: 8 threads, simple flag
-    // ========================================================================
 
     @Benchmark
     @Threads(8)
-    public void C3_8threads_simpleFlag(SimpleState state, ThreadContext ctx, Blackhole bh) {
-        try {
-            EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
-                Boolean.class, "simpleFlag", ctx.simpleContextJson);
-            bh.consume(result.getValue());
-            bh.consume(result.getVariant());
-        } catch (Exception e) {
-            throw new RuntimeException("C3 benchmark failed", e);
-        }
+    public void C3_8threads_simpleFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
     }
 
-    // ========================================================================
-    // C4: 4 threads, targeting flag with context
-    // ========================================================================
+    @Benchmark
+    @Threads(16)
+    public void C7_16threads_simpleFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
+    }
+
+    // ------------------------------------------------------------------------
+    // Targeting flag: C4 (4 threads), C8 (16)
+    // ------------------------------------------------------------------------
 
     @Benchmark
     @Threads(4)
-    public void C4_4threads_targetingFlag(TargetingState state, ThreadContext ctx, Blackhole bh) {
-        try {
-            EvaluationResult<String> result = state.evaluator.evaluateFlag(
-                String.class, "targetingFlag", ctx.targetingContext);
-            bh.consume(result.getValue());
-            bh.consume(result.getVariant());
-        } catch (Exception e) {
-            throw new RuntimeException("C4 benchmark failed", e);
-        }
+    public void C4_4threads_targetingFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        targeting(state, ctx, bh);
     }
 
-    // ========================================================================
-    // C5: 4 threads, mixed workload (rotate through static, targeting, disabled)
-    // ========================================================================
+    @Benchmark
+    @Threads(16)
+    public void C8_16threads_targetingFlag(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        targeting(state, ctx, bh);
+    }
+
+    // ------------------------------------------------------------------------
+    // Mixed workload: C5 (4 threads), C9 (16)
+    // ------------------------------------------------------------------------
 
     @Benchmark
     @Threads(4)
-    public void C5_4threads_mixedWorkload(MixedState state, ThreadContext ctx, Blackhole bh) {
-        try {
-            String flagKey = MIXED_FLAG_KEYS[ctx.counter % MIXED_FLAG_KEYS.length];
-            ctx.counter++;
-
-            if ("targetingFlag".equals(flagKey)) {
-                EvaluationResult<String> result = state.evaluator.evaluateFlag(
-                    String.class, flagKey, ctx.targetingContext);
-                bh.consume(result.getValue());
-                bh.consume(result.getVariant());
-            } else {
-                EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
-                    Boolean.class, flagKey, ctx.simpleContextJson);
-                bh.consume(result.getValue());
-                bh.consume(result.getVariant());
-            }
-        } catch (Exception e) {
-            throw new RuntimeException("C5 benchmark failed", e);
-        }
+    public void C5_4threads_mixedWorkload(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        mixed(state, ctx, bh);
     }
 
-    // ========================================================================
-    // C6: 4 threads read/write contention (3 readers, 1 writer)
-    // Uses @Group/@GroupThreads for asymmetric workload.
-    // ========================================================================
+    @Benchmark
+    @Threads(16)
+    public void C9_16threads_mixedWorkload(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        mixed(state, ctx, bh);
+    }
+
+    // ------------------------------------------------------------------------
+    // Read/write contention: C6 (3 readers + 1 writer), C10 (15 + 1)
+    // ------------------------------------------------------------------------
 
     @Benchmark
     @Group("C6_readWriteContention")
     @GroupThreads(3)
-    public void C6_read(ReadWriteState state, ThreadContext ctx, Blackhole bh) {
+    public void C6_read(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
+    }
+
+    @Benchmark
+    @Group("C6_readWriteContention")
+    @GroupThreads(1)
+    public void C6_write(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        write(state, ctx, bh);
+    }
+
+    @Benchmark
+    @Group("C10_readWriteContention16")
+    @GroupThreads(15)
+    public void C10_read(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        simple(state, ctx, bh);
+    }
+
+    @Benchmark
+    @Group("C10_readWriteContention16")
+    @GroupThreads(1)
+    public void C10_write(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        write(state, ctx, bh);
+    }
+
+    // ------------------------------------------------------------------------
+    // Shared bodies
+    // ------------------------------------------------------------------------
+
+    private static void simple(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
         try {
             EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
                 Boolean.class, "staticFlag", ctx.simpleContextJson);
             bh.consume(result.getValue());
             bh.consume(result.getVariant());
         } catch (Exception e) {
-            throw new RuntimeException("C6 read benchmark failed", e);
+            throw new RuntimeException("Benchmark failed", e);
         }
     }
 
-    @Benchmark
-    @Group("C6_readWriteContention")
-    @GroupThreads(1)
-    public void C6_write(ReadWriteState state, ThreadContext ctx, Blackhole bh) {
+    private static void targeting(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
         try {
-            // Alternate between two configs to force actual state changes
-            String config = (ctx.counter % 2 == 0)
-                ? MIXED_FLAG_CONFIG : MIXED_FLAG_CONFIG_ALT;
-            ctx.counter++;
-            UpdateStateResult result = state.evaluator.updateState(config);
+            // Alternate matching and non-matching contexts
+            EvaluationContext context = (ctx.counter++ % 2 == 0) ? ctx.matchingContext : ctx.nonMatchingContext;
+            EvaluationResult<String> result = state.evaluator.evaluateFlag(
+                String.class, "targetingFlag", context);
+            bh.consume(result.getValue());
+            bh.consume(result.getVariant());
+        } catch (Exception e) {
+            throw new RuntimeException("Benchmark failed", e);
+        }
+    }
+
+    private static void mixed(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        String flagKey = MIXED_FLAG_KEYS[ctx.mixCounter++ % MIXED_FLAG_KEYS.length];
+        if ("targetingFlag".equals(flagKey)) {
+            targeting(state, ctx, bh);
+            return;
+        }
+        try {
+            EvaluationResult<Boolean> result = state.evaluator.evaluateFlag(
+                Boolean.class, flagKey, ctx.simpleContextJson);
+            bh.consume(result.getValue());
+            bh.consume(result.getVariant());
+        } catch (Exception e) {
+            throw new RuntimeException("Benchmark failed", e);
+        }
+    }
+
+    private static void write(SharedEvaluator state, ThreadContext ctx, Blackhole bh) {
+        try {
+            UpdateStateResult result = state.evaluator.updateState((ctx.counter++ % 2 == 0) ? CONFIG_ALT : CONFIG);
             bh.consume(result.isSuccess());
         } catch (Exception e) {
-            throw new RuntimeException("C6 write benchmark failed", e);
+            throw new RuntimeException("Benchmark failed", e);
         }
     }
 
-    /**
-     * Main method to run benchmarks standalone.
-     */
     public static void main(String[] args) throws Exception {
         org.openjdk.jmh.Main.main(args);
     }
