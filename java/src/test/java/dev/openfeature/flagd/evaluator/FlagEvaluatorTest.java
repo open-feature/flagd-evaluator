@@ -3,6 +3,7 @@ package dev.openfeature.flagd.evaluator;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.MutableContext;
 import dev.openfeature.sdk.ProviderEvaluation;
+import dev.openfeature.sdk.Value;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -191,6 +192,115 @@ class FlagEvaluatorTest {
 
         EvaluationResult<Integer> result = evaluator.evaluateFlag(Integer.class, "number-flag", "{}");
         assertThat(result.getValue()).isEqualTo(42);
+    }
+
+    /** Static flags (answered on the host) and one targeting flag (answered by WASM). */
+    private static final String TYPED_CONFIG = "{\"flags\": {"
+            + "\"two\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 2.0}},"
+            + "\"half\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 2.5}},"
+            + "\"answer\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": 42}},"
+            + "\"text\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": \"hello\"}},"
+            + "\"obj\": {\"state\": \"ENABLED\", \"defaultVariant\": \"a\", \"variants\": {\"a\": {\"k\": \"v\"}}},"
+            + "\"targeted\": {\"state\": \"ENABLED\", \"defaultVariant\": \"frac\","
+            + " \"variants\": {\"whole\": 2.0, \"frac\": 2.5},"
+            + " \"targeting\": {\"if\": [{\"==\": [{\"var\": \"tier\"}, \"gold\"]}, \"whole\", \"frac\"]}}"
+            + "}}";
+
+    /** Runs the check in compile-cache mode (the default) and in stateful mode. */
+    private static void inBothModes(TypedCheck check) throws EvaluatorException {
+        for (boolean compileCache : new boolean[] {true, false}) {
+            try (FlagEvaluator typed = FlagEvaluator.builder().compileCache(compileCache).build()) {
+                assertThat(typed.updateState(TYPED_CONFIG).isSuccess()).isTrue();
+                check.run(typed);
+            }
+        }
+    }
+
+    private interface TypedCheck {
+        void run(FlagEvaluator typed) throws EvaluatorException;
+    }
+
+    @Test
+    void evaluateFlagConvertsNumbersToTheRequestedType() throws EvaluatorException {
+        inBothModes(typed -> {
+            // Static flag, both overloads: 2.0 as Integer, 42 as Double
+            EvaluationResult<Integer> two = typed.evaluateFlag(Integer.class, "two", "{}");
+            Integer twoValue = two.getValue(); // threw ClassCastException before the conversion
+            assertThat(twoValue).isEqualTo(2);
+            assertThat(two.getVariant()).isEqualTo("a");
+            assertThat(two.getReason()).isEqualTo("STATIC");
+            assertThat(two.isError()).isFalse();
+            Integer twoByContext = typed.evaluateFlag(Integer.class, "two", new MutableContext()).getValue();
+            assertThat(twoByContext).isEqualTo(2);
+            Double answer = typed.evaluateFlag(Double.class, "answer", "{}").getValue();
+            assertThat(answer).isEqualTo(42.0);
+            Double answerByContext = typed.evaluateFlag(Double.class, "answer", new MutableContext()).getValue();
+            assertThat(answerByContext).isEqualTo(42.0);
+
+            // Targeting flag, both overloads
+            EvaluationResult<Integer> whole = typed.evaluateFlag(Integer.class, "targeted", "{\"tier\": \"gold\"}");
+            Integer wholeValue = whole.getValue();
+            assertThat(wholeValue).isEqualTo(2);
+            assertThat(whole.getVariant()).isEqualTo("whole");
+            assertThat(whole.getReason()).isEqualTo("TARGETING_MATCH");
+            Integer wholeByContext = typed.evaluateFlag(
+                    Integer.class, "targeted", new MutableContext().add("tier", "gold")).getValue();
+            assertThat(wholeByContext).isEqualTo(2);
+        });
+    }
+
+    @Test
+    void evaluateFlagReportsATypeMismatchInsteadOfThrowing() throws EvaluatorException {
+        inBothModes(typed -> {
+            List<EvaluationResult<?>> mismatches = new ArrayList<>();
+            mismatches.add(typed.evaluateFlag(Integer.class, "half", "{}")); // 2.5 has a fraction
+            mismatches.add(typed.evaluateFlag(Integer.class, "half", new MutableContext()));
+            mismatches.add(typed.evaluateFlag(Boolean.class, "text", "{}"));
+            mismatches.add(typed.evaluateFlag(String.class, "answer", new MutableContext()));
+            mismatches.add(typed.evaluateFlag(Integer.class, "targeted", "{\"tier\": \"silver\"}"));
+            mismatches.add(typed.evaluateFlag(Map.class, "text", "{}")); // not one of the value types
+            for (EvaluationResult<?> result : mismatches) {
+                assertThat(result.isError()).isTrue();
+                assertThat(result.getReason()).isEqualTo("ERROR");
+                assertThat(result.getErrorCode()).isEqualTo("TYPE_MISMATCH");
+                assertThat(result.getErrorMessage()).startsWith("expected ");
+                assertThat(result.getValue()).isNull();
+                assertThat(result.getVariant()).isNull();
+            }
+            // An error of the evaluation itself is passed through, whatever the type
+            assertThat(typed.evaluateFlag(Integer.class, "missing", "{}").getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
+        });
+    }
+
+    @Test
+    void evaluateFlagWrapsValuesAsValue() throws EvaluatorException {
+        inBothModes(typed -> {
+            Value obj = typed.evaluateFlag(Value.class, "obj", "{}").getValue();
+            assertThat(obj.isStructure()).isTrue();
+            assertThat(obj.asStructure().getValue("k").asString()).isEqualTo("v");
+            Value text = typed.evaluateFlag(Value.class, "text", new MutableContext()).getValue();
+            assertThat(text.asString()).isEqualTo("hello");
+        });
+    }
+
+    @Test
+    void evaluateFlagKeepsAMatchingValueAndTheSharedResult() throws EvaluatorException {
+        inBothModes(typed -> {
+            // A matching type needs no conversion: the pre-evaluated result is returned as it is
+            EvaluationResult<Object> raw = typed.evaluateFlag(Object.class, "two", "{}");
+            assertThat(raw.getValue()).isEqualTo(2.0);
+            assertThat(typed.evaluateFlag(Double.class, "two", "{}")).isSameAs(raw);
+            String text = typed.evaluateFlag(String.class, "text", "{}").getValue();
+            assertThat(text).isEqualTo("hello");
+
+            // A conversion or a mismatch answers with a copy and leaves the shared result alone
+            assertThat(typed.evaluateFlag(Integer.class, "two", "{}")).isNotSameAs(raw);
+            assertThat(typed.evaluateFlag(Boolean.class, "two", "{}").getErrorCode()).isEqualTo("TYPE_MISMATCH");
+            EvaluationResult<Object> after = typed.evaluateFlag(Object.class, "two", "{}");
+            assertThat(after.getValue()).isEqualTo(2.0);
+            assertThat(after.getVariant()).isEqualTo("a");
+            assertThat(after.isError()).isFalse();
+        });
     }
 
     @Test

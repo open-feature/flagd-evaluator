@@ -64,7 +64,10 @@ try (FlagEvaluator evaluator = new FlagEvaluator()) {
 
 `updateState` accepts JSON or YAML. `evaluateFlag` takes the value type (`Boolean`, `String`,
 `Integer`, `Double` or `Value`) and either an OpenFeature `EvaluationContext` or a JSON string
-(`null` or `""` for none). Through the flagd-api `Evaluator` interface, use `setFlags`,
+(`null` or `""` for none). The value is converted to that type: `Integer` and `Double` accept any
+number that fits without loss (`2.0` as `Integer`, but not `2.5`), `Value` wraps any value, and
+`Object` returns it as decoded. A value that does not fit gives a result with reason `ERROR` and
+error code `TYPE_MISMATCH` instead of a value; nothing is thrown. Through the flagd-api `Evaluator` interface, use `setFlags`,
 `setFlagsAndGetChangedKeys`, `getFlagSetMetadata` and `resolveBooleanValue` etc., which return a
 `ProviderEvaluation` and report `TYPE_MISMATCH` with the caller's default.
 
