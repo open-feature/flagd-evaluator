@@ -231,6 +231,7 @@ export class FlagEvaluator {
     context?: Record<string, unknown>,
   ): EvaluationResult {
     this.assertNotDisposed();
+    if (typeof flagKey !== "string") throw new TypeError("FlagEvaluator: flagKey must be a string");
     // Fast path: pre-evaluated cache hit (static/disabled flags). The cached
     // result is shared: hand out a copy, like the other paths' fresh results.
     const cached = this.cache.preEvaluated.get(flagKey);
@@ -255,6 +256,8 @@ export class FlagEvaluator {
     } catch (e) {
       return invalidContext(`Context cannot be serialized: ${errorMessage(e)}`);
     }
+    // JSON.stringify returns undefined for a context whose toJSON() does.
+    if (typeof contextJson !== "string") return invalidContext("Context cannot be serialized");
     return this.evaluateBinary(flagIndex, contextJson);
   }
 
@@ -293,7 +296,8 @@ export class FlagEvaluator {
     const r = this.evaluateFlag(flagKey, context);
     if (r.errorCode !== undefined) return { ...r, value: defaultValue };
     if (r.value === null || r.value === undefined) {
-      return { ...r, value: defaultValue, reason: r.reason === "DISABLED" ? "DISABLED" : "DEFAULT" };
+      const { variant: _v, ...rest } = r;
+      return { ...rest, value: defaultValue, reason: r.reason === "DISABLED" ? "DISABLED" : "DEFAULT" };
     }
     if (accepts(r.value)) return { ...r, value: r.value };
     const { variant: _variant, ...rest } = r;

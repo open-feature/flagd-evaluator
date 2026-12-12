@@ -57,7 +57,7 @@ evaluator.dispose();
 | `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
 | `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result with the raw JSON value |
-| `evaluateBoolean` / `evaluateString` / `evaluateNumber` / `evaluateObject` `(flagKey, context, defaultValue): EvaluationResult<T>` | Typed details. A value of another type (or a non-finite number, an array for `evaluateObject`) is `ERROR` / `TYPE_MISMATCH` with the default and the flag's metadata; an error result or a flag without a value returns `defaultValue`. JavaScript has one number type, so there is no integer method |
+| `evaluateBoolean` / `evaluateString` / `evaluateNumber` / `evaluateObject` `(flagKey, context, defaultValue): EvaluationResult<T>` | Typed details; `evaluateObject<T>` takes the default's type as `T`. `flagKey` must be a string (a `TypeError` otherwise). A value of another type (an array for `evaluateObject`, or a number JavaScript cannot represent, such as `1e999`) is `ERROR` / `TYPE_MISMATCH` with the default and the flag's metadata; an error result or a flag without a value returns `defaultValue`. JavaScript has one number type, so there is no integer method |
 | `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState` without `$`-prefixed keys, as a copy; `{}` before the first one |
 | `dispose(): void` | Release the pre-allocated context buffer. Idempotent; every other method throws `FlagEvaluator: evaluator is disposed` afterwards |
 
@@ -71,8 +71,8 @@ evaluator.dispose();
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `value` | `unknown` | The resolved value; `null` for errors |
-| `variant` | `string?` | The resolved variant name |
+| `value` | `unknown` (`T` for the typed methods) | The resolved value; `null` for errors (the typed methods return the default) |
+| `variant` | `string?` | The resolved variant name; absent when there is none (and on a typed `TYPE_MISMATCH`) |
 | `reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED` or `ERROR`; a `resolve` rule can set its own reason |
 | `errorCode` | `string?` | Set with `ERROR`, e.g. `FLAG_NOT_FOUND`, `GENERAL` |
 | `errorMessage` | `string?` | Set with `ERROR` |
@@ -101,7 +101,7 @@ Evaluation errors are returned, not thrown:
 - A context that cannot be serialized (a cycle, a `BigInt`) or exceeds the size limit: `errorCode: "INVALID_CONTEXT"`.
 - A failed `updateState` (invalid configuration, a configuration over the size limit, or a trap while loading) returns `success: false` with `error`; the previous configuration keeps serving.
 
-Thrown errors are caller misuse only: `create` for a missing file or a module without the required exports, and any method after `dispose`.
+Thrown errors are caller misuse only: `create` for a missing file or a module without the required exports, a `flagKey` that is not a string (`TypeError`), and any method after `dispose`. An empty key is a `FLAG_NOT_FOUND` result.
 
 ## Limits
 
