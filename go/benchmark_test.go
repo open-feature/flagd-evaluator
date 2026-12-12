@@ -3,6 +3,7 @@ package evaluator
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -935,5 +936,130 @@ func BenchmarkEvaluatePrepared(b *testing.B) {
 				e.EvaluatePrepared(p, smallCtx)
 			}
 		})
+	}
+}
+
+// ====================================================================
+// Bulk evaluation (#275): every flag of a configuration against one
+// context, as an OFREP bulk request or flagd's ResolveAll does, per flag
+// (EvaluateFlag / EvaluatePrepared in a loop) and as one batch
+// (EvaluateAll / EvaluatePreparedFlags). serial is one goroutine; parallel
+// is GOMAXPROCS goroutines on the default pool (GOMAXPROCS instances);
+// oversubscribed is 4×GOMAXPROCS goroutines on the same pool.
+// ====================================================================
+
+// bulkConfig is a configuration of n flags of mixed kinds: static,
+// disabled, and targeting with the common operators.
+func bulkConfig(n int) string {
+	kinds := []string{
+		`"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}`,
+		`"state":"ENABLED","defaultVariant":"b","variants":{"a":"a","b":"b"}`,
+		`"state":"DISABLED","defaultVariant":"on","variants":{"on":true,"off":false}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"==":[{"var":"tier"},"premium"]},"on","off"]}`,
+		`"state":"ENABLED","defaultVariant":"a","variants":{"a":"a","b":"b","c":"c"},"targeting":{"fractional":[["a",34],["b",33],["c",33]]}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"sem_ver":[{"var":"version"},">=","2.0.0"]},"on","off"]}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"starts_with":[{"var":"email"},"admin"]},"on","off"]}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":1,"off":0},"targeting":{"if":[{"in":[{"var":"country"},["at","de","ch"]]},"on","off"]}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"and":[{"==":[{"var":"tier"},"premium"]},{"ends_with":[{"var":"email"},".com"]}]},"on",null]}`,
+		`"state":"ENABLED","defaultVariant":"off","variants":{"on":{"color":"red"},"off":{"color":"blue"}},"targeting":{"if":[{">":[{"var":"age"},21]},"on","off"]}`,
+	}
+	var b strings.Builder
+	b.WriteString(`{"flags":{`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"bulk-%d":{%s}`, i, kinds[i%len(kinds)])
+	}
+	b.WriteString(`}}`)
+	return b.String()
+}
+
+// bulkCtx is an OFREP-like context: the attributes the rules read and some
+// they don't.
+var bulkCtx = map[string]interface{}{
+	"targetingKey": "user-123", "tier": "premium", "version": "2.3.1",
+	"email": "admin@example.com", "country": "at", "age": 34.0,
+	"locale": "de-AT", "platform": "web", "appVersion": "5.2.0",
+	"sessionId": "8c1f0f4e-5c43-4f3e-9b1e-0f6c1e2a9d77", "plan": "team",
+	"beta": true, "seats": 12.0,
+}
+
+func BenchmarkBulk(b *testing.B) {
+	procs := runtime.GOMAXPROCS(0)
+	loads := []struct {
+		name        string
+		parallelism int // 0: serial
+	}{{"serial", 0}, {"parallel", 1}, {"oversubscribed", 4}}
+	for _, n := range []int{56, 1006} {
+		cfg := bulkConfig(n)
+		e, err := NewFlagEvaluator()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if r := e.UpdateState(cfg); !r.Success {
+			b.Fatal(r.Error)
+		}
+		prepared, err := e.PrepareFlags(cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for k, r := range e.EvaluateAll(bulkCtx) {
+			if r.IsError() {
+				b.Fatalf("%s: %+v", k, r)
+			}
+		}
+		keys := make([]string, 0, n)
+		flags := make([]PreparedFlag, 0, n)
+		for i := range n {
+			k := fmt.Sprintf("bulk-%d", i)
+			keys = append(keys, k)
+			flags = append(flags, prepared[k])
+		}
+		ways := []struct {
+			name string
+			run  func()
+		}{
+			{"state/perflag", func() {
+				for _, k := range keys {
+					e.EvaluateFlag(k, bulkCtx)
+				}
+			}},
+			{"state/batch", func() { e.EvaluateAll(bulkCtx) }},
+			{"prepared/perflag", func() {
+				for _, p := range flags {
+					e.EvaluatePrepared(p, bulkCtx)
+				}
+			}},
+			{"prepared/batch", func() { e.EvaluatePreparedFlags(flags, bulkCtx) }},
+		}
+		for _, w := range ways {
+			for _, load := range loads {
+				b.Run(fmt.Sprintf("flags=%d/%s/%s", n, w.name, load.name), func(b *testing.B) {
+					// Warm every instance's compile cache.
+					var wg sync.WaitGroup
+					for range procs {
+						wg.Add(1)
+						go func() { defer wg.Done(); w.run() }()
+					}
+					wg.Wait()
+					b.ReportAllocs()
+					b.ResetTimer()
+					if load.parallelism == 0 {
+						for i := 0; i < b.N; i++ {
+							w.run()
+						}
+						return
+					}
+					b.SetParallelism(load.parallelism)
+					b.RunParallel(func(pb *testing.PB) {
+						for pb.Next() {
+							w.run()
+						}
+					})
+				})
+			}
+		}
+		e.Close()
 	}
 }
