@@ -204,18 +204,22 @@ describe("WASM memory codec", () => {
     }
   });
 
-  it("throws when the context does not fit the context buffer", () => {
+  it("returns INVALID_CONTEXT when the context does not fit the context buffer", () => {
     const huge = { targetingKey: "u", tier: "x".repeat(MAX_CONTEXT_SIZE) };
-    expect(() => evaluator.evaluateFlag("targeted-access", huge)).toThrow(
-      `Context exceeds maximum size of ${MAX_CONTEXT_SIZE} bytes`,
-    );
+    const tooBig = evaluator.evaluateFlag("targeted-access", huge);
+    expect(tooBig.errorCode).toBe("INVALID_CONTEXT");
+    expect(tooBig.errorMessage).toBe(`Context exceeds maximum size of ${MAX_CONTEXT_SIZE} bytes`);
     // An unknown flag is answered on the host: its context is never written.
     expect(evaluator.evaluateFlag("no-such-flag", huge).errorCode).toBe("FLAG_NOT_FOUND");
     // Multi-byte characters: fewer UTF-16 units than the limit, more bytes.
     const wide = { targetingKey: "u", tier: "é".repeat(MAX_CONTEXT_SIZE / 2) };
-    expect(() => evaluator.evaluateFlag("targeted-access", wide)).toThrow(
-      "Context exceeds maximum size",
-    );
+    expect(evaluator.evaluateFlag("targeted-access", wide).errorCode).toBe("INVALID_CONTEXT");
+    // A context that cannot be serialized.
+    const cyclic: Record<string, unknown> = { targetingKey: "u" };
+    cyclic.tier = cyclic;
+    const cycle = evaluator.evaluateFlag("targeted-access", cyclic);
+    expect(cycle.reason).toBe("ERROR");
+    expect(cycle.errorCode).toBe("INVALID_CONTEXT");
     // The evaluator is still usable afterwards.
     expect(evaluator.evaluateFlag("targeted-access", SMALL).value).toBe(true);
   });
