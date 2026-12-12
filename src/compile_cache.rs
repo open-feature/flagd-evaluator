@@ -235,6 +235,57 @@ pub(crate) fn eval_cached_into(
     })
 }
 
+/// Evaluates the cached flags `hashes` against one context (parsed once), in
+/// order: `None` for a hash that is not cached (the host compiles it with
+/// [`eval_compile_bin`]), else what [`eval_cached_bin`] gives for it.
+pub fn eval_cached_batch_bin(
+    hashes: &[u64],
+    context: &str,
+    timestamp: i64,
+) -> Vec<Option<BinaryResult>> {
+    let mut out = Vec::new();
+    eval_cached_batch_into(
+        hashes.iter().copied(),
+        hashes.len(),
+        context,
+        timestamp,
+        &mut out,
+    );
+    crate::binary_result::decode_batch(&out, hashes.len())
+        .into_iter()
+        .map(|r| (r.code != crate::binary_result::CACHE_MISS).then_some(r))
+        .collect()
+}
+
+/// [`eval_cached_batch_bin`] writing the batch output (see
+/// `FlagEvaluator::evaluate_batch_into`; a miss is the `CACHE_MISS` code) to
+/// `out`. `hashes` yields `n` hashes.
+pub(crate) fn eval_cached_batch_into(
+    hashes: impl Iterator<Item = u64>,
+    n: usize,
+    context: &str,
+    timestamp: i64,
+    out: &mut Vec<u8>,
+) {
+    CACHE.with(|c| {
+        let c = c.borrow();
+        let mut hashes = hashes;
+        c.evaluator.evaluate_batch_into(
+            n,
+            |_, _| {
+                hashes
+                    .next()
+                    .and_then(|h| c.flags.get(&h))
+                    .map(|plan| &**plan)
+                    .ok_or(crate::binary_result::CACHE_MISS)
+            },
+            context,
+            timestamp,
+            out,
+        )
+    })
+}
+
 /// Compiles the flag `payload`, caches it under `hash` and evaluates it as a
 /// binary result (see [`crate::binary_result`]), the context always enriched
 /// as in [`eval_cached_bin`].
