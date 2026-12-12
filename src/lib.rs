@@ -239,49 +239,32 @@ pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
 fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return serde_json::json!({
-            "success": false,
-            "error": error,
-            "changedFlags": null
-        })
-        .to_string();
+        return rejected_json(error);
     }
 
     // SAFETY: The caller guarantees valid memory regions
     let config_str = match unsafe { string_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
-        Err(e) => {
-            return serde_json::json!({
-                "success": false,
-                "error": format!("Failed to read configuration: {}", e),
-                "changedFlags": null
-            })
-            .to_string()
-        }
+        Err(e) => return rejected_json(format!("Failed to read configuration: {}", e)),
     };
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
-    wasm_evaluator::with_evaluator(|eval| {
-        match eval.update_state_json_or_yaml(&config_str) {
-            Ok(response) => {
-                // Convert UpdateStateResponse to JSON
-                serde_json::to_string(&response).unwrap_or_else(|e| {
-                    serde_json::json!({
-                        "success": false,
-                        "error": format!("Failed to serialize response: {}", e),
-                        "changedFlags": null
-                    })
-                    .to_string()
-                })
-            }
-            Err(e) => serde_json::json!({
-                "success": false,
-                "error": e,
-                "changedFlags": null
-            })
-            .to_string(),
-        }
+    wasm_evaluator::with_evaluator(|eval| match eval.update_state_json_or_yaml(&config_str) {
+        Ok(response) => serde_json::to_string(&response)
+            .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e))),
+        Err(e) => rejected_json(e),
     })
+}
+
+/// The JSON of a rejected update, the one error shape of `update_state` and
+/// `prepare_flags`: [`UpdateStateResponse::rejected`] serialized, so
+/// `{"success": false, "error": "..."}` with no other key.
+fn rejected_json(error: impl Into<String>) -> String {
+    let response = UpdateStateResponse::rejected(error);
+    // A struct of a bool and a string cannot fail to serialize; the fallback
+    // keeps this function free of a panic path.
+    serde_json::to_string(&response)
+        .unwrap_or_else(|_| r#"{"success":false,"error":"Failed to serialize error"}"#.to_string())
 }
 
 thread_local! {
@@ -425,17 +408,16 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 fn prepare_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return serde_json::json!({"success": false, "error": error}).to_string();
+        return rejected_json(error);
     }
     // SAFETY: The caller guarantees valid memory regions
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-            serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
-                serde_json::json!({"success": false, "error": e.to_string()}).to_string()
-            })
+            serde_json::to_string(&compile_cache::prepare_flags(config, mode))
+                .unwrap_or_else(|e| rejected_json(e.to_string()))
         }
-        Err(e) => serde_json::json!({"success": false, "error": e}).to_string(),
+        Err(e) => rejected_json(e),
     }
 }
 
@@ -2299,6 +2281,34 @@ mod adversarial_wasm_tests {
         );
         let error = response["error"].as_str().expect("Expected error message");
         assert!(error.contains("Config size"), "{error}");
+    }
+
+    /// `update_state` and `prepare_flags` report a rejected configuration with
+    /// the same JSON: `success: false` and `error`, no `changedFlags`.
+    #[test]
+    fn test_rejected_update_has_one_json_shape() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tiny_config = b"{";
+        let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
+        let update = update_state_internal(tiny_config.as_ptr(), over_limit);
+        let prepare = prepare_flags_internal(tiny_config.as_ptr(), over_limit);
+        assert_eq!(update, prepare);
+        let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 2, "{update}");
+        assert_eq!(parsed["success"], false);
+        assert!(parsed["error"].as_str().unwrap().contains("Config size"));
+
+        // YAML that does not parse: the same shape from both exports.
+        let bad_yaml = b"flags:\n  bad: [unclosed";
+        let update = update_state_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        assert_eq!(update, prepare);
+        let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 2, "{update}");
+        assert!(parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to parse YAML"));
     }
 
     /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding

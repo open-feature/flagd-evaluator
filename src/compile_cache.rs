@@ -20,7 +20,7 @@
 use crate::binary_result::BinaryResult;
 use crate::binary_result::HAS_MESSAGE;
 use crate::evaluator::{BinaryPlan, FlagEvaluator, ValidationMode};
-use crate::model::FeatureFlag;
+use crate::model::{FeatureFlag, UpdateStateResponse};
 use crate::operators::engine;
 use crate::types::{ErrorCode, EvaluationResult};
 use serde::Serialize;
@@ -85,20 +85,15 @@ pub fn is_context_independent(logic: &datalogic_rs::Logic) -> bool {
     !facts.reads_data() && facts.is_deterministic()
 }
 
-/// The response of a configuration that could not be prepared.
-fn failure(error: String) -> PrepareResponse {
-    PrepareResponse {
-        update: crate::model::UpdateStateResponse {
-            success: false,
-            error: Some(error),
-            changed_flags: None,
-            pre_evaluated: None,
-            required_context_keys: None,
-            flag_indices: None,
-            flag_set_metadata: None,
-        },
-        cache_flags: None,
-        hashes: None,
+impl PrepareResponse {
+    /// The response of a configuration that could not be prepared: the
+    /// [`UpdateStateResponse::rejected`] shape, with no flags.
+    pub fn rejected(error: impl Into<String>) -> Self {
+        Self {
+            update: UpdateStateResponse::rejected(error),
+            cache_flags: None,
+            hashes: None,
+        }
     }
 }
 
@@ -121,7 +116,7 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     let mut ev = FlagEvaluator::new(mode);
     let update = match ev.update_state_json_or_yaml(config) {
         Ok(r) => r,
-        Err(e) => return failure(e),
+        Err(e) => return PrepareResponse::rejected(e),
     };
     if !update.success {
         return PrepareResponse {
@@ -135,7 +130,7 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     update.changed_flags = None;
     update.flag_indices = None;
     let Some(state) = ev.get_state() else {
-        return failure("No state after a successful update".to_string());
+        return PrepareResponse::rejected("No state after a successful update");
     };
     let mut pre = update.pre_evaluated.take().unwrap_or_default();
     let mut out = HashMap::new();

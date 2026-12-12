@@ -1281,6 +1281,17 @@ flags:
     }
 
     #[test]
+    fn test_update_state_from_yaml_invalid_yaml_is_a_rejected_update() {
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        let response = evaluator
+            .update_state_from_yaml("flags:\n  bad: [unclosed")
+            .expect("invalid YAML is a rejected update, not an Err");
+        assert!(!response.success);
+        assert!(response.error.unwrap().contains("Failed to parse YAML"));
+        assert!(response.changed_flags.is_none());
+    }
+
+    #[test]
     fn test_update_state_from_yaml_loads_flags() {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
         evaluator.update_state_from_yaml(SIMPLE_YAML).unwrap();

@@ -421,6 +421,10 @@ configurations to providers as they are). In both modes:
 A rejected configuration leaves the loaded state serving
 ([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
 
+Every rejection, in `update_state` and in `prepare_flags`, and for YAML that does not parse, is
+the same JSON: `{"success": false, "error": "..."}` with no other key (`UpdateStateResponse::rejected`).
+The Rust methods return `Ok` with that response; they have no `Err` for a bad configuration.
+
 ## Results
 
 `EvaluationResult` (`src/types.rs`) follows the flagd provider spec.

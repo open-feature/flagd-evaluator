@@ -491,7 +491,8 @@ impl FlagEvaluator {
     ///
     /// # Errors
     ///
-    /// Returns an error string if YAML parsing fails or if `update_state` returns an error.
+    /// YAML that does not parse is a rejected update (`success: false`), as in
+    /// [`update_state`](Self::update_state); the loaded state keeps serving.
     pub fn update_state_from_yaml(
         &mut self,
         yaml_config: &str,
@@ -500,8 +501,10 @@ impl FlagEvaluator {
         if let Err(e) = check_config_size("Config", yaml_config.len()) {
             return Ok(UpdateStateResponse::rejected(e));
         }
-        let json = crate::yaml::yaml_to_json(yaml_config)?;
-        self.update_state(&json)
+        match crate::yaml::yaml_to_json(yaml_config) {
+            Ok(json) => self.update_state(&json),
+            Err(e) => Ok(UpdateStateResponse::rejected(e)),
+        }
     }
 
     /// Load flag configuration from a JSON or YAML string.
@@ -512,7 +515,8 @@ impl FlagEvaluator {
     ///
     /// # Errors
     ///
-    /// Returns an error string if parsing fails or if `update_state` returns an error.
+    /// A configuration that does not parse is a rejected update
+    /// (`success: false`), as in [`update_state`](Self::update_state).
     pub fn update_state_json_or_yaml(
         &mut self,
         config: &str,
