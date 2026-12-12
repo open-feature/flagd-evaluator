@@ -104,7 +104,9 @@ var knownDifferences = []knownDifference{
 		decided: "#280",
 		why: "Arithmetic (+ - * / %) on a context value the context lacks: the core takes null as 0 (as the JS " +
 			"flagd-core's json-logic-engine does); evaluator.JSON fails with PARSE_ERROR (jsonlogic's toNumber panics " +
-			"on nil). Proven equal to evaluator.JSON with those values set to 0. The testbed scenarios always set them.",
+			"on nil). Proven equal to evaluator.JSON with those values set to 0. The testbed scenarios always set them. " +
+			"Only this direction is matched: the reverse (a non-numeric string operand, which evaluator.JSON takes as 0 " +
+			"and the core fails with PARSE_ERROR, also decided in #280) never occurs in the testbed and would fail here.",
 		match: func(c diffCase) bool {
 			vars := arithmeticVars[c.key]
 			if c.json.Code != "PARSE_ERROR" || len(vars) == 0 {
@@ -238,12 +240,15 @@ func TestConfigAcceptance(t *testing.T) {
 		{"valid", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}}}}`, true, true},
 		{"invalid JSON", `{"flags":`, false, false},
 		{"schema violation (state)", `{"flags":{"a":{"state":"SOMETIMES","defaultVariant":"on","variants":{"on":true}}}}`, true, true},
+		// An empty default variant means "no default variant" in both.
+		{"empty default variant", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"","variants":{"on":true}}}}`, true, true},
 		// Both reject the whole set (#278).
 		{"default variant not in variants", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"x","variants":{"on":true}}}}`, false, false},
 		// Both accept flags as an array of {key, ...} (flagdConfig schema, #278).
 		{"flags as array", `{"flags":[{"key":"a","state":"ENABLED","defaultVariant":"on","variants":{"on":true}}]}`, true, true},
-		// flagd/core keeps both (its store separates them by flagSetId); one
-		// FlagEvaluator holds one flag per key, so the core rejects the set.
+		// flagd/core accepts it (without distinct flagSetIds the last flag
+		// silently wins; with them its store keeps both); one FlagEvaluator
+		// holds one flag per key, so the core rejects the set.
 		{"flags array with a duplicate key", `{"flags":[{"key":"a","state":"ENABLED","defaultVariant":"on","variants":{"on":true}},{"key":"a","state":"DISABLED","defaultVariant":"on","variants":{"on":true}}]}`, true, false},
 		{"$evaluators", `{"$evaluators":{"e":{"in":["a",{"var":"x"}]}},"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"e"},"off",null]}}}}`, true, true},
 	}

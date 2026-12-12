@@ -370,13 +370,15 @@ contexts. The results are identical except:
   flag's merged metadata.
 - **Arithmetic on a missing context value.** `+ - * / %` on a value the context lacks: the core
   takes `null` as 0 (as the JS provider's json-logic-engine does); `NewJSON` fails the flag with
-  `PARSE_ERROR`. Kept by decision ([#280](https://github.com/open-feature/flagd-evaluator/issues/280)).
+  `PARSE_ERROR`; a non-numeric string operand is the reverse (`NewJSON` takes it as 0, the core
+  fails with `PARSE_ERROR`). Kept by decision ([#280](https://github.com/open-feature/flagd-evaluator/issues/280)).
   The testbed scenarios always set the values.
 - **The `resolve` operator.** It is in the flagd custom operations spec (testbed `@resolve`
   scenarios) but not in flagd/core v0.19.3, whose `NewJSON` fails those flags; the core resolves
   them.
-- **Flags array with a duplicate key.** `NewJSON` accepts it; one
-  `FlagEvaluator` holds one flag per key, so the core rejects the configuration
+- **Flags array with a duplicate key.** `NewJSON` accepts it (without distinct `flagSetId`s the
+  last flag silently wins; with them its store keeps both); one `FlagEvaluator` holds one flag
+  per key, so the core rejects the configuration
   ([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
 - **No per-request selectors and no OpenTelemetry spans.** `NewJSON` can scope a request with a
   `store.Selector` in the `context.Context`. `FlagEvaluator` holds one flag set; selectors apply
