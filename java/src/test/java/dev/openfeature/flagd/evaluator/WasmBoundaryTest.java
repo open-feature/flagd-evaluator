@@ -154,9 +154,10 @@ class WasmBoundaryTest {
             MutableContext huge = new MutableContext("u");
             huge.add("blob", "x".repeat(1024 * 1024));
 
-            assertThatThrownBy(() -> evaluator.evaluateFlag(Boolean.class, "big", huge))
-                    .isInstanceOf(EvaluatorException.class)
-                    .hasMessageContaining("Context exceeds maximum size");
+            EvaluationResult<Boolean> tooBig = evaluator.evaluateFlag(Boolean.class, "big", huge);
+            assertThat(tooBig.getErrorCode()).isEqualTo("INVALID_CONTEXT");
+            assertThat(tooBig.getReason()).isEqualTo("ERROR");
+            assertThat(tooBig.getErrorMessage()).contains("Context exceeds maximum size");
 
             // The single instance went back to the pool, with a grown host buffer.
             MutableContext small = new MutableContext("u");

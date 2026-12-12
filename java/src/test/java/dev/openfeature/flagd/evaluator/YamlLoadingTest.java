@@ -49,10 +49,11 @@ class YamlLoadingTest {
     }
 
     @Test
-    void updateStateInvalidYamlThrowsEvaluatorException() {
+    void updateStateInvalidYamlReturnsAFailedResult() {
         FlagEvaluator evaluator = new FlagEvaluator();
-        assertThatThrownBy(() -> evaluator.updateState("flags:\n  bad: [unclosed"))
-            .isInstanceOf(EvaluatorException.class);
+        UpdateStateResult result = evaluator.updateState("flags:\n  bad: [unclosed");
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getError()).isNotBlank();
     }
 
     @Test

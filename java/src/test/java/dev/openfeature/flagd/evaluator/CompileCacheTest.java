@@ -314,10 +314,11 @@ class CompileCacheTest {
             assertThat(strict.evaluateFlag(Boolean.class, "targeted", CONTEXTS[0]).getVariant()).isEqualTo("granted");
 
             String bad = "{\"flags\": {\"x\": {\"state\": \"NOPE\"}}}";
-            // Same contract as stateful mode: a rejected configuration throws.
-            assertThatThrownBy(() -> strict.updateState(bad))
-                    .isInstanceOf(EvaluatorException.class)
-                    .hasMessageContaining("x");
+            // A rejected configuration is a result, not an exception.
+            UpdateStateResult rejected = strict.updateState(bad);
+            assertThat(rejected.isSuccess()).isFalse();
+            assertThat(rejected.getError()).contains("x");
+            assertThat(rejected.getChangedFlags()).isEmpty();
             assertThatThrownBy(() -> strict.setFlags(bad)).isInstanceOf(FlagStoreException.class);
 
             assertThat(strict.evaluateFlag(Boolean.class, "targeted", CONTEXTS[0]).getVariant()).isEqualTo("granted");
@@ -344,12 +345,7 @@ class CompileCacheTest {
                         EvaluationContext ctx = CONTEXTS[thread % 3];
                         while (!stop.get()) {
                             for (String key : KEYS) {
-                                EvaluationResult<Object> r;
-                                try {
-                                    r = ev.evaluateFlag(Object.class, key, ctx);
-                                } catch (EvaluatorException e) {
-                                    throw new RuntimeException(e);
-                                }
+                                EvaluationResult<Object> r = ev.evaluateFlag(Object.class, key, ctx);
                                 evaluations.incrementAndGet();
                                 boolean ok;
                                 switch (key) {

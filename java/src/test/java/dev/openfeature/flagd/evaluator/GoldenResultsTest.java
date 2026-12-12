@@ -259,7 +259,7 @@ class GoldenResultsTest {
                     evaluator.evaluateFlag(Object.class, "any", "{}"))) {
                 assertThat(r.getReason()).isEqualTo("ERROR");
                 assertThat(r.getErrorCode()).isEqualTo("FLAG_NOT_FOUND");
-                assertThat(r.getErrorMessage()).isEqualTo("Flag state not initialized. Call update_state first.");
+                assertThat(r.getErrorMessage()).contains("no configuration is loaded");
             }
         }
     }
@@ -352,7 +352,7 @@ class GoldenResultsTest {
         EvaluationResult<Object> parseError = BinaryResult.decode(error, flag);
         assertThat(parseError.getReason()).isEqualTo("ERROR");
         assertThat(parseError.getErrorCode()).isEqualTo("PARSE_ERROR");
-        assertThat(parseError.getFlagMetadata()).isNull();
+        assertThat(parseError.getFlagMetadata().isEmpty()).isTrue();
         assertThat(BinaryResult.hasMessage(error)).isTrue();
 
         // A disabled flag evaluated in WASM: no variant, no error, no message, the table metadata.
@@ -371,7 +371,7 @@ class GoldenResultsTest {
         assertThat(invalidContext.getValue()).isNull();
         assertThat(invalidContext.getReason()).isEqualTo("ERROR");
         assertThat(invalidContext.getErrorCode()).isEqualTo("INVALID_CONTEXT");
-        assertThat(invalidContext.getFlagMetadata()).isNull();
+        assertThat(invalidContext.getFlagMetadata().isEmpty()).isTrue();
         assertThat(BinaryResult.hasMessage(invalidContextCode)).isTrue();
 
         assertThat(BinaryResult.<Object>decode(BinaryResult.CACHE_MISS, flag)).isNull();

@@ -11,6 +11,8 @@ import java.util.Map;
  */
 public class EvaluationResult<T> {
 
+    private static final ImmutableMetadata EMPTY_METADATA = ImmutableMetadata.builder().build();
+
     private T value;
     private String variant;
     private String reason;
@@ -104,10 +106,10 @@ public class EvaluationResult<T> {
     /**
      * Gets the flag metadata.
      *
-     * @return the metadata map, or null if no metadata
+     * @return the metadata, empty when there is none (never null)
      */
     public ImmutableMetadata getFlagMetadata() {
-        return flagMetadata;
+        return flagMetadata != null ? flagMetadata : EMPTY_METADATA;
     }
 
     public void setFlagMetadata(ImmutableMetadata flagMetadata) {

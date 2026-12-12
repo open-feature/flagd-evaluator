@@ -66,8 +66,7 @@ class UpdateResultContractTest {
                     .isInstanceOf(UnsupportedOperationException.class);
 
             // A rejected update keeps the metadata.
-            assertThatThrownBy(() -> evaluator.updateState("{\"flags\": {\"bad\": {\"state\": \"NOPE\"}}}"))
-                    .isInstanceOf(EvaluatorException.class);
+            assertThat(evaluator.updateState("{\"flags\": {\"bad\": {\"state\": \"NOPE\"}}}").isSuccess()).isFalse();
             assertThat(evaluator.getFlagSetMetadata()).isEqualTo(Map.of("flagSet", "set-a"));
         }
     }

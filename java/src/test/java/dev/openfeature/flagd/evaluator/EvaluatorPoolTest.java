@@ -242,10 +242,8 @@ class EvaluatorPoolTest {
         try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(2).poolMax(2)
                 .compileCache(compileCache).build()) { // strict
             evaluator.updateState(CONFIG_A);
-            assertThatThrownBy(() -> evaluator.updateState("{\"flags\":{\"bad\":{\"state\":\"NOPE\"}}}"))
-                    .isInstanceOf(EvaluatorException.class);
-            assertThatThrownBy(() -> evaluator.updateState("not json at all {"))
-                    .isInstanceOf(EvaluatorException.class);
+            assertThat(evaluator.updateState("{\"flags\":{\"bad\":{\"state\":\"NOPE\"}}}").isSuccess()).isFalse();
+            assertThat(evaluator.updateState("not json at all {").isSuccess()).isFalse();
 
             assertThat(evaluator.getPoolSize()).isEqualTo(2);
             assertThat(evaluator.evaluateFlag(String.class, "f", ctx()).getValue()).isEqualTo("A");
