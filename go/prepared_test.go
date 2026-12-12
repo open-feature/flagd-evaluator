@@ -581,7 +581,7 @@ func TestPreparedConcurrent(t *testing.T) {
 							errs <- fmt.Errorf("prepared %s: %+v", k, r)
 							return
 						}
-						if r := e.EvaluateFlag(k, ctx); r.ErrorCode == "" && r.Variant != "yes" && r.Variant != "no" {
+						if r := e.EvaluateFlag(k, ctx); r.Variant != "yes" || r.ErrorCode != "" {
 							errs <- fmt.Errorf("evaluate %s: %+v", k, r)
 							return
 						}
@@ -594,7 +594,9 @@ func TestPreparedConcurrent(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if r := e.UpdateState(generationConfig(round%3, n)); !r.Success {
+				// Same rules, a new generation each time: EvaluateFlag's
+				// answer is exact while instances switch generations.
+				if r := e.UpdateState(generationConfig(0, n)); !r.Success {
 					t.Fatal(r.Error)
 				}
 				for _, p := range prev {
@@ -631,5 +633,65 @@ func TestPreparedForgetAfterClose(t *testing.T) {
 	e.Forget(prepared["flag-0"], prepared["flag-1"])
 	if e.forgets.epoch.Load() != epoch {
 		t.Fatal("Forget after Close logged hashes")
+	}
+}
+
+// A pooled prepare (a small configuration) runs on the very instance that
+// serves the evaluator's own configuration: that configuration and the
+// instance's compile cache survive it, in both modes, also for configurations
+// with the same flag keys and for rejected ones.
+func TestPreparedPooledKeepsState(t *testing.T) {
+	for _, compileCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compileCache=%v", compileCache), func(t *testing.T) {
+			e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(compileCache))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			const n = 20
+			if r := e.UpdateState(generationConfig(1, n)); !r.Success {
+				t.Fatal(r.Error)
+			}
+			ctxs := []map[string]interface{}{{"email": "g1-3@example.com"}, {"email": "nobody@example.com"}}
+			want := map[string]*EvaluationResult{}
+			for i := 0; i < n; i++ {
+				for c, ctx := range ctxs {
+					k := fmt.Sprintf("flag-%d", i)
+					want[fmt.Sprintf("%s/%d", k, c)] = e.EvaluateFlag(k, ctx)
+				}
+			}
+			insts := e.pool.instances()
+			if len(insts) != 1 {
+				t.Fatalf("%d instances, want 1", len(insts))
+			}
+			inst, retired := insts[0], e.retired.Load()
+			cacheLen := inst.cacheLen
+
+			for g := 2; g < 52; g++ {
+				// The same keys, other rules.
+				if _, err := e.PrepareFlags(generationConfig(g, n)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.PrepareFlags(`{"flags": {"flag-1": {"state": "ENABLED", "variants": "nope"}}}`); err == nil {
+					t.Fatal("rejected configuration prepared")
+				}
+			}
+			if got := e.pool.instances(); len(got) != 1 || got[0] != inst || e.retired.Load() != retired {
+				t.Fatalf("the instance was replaced (%d retired, was %d)", e.retired.Load(), retired)
+			}
+			if inst.cacheLen != cacheLen {
+				t.Fatalf("cacheLen %d, was %d", inst.cacheLen, cacheLen)
+			}
+			// Still the one instance: the evaluations run on it.
+			for i := 0; i < n; i++ {
+				for c, ctx := range ctxs {
+					k := fmt.Sprintf("flag-%d", i)
+					samePrepared(t, fmt.Sprintf("%s ctx %d after pooled prepares", k, c), e.EvaluateFlag(k, ctx), want[fmt.Sprintf("%s/%d", k, c)])
+				}
+			}
+			if got := e.pool.instances(); len(got) != 1 || got[0] != inst {
+				t.Fatal("evaluated on another instance")
+			}
+		})
 	}
 }

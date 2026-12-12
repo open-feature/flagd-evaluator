@@ -88,6 +88,10 @@ func (p PreparedFlag) Same(q PreparedFlag) bool {
 // evaluator's validation mode, and fails for a rejected configuration (with
 // the reason), one over the size limit, a trap in the module and after
 // Close.
+//
+// A configuration up to 64 KiB is prepared on a pool instance: when every
+// instance is busy, PrepareFlags waits for one while it holds the update
+// lock, so an UpdateState meanwhile queues behind those evaluations too.
 func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag, error) {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
