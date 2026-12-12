@@ -5,6 +5,16 @@
   "description": "WASM-based feature flag evaluator for flagd",
   "type": "module",
   "main": "src/evaluator.ts",
+  "exports": {
+    ".": {
+      "types": "./src/evaluator.ts",
+      "default": "./src/evaluator.ts"
+    },
+    "./edge": {
+      "types": "./src/edge.ts",
+      "default": "./src/edge.ts"
+    }
+  },
   "scripts": {
     "test": "vitest run",
     "bench": "node --expose-gc --import tsx benchmarks/unified.bench.ts"
@@ -13,6 +23,7 @@
     "@openfeature/core": "^1.12.0",
     "@openfeature/flagd-core": "5.0.0",
     "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
     "tinybench": "^6.2.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",

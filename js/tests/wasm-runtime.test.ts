@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { compileWasm } from "../src/wasm-runtime.js";
+import { compileWasm } from "../src/node-wasm.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");

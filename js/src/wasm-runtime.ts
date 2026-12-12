@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 /** WASM exports from the flagd-evaluator module. */
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -99,11 +97,6 @@ export function setValidationMode(wasm: WasmExports, mode: number): void {
   if (status !== 0) {
     throw new Error(`Failed to set validation mode ${mode}: invalid mode (status ${status})`);
   }
-}
-
-/** Compile the WASM module once; every instance is instantiated from it. */
-export async function compileWasm(wasmPath: string): Promise<WebAssembly.Module> {
-  return WebAssembly.compile(readFileSync(wasmPath));
 }
 
 /**
