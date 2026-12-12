@@ -370,7 +370,7 @@ calls, so the host re-reads the memory view after every call that can allocate.
 Rules for exports:
 
 1. **Never panic**: return a JSON error response or a binary error code. The module is built with `panic = "abort"`, so a panic is a trap: nothing catches it, the call fails and the host retires the instance.
-2. **Validate UTF-8**: read inputs with `string_from_memory()` / `str_from_memory()`, which return `Result`.
+2. **Validate UTF-8**: read inputs with `str_from_memory()`, which returns `Result` and borrows instead of copying.
 3. **Safety comments**: every `unsafe` block has a `// SAFETY:` comment.
 
 ## Resource Limits
@@ -683,7 +683,7 @@ Until a ticket is closed, its binding or the core differs from this section, and
 ### Changing an export
 
 1. Keep the [WASM Exports](#wasm-exports) table and the wrappers in step: every wrapper checks the exports it needs when it loads the module
-2. Read inputs with `string_from_memory()` / `str_from_memory()`, return JSON with `string_to_memory()`
+2. Read inputs with `str_from_memory()`, return JSON with `string_to_memory()`
 3. Document caller responsibilities in the export's doc comment
 
 ## Dependencies

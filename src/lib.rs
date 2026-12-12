@@ -136,7 +136,7 @@ pub fn get_current_time() -> u64 {
 pub mod limits;
 
 pub use evaluator::{FlagEvaluator, ValidationMode};
-use memory::{pack_ptr_len, string_from_memory, string_to_memory, wasm_alloc, wasm_dealloc};
+use memory::{pack_ptr_len, string_to_memory, wasm_alloc, wasm_dealloc};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
@@ -242,15 +242,17 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
         return rejected_json(error);
     }
 
+    // Borrowed, not copied: the host's buffer outlives the call, and a copy
+    // would add the configuration's size to the load's high-water mark.
     // SAFETY: The caller guarantees valid memory regions
-    let config_str = match unsafe { string_from_memory(config_ptr, config_len) } {
+    let config_str = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
         Err(e) => return rejected_json(format!("Failed to read configuration: {}", e)),
     };
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        serde_json::to_string(&eval.update_state_json_or_yaml(&config_str))
+        serde_json::to_string(&eval.update_state_json_or_yaml(config_str))
             .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e)))
     })
 }
@@ -2441,7 +2443,7 @@ mod adversarial_wasm_tests {
     /// is rejected before any memory is read, returning a deterministic JSON error.
     ///
     /// Passes only the raw pointer to the first byte plus a claimed length above the
-    /// limit. The size check fires before `string_from_memory` is ever called.
+    /// limit. The size check fires before `str_from_memory` is ever called.
     #[test]
     fn test_oversized_config_rejected() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
