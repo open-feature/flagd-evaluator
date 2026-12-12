@@ -1,0 +1,505 @@
+import {
+  instantiate,
+  readString,
+  setValidationMode,
+  spawn,
+  takeSnapshot,
+  unpackPtrLen,
+  WasmBuffer,
+} from "./wasm-runtime.js";
+import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
+import { serializeContext, serializeFilteredContext } from "./context.js";
+import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
+import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
+import type { EvaluationResult, UpdateStateResponse, UpdateStateResult } from "./types.js";
+
+export type { EvaluationResult, UpdateStateResult };
+
+/** Host-side cache built from the module's update_state output. */
+interface CacheSnapshot {
+  preEvaluated: Map<string, EvaluationResult>;
+  requiredContextKeys: Map<string, Set<string>>;
+  flagIndices: Map<string, number>;
+  /** The flag-set metadata without `$` keys: what getFlagSetMetadata() returns. */
+  flagSetMetadata: Record<string, unknown>;
+  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata, absent when empty. */
+  notFoundMetadata: Record<string, unknown> | undefined;
+}
+
+const MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
+const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
+
+export interface FlagEvaluatorOptions {
+  permissiveValidation?: boolean;
+}
+
+/** The exports the evaluator calls; a module without one of them is rejected. */
+const REQUIRED_EXPORTS = [
+  "alloc",
+  "dealloc",
+  "update_state",
+  "set_validation_mode",
+  "evaluate_by_index_bin",
+  "variant_table",
+  "binary_result_message",
+] as const;
+
+/**
+ * Evaluates flags in one WASM instance.
+ *
+ * The instance serves a **generation**: one loaded and validated configuration
+ * (or none yet) and a snapshot of the instance's memory, taken while it is
+ * idle. A replacement instance is spawned from the snapshot (see `spawn`):
+ *
+ * - **update:** `updateState` loads and validates the configuration in a fresh
+ *   instance spawned from the current snapshot. On success, that instance and
+ *   its snapshot become the current generation; on failure, it is dropped and
+ *   the current instance keeps serving, untouched.
+ * - **recovery:** an evaluation whose WASM call traps returns a GENERAL error;
+ *   the instance, whose memory may be mid-operation, is replaced by one spawned
+ *   from the snapshot, so the next evaluation succeeds.
+ * - **recycle:** WASM memory never shrinks. When an evaluation leaves the
+ *   instance's memory above twice the snapshot's size, the instance is replaced
+ *   by one spawned from the snapshot after that evaluation.
+ */
+export class FlagEvaluator {
+  private readonly module: WebAssembly.Module;
+  private wasm: WasmExports;
+  /** The current generation's memory snapshot. */
+  private snapshot: MemorySnapshot;
+  /** Memory size in bytes above which the instance is recycled: twice the snapshot. */
+  private recycleAbove: number;
+  private cache: CacheSnapshot;
+  /** Whether a configuration was loaded: before, no flag has an index. */
+  private loaded = false;
+  private disposed = false;
+  /** The context buffer, allocated before the first snapshot: at the same address in every instance. */
+  private readonly contextPtr: number;
+  private contextBuf: WasmBuffer;
+  /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
+  private second = -1;
+  private secondBig = 0n;
+  /** Variant table per flag index, for binary results. */
+  private binaryTable: BinaryFlag[] = [];
+  private readonly readBinaryMessage = (): string => {
+    const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message());
+    // Module-owned buffer: not freed.
+    return readString(this.wasm.memory, ptr, len);
+  };
+
+  protected constructor(module: WebAssembly.Module, wasm: WasmExports) {
+    this.module = module;
+    this.cache = {
+      preEvaluated: new Map(),
+      requiredContextKeys: new Map(),
+      flagIndices: new Map(),
+      flagSetMetadata: {},
+      notFoundMetadata: undefined,
+    };
+    // Pre-allocate the reusable context buffer
+    this.contextPtr = wasm.alloc(MAX_CONTEXT_SIZE);
+    // The setup is done: the first generation, without a configuration.
+    this.wasm = wasm;
+    this.snapshot = takeSnapshot(wasm.memory);
+    this.recycleAbove = 2 * this.snapshot.bytes.byteLength;
+    this.contextBuf = this.contextBufferOf(wasm);
+  }
+
+  private contextBufferOf(wasm: WasmExports): WasmBuffer {
+    return new WasmBuffer(wasm.memory, this.contextPtr, MAX_CONTEXT_SIZE, "Context");
+  }
+
+  /** Serve with `wasm`, an instance at `snapshot`; the previous instance is dropped. */
+  private attach(wasm: WasmExports, snapshot: MemorySnapshot): void {
+    this.wasm = wasm;
+    this.contextBuf = this.contextBufferOf(wasm);
+    this.snapshot = snapshot;
+    this.recycleAbove = 2 * snapshot.bytes.byteLength;
+  }
+
+  /** Replace the instance with one spawned from the current generation's snapshot. */
+  private respawn(): void {
+    this.attach(spawn(this.module, this.snapshot), this.snapshot);
+  }
+
+  /**
+   * Create a FlagEvaluator from a compiled `WebAssembly.Module` (as Workers and other edge
+   * runtimes import `.wasm` files) or from the module's bytes (compiled here; runtimes that
+   * forbid compiling at runtime reject that, so pass a `Module` there).
+   */
+  static async fromModule(
+    source: WebAssembly.Module | BufferSource,
+    options?: FlagEvaluatorOptions,
+  ): Promise<FlagEvaluator> {
+    const module =
+      source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
+    const wasm = instantiate(module);
+    const missing = REQUIRED_EXPORTS.filter(
+      (name) => typeof wasm[name] !== "function",
+    );
+    if (missing.length > 0) {
+      throw new Error(
+        `WASM module lacks the exports ${missing.join(", ")}: ` +
+          "use a flagd_evaluator.wasm built from the same revision as this wrapper (cd js && make wasm)",
+      );
+    }
+
+    setValidationMode(wasm, options?.permissiveValidation ? 1 : 0);
+
+    return new this(module, wasm);
+  }
+
+  /**
+   * Update flag state. Returns the parsed result with changed flags.
+   *
+   * The configuration is loaded and validated in a fresh instance spawned from
+   * the current snapshot, so the changed flags are relative to the current
+   * state. On success, that instance and its snapshot replace the current
+   * ones; on failure (a rejected configuration, or a trap while loading), the
+   * current instance keeps serving and the result reports the error.
+   */
+  updateState(configJson: string): UpdateStateResult {
+    this.assertNotDisposed();
+    const configBytes = new TextEncoder().encode(configJson);
+    if (configBytes.byteLength > MAX_CONFIG_SIZE) {
+      return {
+        success: false,
+        error: `Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`,
+        changedFlags: [],
+      };
+    }
+
+    const wasm = spawn(this.module, this.snapshot);
+    let result: UpdateStateResponse;
+    let binaryTable: BinaryFlag[] | undefined;
+    try {
+      // Allocate and write config
+      const configPtr = wasm.alloc(configBytes.byteLength);
+      if (configPtr === 0) {
+        throw new Error("Failed to allocate WASM memory for config");
+      }
+      new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
+
+      const packed = wasm.update_state(configPtr, configBytes.byteLength);
+      const [resultPtr, resultLen] = unpackPtrLen(packed);
+
+      // Read result before dealloc
+      const resultJson = readString(wasm.memory, resultPtr, resultLen);
+      wasm.dealloc(resultPtr, resultLen);
+      wasm.dealloc(configPtr, configBytes.byteLength);
+
+      result = JSON.parse(resultJson);
+      if (result.success) binaryTable = fetchBinaryTable(wasm);
+    } catch (e) {
+      // The loading instance is dropped; the current one keeps serving.
+      return { success: false, error: `update_state failed: ${errorMessage(e)}`, changedFlags: [] };
+    }
+
+    // Cached results report the same reasons as evaluations.
+    for (const pre of Object.values(result.preEvaluated ?? {})) {
+      pre.reason = publicReason(pre.reason);
+    }
+
+    // A rejected configuration drops the loading instance: the current
+    // instance and host-side cache keep serving.
+    if (result.success && binaryTable) {
+      const cache = buildCacheSnapshot(result);
+      const snapshot = takeSnapshot(wasm.memory);
+      // Swap the generation: instance, snapshot and cache together.
+      this.attach(wasm, snapshot);
+      this.cache = cache;
+      this.binaryTable = binaryTable;
+      this.loaded = true;
+    }
+
+    return {
+      success: result.success,
+      error: result.error ?? null,
+      changedFlags: result.success ? [...(result.changedFlags ?? [])] : [],
+    };
+  }
+
+  /**
+   * Returns the flag-set metadata of the current configuration without
+   * `$`-prefixed keys, as a copy the caller may modify: empty before the first
+   * successful updateState(), and replaced only by a successful one.
+   */
+  getFlagSetMetadata(): Record<string, unknown> {
+    this.assertNotDisposed();
+    return cloneJson(this.cache.flagSetMetadata) as Record<string, unknown>;
+  }
+
+  /** Evaluate a flag against the provided context. */
+  evaluateFlag(
+    flagKey: string,
+    context?: Record<string, unknown>,
+  ): EvaluationResult {
+    this.assertNotDisposed();
+    if (typeof flagKey !== "string") throw new TypeError("FlagEvaluator: flagKey must be a string");
+    // Fast path: pre-evaluated cache hit (static/disabled flags). The cached
+    // result is shared: hand out a copy, like the other paths' fresh results.
+    const cached = this.cache.preEvaluated.get(flagKey);
+    if (cached) return copyResult(cached);
+
+    // Every flag of the configuration has an index; unknown flags are
+    // answered here, without WASM.
+    const flagIndex = this.cache.flagIndices.get(flagKey);
+    if (flagIndex === undefined) return this.flagNotFound(flagKey);
+
+    // The context, filtered to the flag's required keys when they are known,
+    // else in full; the core adds `$flagd` and a default targetingKey. Both
+    // serializers handle an empty or undefined context.
+    // A context that cannot be serialized (a cycle, a BigInt) or is over the
+    // size limit is an INVALID_CONTEXT result, not an exception.
+    const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
+    let contextJson: string;
+    try {
+      contextJson = requiredKeys
+        ? serializeFilteredContext(context, requiredKeys)
+        : serializeContext(context);
+    } catch (e) {
+      return invalidContext(`Context cannot be serialized: ${errorMessage(e)}`);
+    }
+    // JSON.stringify returns undefined for a context whose toJSON() does.
+    if (typeof contextJson !== "string") return invalidContext("Context cannot be serialized");
+    return this.evaluateBinary(flagIndex, contextJson);
+  }
+
+  /** Evaluate a boolean flag: the flag's value, or `defaultValue` with the reason and error code. */
+  evaluateBoolean(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: boolean): EvaluationResult<boolean> {
+    return this.typed(flagKey, context, defaultValue, "boolean", (v): v is boolean => typeof v === "boolean");
+  }
+
+  /** Evaluate a string flag. */
+  evaluateString(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: string): EvaluationResult<string> {
+    return this.typed(flagKey, context, defaultValue, "string", (v): v is string => typeof v === "string");
+  }
+
+  /** Evaluate a number flag (integer or float: JavaScript has one number type). */
+  evaluateNumber(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: number): EvaluationResult<number> {
+    return this.typed(flagKey, context, defaultValue, "number", (v): v is number => typeof v === "number" && Number.isFinite(v));
+  }
+
+  /** Evaluate an object flag: a JSON object (not an array), as a copy. */
+  evaluateObject<T extends Record<string, unknown> = Record<string, unknown>>(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: T): EvaluationResult<T> {
+    return this.typed(flagKey, context, defaultValue, "object", (v): v is T => v !== null && typeof v === "object" && !Array.isArray(v));
+  }
+
+  /**
+   * The typed details of a flag: a result that carries an error code, or has no
+   * value, returns the caller's default; a value of another type is a
+   * TYPE_MISMATCH with the flag's metadata.
+   */
+  private typed<T>(
+    flagKey: string,
+    context: Record<string, unknown> | undefined,
+    defaultValue: T,
+    type: string,
+    accepts: (value: unknown) => value is T,
+  ): EvaluationResult<T> {
+    const r = this.evaluateFlag(flagKey, context);
+    if (r.errorCode !== undefined) return { ...r, value: defaultValue };
+    if (r.value === null || r.value === undefined) {
+      const { variant: _v, ...rest } = r;
+      return { ...rest, value: defaultValue, reason: r.reason === "DISABLED" ? "DISABLED" : "DEFAULT" };
+    }
+    if (accepts(r.value)) return { ...r, value: r.value };
+    const { variant: _variant, ...rest } = r;
+    return {
+      ...rest,
+      value: defaultValue,
+      reason: "ERROR",
+      errorCode: "TYPE_MISMATCH",
+      errorMessage: `Flag value has incorrect type. Expected ${type}, got ${jsonType(r.value)}`,
+    };
+  }
+
+  /**
+   * The core's result for a flag the configuration doesn't have: ERROR with
+   * error code FLAG_NOT_FOUND and the flag-set metadata (without `$` keys), or, before the first
+   * configuration, its error for an evaluation without state.
+   */
+  private flagNotFound(flagKey: string): EvaluationResult {
+    if (!this.loaded) {
+      return {
+        value: null,
+        reason: "ERROR",
+        errorCode: "FLAG_NOT_FOUND",
+        errorMessage: "Flag state not initialized. Call update_state first.",
+      };
+    }
+    const result: EvaluationResult = {
+      value: null,
+      reason: "ERROR",
+      errorCode: "FLAG_NOT_FOUND",
+      errorMessage: `Flag '${flagKey}' not found in configuration`,
+    };
+    const md = this.cache.notFoundMetadata;
+    if (md !== undefined) result.flagMetadata = copyMetadata(md);
+    return result;
+  }
+
+  /**
+   * Evaluate by index with the binary result: one WASM call, no result
+   * memory. A code that doesn't fit the table (fetched with the same state,
+   * so not expected) is a GENERAL error.
+   *
+   * A trap returns a GENERAL error and replaces the instance; an instance
+   * whose memory grew past the recycle limit is replaced after the call.
+   */
+  private evaluateBinary(
+    flagIndex: number,
+    contextJson: string,
+  ): EvaluationResult {
+    // A context that doesn't fit is an INVALID_CONTEXT result, before any WASM call.
+    let contextLen: number;
+    try {
+      contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
+    } catch (e) {
+      return invalidContext(errorMessage(e));
+    }
+    const contextPtr = contextLen ? this.contextBuf.ptr : 0;
+    const wasm = this.wasm;
+    let result: EvaluationResult;
+    try {
+      const code = wasm.evaluate_by_index_bin(
+        flagIndex,
+        contextPtr,
+        contextLen,
+        this.timestamp(),
+      );
+      result = this.decode(flagIndex, code);
+    } catch (e) {
+      this.respawn();
+      return {
+        value: null,
+        reason: "ERROR",
+        errorCode: "GENERAL",
+        errorMessage: `Evaluation trapped: ${errorMessage(e)}`,
+      };
+    }
+    if (wasm.memory.buffer.byteLength > this.recycleAbove) this.respawn();
+    return result;
+  }
+
+  /** The current Unix time in seconds, as the export's i64 argument. */
+  private timestamp(): bigint {
+    const second = Math.floor(Date.now() / 1000);
+    if (second !== this.second) {
+      this.second = second;
+      this.secondBig = BigInt(second);
+    }
+    return this.secondBig;
+  }
+
+  /** The result of a binary code for the flag at `flagIndex`. */
+  private decode(flagIndex: number, code: number): EvaluationResult {
+    const flag = this.binaryTable[flagIndex];
+    const result =
+      flag && decodeBinaryResult(code, flag, this.readBinaryMessage);
+    return (
+      result ?? {
+        value: null,
+        reason: "ERROR",
+        errorCode: "GENERAL",
+        errorMessage: `Binary result 0x${(code >>> 0).toString(16)} does not fit the variant table`,
+      }
+    );
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) throw new Error("FlagEvaluator: evaluator is disposed");
+  }
+
+  /**
+   * Release pre-allocated WASM buffers. Idempotent: a second call does
+   * nothing. Every other method throws afterwards.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
+  }
+}
+
+/** The variant table of an instance's current state, from the `variant_table` export. */
+function fetchBinaryTable(wasm: WasmExports): BinaryFlag[] {
+  const [ptr, len] = unpackPtrLen(wasm.variant_table());
+  const json = readString(wasm.memory, ptr, len);
+  wasm.dealloc(ptr, len);
+  return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
+}
+
+function invalidContext(message: string): EvaluationResult {
+  return { value: null, reason: "ERROR", errorCode: "INVALID_CONTEXT", errorMessage: message };
+}
+
+function jsonType(v: unknown): string {
+  return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * A copy of a cached result the caller may modify: a new result object (with
+ * the JSON result's property order), an object or array value deep-copied,
+ * and a copy of the metadata. Primitive values (the common case) need no copy.
+ */
+function copyResult(cached: EvaluationResult): EvaluationResult {
+  let value = cached.value;
+  if (value !== null && typeof value === "object") value = cloneJson(value);
+  const result: EvaluationResult =
+    cached.variant === undefined
+      ? { value, reason: cached.reason }
+      : { value, variant: cached.variant, reason: cached.reason };
+  if (cached.errorCode !== undefined) result.errorCode = cached.errorCode;
+  if (cached.errorMessage !== undefined) result.errorMessage = cached.errorMessage;
+  if (cached.flagMetadata !== undefined) result.flagMetadata = copyMetadata(cached.flagMetadata);
+  return result;
+}
+
+/**
+ * A copy of flag metadata. Its values are primitives in a valid config; a
+ * nested value (permissive validation) is deep-copied.
+ */
+function copyMetadata(md: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...md };
+  for (const key in out) {
+    const v = out[key];
+    if (v !== null && typeof v === "object") out[key] = cloneJson(v);
+  }
+  return out;
+}
+
+/** Build a CacheSnapshot from the WASM update_state response. */
+function buildCacheSnapshot(result: UpdateStateResponse): CacheSnapshot {
+  const preEvaluated = new Map<string, EvaluationResult>();
+  if (result.preEvaluated) {
+    for (const [key, val] of Object.entries(result.preEvaluated)) {
+      preEvaluated.set(key, cloneJson(val) as EvaluationResult);
+    }
+  }
+
+  const requiredContextKeys = new Map<string, Set<string>>();
+  if (result.requiredContextKeys) {
+    for (const [key, keys] of Object.entries(result.requiredContextKeys)) {
+      requiredContextKeys.set(key, new Set(keys));
+    }
+  }
+
+  const flagIndices = new Map<string, number>();
+  if (result.flagIndices) {
+    for (const [key, idx] of Object.entries(result.flagIndices)) {
+      flagIndices.set(key, idx);
+    }
+  }
+
+  // The flag-set metadata without `$` keys; FLAG_NOT_FOUND carries it too
+  // (absent when empty).
+  const visible = Object.entries(result.flagSetMetadata ?? {}).filter(([key]) => !key.startsWith("$"));
+  const flagSetMetadata = Object.fromEntries(visible);
+  const notFoundMetadata = visible.length > 0 ? flagSetMetadata : undefined;
+  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, notFoundMetadata };
+}

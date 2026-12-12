@@ -55,6 +55,7 @@ evaluator.dispose();
 | Member | Description |
 |--------|-------------|
 | `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
+| `static fromModule(source: WebAssembly.Module \| BufferSource, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Create an evaluator from a precompiled module or the module's bytes, without `node:fs` (available from both entries; see [Edge runtimes](#edge-runtimes-cloudflare-workers)) |
 | `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result with the raw JSON value |
 | `evaluateBoolean` / `evaluateString` / `evaluateNumber` / `evaluateObject` `(flagKey, context, defaultValue): EvaluationResult<T>` | Typed details; `evaluateObject<T>` takes the default's type as `T`. `flagKey` must be a string (a `TypeError` otherwise). A value of another type (an array for `evaluateObject`, or a number JavaScript cannot represent, such as `1e999`) is `ERROR` / `TYPE_MISMATCH` with the default and the flag's metadata; an error result or a flag without a value returns `defaultValue`. JavaScript has one number type, so there is no integer method |
@@ -89,6 +90,29 @@ array values and metadata are copies), so callers may modify results.
 | `success` | `boolean` | Whether the configuration was loaded |
 | `error` | `string \| null` | The reason when `success` is `false`; `null` on success |
 | `changedFlags` | `string[]` | Flags added, removed or changed relative to the previous state; empty when `success` is `false` |
+
+## Edge runtimes (Cloudflare Workers)
+
+The `./edge` entry (`@openfeature/flagd-wasm-evaluator/edge`, `src/edge.ts`) imports no Node
+built-ins. It exports the same `FlagEvaluator` without `create(wasmPath)`; build it with
+`FlagEvaluator.fromModule(module)` from a precompiled `WebAssembly.Module`. Workers forbid
+compiling bytes at runtime, so import the `.wasm` file and let the runtime compile it:
+
+```typescript
+import { FlagEvaluator } from "@openfeature/flagd-wasm-evaluator/edge";
+import wasmModule from "./flagd_evaluator.wasm"; // a WebAssembly.Module under wrangler
+
+const evaluator = await FlagEvaluator.fromModule(wasmModule);
+evaluator.updateState(flagConfigJson);
+const result = evaluator.evaluateFlag("my-flag", { targetingKey: "user-1" });
+```
+
+Runtimes that allow compiling at runtime (Node, Deno, browsers) can also pass the module's bytes.
+
+- **Size:** the module is 3.9 MB raw, about 1.1 MB gzip, within Workers script limits.
+- **Memory:** an instance needs about 4.5 MiB plus ~4 KiB per flag, so the 128 MB isolate limit
+  holds roughly 10,000 flags per evaluator.
+- Create the evaluator once per isolate and reuse it across requests.
 
 ## Error Behaviour
 

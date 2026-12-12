@@ -5,6 +5,10 @@
   "description": "WASM-based feature flag evaluator for flagd",
   "type": "module",
   "main": "src/evaluator.ts",
+  "exports": {
+    ".": "./src/evaluator.ts",
+    "./edge": "./src/edge.ts"
+  },
   "scripts": {
     "test": "vitest run",
     "bench": "node --expose-gc --import tsx benchmarks/unified.bench.ts"
