@@ -195,31 +195,44 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 		return false, fmt.Errorf("eval_cached_bin call failed: %w", err)
 	}
 	if uint32(code) == binCacheMiss {
-		flagPtr, flagLen, err := inst.write(ctx, entry.payload)
-		if err != nil {
-			return false, fmt.Errorf("failed to write flag payload: %w", err)
+		var c uint32
+		if c, compiled, err = e.compileBin(ctx, inst, entry, contextPtr, contextLen, now); err != nil {
+			return false, err
 		}
-		code, err = inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen), now)
-		_, _ = inst.call(ctx, inst.deallocFn, uint64(flagPtr), uint64(flagLen))
-		if err != nil {
-			return false, fmt.Errorf("eval_compile_bin call failed: %w", err)
-		}
-		compiled = true
-		if (uint32(code)>>binErrorShift)&binFieldMask != 0 {
-			// An error result: the payload may not have compiled (nothing
-			// cached). Rare; ask the module rather than guess.
-			n, err := inst.call(ctx, inst.cacheLenFn)
-			if err != nil {
-				return false, fmt.Errorf("cache_len call failed: %w", err)
-			}
-			compiled = int(uint32(n)) > inst.cacheLen
-			inst.cacheLen = int(uint32(n))
-		} else {
-			inst.cacheLen++
-		}
+		code = uint64(c)
 	}
 	decodeBinaryOrError(ctx, inst, uint32(code), entry.bin, out)
 	return compiled, nil
+}
+
+// compileBin compiles a flag missing from the instance's compile cache and
+// evaluates it (eval_compile_bin): the result's code, and whether the cache
+// gained the flag.
+func (e *FlagEvaluator) compileBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, now uint64) (code uint32, compiled bool, err error) {
+	flagPtr, flagLen, err := inst.write(ctx, entry.payload)
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to write flag payload: %w", err)
+	}
+	c, err := inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen), now)
+	_, _ = inst.call(ctx, inst.deallocFn, uint64(flagPtr), uint64(flagLen))
+	if err != nil {
+		return 0, false, fmt.Errorf("eval_compile_bin call failed: %w", err)
+	}
+	code = uint32(c)
+	compiled = true
+	if (code>>binErrorShift)&binFieldMask != 0 {
+		// An error result: the payload may not have compiled (nothing
+		// cached). Rare; ask the module rather than guess.
+		n, err := inst.call(ctx, inst.cacheLenFn)
+		if err != nil {
+			return 0, false, fmt.Errorf("cache_len call failed: %w", err)
+		}
+		compiled = int(uint32(n)) > inst.cacheLen
+		inst.cacheLen = int(uint32(n))
+	} else {
+		inst.cacheLen++
+	}
+	return code, compiled, nil
 }
 
 // tidyCache gets an instance's compile cache ready for one more flag: it
