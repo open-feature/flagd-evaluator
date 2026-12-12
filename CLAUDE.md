@@ -12,7 +12,7 @@ flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces
 cargo build                                                              # dev build
 ./scripts/build-wasm.sh                                                  # WASM build (reproducible, remaps local paths)
 cargo test                                                               # all tests
-cargo fmt && cargo clippy -- -D warnings                                 # lint (required before commit)
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings  # lint (required before commit)
 cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py  # python bindings
 ```
 

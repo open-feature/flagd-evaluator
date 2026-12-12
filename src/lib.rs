@@ -209,7 +209,7 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// ```json
 /// {
 ///   "success": true|false,
-///   "error": null|"error message",
+///   "error": "error message",   // only when success is false
 ///   "changedFlags": ["flag1", "flag2", ...],
 ///   "preEvaluated": {"flagKey": {...}},
 ///   "requiredContextKeys": {"flagKey": ["key", ...]},
@@ -218,7 +218,7 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// }
 /// ```
 ///
-/// The cache fields are omitted when absent (for example on `success: false`).
+/// `error` and the cache fields are omitted when absent (`error` on success, the rest on `success: false`).
 /// The `changedFlags` array contains the keys of all flags that were:
 /// - Added (present in new config but not in old)
 /// - Removed (present in old config but not in new)
