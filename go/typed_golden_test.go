@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -152,7 +153,10 @@ func resolveTypedGolden(t *testing.T, e *evaluator.FlagEvaluator, line typedGold
 	case "object":
 		var m map[string]any
 		m, o.Variant, o.Reason, md, err = e.ResolveObjectValue(ctx, line.Flag, nil)
-		o.Value = numeric(t, m)
+		o.Value = map[string]any{}
+		if m != nil {
+			o.Value = numeric(t, m)
+		}
 	default:
 		t.Fatalf("unknown type %q", line.Type)
 	}
@@ -161,8 +165,28 @@ func resolveTypedGolden(t *testing.T, e *evaluator.FlagEvaluator, line typedGold
 	}
 	o.Metadata = numeric(t, md)
 	def := expectedValue(t, line.Type, line.Default)
+	// The adapter's own output, before the provider applies the default: no
+	// value (the zero value) and no variant when the default applies. The
+	// one documented exception is the variant on TYPE_MISMATCH, as in
+	// flagd/core.
+	noValue := func(what string) {
+		zero := reflect.ValueOf(o.Value).IsZero()
+		if m, isMap := o.Value.(map[string]any); isMap {
+			zero = len(m) == 0 // ResolveObjectValue's nil map, normalized above
+		}
+		if !zero {
+			t.Errorf("%s/%s: %s with value %#v, want the zero value", line.Flag, line.Type, what, o.Value)
+		}
+		if o.Variant != "" && !(err != nil && code(err) == evaluator.ErrorTypeMismatch) {
+			t.Errorf("%s/%s: %s with variant %q, want none", line.Flag, line.Type, what, o.Variant)
+		}
+	}
 	if err != nil {
-		code(err) // must be a *ResolutionError
+		var re *evaluator.ResolutionError
+		if !errors.As(err, &re) {
+			t.Errorf("%s/%s: error %v is not a *ResolutionError", line.Flag, line.Type, err)
+		}
+		noValue("error " + code(err))
 		o.ErrorCode = code(err)
 		o.Value, o.Variant = def, ""
 		if o.Reason != evaluator.ReasonError {
@@ -172,8 +196,10 @@ func resolveTypedGolden(t *testing.T, e *evaluator.FlagEvaluator, line typedGold
 	}
 	switch o.Reason {
 	case evaluator.ReasonDisabled:
+		noValue("DISABLED")
 		o.Value, o.Variant = def, ""
 	case evaluator.ReasonFallback:
+		noValue("FALLBACK")
 		o.Value, o.Variant, o.Reason = def, "", evaluator.ReasonDefault
 	case evaluator.ReasonDefault:
 		if o.Variant == "" {
