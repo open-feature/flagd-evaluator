@@ -50,6 +50,13 @@ func mib(b int64) string { return fmt.Sprintf("%.2f", float64(b)/(1<<20)) }
 
 // TestFootprint reports the per-instance memory at 100/1k/10k flags in both
 // modes (#277). Opt-in: FLAGD_FOOTPRINT=1 go test -run TestFootprint -v.
+//
+// Columns, in 64 KiB pages unless noted: base is a fresh instance; load is
+// the instance that loaded the configuration (stateful: the image every
+// instance is spawned from; compile-cache: the prepare_flags loader); pool
+// is the largest idle instance right after the load; warm is an instance
+// after evaluating every flag once; rss is the resident memory (MiB) per
+// instance spawned from the generation's image.
 func TestFootprint(t *testing.T) {
 	if os.Getenv("FLAGD_FOOTPRINT") == "" {
 		t.Skip("set FLAGD_FOOTPRINT=1 to measure the instance footprint")
@@ -62,35 +69,38 @@ func TestFootprint(t *testing.T) {
 		}
 		return out
 	}
+	maxPages := func(fps []footprint) uint32 {
+		var m uint32
+		for _, fp := range fps {
+			m = max(m, fp.Pages)
+		}
+		return m
+	}
 	evalCtx := map[string]interface{}{"targetingKey": "user-1", "tier": "premium", "email": "admin@x.io", "version": "2.3.0"}
-	fmt.Printf("mode           flags  base_pages  pages  MiB    image_MiB  image_nz_MiB  rss_per_inst_MiB\n")
+	fmt.Printf("%-13s %6s %5s %5s %5s %5s %8s\n", "mode", "flags", "base", "load", "pool", "warm", "rss_MiB")
 	for _, cc := range []bool{false, true} {
 		for _, n := range []int{100, 1000, 10000} {
-			e, err := NewFlagEvaluator(WithPermissiveValidation(), WithCompileCache(cc), WithPoolMin(1), WithPoolMax(1))
+			e, err := NewFlagEvaluator(WithPermissiveValidation(), WithCompileCache(cc), WithPoolMin(1), WithPoolMax(4))
 			if err != nil {
 				t.Fatal(err)
 			}
-			base := e.ImageFootprint()
+			base := e.ImageFootprint().Pages
 			if r := e.UpdateState(footprintConfig(n)); !r.Success {
 				t.Fatalf("update failed: %+v", r.Error)
 			}
-			mode := "stateful"
-			var pages uint32
-			var fp footprint
+			mode, load := "stateful", e.ImageFootprint().Pages
 			if cc {
-				mode = "compile-cache"
-				// A pool instance with every flag compiled (warm cache).
-				if err := e.EvaluateOnEveryInstance(keys(n), evalCtx); err != nil {
-					t.Fatal(err)
-				}
-				idle := e.IdleFootprints()
-				fp = idle[0]
-				pages = max(fp.Pages, e.RecyclePages())
-			} else {
-				fp = e.ImageFootprint()
-				pages = fp.Pages
+				mode, load = "compile-cache", e.RecyclePages()
 			}
-			// Resident memory of instances spawned from the generation's image.
+			pool := maxPages(e.IdleFootprints())
+			// Every idle instance evaluates every flag once (warm cache).
+			if err := e.EvaluateOnEveryInstance(keys(n), evalCtx); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range keys(n) {
+				e.EvaluateFlag(k, evalCtx)
+			}
+			warm := maxPages(e.IdleFootprints())
 			runtime.GC()
 			debug.FreeOSMemory()
 			before := rssBytes()
@@ -100,9 +110,7 @@ func TestFootprint(t *testing.T) {
 			}
 			after := rssBytes()
 			closeAll()
-			fmt.Printf("%-13s %6d  %10d  %5d  %5s  %9s  %12s  %16s\n", mode, n, base.Pages, pages,
-				mib(int64(pages)*wasmPageSize), mib(int64(fp.ImageBytes)), mib(int64(fp.NonZeroPages)*4096),
-				mib((after-before)/spawn))
+			fmt.Printf("%-13s %6d %5d %5d %5d %5d %8s\n", mode, n, base, load, pool, warm, mib((after-before)/spawn))
 			e.Close()
 		}
 	}
