@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -92,6 +93,8 @@ type instancePool struct {
 	next    atomic.Uint32                   // scan start, spreads scans over the instances
 	waiting atomic.Int32                    // getters in the blocking path
 	handoff chan *wasmInstance              // instances for blocked getters
+	done    chan struct{}                   // closed by close: blocked getters give up
+	closing sync.Once
 
 	lastSweep atomic.Int64 // last idle sweep, in now() nanoseconds
 }
@@ -114,6 +117,7 @@ func newInstancePool(src instanceSource, cfg poolConfig, initial []*wasmInstance
 		idleTimeout: max(int64(cfg.idleTimeout), 0),
 		now:         cfg.now,
 		handoff:     make(chan *wasmInstance, cfg.max),
+		done:        make(chan struct{}),
 	}
 	list := append([]*wasmInstance(nil), initial...)
 	p.all.Store(&list)
@@ -191,13 +195,21 @@ func (p *instancePool) take() (*wasmInstance, error) {
 	}
 	for {
 		if int(p.size.Load()) >= p.max {
-			return <-p.handoff, nil
+			select {
+			case inst := <-p.handoff:
+				return inst, nil
+			case <-p.done:
+				return nil, errPoolClosed
+			}
 		}
 		t := time.NewTimer(growAfter)
 		select {
 		case inst := <-p.handoff:
 			t.Stop()
 			return inst, nil
+		case <-p.done:
+			t.Stop()
+			return nil, errPoolClosed
 		case <-t.C:
 		}
 		// Sustained contention: grow, unless another getter took the last
@@ -440,6 +452,16 @@ func (p *instancePool) fill() error {
 		p.put(inst)
 	}
 	return nil
+}
+
+// errPoolClosed is get's error after close.
+var errPoolClosed = errors.New("evaluator is closed")
+
+// close wakes the getters blocked waiting for an instance: they fail with
+// errPoolClosed instead of waiting for an instance that may never come back.
+// Idempotent.
+func (p *instancePool) close() {
+	p.closing.Do(func() { close(p.done) })
 }
 
 // takeIdle checks out every idle instance (diagnostics and Close).

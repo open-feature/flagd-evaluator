@@ -103,8 +103,11 @@ type FlagEvaluator struct {
 	// UpdateState, which starts a new generation.
 	cache atomic.Pointer[cacheSnapshot]
 
-	// Serializes UpdateState calls
+	// Serializes UpdateState calls, and Close with them
 	updateMu sync.Mutex
+
+	// Set by Close: evaluations and updates fail as results from then on.
+	closed atomic.Bool
 
 	// Generation counter — incremented on each UpdateState
 	generation atomic.Uint64
@@ -204,14 +207,28 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 	return 0
 }
 
-// Close releases all resources associated with the evaluator. Instances in
-// use are closed with the runtime.
+// Close releases all resources associated with the evaluator. It is
+// idempotent: later calls do nothing and return nil. It waits for a running
+// UpdateState. Afterwards every evaluation, also of a flag answered on the
+// host, is an ERROR/GENERAL result with an "evaluator is closed" message, and
+// every UpdateState returns Success false with that message. An evaluation
+// already running finishes, or fails as a GENERAL result when its instance is
+// closed under it; one waiting for an instance stops waiting.
 func (e *FlagEvaluator) Close() error {
+	e.updateMu.Lock()
+	defer e.updateMu.Unlock()
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	e.pool.close()
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
 	return e.rt.Close(e.ctx)
 }
+
+// errClosedMessage is the error message of evaluations and updates after Close.
+const errClosedMessage = "evaluator is closed"
 
 // UpdateState validates and applies a flag configuration and returns the
 // keys of the flags that changed. It never fails: a rejected configuration
@@ -229,6 +246,9 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (res *UpdateStateResult) 
 		}
 	}()
 
+	if e.closed.Load() {
+		return failedUpdate(errClosedMessage)
+	}
 	if len(configJSON) > maxConfigSize {
 		return failedUpdate(fmt.Sprintf("configuration of %d bytes exceeds the maximum of %d bytes", len(configJSON), maxConfigSize))
 	}

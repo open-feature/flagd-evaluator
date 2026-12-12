@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func newTestEvaluator(t *testing.T) *FlagEvaluator {
@@ -851,5 +854,84 @@ func TestSetValidationModeStatus(t *testing.T) {
 	}
 	if err := setValidationMode(e.ctx, fn, 2); err == nil {
 		t.Error("mode 2: no error, want an invalid mode error")
+	}
+}
+
+// Close is idempotent; afterwards every evaluation, also of flags answered on
+// the host, is an ERROR/GENERAL result and every update a rejected one, in
+// both modes (wrapper API contract, Lifecycle).
+func TestCloseSemantics(t *testing.T) {
+	const config = `{"metadata": {"flagSetId": "set"}, "flags": {
+		"static": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false}},
+		"off": {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}},
+		"targeted": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+			"targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", null]}}
+	}}`
+	for _, cache := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compileCache=%v", cache), func(t *testing.T) {
+			e, err := NewFlagEvaluator(WithCompileCache(cache))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := e.UpdateState(config); !r.Success {
+				t.Fatal(r.Error)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatalf("second Close: %v", err)
+			}
+			ctx := map[string]interface{}{"tier": "gold"}
+			for _, key := range []string{"static", "off", "targeted", "missing"} {
+				r := e.EvaluateFlag(key, ctx)
+				if r.Reason != ReasonError || r.ErrorCode != ErrorGeneral || !strings.Contains(r.ErrorMessage, "closed") || r.Variant != "" {
+					t.Errorf("%s after Close: %+v", key, r)
+				}
+				var re *ResolutionError
+				if _, _, reason, md, err := e.ResolveBooleanValue(context.Background(), key, ctx); !errors.As(err, &re) ||
+					re.ErrorCode() != ErrorGeneral || reason != ReasonError || md == nil {
+					t.Errorf("%s: flagd-api after Close: %q %v %v", key, reason, md, err)
+				}
+			}
+			if r := e.UpdateState(config); r.Success || !strings.Contains(r.Error, "closed") || r.ChangedFlags == nil {
+				t.Errorf("UpdateState after Close: %+v", r)
+			}
+			if err := e.SetFlags(config); err == nil {
+				t.Error("SetFlags after Close: no error")
+			}
+		})
+	}
+}
+
+// A getter waiting for an instance stops waiting when the evaluator closes.
+func TestCloseWakesWaitingEvaluation(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := e.UpdateState(`{"flags": {"t": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+		"targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", null]}}}}`); !r.Success {
+		t.Fatal(r.Error)
+	}
+	held := e.pool.takeIdle() // every instance busy
+	done := make(chan *EvaluationResult, 1)
+	go func() { done <- e.EvaluateFlag("t", map[string]interface{}{"tier": "gold"}) }()
+	for e.pool.waiting.Load() == 0 {
+		runtime.Gosched()
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-done:
+		if r.ErrorCode != ErrorGeneral || !strings.Contains(r.ErrorMessage, "closed") {
+			t.Fatalf("waiting evaluation: %+v", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("evaluation still blocked after Close")
+	}
+	for _, inst := range held {
+		e.pool.put(inst)
 	}
 }

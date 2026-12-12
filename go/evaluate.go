@@ -34,6 +34,10 @@ func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{})
 // snap is the snapshot the result was answered from. Every failure is an
 // ERROR result (errorResult).
 func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, snap *cacheSnapshot) {
+	if e.closed.Load() {
+		return errorResult(out, ErrorGeneral, errClosedMessage), nil, e.cache.Load()
+	}
+
 	// Load caches atomically (lock-free)
 	snap = e.cache.Load()
 
