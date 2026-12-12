@@ -78,6 +78,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
 | `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
+| `forget_cached` | `(hashes_ptr, hashes_len) -> u32` | Compile cache: drop the compiled flags of the given hashes (little-endian `u64`s), return how many were cached |
 | `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
 
 Wrappers evaluate only through these exports. The Rust API (`FlagEvaluator::evaluate_flag` and
@@ -245,6 +246,18 @@ targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a
 impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
 filled on first use; the wrappers clear it with `clear_cache` after a configuration change and
 bound its size.
+
+**Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
+selectors) uses the same exports without `update_state`: `PrepareFlags` runs `prepare_flags` and
+returns one opaque value per flag (hash, payload, variant table, pre-evaluated result, required
+context keys) that the host keeps with its flag record. The evaluator keeps no table of them.
+Static, disabled and context-independent flags are answered from the value without WASM; a
+targeting flag is evaluated by hash, compiled from the value's payload on a miss. The payload
+holds the flag key, so `$flagd.flagKey` and the default `fractional` seed are the real key's.
+The host evicts entries it no longer references with `Forget` (only old values that aren't `Same`
+as their replacement), which logs the hashes. Each instance applies the log on its next use:
+`forget_cached` through its context buffer, so catching up allocates nothing in the instance, or
+`clear_cache` when it is behind the bounded log or the backlog is larger than its cache.
 
 `eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` return the same code
 layout and use the same message export. `eval_cached_bin` returns `CACHE_MISS` when `hash` isn't

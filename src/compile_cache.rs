@@ -12,6 +12,8 @@
 //! - [`eval_cached_bin`]: evaluates a cached flag, or reports a miss.
 //! - [`eval_compile_bin`]: compiles a payload, caches it, evaluates it.
 //! - [`clear_cache`]: drops every cached flag (on configuration change).
+//! - [`forget`]: drops the cached flags of the given hashes (a host that keeps
+//!   prepared flags itself evicts the ones it no longer references).
 //!
 //! The hash covers everything evaluation reads, so a stale hit is impossible.
 
@@ -326,6 +328,18 @@ pub fn clear_cache() -> usize {
         let n = c.flags.len();
         c.flags = HashMap::new();
         n
+    })
+}
+
+/// Drops the cached flags of `hashes` (hashes not cached are ignored);
+/// returns how many were dropped.
+pub fn forget(hashes: impl IntoIterator<Item = u64>) -> usize {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        hashes
+            .into_iter()
+            .filter(|h| c.flags.remove(h).is_some())
+            .count()
     })
 }
 

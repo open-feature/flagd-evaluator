@@ -73,6 +73,7 @@ const callStackSize = 8
 // instance trapped: its memory may be mid-operation, so the pool retires it. Unlike api.Function.Call it does
 // not allocate. The instance must be exclusively held by the caller.
 func (inst *wasmInstance) call(ctx context.Context, fn api.Function, params ...uint64) (uint64, error) {
+	inst.calls++
 	stack := inst.stack[:]
 	copy(stack, params)
 	if err := fn.CallWithStack(ctx, stack); err != nil {

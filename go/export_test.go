@@ -4,8 +4,8 @@ import "encoding/json"
 
 // Test helpers. Call them only while no evaluation is running.
 
-// CompileCacheLen reports the summed cache sizes of the idle instances
-// (test helper).
+// CompileCacheLen reports the summed cache sizes of the idle instances,
+// UpdateState's and prepared flags' entries alike (test helper).
 func (e *FlagEvaluator) CompileCacheLen() int {
 	total := 0
 	for _, inst := range e.pool.takeIdle() {

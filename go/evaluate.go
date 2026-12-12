@@ -98,28 +98,9 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// A trapped instance is retired here, never pooled.
 	defer func() { e.pool.put(inst) }()
 
-	// Serialize the context into the instance's reusable scratch buffer:
-	// filtered to the flag's required keys when they are known, else in full.
-	// An empty context is sent as none. The module adds $flagd (replacing a
-	// caller's) and targetingKey ("" when absent). A value JSON cannot
-	// represent, and a context over the limit (measured on what is sent),
-	// is INVALID_CONTEXT, without calling the module.
-	var contextBytes []byte
-	if len(ctx) > 0 {
-		var cerr error
-		if plan, filtered := snap.requiredCtxKey[flagKey]; filtered {
-			contextBytes, cerr = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
-		} else {
-			contextBytes, cerr = appendFullContext(inst.ctxScratch[:0], ctx)
-		}
-		inst.keepScratch(contextBytes)
-		if cerr != nil {
-			return errorResult(snap, out, ErrorInvalidContext, "evaluation context cannot be serialized: "+cerr.Error()), snap.notFound, snap
-		}
-		if len(contextBytes) > maxContextSize {
-			return errorResult(snap, out, ErrorInvalidContext,
-				"evaluation context of "+strconv.Itoa(len(contextBytes))+" bytes exceeds the maximum of "+strconv.Itoa(maxContextSize)+" bytes"), snap.notFound, snap
-		}
+	contextBytes, cerr := serializeContext(inst, ctx, snap.requiredCtxKey[flagKey])
+	if cerr != "" {
+		return errorResult(snap, out, ErrorInvalidContext, cerr), snap.notFound, snap
 	}
 
 	if out == nil {
@@ -140,6 +121,34 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		return errorResult(snap, out, ErrorGeneral, err.Error()), snap.notFound, snap
 	}
 	return out, nil, snap
+}
+
+// serializeContext serializes ctx into the instance's reusable scratch
+// buffer: filtered to the flag's required keys when they are known (plan
+// non-nil), else in full. An empty context is sent as none. The module adds
+// $flagd (replacing a caller's) and targetingKey ("" when absent). A value
+// JSON cannot represent, and a context over the limit (measured on what is
+// sent), return the INVALID_CONTEXT message instead, without calling the
+// module.
+func serializeContext(inst *wasmInstance, ctx map[string]interface{}, plan *contextPlan) ([]byte, string) {
+	if len(ctx) == 0 {
+		return nil, ""
+	}
+	var contextBytes []byte
+	var err error
+	if plan != nil {
+		contextBytes, err = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
+	} else {
+		contextBytes, err = appendFullContext(inst.ctxScratch[:0], ctx)
+	}
+	inst.keepScratch(contextBytes)
+	if err != nil {
+		return nil, "evaluation context cannot be serialized: " + err.Error()
+	}
+	if len(contextBytes) > maxContextSize {
+		return nil, "evaluation context of " + strconv.Itoa(len(contextBytes)) + " bytes exceeds the maximum of " + strconv.Itoa(maxContextSize) + " bytes"
+	}
+	return contextBytes, ""
 }
 
 // errorResult writes an ERROR result with the given code and message to out

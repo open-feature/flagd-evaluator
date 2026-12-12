@@ -1,7 +1,7 @@
 //! Spike: per-instance compile cache matches the stateful evaluator.
 use flagd_evaluator::binary_result::{self, VariantTableEntry};
 use flagd_evaluator::compile_cache::{
-    cache_len, clear_cache, eval_cached_bin, eval_compile_bin, prepare_flags,
+    cache_len, clear_cache, eval_cached_bin, eval_compile_bin, forget, prepare_flags,
 };
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
 use serde_json::{json, Map, Value};
@@ -213,4 +213,28 @@ fn prepare_flags_payload_and_hash_are_pinned() {
     );
     assert_eq!(flag.hash, 11987786144402723181);
     assert_eq!(prepared.hashes.unwrap()["pinned"], "cebbdc0c42dd50f3");
+}
+
+#[test]
+fn forget_drops_only_the_given_hashes() {
+    let prepared = prepare_flags(CONFIG, ValidationMode::Permissive);
+    let cache_flags = prepared.cache_flags.unwrap();
+    clear_cache();
+    for pf in cache_flags.values() {
+        eval_compile_bin(pf.hash, &pf.payload, "{}", TS);
+    }
+    assert_eq!(cache_len(), cache_flags.len());
+    let mut flags = cache_flags.values();
+    let gone = flags.next().unwrap();
+    // A hash that is not cached and a repeated one count once.
+    assert_eq!(forget([gone.hash, gone.hash, 0xdead_beef]), 1);
+    assert_eq!(cache_len(), cache_flags.len() - 1);
+    assert!(eval_cached_bin(gone.hash, "{}", TS).is_none());
+    for pf in flags {
+        assert!(eval_cached_bin(pf.hash, "{}", TS).is_some());
+    }
+    // A forgotten flag compiles again from its payload.
+    eval_compile_bin(gone.hash, &gone.payload, "{}", TS);
+    assert!(eval_cached_bin(gone.hash, "{}", TS).is_some());
+    clear_cache();
 }
