@@ -1060,11 +1060,10 @@ fn test_memory_consecutive_allocations() {
 
 #[test]
 fn test_empty_variants_map() {
-    use serde_json::json;
-
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
 
-    // Empty variants map - should use default handling
+    // An empty variants map cannot hold the default variant: the configuration
+    // is rejected (#278).
     let config = r#"{
         "flags": {
             "emptyVariants": {
@@ -1075,12 +1074,12 @@ fn test_empty_variants_map() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
-    let result = evaluator.evaluate_flag("emptyVariants", json!({}));
-    // Should return an error since variant doesn't exist
-    assert!(result.error_code.is_some());
+    let response = evaluator.update_state(config).unwrap();
+    assert!(!response.success);
+    assert!(response
+        .error
+        .unwrap_or_default()
+        .contains("defaultVariant 'default' is not one of its variants"));
 }
 
 #[test]
@@ -2011,8 +2010,14 @@ mod config_acceptance {
     }
 
     /// A rejected update leaves the loaded configuration serving.
-    fn assert_rejected(config: &str, message: &str) {
+    fn assert_rejected(config: &str, message: &'static str) {
+        assert_rejected_with(config, |_| message);
+    }
+
+    /// [`assert_rejected`] with the expected error message per mode.
+    fn assert_rejected_with(config: &str, message: impl Fn(ValidationMode) -> &'static str) {
         for mode in MODES {
+            let message = message(mode);
             let mut ev = FlagEvaluator::new(mode);
             assert!(ev.update_state(VALID).unwrap().success);
             let response = ev.update_state(config).unwrap();
@@ -2036,10 +2041,32 @@ mod config_acceptance {
 
     #[test]
     fn an_array_flag_without_a_key_is_rejected() {
-        assert_rejected(
+        // Strict mode stops at the schema (`flagsArray` requires `key`);
+        // permissive mode at the parser.
+        assert_rejected_with(
             r#"{"flags": [{"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}]}"#,
-            "",
+            |mode| match mode {
+                ValidationMode::Strict => "validation failed",
+                ValidationMode::Permissive => "flags[0]: missing or invalid 'key'",
+            },
         );
+    }
+
+    #[test]
+    fn an_empty_default_variant_means_no_default_in_both_modes() {
+        // flagd/core skips an empty defaultVariant; the core evaluates it as
+        // "no default variant" (code default), so it is not rejected.
+        let config = r#"{"flags": {
+            "f": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": ""}
+        }}"#;
+        for mode in MODES {
+            let mut ev = FlagEvaluator::new(mode);
+            let response = ev.update_state(config).unwrap();
+            assert!(response.success, "{mode:?}: {:?}", response.error);
+            let result = ev.evaluate_flag("f", json!({}));
+            assert!(result.error_code.is_none(), "{mode:?}: {result:?}");
+            assert_eq!(result.variant, None, "{mode:?}");
+        }
     }
 
     #[test]

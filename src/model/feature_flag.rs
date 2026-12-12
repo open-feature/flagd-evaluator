@@ -282,7 +282,9 @@ impl ParsingResult {
         // flag-definitions: a string `defaultVariant` "must match the name of
         // one of the variants". Like flagd/core and the JS provider, an invalid
         // one rejects the whole configuration, in both validation modes (#278).
-        if let Some(default_variant) = &flag.default_variant {
+        // An empty one means "no default variant" (code default), as in flagd/core
+        // and the evaluation paths, so it is not checked.
+        if let Some(default_variant) = flag.default_variant.as_deref().filter(|d| !d.is_empty()) {
             if !flag.variants.contains_key(default_variant) {
                 return Err(format!(
                     "flag '{}': defaultVariant '{}' is not one of its variants",
@@ -748,10 +750,11 @@ mod tests {
             err.contains("flag 'bad': defaultVariant 'nope' is not one of its variants"),
             "{err}"
         );
-        // Absent or null defaultVariant stays valid.
+        // Absent, null or empty defaultVariant stays valid ("no default variant").
         let ok = r#"{"flags": {
             "a": {"state": "ENABLED", "variants": {"on": true}},
-            "b": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": null}
+            "b": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": null},
+            "c": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": ""}
         }}"#;
         assert!(ParsingResult::parse(ok).is_ok());
     }

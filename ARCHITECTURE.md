@@ -415,7 +415,8 @@ configurations to providers as they are). In both modes:
   configuration: one configuration holds one flag per key;
 - a string `defaultVariant` that is not one of the flag's `variants` rejects the configuration
   (flag-definitions: it "must match the name of one of the variants"), as flagd/core and the JS
-  provider do. An absent or `null` `defaultVariant` is valid.
+  provider do. An absent, `null` or empty (`""`) `defaultVariant` is valid: it means no default
+  variant (the code default), as in flagd/core.
 
 A rejected configuration leaves the loaded state serving
 ([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
