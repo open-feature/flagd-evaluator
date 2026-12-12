@@ -125,7 +125,15 @@ public sealed partial class FlagEvaluator
 
         snap.ContextFilters.TryGetValue(flagKey, out var filter);
         // Serialized before the take, so the instance isn't held while the context is built.
-        var contextBytes = SerializeContext(filter, context);
+        ReadOnlySpan<byte> contextBytes;
+        try
+        {
+            contextBytes = SerializeContext(filter, context);
+        }
+        catch (ContextException e)
+        {
+            return InvalidContext(e.Message);
+        }
         var call = new CachedCall(this, snap, entry);
         return RunOnPooledInstance(ref call, contextBytes);
     }

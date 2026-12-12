@@ -47,15 +47,16 @@ public class BoundaryTests
         var result = ev.EvaluateFlag("targeted", huge);
         result.IsError.Should().BeTrue();
         result.Reason.Should().Be("ERROR");
-        result.ErrorCode.Should().Be("GENERAL");
-        result.ErrorMessage.Should().Match("Evaluation failed: Context size * exceeds the maximum of 1048576 bytes");
+        result.ErrorCode.Should().Be("INVALID_CONTEXT");
+        result.ErrorMessage.Should().Match("Context size * exceeds the maximum of 1048576 bytes");
 
         // The typed methods promise defaultValue on error, an oversized context included.
-        ev.EvaluateBool("targeted", huge, true).Should().BeTrue();
-        ev.EvaluateBool("targeted", huge, false).Should().BeFalse();
-        ev.EvaluateString("targeted", huge, "dflt").Should().Be("dflt");
-        ev.EvaluateInt("targeted", huge, 7).Should().Be(7);
-        ev.EvaluateDouble("targeted", huge, 1.5).Should().Be(1.5);
+        ev.EvaluateBoolean("targeted", huge, true).Value.Should().BeTrue();
+        ev.EvaluateBoolean("targeted", huge, false).Value.Should().BeFalse();
+        ev.EvaluateString("targeted", huge, "dflt").Value.Should().Be("dflt");
+        ev.EvaluateInteger("targeted", huge, 7).Value.Should().Be(7);
+        ev.EvaluateDouble("targeted", huge, 1.5).Value.Should().Be(1.5);
+        ev.EvaluateBoolean("targeted", huge, true).ErrorCode.Should().Be("INVALID_CONTEXT");
 
         // The instance went back to the pool (pool size 1) and its buffers are intact.
         ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
@@ -76,7 +77,7 @@ public class BoundaryTests
         result.IsError.Should().BeTrue();
         result.ErrorCode.Should().Be("GENERAL");
         result.ErrorMessage.Should().Be("Evaluation failed: Invalid binary evaluation result 80000001");
-        ev.EvaluateBool("targeted", new() { ["role"] = "admin" }, false).Should().BeFalse();
+        ev.EvaluateBoolean("targeted", new() { ["role"] = "admin" }, false).Value.Should().BeFalse();
 
         // Not a trap: the only instance is back in the pool, not retired.
         ev.BeforeEvaluate = null;
@@ -97,7 +98,7 @@ public class BoundaryTests
         update.Error.Should().Contain("exceeds max");
 
         ev.EvaluateFlag("targeted", new() { ["role"] = "admin" }).Variant.Should().Be("granted");
-        ev.EvaluateBool("simple", null, false).Should().BeTrue();
+        ev.EvaluateBoolean("simple", null, false).Value.Should().BeTrue();
     }
 
     [Theory]

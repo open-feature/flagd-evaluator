@@ -67,7 +67,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
     };
 
     private static string Outcome(EvaluationResult r) =>
-        $"{r.Reason}/{r.ErrorCode ?? "-"}/{(r.Variant.Length > 0 ? "variant" : "no variant")}";
+        $"{r.Reason}/{r.ErrorCode ?? "-"}/{(!string.IsNullOrEmpty(r.Variant) ? "variant" : "no variant")}";
 
     private static FlagEvaluator New(bool cache, bool spawnedOnly = false) => new(new FlagEvaluatorOptions
     {
@@ -144,7 +144,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
                     .Select(r => JsonSerializer.Deserialize<EvaluationResult>(r.GetRawText())!)
                     .Select(r =>
                     {
-                        if (r.Variant.Length == 0)
+                        if (string.IsNullOrEmpty(r.Variant))
                             r.Reason = BinaryResult.ReportedReason(r.Reason);
                         return r;
                     })
@@ -318,7 +318,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
         // A null variant without a default: base FALLBACK, rule reason.
         r = BinaryResult.Decode(BinaryResult.NoVariant | (5 << 24) | BinaryResult.HasMessage, entry,
             () => "{\"reason\":\"OFF_BY_POLICY\"}");
-        r.Variant.Should().BeEmpty();
+        r.Variant.Should().BeNull();
         r.Reason.Should().Be("OFF_BY_POLICY");
 
         // Metadata only: the base reason, the core's FALLBACK reported as DEFAULT.
@@ -335,7 +335,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
         // An error keeps its message.
         r = BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (4 << 27) | BinaryResult.HasMessage, entry, () => "boom");
         r.ErrorMessage.Should().Be("boom");
-        r.FlagMetadata.Should().BeNull();
+        r.FlagMetadata.Should().BeEmpty();
 
         var bad = () => BinaryResult.Decode(1 | (2 << 24) | BinaryResult.HasMessage, entry, () => "nope");
         bad.Should().Throw<EvaluatorException>();
@@ -353,7 +353,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
         var r = BinaryResult.Decode(BinaryResult.NoVariant | (3 << 24), entry, noMessage);
         r.Reason.Should().Be("DISABLED");
         r.Value.Should().BeNull();
-        r.Variant.Should().BeEmpty();
+        r.Variant.Should().BeNull();
         r.ErrorCode.Should().BeNull();
         r.ErrorMessage.Should().BeNull();
         r.IsError.Should().BeFalse();
@@ -365,7 +365,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
         r.Reason.Should().Be("ERROR");
         r.ErrorCode.Should().Be("INVALID_CONTEXT");
         r.ErrorMessage.Should().Be("too big");
-        r.FlagMetadata.Should().BeNull();
+        r.FlagMetadata.Should().BeEmpty();
 
         var unassigned = () => BinaryResult.Decode(BinaryResult.NoVariant | (4 << 24) | (6 << 27), entry, noMessage);
         unassigned.Should().Throw<EvaluatorException>();
