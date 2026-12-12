@@ -15,6 +15,11 @@ internal sealed class WasmInstance : IDisposable
     internal const int MaxContextSize = 1024 * 1024;       // 1MB
     internal const int MaxConfigSize  = 100 * 1024 * 1024; // 100MB
 
+    // The context buffer an instance starts with. It grows on demand up to MaxContextSize, and
+    // only on the instance that needs it: a buffer of MaxContextSize took 16 of an idle
+    // instance's 44 memory pages (#277).
+    internal const int InitialContextBufferSize = 16 * 1024;
+
     private readonly Store _store;
     private readonly Instance _instance;
     private readonly Memory _memory;
@@ -36,8 +41,9 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
 
-    // Pre-allocated context buffer in WASM linear memory (part of every snapshot)
+    // Context buffer in WASM linear memory (part of every snapshot; see WriteContext)
     internal int ContextBufferPtr { get; private set; }
+    internal int ContextBufferSize { get; private set; }
 
     // Compile-cache mode: the snapshot generation this instance's cache belongs to, and how many
     // flags it has compiled since its last clear. Only touched while the instance is checked out.
@@ -52,7 +58,8 @@ internal sealed class WasmInstance : IDisposable
     internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache)
     {
         var inst = new WasmInstance(runtime, compileCache);
-        inst.ContextBufferPtr = inst._alloc(MaxContextSize);
+        inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
+        inst.ContextBufferSize = InitialContextBufferSize;
         try
         {
             inst.SetValidationMode(permissiveValidation ? 1 : 0);
@@ -107,6 +114,7 @@ internal sealed class WasmInstance : IDisposable
             throw;
         }
         inst.ContextBufferPtr = snapshot.ContextBufferPtr;
+        inst.ContextBufferSize = snapshot.ContextBufferSize;
         inst.Origin = snapshot;
         inst.Spawned = true;
         return inst;
@@ -127,7 +135,7 @@ internal sealed class WasmInstance : IDisposable
             throw new EvaluatorException($"WASM memory of {length} bytes is too large to snapshot");
         var span = _memory.GetSpan(0, (int)length);
         int used = Math.Max(span.LastIndexOfAnyExcept((byte)0) + 1, (int)Math.Min(length, _initialMemoryBytes));
-        var snapshot = new Snapshot(generation, span[..used].ToArray(), _memory.GetSize(), ContextBufferPtr, state);
+        var snapshot = new Snapshot(generation, span[..used].ToArray(), _memory.GetSize(), ContextBufferPtr, ContextBufferSize, state);
         Origin = snapshot;
         Spawned = false; // its state is its own now, not a copy
         return snapshot;
@@ -343,8 +351,9 @@ internal sealed class WasmInstance : IDisposable
     internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;
 
     /// <summary>
-    /// Copies the serialized context into the pre-allocated context buffer. An empty context is
-    /// passed as (0, 0). Throws, before writing anything, when it does not fit the buffer.
+    /// Copies the serialized context into the instance's context buffer, growing it first when
+    /// the context does not fit. An empty context is passed as (0, 0). Throws, before writing
+    /// anything, when it exceeds <see cref="MaxContextSize"/>.
     /// </summary>
     private (int Ptr, int Len) WriteContext(ReadOnlySpan<byte> context)
     {
@@ -352,8 +361,26 @@ internal sealed class WasmInstance : IDisposable
             return (0, 0);
         if (context.Length > MaxContextSize)
             throw new ContextException($"Context size {context.Length} bytes exceeds the maximum of {MaxContextSize} bytes");
+        if (context.Length > ContextBufferSize)
+            GrowContextBuffer(context.Length);
         context.CopyTo(_memory.GetSpan(ContextBufferPtr, context.Length));
         return (ContextBufferPtr, context.Length);
+    }
+
+    /// <summary>
+    /// Replaces the context buffer with one of at least <paramref name="needed"/> bytes (doubling,
+    /// at most <see cref="MaxContextSize"/>). The instance keeps it: its memory would not shrink
+    /// after a temporary buffer either.
+    /// </summary>
+    private void GrowContextBuffer(int needed)
+    {
+        int size = Math.Min(Math.Max(needed, 2 * ContextBufferSize), MaxContextSize);
+        int ptr = _alloc(size);
+        if (ptr == 0)
+            throw new EvaluatorException($"Failed to grow the context buffer to {size} bytes");
+        _dealloc(ContextBufferPtr, ContextBufferSize);
+        ContextBufferPtr = ptr;
+        ContextBufferSize = size;
     }
 
     private void WriteBytes(int ptr, byte[] data)
