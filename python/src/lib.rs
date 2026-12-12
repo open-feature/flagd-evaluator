@@ -7,7 +7,8 @@ use ::flagd_evaluator::{
     as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason, ValidationMode,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::IntoPyObjectExt;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +19,150 @@ fn report_fallback_as_default(mut result: EvaluationResult) -> EvaluationResult 
         result.reason = ResolutionReason::Default;
     }
     result
+}
+
+/// The type a typed method asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum ExpectedType {
+    Boolean,
+    String,
+    Integer,
+    Float,
+    Object,
+}
+
+impl ExpectedType {
+    fn name(self) -> &'static str {
+        match self {
+            ExpectedType::Boolean => "boolean",
+            ExpectedType::String => "string",
+            ExpectedType::Integer => "integer",
+            ExpectedType::Float => "float",
+            ExpectedType::Object => "object",
+        }
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn error_code_name(code: &ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::FlagNotFound => "FLAG_NOT_FOUND",
+        ErrorCode::ParseError => "PARSE_ERROR",
+        ErrorCode::TypeMismatch => "TYPE_MISMATCH",
+        ErrorCode::General => "GENERAL",
+        ErrorCode::InvalidContext => "INVALID_CONTEXT",
+    }
+}
+
+/// The contract's coercion rule (ARCHITECTURE.md, "Coercion rule"): a result
+/// with an error code or without a value is returned as is; a value of the
+/// requested type is converted (integer: losslessly; float: an integer
+/// becomes a float); any other value is a TYPE_MISMATCH that keeps the
+/// flag's metadata.
+fn coerce(mut result: EvaluationResult, expected: ExpectedType) -> EvaluationResult {
+    if result.error_code.is_some() || result.value.is_null() {
+        return result;
+    }
+    let accepted = match expected {
+        ExpectedType::Boolean => result.value.is_boolean(),
+        ExpectedType::String => result.value.is_string(),
+        ExpectedType::Integer => match as_lossless_i64(&result.value) {
+            Some(i) => {
+                result.value = Value::Number(i.into());
+                true
+            }
+            None => false,
+        },
+        ExpectedType::Float => {
+            if let Some(number) = result
+                .value
+                .as_f64()
+                .filter(|_| !result.value.is_f64())
+                .and_then(serde_json::Number::from_f64)
+            {
+                result.value = Value::Number(number);
+            }
+            result.value.is_number()
+        }
+        ExpectedType::Object => result.value.is_object(),
+    };
+    if accepted {
+        return result;
+    }
+    let message = if expected == ExpectedType::Integer && result.value.is_number() {
+        format!(
+            "Flag value has incorrect type. Expected integer, got {} (not an integer in the i64 range)",
+            result.value
+        )
+    } else {
+        format!(
+            "Flag value has incorrect type. Expected {}, got {}",
+            expected.name(),
+            json_type_name(&result.value)
+        )
+    };
+    EvaluationResult {
+        value: Value::Null,
+        variant: None,
+        reason: ResolutionReason::Error,
+        error_code: Some(ErrorCode::TypeMismatch),
+        error_message: Some(message),
+        flag_metadata: result.flag_metadata,
+    }
+}
+
+/// The details dict of a typed method: `value`, `variant`, `reason`,
+/// `errorCode`, `errorMessage` and `flagMetadata`, always all six. The
+/// caller's default is the value on an error or when there is no value.
+fn details(
+    py: Python<'_>,
+    result: EvaluationResult,
+    default_value: Py<PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    if result.error_code.is_some() || result.value.is_null() {
+        dict.set_item("value", default_value)?;
+        dict.set_item("variant", py.None())?;
+    } else {
+        dict.set_item("value", to_python(py, &result.value)?)?;
+        dict.set_item("variant", result.variant)?;
+    }
+    dict.set_item("reason", result.reason.as_str())?;
+    dict.set_item("errorCode", result.error_code.as_ref().map(error_code_name))?;
+    dict.set_item("errorMessage", result.error_message)?;
+    let metadata: Map<String, Value> = result
+        .flag_metadata
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    dict.set_item("flagMetadata", to_python(py, &Value::Object(metadata))?)?;
+    Ok(dict.into_any().unbind())
+}
+
+fn to_python(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
+    pythonize::pythonize(py, value)
+        .map(|bound| bound.unbind())
+        .map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Failed to convert result: {}",
+                e
+            ))
+        })
+}
+
+fn closed_error() -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("evaluator is closed")
 }
 
 /// FlagEvaluator - Stateful feature flag evaluator with host-side optimizations
@@ -33,9 +178,9 @@ fn report_fallback_as_default(mut result: EvaluationResult) -> EvaluationResult 
 /// Example:
 ///     >>> evaluator = FlagEvaluator()
 ///     >>> evaluator.update_state('{"flags": {"myFlag": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "on"}}}')
-///     >>> result = evaluator.evaluate_bool("myFlag", {}, False)
-///     >>> print(result)
-///     True
+///     >>> details = evaluator.evaluate_boolean("myFlag", {}, False)
+///     >>> print(details["value"], details["reason"])
+///     True STATIC
 #[pyclass]
 struct FlagEvaluator {
     /// Wrap the Rust FlagEvaluator directly
@@ -57,6 +202,9 @@ struct FlagEvaluator {
 
     /// Flag-set level metadata from the top-level "metadata" key in the config.
     flag_set_metadata: HashMap<String, serde_json::Value>,
+
+    /// Set by close(): every later call raises RuntimeError.
+    closed: bool,
 }
 
 /// Work prepared (while holding the GIL) for a single flag evaluation.
@@ -69,6 +217,65 @@ enum PreparedEvaluation {
     Full(Value),
 }
 
+/// The ERROR/INVALID_CONTEXT result for a context that cannot be converted to JSON.
+fn invalid_context_result(message: String) -> EvaluationResult {
+    EvaluationResult::error(
+        ErrorCode::InvalidContext,
+        format!("Context cannot be converted to JSON: {}", message),
+    )
+}
+
+fn invalid_context(message: String) -> PreparedEvaluation {
+    PreparedEvaluation::Done(invalid_context_result(message))
+}
+
+/// A failure to read the context dict (a key's `__hash__` or `__eq__`
+/// raising) is a context that cannot be converted.
+fn conversion_error(error: PyErr) -> Box<EvaluationResult> {
+    Box::new(invalid_context_result(error.to_string()))
+}
+
+/// Checks that dicts, lists and tuples nest at most `MAX_JSON_DEPTH` deep
+/// below `value`: pythonize recurses without a limit, so a cyclic or very
+/// deep context would overflow the stack. Only containers are descended.
+fn check_depth(value: &Bound<'_, PyAny>, depth: usize) -> Result<(), String> {
+    let nested = |item: Bound<'_, PyAny>| -> Result<(), String> {
+        if item.is_instance_of::<PyDict>()
+            || item.is_instance_of::<PyList>()
+            || item.is_instance_of::<PyTuple>()
+        {
+            if depth >= ::flagd_evaluator::limits::MAX_JSON_DEPTH {
+                return Err(format!(
+                    "nesting deeper than {} levels (or a cycle)",
+                    ::flagd_evaluator::limits::MAX_JSON_DEPTH
+                ));
+            }
+            check_depth(&item, depth + 1)?;
+        }
+        Ok(())
+    };
+    if let Ok(dict) = value.cast::<PyDict>() {
+        for (_, item) in dict.iter() {
+            nested(item)?;
+        }
+    } else if let Ok(list) = value.cast::<PyList>() {
+        for item in list.iter() {
+            nested(item)?;
+        }
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
+        for item in tuple.iter() {
+            nested(item)?;
+        }
+    }
+    Ok(())
+}
+
+/// A context value converted to JSON, or the reason it cannot be.
+fn context_to_json(value: &Bound<'_, PyAny>) -> Result<Value, String> {
+    check_depth(value, 1)?;
+    pythonize::depythonize(value).map_err(|e| e.to_string())
+}
+
 impl FlagEvaluator {
     /// Builds a filtered context Value containing only the required keys,
     /// plus $flagd enrichment and targetingKey.
@@ -79,13 +286,14 @@ impl FlagEvaluator {
     /// The filtered context is measured against the context limits while it
     /// is built, before `$flagd` and a default `targetingKey` are added: the
     /// same bytes a WASM host would send. The core does not measure a
-    /// pre-enriched context again. `Err(message)` (INVALID_CONTEXT) when it is
-    /// over the limits.
+    /// pre-enriched context again. `Err` holds the ERROR/INVALID_CONTEXT
+    /// result for a value that cannot be converted to JSON or a context over
+    /// the limits (see `prepare`).
     fn build_filtered_context(
         flag_key: &str,
         context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
-    ) -> PyResult<Result<Value, String>> {
+    ) -> Result<Value, Box<EvaluationResult>> {
         let mut filtered = Map::new();
         let mut size = ContextSize::new();
 
@@ -94,8 +302,9 @@ impl FlagEvaluator {
             if key.starts_with("$flagd") {
                 continue;
             }
-            if let Some(val) = context.get_item(key.as_str())? {
-                let value: Value = pythonize::depythonize(&val)?;
+            if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
+                let value =
+                    context_to_json(&val).map_err(|e| Box::new(invalid_context_result(e)))?;
                 size.add_entry(key, &value);
                 filtered.insert(key.clone(), value);
             }
@@ -103,15 +312,16 @@ impl FlagEvaluator {
 
         // The caller's targetingKey is sent; a default one is not.
         if !filtered.contains_key("targetingKey") {
-            if let Some(val) = context.get_item("targetingKey")? {
-                let value: Value = pythonize::depythonize(&val)?;
+            if let Some(val) = context.get_item("targetingKey").map_err(conversion_error)? {
+                let value =
+                    context_to_json(&val).map_err(|e| Box::new(invalid_context_result(e)))?;
                 size.add_entry("targetingKey", &value);
                 filtered.insert("targetingKey".to_string(), value);
             }
         }
-        if let Err(message) = size.finish(&filtered) {
-            return Ok(Err(message));
-        }
+        size.finish(&filtered).map_err(|message| {
+            Box::new(EvaluationResult::error(ErrorCode::InvalidContext, message))
+        })?;
 
         // Ensure targetingKey is always present (default to empty string)
         if !filtered.contains_key("targetingKey") {
@@ -125,13 +335,19 @@ impl FlagEvaluator {
         flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
         filtered.insert("$flagd".to_string(), Value::Object(flagd_props));
 
-        Ok(Ok(Value::Object(filtered)))
+        Ok(Value::Object(filtered))
     }
 
     /// Prepares an evaluation: checks the pre-evaluated cache first, then converts
     /// only the required context keys when they are known, falling back to a full
     /// context conversion otherwise. Requires the GIL (reads the Python dict).
+    ///
+    /// A context that cannot be converted to JSON (cycles, unsupported types)
+    /// is an ERROR/INVALID_CONTEXT result, not an exception.
     fn prepare(&self, flag_key: &str, context: &Bound<'_, PyDict>) -> PyResult<PreparedEvaluation> {
+        if self.closed {
+            return Err(closed_error());
+        }
         // Fast path: return cached result for static/disabled flags
         // without touching the context at all.
         if let Some(cached) = self.pre_evaluated_cache.get(flag_key) {
@@ -140,23 +356,35 @@ impl FlagEvaluator {
 
         // Filtered path: only convert the context keys the targeting rule references
         if let Some(required_keys) = self.required_context_keys.get(flag_key) {
-            let context = match Self::build_filtered_context(flag_key, context, required_keys)? {
-                Ok(context) => context,
-                Err(message) => {
-                    return Ok(PreparedEvaluation::Done(EvaluationResult::error(
-                        ErrorCode::InvalidContext,
-                        message,
-                    )))
-                }
-            };
-            let index = self.flag_indices.get(flag_key).copied();
-            return Ok(PreparedEvaluation::Filtered { index, context });
+            return Ok(
+                match Self::build_filtered_context(flag_key, context, required_keys) {
+                    Ok(context) => {
+                        let index = self.flag_indices.get(flag_key).copied();
+                        PreparedEvaluation::Filtered { index, context }
+                    }
+                    Err(result) => PreparedEvaluation::Done(*result),
+                },
+            );
         }
 
         // Full path (no optimization data available for this flag)
-        Ok(PreparedEvaluation::Full(pythonize::depythonize(
-            context.as_any(),
-        )?))
+        Ok(match context_to_json(context.as_any()) {
+            Ok(context) => PreparedEvaluation::Full(context),
+            Err(e) => invalid_context(e),
+        })
+    }
+
+    /// Evaluates with the typed coercion rule and returns the details dict.
+    fn evaluate_typed(
+        &self,
+        py: Python<'_>,
+        flag_key: &str,
+        context: &Bound<'_, PyDict>,
+        expected: ExpectedType,
+        default_value: Py<PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let result = coerce(self.evaluate_optimized(flag_key, context)?, expected);
+        details(py, result, default_value)
     }
 
     /// Runs the Rust evaluation for a prepared evaluation. Does not touch Python objects.
@@ -225,6 +453,7 @@ impl FlagEvaluator {
             required_context_keys: HashMap::new(),
             flag_indices: HashMap::new(),
             flag_set_metadata: HashMap::new(),
+            closed: false,
         }
     }
 
@@ -241,23 +470,33 @@ impl FlagEvaluator {
     ///           list, empty when the configuration is rejected). An invalid
     ///           configuration does not raise: `success` is False and `error`
     ///           holds the message; the current configuration, host caches and
-    ///           flag-set metadata keep serving.
+    ///           flag-set metadata keep serving. This includes YAML that does
+    ///           not parse.
     ///
     /// Raises:
-    ///     ValueError: If the YAML cannot be parsed
+    ///     RuntimeError: After close()
     fn update_state(&mut self, py: Python, config: &str) -> PyResult<Py<PyAny>> {
+        if self.closed {
+            return Err(closed_error());
+        }
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
-        let mut response = if config.trim_start().starts_with('{') {
+        let response = if config.trim_start().starts_with('{') {
             self.inner.update_state(config)
         } else {
             self.inner.update_state_from_yaml(config)
-        }
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Failed to update state: {}",
-                e
-            ))
-        })?;
+        };
+        let mut response = match response {
+            Ok(response) => response,
+            // A rejected configuration (YAML that does not parse): the core
+            // kept its state, and so do we.
+            Err(e) => {
+                let result = PyDict::new(py);
+                result.set_item("success", false)?;
+                result.set_item("error", format!("Failed to update state: {}", e))?;
+                result.set_item("changedFlags", Vec::<String>::new())?;
+                return Ok(result.into_any().unbind());
+            }
+        };
 
         // Only a successful update replaces the host caches and the flag-set
         // metadata: after a rejected one the core keeps its state, and so do we.
@@ -326,111 +565,94 @@ impl FlagEvaluator {
             })
     }
 
-    /// Evaluate a boolean flag
+    /// Evaluate a boolean flag.
     ///
     /// Args:
     ///     flag_key (str): The flag key to evaluate
     ///     context (dict): Evaluation context
-    ///     default_value (bool): Default value if evaluation fails
+    ///     default_value (bool): The value on an error or when there is no value
     ///
     /// Returns:
-    ///     bool: The evaluated boolean value
-    fn evaluate_bool(
+    ///     dict: The details: `value`, `variant`, `reason`, `errorCode`,
+    ///           `errorMessage` and `flagMetadata`. A value of another type is
+    ///           an ERROR/TYPE_MISMATCH result with `default_value` as value.
+    fn evaluate_boolean(
         &self,
-        flag_key: String,
+        py: Python,
+        flag_key: &str,
         context: &Bound<'_, PyDict>,
         default_value: bool,
-    ) -> PyResult<bool> {
-        let result = self.evaluate_optimized(&flag_key, context)?;
-
-        if result.error_code.is_some() {
-            return Ok(default_value);
-        }
-
-        match result.value {
-            Value::Bool(b) => Ok(b),
-            _ => Ok(default_value),
-        }
+    ) -> PyResult<Py<PyAny>> {
+        let default_value = default_value.into_py_any(py)?;
+        self.evaluate_typed(py, flag_key, context, ExpectedType::Boolean, default_value)
     }
 
-    /// Evaluate a string flag
-    ///
-    /// Args:
-    ///     flag_key (str): The flag key to evaluate
-    ///     context (dict): Evaluation context
-    ///     default_value (str): Default value if evaluation fails
-    ///
-    /// Returns:
-    ///     str: The evaluated string value
+    /// Evaluate a string flag; returns the details (see evaluate_boolean).
+    /// A number is not converted to a string.
     fn evaluate_string(
         &self,
-        flag_key: String,
+        py: Python,
+        flag_key: &str,
         context: &Bound<'_, PyDict>,
         default_value: String,
-    ) -> PyResult<String> {
-        let result = self.evaluate_optimized(&flag_key, context)?;
-
-        if result.error_code.is_some() {
-            return Ok(default_value);
-        }
-
-        match result.value {
-            Value::String(s) => Ok(s),
-            _ => Ok(default_value),
-        }
+    ) -> PyResult<Py<PyAny>> {
+        let default_value = default_value.into_py_any(py)?;
+        self.evaluate_typed(py, flag_key, context, ExpectedType::String, default_value)
     }
 
-    /// Evaluate an integer flag
-    ///
-    /// Args:
-    ///     flag_key (str): The flag key to evaluate
-    ///     context (dict): Evaluation context
-    ///     default_value (int): Default value if evaluation fails
-    ///
-    /// Returns:
-    ///     int: The evaluated integer value
-    fn evaluate_int(
+    /// Evaluate an integer flag; returns the details (see evaluate_boolean).
+    /// A number with an integral value in the i64 range is accepted (2.0 is
+    /// 2); 1.5, out-of-range values and booleans are TYPE_MISMATCH.
+    fn evaluate_integer(
         &self,
-        flag_key: String,
+        py: Python,
+        flag_key: &str,
         context: &Bound<'_, PyDict>,
         default_value: i64,
-    ) -> PyResult<i64> {
-        let result = self.evaluate_optimized(&flag_key, context)?;
-
-        if result.error_code.is_some() {
-            return Ok(default_value);
-        }
-
-        // Lossless or the default: 2.0 is 2; 1.5, out-of-range values and
-        // non-numbers are a type mismatch (the core's coercion rule).
-        Ok(as_lossless_i64(&result.value).unwrap_or(default_value))
+    ) -> PyResult<Py<PyAny>> {
+        let default_value = default_value.into_py_any(py)?;
+        self.evaluate_typed(py, flag_key, context, ExpectedType::Integer, default_value)
     }
 
-    /// Evaluate a float flag
-    ///
-    /// Args:
-    ///     flag_key (str): The flag key to evaluate
-    ///     context (dict): Evaluation context
-    ///     default_value (float): Default value if evaluation fails
-    ///
-    /// Returns:
-    ///     float: The evaluated float value
+    /// Evaluate a float flag; returns the details (see evaluate_boolean).
+    /// Any number is accepted and returned as a float.
     fn evaluate_float(
         &self,
-        flag_key: String,
+        py: Python,
+        flag_key: &str,
         context: &Bound<'_, PyDict>,
         default_value: f64,
-    ) -> PyResult<f64> {
-        let result = self.evaluate_optimized(&flag_key, context)?;
+    ) -> PyResult<Py<PyAny>> {
+        let default_value = default_value.into_py_any(py)?;
+        self.evaluate_typed(py, flag_key, context, ExpectedType::Float, default_value)
+    }
 
-        if result.error_code.is_some() {
-            return Ok(default_value);
-        }
+    /// Evaluate an object flag; returns the details (see evaluate_boolean).
+    /// Only a JSON object is accepted; arrays and primitives are TYPE_MISMATCH.
+    fn evaluate_object(
+        &self,
+        py: Python,
+        flag_key: &str,
+        context: &Bound<'_, PyDict>,
+        default_value: &Bound<'_, PyDict>,
+    ) -> PyResult<Py<PyAny>> {
+        let default_value = default_value.clone().into_any().unbind();
+        self.evaluate_typed(py, flag_key, context, ExpectedType::Object, default_value)
+    }
 
-        match result.value {
-            Value::Number(n) => Ok(n.as_f64().unwrap_or(default_value)),
-            _ => Ok(default_value),
+    /// Release the configuration, the host-side caches and the flag-set
+    /// metadata. Afterwards every evaluation, update_state() and
+    /// get_flag_set_metadata() raise RuntimeError. Closing again is a no-op.
+    fn close(&mut self) {
+        if self.closed {
+            return;
         }
+        self.closed = true;
+        self.inner = ::flagd_evaluator::FlagEvaluator::new(ValidationMode::Strict);
+        self.pre_evaluated_cache = HashMap::new();
+        self.required_context_keys = HashMap::new();
+        self.flag_indices = HashMap::new();
+        self.flag_set_metadata = HashMap::new();
     }
 
     /// The host-side caches built from the last successful update_state():
@@ -463,6 +685,9 @@ impl FlagEvaluator {
     ///           before the first successful update_state(), and replaced only by
     ///           a successful one.
     fn get_flag_set_metadata(&self, py: Python) -> PyResult<Py<PyAny>> {
+        if self.closed {
+            return Err(closed_error());
+        }
         pythonize::pythonize(py, &self.flag_set_metadata)
             .map(|bound| bound.unbind())
             .map_err(|e| {

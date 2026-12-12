@@ -38,7 +38,7 @@ def test_flag_evaluator_bool(make_evaluator):
         }
     }))
 
-    result = evaluator.evaluate_bool("boolFlag", {}, False)
+    result = evaluator.evaluate_boolean("boolFlag", {}, False)["value"]
     assert result is True
 
 
@@ -55,7 +55,7 @@ def test_flag_evaluator_string(make_evaluator):
         }
     }))
 
-    result = evaluator.evaluate_string("stringFlag", {}, "default")
+    result = evaluator.evaluate_string("stringFlag", {}, "default")["value"]
     assert result == "color-red"
 
 
@@ -72,7 +72,7 @@ def test_flag_evaluator_int(make_evaluator):
         }
     }))
 
-    result = evaluator.evaluate_int("intFlag", {}, 0)
+    result = evaluator.evaluate_integer("intFlag", {}, 0)["value"]
     assert result == 10
 
 
@@ -89,7 +89,7 @@ def test_flag_evaluator_float(make_evaluator):
         }
     }))
 
-    result = evaluator.evaluate_float("floatFlag", {}, 0.0)
+    result = evaluator.evaluate_float("floatFlag", {}, 0.0)["value"]
     assert result == 1.5
 
 
@@ -98,10 +98,10 @@ def test_flag_evaluator_no_state(make_evaluator):
     evaluator = make_evaluator()
 
     # Should return default value when no state is loaded
-    result = evaluator.evaluate_bool("myFlag", {}, False)
+    result = evaluator.evaluate_boolean("myFlag", {}, False)["value"]
     assert result == False
 
-    result2 = evaluator.evaluate_bool("myFlag", {}, True)
+    result2 = evaluator.evaluate_boolean("myFlag", {}, True)["value"]
     assert result2 == True
 
 
@@ -119,10 +119,10 @@ def test_flag_evaluator_flag_not_found(make_evaluator):
     }))
 
     # Should return default value for non-existent flag
-    result = evaluator.evaluate_bool("nonExistentFlag", {}, False)
+    result = evaluator.evaluate_boolean("nonExistentFlag", {}, False)["value"]
     assert result == False
 
-    result2 = evaluator.evaluate_string("nonExistentFlag", {}, "fallback")
+    result2 = evaluator.evaluate_string("nonExistentFlag", {}, "fallback")["value"]
     assert result2 == "fallback"
 
 
@@ -142,37 +142,88 @@ def _typed_flags(make_evaluator):
 
 def test_default_value_keyword(make_evaluator):
     evaluator = _typed_flags(make_evaluator)
-    assert evaluator.evaluate_bool("nope", {}, default_value=True) is True
-    assert evaluator.evaluate_string("nope", {}, default_value="d") == "d"
-    assert evaluator.evaluate_int("nope", {}, default_value=4) == 4
-    assert evaluator.evaluate_float("nope", {}, default_value=0.5) == 0.5
+    assert evaluator.evaluate_boolean("nope", {}, default_value=True)["value"] is True
+    assert evaluator.evaluate_string("nope", {}, default_value="d")["value"] == "d"
+    assert evaluator.evaluate_integer("nope", {}, default_value=4)["value"] == 4
+    assert evaluator.evaluate_float("nope", {}, default_value=0.5)["value"] == 0.5
+
+
+def _assert_mismatch(details, default):
+    assert details["value"] == default and type(details["value"]) is type(default)
+    assert details["reason"] == "ERROR"
+    assert details["errorCode"] == "TYPE_MISMATCH"
+    assert details["errorMessage"].startswith("Flag value has incorrect type.")
+    assert details["variant"] is None
 
 
 def test_int_and_float_reject_bool(make_evaluator):
     evaluator = _typed_flags(make_evaluator)
-    assert evaluator.evaluate_int("bool", {}, 42) == 42
-    assert evaluator.evaluate_float("bool", {}, 4.5) == 4.5
+    _assert_mismatch(evaluator.evaluate_integer("bool", {}, 42), 42)
+    _assert_mismatch(evaluator.evaluate_float("bool", {}, 4.5), 4.5)
 
 
-def test_int_of_float_gives_default(make_evaluator, request):
+def test_integer_is_lossless(make_evaluator):
+    """1.5 is a mismatch; 3.0 is the integer 3."""
     evaluator = _typed_flags(make_evaluator)
-    assert evaluator.evaluate_int("float", {}, 42) == 42
-    # An integral float converts losslessly (contract coercion rule). Native
-    # follows it (#251); the WASM wrapper still gives the default until #258.
-    expected = 3 if request.node.callspec.id == "native" else 42
-    assert evaluator.evaluate_int("whole", {}, 42) == expected
+    _assert_mismatch(evaluator.evaluate_integer("float", {}, 42), 42)
+    details = evaluator.evaluate_integer("whole", {}, 42)
+    assert details["value"] == 3 and type(details["value"]) is int
+    assert details["reason"] == "STATIC" and details["variant"] == "v"
+    assert details["errorCode"] is None and details["errorMessage"] is None
+
+
+def test_details_shape(make_evaluator):
+    """All six keys, always: no variant and no error is None, no metadata is {}."""
+    evaluator = _typed_flags(make_evaluator)
+    keys = {"value", "variant", "reason", "errorCode", "errorMessage", "flagMetadata"}
+    ok = evaluator.evaluate_string("str", {}, "d")
+    assert ok == {
+        "value": "s", "variant": "v", "reason": "STATIC",
+        "errorCode": None, "errorMessage": None, "flagMetadata": {},
+    }
+    missing = evaluator.evaluate_boolean("nope", {}, True)
+    assert set(missing) == keys
+    assert missing["value"] is True and missing["variant"] is None
+    assert missing["errorCode"] == "FLAG_NOT_FOUND"
+
+
+def test_object(make_evaluator):
+    evaluator = make_evaluator(permissive=True)  # an array variant is not valid schema
+    assert evaluator.update_state(json.dumps({
+        "flags": {
+            "obj": {"state": "ENABLED", "variants": {"v": {"a": [1, 2]}}, "defaultVariant": "v",
+                    "metadata": {"owner": "me"}},
+            "arr": {"state": "ENABLED", "variants": {"v": [1]}, "defaultVariant": "v"},
+        }
+    }))["success"]
+    details = evaluator.evaluate_object("obj", {}, {"d": 1})
+    assert details["value"] == {"a": [1, 2]} and details["flagMetadata"] == {"owner": "me"}
+    details["value"]["a"].append(3)  # a fresh copy per result
+    assert evaluator.evaluate_object("obj", {}, {})["value"] == {"a": [1, 2]}
+    mismatch = evaluator.evaluate_object("arr", {}, {"d": 1})
+    _assert_mismatch(mismatch, {"d": 1})
+
+
+def test_disabled_gives_default_without_error(make_evaluator):
+    evaluator = make_evaluator()
+    evaluator.update_state(json.dumps({
+        "flags": {"off": {"state": "DISABLED", "variants": {"v": True}, "defaultVariant": "v"}}
+    }))
+    details = evaluator.evaluate_boolean("off", {}, False)
+    assert details["value"] is False and details["reason"] == "DISABLED"
+    assert details["errorCode"] is None and details["variant"] is None
 
 
 def test_float_of_int(make_evaluator):
     evaluator = _typed_flags(make_evaluator)
-    result = evaluator.evaluate_float("int", {}, 0.0)
+    result = evaluator.evaluate_float("int", {}, 0.0)["value"]
     assert result == 7.0 and isinstance(result, float)
 
 
 def test_type_mismatch_gives_default(make_evaluator):
     evaluator = _typed_flags(make_evaluator)
-    assert evaluator.evaluate_bool("str", {}, False) is False
-    assert evaluator.evaluate_string("int", {}, "d") == "d"
+    _assert_mismatch(evaluator.evaluate_boolean("str", {}, False), False)
+    _assert_mismatch(evaluator.evaluate_string("int", {}, "d"), "d")
 
 
 def test_update_state_rejects_invalid_config_in_the_result(make_evaluator):
@@ -182,7 +233,7 @@ def test_update_state_rejects_invalid_config_in_the_result(make_evaluator):
         assert result["success"] is False
         assert result["error"]
     # The previous configuration keeps serving.
-    assert evaluator.evaluate_int("int", {}, 0) == 7
+    assert evaluator.evaluate_integer("int", {}, 0)["value"] == 7
 
 
 _YAML = """flags:
@@ -196,13 +247,61 @@ _YAML = """flags:
 def test_update_state_accepts_yaml(make_evaluator):
     evaluator = make_evaluator()
     assert evaluator.update_state(_YAML)["success"] is True
-    assert evaluator.evaluate_bool("f", {}, False) is True
+    assert evaluator.evaluate_boolean("f", {}, False)["value"] is True
 
 
-def test_update_state_invalid_yaml_raises(make_evaluator):
+def test_update_state_invalid_yaml_is_rejected_in_the_result(make_evaluator):
     evaluator = make_evaluator()
-    with pytest.raises(ValueError):
-        evaluator.update_state("flags: [")
+    assert evaluator.update_state(_YAML)["success"] is True
+    result = evaluator.update_state("flags: [")
+    assert result["success"] is False
+    assert "YAML" in result["error"]
+    assert result["changedFlags"] == []
+    # The previous configuration keeps serving.
+    assert evaluator.evaluate_boolean("f", {}, False)["value"] is True
+
+
+def test_unserializable_context_is_invalid_context(make_evaluator):
+    """A context value that cannot be converted to JSON is a result, not an exception."""
+    evaluator = make_evaluator()
+    evaluator.update_state(json.dumps({
+        "flags": {"t": {"state": "ENABLED", "variants": {"a": "A", "b": "B"}, "defaultVariant": "a",
+                        "targeting": {"if": [{"==": [{"var": "x"}, 1]}, "b", "a"]}}}
+    }))
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+    for context in ({"x": object()}, {"x": cyclic}):
+        result = evaluator.evaluate("t", context)
+        assert result["reason"] == "ERROR" and result["errorCode"] == "INVALID_CONTEXT"
+        details = evaluator.evaluate_string("t", context, "d")
+        assert details["value"] == "d" and details["errorCode"] == "INVALID_CONTEXT"
+
+
+def test_close_is_idempotent_and_final(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    evaluator.close()
+    evaluator.close()
+    calls = [
+        lambda: evaluator.evaluate("str", {}),
+        lambda: evaluator.evaluate_boolean("bool", {}, False),
+        lambda: evaluator.evaluate_string("str", {}, "d"),
+        lambda: evaluator.evaluate_integer("int", {}, 0),
+        lambda: evaluator.evaluate_float("float", {}, 0.0),
+        lambda: evaluator.evaluate_object("str", {}, {}),
+        lambda: evaluator.update_state(_YAML),
+        lambda: evaluator.get_flag_set_metadata(),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError, match="evaluator is closed"):
+            call()
+
+
+def test_caller_misuse_raises(make_evaluator):
+    evaluator = _typed_flags(make_evaluator)
+    with pytest.raises(TypeError):
+        evaluator.evaluate_boolean(None, {}, False)
+    with pytest.raises(TypeError):
+        evaluator.evaluate_boolean("bool", None, False)
 
 
 def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
@@ -217,8 +316,8 @@ def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
     assert "variant" not in result
 
 
-# The native binding gets the size limits from the core's FlagEvaluator (#251).
-# The WASM wrapper's handling of an oversized context is changed in #258.
+# The native binding gets the size limits from the core's FlagEvaluator (#251);
+# the WASM wrapper checks the bytes it sends. Both measure the filtered context.
 _MAX_CONTEXT_BYTES = 1024 * 1024
 _MAX_CONFIG_BYTES = 100 * 1024 * 1024
 _TARGETED = json.dumps({"flags": {"targeted": {
@@ -227,10 +326,8 @@ _TARGETED = json.dumps({"flags": {"targeted": {
 }}})
 
 
-def test_native_oversized_context_is_invalid_context():
-    from conftest import native_class
-
-    evaluator = native_class()()
+def test_oversized_context_is_invalid_context(make_evaluator):
+    evaluator = make_evaluator()
     evaluator.update_state(_TARGETED)
     big = "x" * _MAX_CONTEXT_BYTES
     result = evaluator.evaluate("targeted", {"role": big})
@@ -240,6 +337,8 @@ def test_native_oversized_context_is_invalid_context():
     result = evaluator.evaluate("targeted", {"role": "admin", "other": big})
     assert result["value"] is True
     assert "errorCode" not in result
+    details = evaluator.evaluate_boolean("targeted", {"role": big}, True)
+    assert (details["value"], details["errorCode"]) == (True, "INVALID_CONTEXT")
 
 
 def test_native_oversized_config_is_rejected():
@@ -254,32 +353,28 @@ def test_native_oversized_config_is_rejected():
     assert evaluator.evaluate("targeted", {"role": "admin"})["value"] is True
 
 
-def test_native_evaluate_int_is_lossless():
-    """Python native follows the core's integer rule: 2.0 is 2; 1.5,
-    out-of-range values and booleans give the default, never a truncation."""
-    from conftest import native_class
-
+def test_evaluate_integer_is_lossless(make_evaluator):
+    """The core's integer rule: 2.0 is 2; 1.5, out-of-range values and
+    booleans are TYPE_MISMATCH with the default, never a truncation."""
     values = {"two": 2.0, "neg": -3.0, "half": 1.5, "big": 1e19, "u64": 18446744073709551615,
               "max": 9223372036854775807, "flag": True}
-    evaluator = native_class()(permissive=True)
+    evaluator = make_evaluator(permissive=True)
     evaluator.update_state(json.dumps({"flags": {
         k: {"state": "ENABLED", "variants": {"v": v}, "defaultVariant": "v"}
         for k, v in values.items()
     }}))
-    assert evaluator.evaluate_int("two", {}, 7) == 2
-    assert evaluator.evaluate_int("neg", {}, 7) == -3
-    assert evaluator.evaluate_int("max", {}, 7) == 9223372036854775807
+    for key, want in (("two", 2), ("neg", -3), ("max", 9223372036854775807)):
+        value = evaluator.evaluate_integer(key, {}, 7)["value"]
+        assert value == want and type(value) is int, key
     for key in ("half", "big", "u64", "flag"):
-        assert evaluator.evaluate_int(key, {}, 7) == 7, key
-    assert evaluator.evaluate_float("two", {}, 0.5) == 2.0
+        _assert_mismatch(evaluator.evaluate_integer(key, {}, 7), 7)
+    assert evaluator.evaluate_float("two", {}, 0.5)["value"] == 2.0
 
 
-def test_native_context_limit_matches_wasm_boundary():
-    """Measured like the bytes a WASM host sends: the filtered context, before
+def test_context_limit_boundary(make_evaluator):
+    """Both measure the bytes a WASM host sends: the filtered context, before
     $flagd and the default targetingKey. {"role":"…"} is 11 bytes plus the value."""
-    from conftest import native_class
-
-    evaluator = native_class()()
+    evaluator = make_evaluator()
     evaluator.update_state(_TARGETED)
     at_limit = evaluator.evaluate("targeted", {"role": "x" * (_MAX_CONTEXT_BYTES - 11)})
     assert "errorCode" not in at_limit

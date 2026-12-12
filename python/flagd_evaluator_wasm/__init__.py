@@ -177,6 +177,80 @@ def _decode_binary_result(code: int, flag: _BinaryFlag, read_message):
     return result
 
 
+# The exclusive bounds of the i64 range (the integer type of the typed methods).
+_I64_MIN = -(2**63)
+_I64_END = 2**63
+
+_JSON_TYPE_NAMES = {bool: "boolean", int: "integer", float: "float", str: "string", list: "array", dict: "object"}
+
+
+def _lossless_int(value):
+    """An int from a JSON number with an integral value in the i64 range
+    (``2.0`` is ``2``), else None: ``1.5``, out-of-range values and booleans
+    (``bool`` is an ``int`` in Python) are not integers here."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if _I64_MIN <= value < _I64_END else None
+    if isinstance(value, float) and value.is_integer() and _I64_MIN <= value < _I64_END:
+        return int(value)
+    return None
+
+
+def _coerce(value, expected: str):
+    """``(True, converted)`` when ``value`` is accepted as ``expected``, else
+    ``(False, None)`` (see "Coercion rule" in ARCHITECTURE.md)."""
+    if expected == "boolean":
+        return isinstance(value, bool), value
+    if expected == "string":
+        return isinstance(value, str), value
+    if expected == "integer":
+        converted = _lossless_int(value)
+        return converted is not None, converted
+    if expected == "float":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return True, float(value)
+        return False, None
+    # object: the result's value is already the caller's own copy.
+    return isinstance(value, dict), value
+
+
+def _typed_details(result: dict, expected: str, default_value) -> dict:
+    """The details of a typed method, built from an ``evaluate`` result: all of
+    ``value``, ``variant``, ``reason``, ``errorCode``, ``errorMessage`` and
+    ``flagMetadata`` (``{}`` when there is none). The caller's default is the
+    value on an error, when there is no value, and on a TYPE_MISMATCH, which
+    keeps the flag's metadata."""
+    details = {
+        "value": default_value,
+        "variant": None,
+        "reason": result["reason"],
+        "errorCode": result.get("errorCode"),
+        "errorMessage": result.get("errorMessage") if result.get("errorCode") else None,
+        "flagMetadata": result.get("flagMetadata") or {},
+    }
+    value = result.get("value")
+    if details["errorCode"] is not None or value is None:
+        return details
+    accepted, converted = _coerce(value, expected)
+    if accepted:
+        details["value"] = converted
+        details["variant"] = result.get("variant")
+        return details
+    if expected == "integer" and isinstance(value, (int, float)) and not isinstance(value, bool):
+        got = f"{value} (not an integer in the i64 range)"
+    else:
+        got = _JSON_TYPE_NAMES.get(type(value), type(value).__name__)
+    details["reason"] = "ERROR"
+    details["errorCode"] = "TYPE_MISMATCH"
+    details["errorMessage"] = f"Flag value has incorrect type. Expected {expected}, got {got}"
+    return details
+
+
+def _invalid_context(message: str) -> dict:
+    return {"value": None, "reason": "ERROR", "errorCode": "INVALID_CONTEXT", "errorMessage": message}
+
+
 def _trap_message(error: Exception) -> str:
     """The cause of a trap: the last line of wasmtime's message, without the backtrace."""
     lines = [line.strip() for line in str(error).splitlines() if line.strip()]
@@ -424,10 +498,12 @@ class WasmFlagEvaluator:
         ``success``, ``error`` (None on success) and ``changedFlags`` (a list,
         empty when the configuration is rejected).
 
-        JSON or YAML, as the native ``FlagEvaluator.update_state``. A rejected
-        configuration is reported in the result (``success`` False, ``error``);
-        text that does not parse as YAML, and an internal failure (a trap while
-        loading), raise ``ValueError``.
+        JSON or YAML, as the native ``FlagEvaluator.update_state``. Bad data
+        never raises: a rejected configuration (including YAML that does not
+        parse), a trap while loading and output of the module that does not
+        decode are reported in the result (``success`` False, ``error``).
+        A ``config`` that is not a ``str`` raises ``TypeError``; after
+        ``close()``, ``RuntimeError``.
 
         The configuration is loaded and validated in a fresh instance spawned
         from the current snapshot, so the changed flags are relative to the
@@ -439,41 +515,45 @@ class WasmFlagEvaluator:
         """
         if not isinstance(config, str):
             raise TypeError(f"config must be a str, not {type(config).__name__}")
-        config_bytes = config.encode("utf-8")
         with self._update_lock:
             # close() takes the update lock first, so the evaluator stays open
             # until this update has swapped its generation in.
             self._check_open()
+            # On every failure the loading instance is dropped; the current
+            # one keeps serving.
             try:
+                config_bytes = config.encode("utf-8")
                 inst = self._spawn(self._snapshot)
                 config_ptr, config_len = inst.write(config_bytes)
                 packed = inst.update_state(inst.store, config_ptr, config_len)
                 inst.dealloc(inst.store, config_ptr, config_len)
                 result = inst.take_result(packed)
+                if not isinstance(result, dict):
+                    raise TypeError("the update result is not a JSON object")
                 if not result.get("success"):
-                    # The loading instance is dropped; the current one keeps serving.
-                    if str(result.get("error", "")).startswith("Failed to parse YAML"):
-                        raise ValueError(f"Failed to update state: {result['error']}")
-                    return {"success": False, "error": result.get("error"), "changedFlags": []}
+                    return self._update_failed(result.get("error") or "configuration rejected")
                 binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()
-            except _TRAPS as e:
-                # The loading instance is dropped; the current one keeps serving.
-                raise ValueError(f"Failed to update state: {_trap_message(e)}") from e
 
-            pre_evaluated = {
-                k: _report_fallback_as_default(v)
-                for k, v in (result.get("preEvaluated") or {}).items()
-            }
-            # requiredContextKeys: list -> set
-            required_context_keys = {
-                k: set(v) for k, v in (result.get("requiredContextKeys") or {}).items()
-            }
-            visible = {
-                k: v
-                for k, v in (result.get("flagSetMetadata") or {}).items()
-                if not k.startswith("$")
-            }
+                pre_evaluated = {
+                    k: _report_fallback_as_default(v)
+                    for k, v in (result.get("preEvaluated") or {}).items()
+                }
+                # requiredContextKeys: list -> set
+                required_context_keys = {
+                    k: set(v) for k, v in (result.get("requiredContextKeys") or {}).items()
+                }
+                visible = {
+                    k: v
+                    for k, v in (result.get("flagSetMetadata") or {}).items()
+                    if not k.startswith("$")
+                }
+            except _TRAPS as e:
+                return self._update_failed(f"Failed to update state: {_trap_message(e)}")
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                # Output of the module that does not decode (UnicodeError and
+                # JSONDecodeError are ValueErrors), or a config with lone surrogates.
+                return self._update_failed(f"Failed to update state: {type(e).__name__}: {e}")
 
             # Swap the generation: instance, snapshot and caches together.
             with self._lock:
@@ -491,57 +571,47 @@ class WasmFlagEvaluator:
                 "changedFlags": list(result.get("changedFlags") or []),
             }
 
+    @staticmethod
+    def _update_failed(error: str) -> dict:
+        return {"success": False, "error": error, "changedFlags": []}
+
     def evaluate(self, flag_key: str, context: dict) -> dict:
-        """Evaluate a flag and return the full result dict."""
+        """Evaluate a flag and return the full result dict, the core's raw result."""
         with self._lock:
             return self._evaluate_locked(flag_key, context)
 
-    def evaluate_bool(self, flag_key: str, context: dict, default_value: bool) -> bool:
-        """Evaluate a boolean flag. Returns default_value on error (an error code:
-        the reason never decides, a `resolve` rule may report any reason)."""
+    def _evaluate_typed(self, flag_key: str, context: dict, expected: str, default_value) -> dict:
         with self._lock:
             result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode"):
-            return default_value
-        value = result.get("value")
-        if isinstance(value, bool):
-            return value
-        return default_value
+        return _typed_details(result, expected, default_value)
 
-    def evaluate_string(self, flag_key: str, context: dict, default_value: str) -> str:
-        """Evaluate a string flag. Returns default_value on error."""
-        with self._lock:
-            result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode"):
-            return default_value
-        value = result.get("value")
-        if isinstance(value, str):
-            return value
-        return default_value
+    def evaluate_boolean(self, flag_key: str, context: dict, default_value: bool) -> dict:
+        """Evaluate a boolean flag; returns the details: ``value``, ``variant``,
+        ``reason``, ``errorCode``, ``errorMessage`` and ``flagMetadata``. A value
+        of another type is an ERROR/TYPE_MISMATCH result with ``default_value``
+        as value."""
+        return self._evaluate_typed(flag_key, context, "boolean", default_value)
 
-    def evaluate_int(self, flag_key: str, context: dict, default_value: int) -> int:
-        """Evaluate an integer flag. Returns default_value on error."""
-        with self._lock:
-            result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode"):
-            return default_value
-        value = result.get("value")
-        # bool is an int in Python, and a float value is not an integer: both
-        # give the default, as in the native binding.
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        return default_value
+    def evaluate_string(self, flag_key: str, context: dict, default_value: str) -> dict:
+        """Evaluate a string flag; returns the details (see :meth:`evaluate_boolean`).
+        A number is not converted to a string."""
+        return self._evaluate_typed(flag_key, context, "string", default_value)
 
-    def evaluate_float(self, flag_key: str, context: dict, default_value: float) -> float:
-        """Evaluate a float flag. Returns default_value on error."""
-        with self._lock:
-            result = self._evaluate_locked(flag_key, context)
-        if result.get("errorCode"):
-            return default_value
-        value = result.get("value")
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
-        return default_value
+    def evaluate_integer(self, flag_key: str, context: dict, default_value: int) -> dict:
+        """Evaluate an integer flag; returns the details (see :meth:`evaluate_boolean`).
+        A number with an integral value in the i64 range is accepted (``2.0``
+        is ``2``); ``1.5``, out-of-range values and booleans are TYPE_MISMATCH."""
+        return self._evaluate_typed(flag_key, context, "integer", default_value)
+
+    def evaluate_float(self, flag_key: str, context: dict, default_value: float) -> dict:
+        """Evaluate a float flag; returns the details (see :meth:`evaluate_boolean`).
+        Any number is accepted and returned as a float."""
+        return self._evaluate_typed(flag_key, context, "float", default_value)
+
+    def evaluate_object(self, flag_key: str, context: dict, default_value: dict) -> dict:
+        """Evaluate an object flag; returns the details (see :meth:`evaluate_boolean`).
+        Only a JSON object is accepted; arrays and primitives are TYPE_MISMATCH."""
+        return self._evaluate_typed(flag_key, context, "object", default_value)
 
     def get_flag_set_metadata(self) -> dict:
         """The flag-set metadata of the current configuration without
@@ -581,6 +651,10 @@ class WasmFlagEvaluator:
         """Internal evaluation pipeline. Caller must hold self._lock."""
         if self._closed:
             raise RuntimeError("evaluator is closed")
+        if not isinstance(flag_key, str):
+            raise TypeError(f"flag_key must be a str, not {type(flag_key).__name__}")
+        if not isinstance(context, dict):
+            raise TypeError(f"context must be a dict, not {type(context).__name__}")
         # Fast path: pre-evaluated cache hit (static/disabled flags). The
         # caller gets its own copy, as on the binary path.
         cached = self._pre_evaluated.get(flag_key)
@@ -598,12 +672,19 @@ class WasmFlagEvaluator:
         # adds $flagd (replacing a caller's) and targetingKey ("" when absent).
         context_bytes = b""
         required_keys = self._required_context_keys.get(flag_key)
-        if required_keys is not None and context:
-            context_bytes = self._serialize_filtered_context(context, required_keys)
-        elif context:
-            # A caller's $flagd is left out: the module replaces it anyway.
-            full = {k: v for k, v in context.items() if k != "$flagd"}
-            context_bytes = json.dumps(full, separators=(",", ":")).encode("utf-8")
+        try:
+            if required_keys is not None and context:
+                context_bytes = self._serialize_filtered_context(context, required_keys)
+            elif context:
+                # A caller's $flagd is left out: the module replaces it anyway.
+                full = {k: v for k, v in context.items() if k != "$flagd"}
+                context_bytes = json.dumps(full, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as e:
+            # Cycles, unsupported types, lone surrogates.
+            return _invalid_context(f"Context cannot be serialized to JSON: {e}")
+        # The limit is measured on what is sent, after filtering.
+        if len(context_bytes) > _MAX_CONTEXT_SIZE:
+            return _invalid_context(f"Context exceeds maximum size of {_MAX_CONTEXT_SIZE} bytes")
 
         return self._evaluate_binary(flag_index, context_bytes)
 
@@ -641,9 +722,7 @@ class WasmFlagEvaluator:
         context_ptr = 0
         context_len = len(context_bytes)
         if context_len:
-            # A context that doesn't fit raises here, before any WASM call.
-            if context_len > _MAX_CONTEXT_SIZE:
-                raise ValueError(f"Context exceeds maximum size of {_MAX_CONTEXT_SIZE} bytes")
+            # The caller checked the size: the context fits the buffer.
             context_ptr = self._context_buf_ptr
             inst.view[context_ptr : context_ptr + context_len] = context_bytes
 

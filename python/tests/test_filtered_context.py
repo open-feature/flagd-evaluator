@@ -249,10 +249,10 @@ def test_evaluate_parity(evaluators, flag_key, ctx_name):
 def test_typed_parity(evaluators, flag_key, ctx_name):
     filtered, full = evaluators
     ctx = CONTEXTS[ctx_name]
-    assert filtered.evaluate_bool(flag_key, ctx, False) == full.evaluate_bool(flag_key, ctx, False)
-    assert filtered.evaluate_string(flag_key, ctx, "dflt") == full.evaluate_string(flag_key, ctx, "dflt")
-    assert filtered.evaluate_int(flag_key, ctx, -1) == full.evaluate_int(flag_key, ctx, -1)
-    assert filtered.evaluate_float(flag_key, ctx, -1.5) == full.evaluate_float(flag_key, ctx, -1.5)
+    assert filtered.evaluate_boolean(flag_key, ctx, False)["value"] == full.evaluate_boolean(flag_key, ctx, False)["value"]
+    assert filtered.evaluate_string(flag_key, ctx, "dflt")["value"] == full.evaluate_string(flag_key, ctx, "dflt")["value"]
+    assert filtered.evaluate_integer(flag_key, ctx, -1)["value"] == full.evaluate_integer(flag_key, ctx, -1)["value"]
+    assert filtered.evaluate_float(flag_key, ctx, -1.5)["value"] == full.evaluate_float(flag_key, ctx, -1.5)["value"]
 
 
 def test_fractional_distribution_parity(evaluators):
@@ -285,8 +285,8 @@ def test_expected_values_on_filtered_path(evaluators):
     assert filtered.evaluate("flagd_props", CONTEXTS["flagd_key_in_context"])["value"] is True
     assert filtered.evaluate("targeting_key_rule", {})["variant"] == "c"
     assert filtered.evaluate("targeting_key_rule", large)["variant"] == "b"
-    assert filtered.evaluate_int("int_flag", large, 0) == 100
-    assert filtered.evaluate_float("float_flag", large, 0.0) == 2.5
+    assert filtered.evaluate_integer("int_flag", large, 0)["value"] == 100
+    assert filtered.evaluate_float("float_flag", large, 0.0)["value"] == 2.5
     assert filtered.evaluate("object_flag", large)["value"] == {"color": "blue", "size": [1, 2]}
     assert filtered.evaluate("null_result", large)["variant"] == "b"
     assert filtered.evaluate("unknown_variant", large)["errorCode"] == "GENERAL"
@@ -321,12 +321,15 @@ def test_unreferenced_unconvertible_values_are_ignored(evaluators):
     }
     assert filtered.evaluate("equals", ctx)["value"] is True
     assert filtered.evaluate("static", ctx)["value"] is True
-    assert filtered.evaluate_bool("static", ctx, False) is True
+    assert filtered.evaluate_boolean("static", ctx, False)["value"] is True
 
-    with pytest.raises(TypeError):
-        full.evaluate("equals", ctx)
-    with pytest.raises(TypeError):
-        filtered.evaluate("equals", {"tier": datetime.datetime(2026, 1, 1)})
+    # A value that is converted and cannot be is a result, not an exception.
+    for result in (
+        full.evaluate("equals", ctx),
+        filtered.evaluate("equals", {"tier": datetime.datetime(2026, 1, 1)}),
+    ):
+        assert result["reason"] == "ERROR"
+        assert result["errorCode"] == "INVALID_CONTEXT"
 
 
 def test_update_state_switches_paths():

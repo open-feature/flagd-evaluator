@@ -104,13 +104,13 @@ def test_multiple_flags(make_evaluator):
         }
     }))
 
-    result1 = evaluator.evaluate_bool("flag1", {}, False)
+    result1 = evaluator.evaluate_boolean("flag1", {}, False)["value"]
     assert result1 is True
 
-    result2 = evaluator.evaluate_string("flag2", {}, "default")
+    result2 = evaluator.evaluate_string("flag2", {}, "default")["value"]
     assert result2 == "color-blue"
 
-    result3 = evaluator.evaluate_int("flag3", {}, 0)
+    result3 = evaluator.evaluate_integer("flag3", {}, 0)["value"]
     assert result3 == 100
 
 
@@ -246,7 +246,7 @@ def test_no_default_variant_reports_default_without_value(make_evaluator):
     targeted = evaluator.evaluate("targeted", {"x": 2})
     assert targeted["reason"] == "DEFAULT"
     assert targeted["value"] is None
-    assert evaluator.evaluate_bool("targeted", {"x": 2}, True) is True
+    assert evaluator.evaluate_boolean("targeted", {"x": 2}, True)["value"] is True
     assert evaluator.evaluate("targeted", {"x": 1})["reason"] == "TARGETING_MATCH"
     missing = evaluator.evaluate("missing", {})
     assert missing["reason"] == "ERROR"
@@ -286,7 +286,7 @@ def test_resolve_rule_reasons_and_metadata_pass_through(make_evaluator):
         assert result["flagMetadata"] == {
             "flagSetId": "set", "team": "set", "owner": "rule", "details": "rule",
         }
-        assert evaluator.evaluate_bool("f", {"r": reason}, False) is True
+        assert evaluator.evaluate_boolean("f", {"r": reason}, False)["value"] is True
     assert evaluator.evaluate("f", {})["reason"] == "TARGETING_MATCH"
     result = evaluator.evaluate("no-default", {})
     assert result["reason"] == "FALLBACK"

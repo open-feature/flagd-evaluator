@@ -45,35 +45,37 @@ flags:
 def test_update_state_yaml_loads_bool_flag():
     evaluator = FlagEvaluator()
     evaluator.update_state(SIMPLE_YAML)
-    result = evaluator.evaluate_bool("bool-flag", {}, False)
+    result = evaluator.evaluate_boolean("bool-flag", {}, False)["value"]
     assert result is True
 
 
 def test_update_state_yaml_loads_string_flag():
     evaluator = FlagEvaluator()
     evaluator.update_state(SIMPLE_YAML)
-    result = evaluator.evaluate_string("string-flag", {}, "default")
+    result = evaluator.evaluate_string("string-flag", {}, "default")["value"]
     assert result == "hello"
 
 
 def test_update_state_yaml_loads_int_flag():
     evaluator = FlagEvaluator()
     evaluator.update_state(SIMPLE_YAML)
-    result = evaluator.evaluate_int("int-flag", {}, 0)
+    result = evaluator.evaluate_integer("int-flag", {}, 0)["value"]
     assert result == 10
 
 
-def test_update_state_yaml_invalid_yaml_raises():
+def test_update_state_yaml_invalid_yaml_is_rejected_in_the_result():
     evaluator = FlagEvaluator()
-    with pytest.raises(ValueError, match="Failed to parse YAML"):
-        evaluator.update_state("flags:\n  bad: [unclosed")
+    result = evaluator.update_state("flags:\n  bad: [unclosed")
+    assert result["success"] is False
+    assert "Failed to parse YAML" in result["error"]
+    assert result["changedFlags"] == []
 
 
 def test_update_state_yaml_with_targeting():
     evaluator = FlagEvaluator()
     evaluator.update_state(YAML_WITH_TARGETING)
-    assert evaluator.evaluate_bool("targeted-flag", {"targetingKey": "admin"}, False) is True
-    assert evaluator.evaluate_bool("targeted-flag", {"targetingKey": "user"}, True) is False
+    assert evaluator.evaluate_boolean("targeted-flag", {"targetingKey": "admin"}, False)["value"] is True
+    assert evaluator.evaluate_boolean("targeted-flag", {"targetingKey": "user"}, True)["value"] is False
 
 
 def test_yaml_and_json_produce_same_results():
@@ -87,8 +89,8 @@ def test_yaml_and_json_produce_same_results():
         "int-flag": {"state": "ENABLED", "variants": {"low": 10, "high": 100}, "defaultVariant": "low"}
     }}))
 
-    yaml_result = yaml_evaluator.evaluate_bool("bool-flag", {}, False)
-    json_result = json_evaluator.evaluate_bool("bool-flag", {}, False)
+    yaml_result = yaml_evaluator.evaluate_boolean("bool-flag", {}, False)["value"]
+    json_result = json_evaluator.evaluate_boolean("bool-flag", {}, False)["value"]
     assert yaml_result == json_result
 
 
