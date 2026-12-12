@@ -17,8 +17,8 @@ import java.util.Set;
  * once, in {@link Plan}.
  *
  * <p>No {@code $flagd} and no default {@code targetingKey} are written: the WASM module adds
- * {@code $flagd.flagKey}, {@code $flagd.timestamp} (passed as an export argument) and an empty
- * {@code targetingKey} when absent, replacing a caller's {@code $flagd}.
+ * {@code $flagd.flagKey} and {@code $flagd.timestamp} (passed as an export argument), replacing
+ * a caller's {@code $flagd}; an absent {@code targetingKey} stays absent.
  *
  * <p>Not thread-safe: a buffer belongs to one WASM instance, which one thread holds at a time.
  */

@@ -917,7 +917,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return cached;
         }
 
-        // Sent as given: the WASM module adds $flagd (replacing a caller's) and targetingKey.
+        // Sent as given: the WASM module adds $flagd (replacing a caller's).
         byte[] contextBytes = rawContext(contextJson);
 
         // Compile-cache mode (after the first successful update): host-held state
@@ -1172,7 +1172,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
             // The context is filtered to the keys the targeting rule references when they
             // are known; the module adds $flagd.flagKey, $flagd.timestamp (passed as an
-            // argument) and a default targetingKey.
+            // argument); no default targetingKey.
             EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
             int contextLen = writeContext(inst, plan, ctx);
             return evaluateByIndex(plan, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen, inst);
