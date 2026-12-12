@@ -47,9 +47,11 @@ For breaking changes, use `!` after the type/scope or include `BREAKING CHANGE:`
 - [ ] Integration tests added/updated
 - [ ] Manual testing performed
 - [ ] All tests pass (`cargo test`)
-- [ ] Code is formatted (`cargo fmt`)
-- [ ] Clippy checks pass (`cargo clippy -- -D warnings`)
+- [ ] Code is formatted (`cargo fmt --all`)
+- [ ] Clippy checks pass (`cargo clippy --workspace --all-targets -- -D warnings`)
 - [ ] WASM builds successfully (if applicable)
+- [ ] Core behavior changed: golden results regenerated (`UPDATE_GOLDEN=1 cargo test --test golden_results_tests`)
+- [ ] Rust code changed: `./scripts/build-wasm.sh` output copied to `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm`
 
 ## Breaking Changes
 

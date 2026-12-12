@@ -1,6 +1,6 @@
 //! # flagd-evaluator
 //!
-//! A WebAssembly-based JSON Logic evaluator with custom operators for feature flag evaluation.
+//! A feature flag evaluation engine for flagd flag definitions, built on JSON Logic with custom operators.
 //!
 //! This library is designed to work with Endive (pure Java WebAssembly runtime) and other
 //! WASM runtimes. It provides a minimal API for evaluating JSON Logic rules with support for
@@ -10,8 +10,8 @@
 //!
 //! - **JSON Logic Evaluation**: Full support for standard JSON Logic operations via `datalogic-rs`
 //! - **Custom Operators**: Support for feature-flag specific operators like `fractional` and
-//!   `sem_ver` - all registered via the `datalogic_rs::Operator` trait. Additional operators
-//!   like `starts_with` and `ends_with` are provided by datalogic-rs.
+//!   `sem_ver`, plus `starts_with`, `ends_with` and `resolve` - all implemented in this crate
+//!   (`src/operators/`) through the `datalogic_rs::CustomOperator` trait.
 //! - **Feature Flag Evaluation**: State-based flag evaluation following the flagd provider specification
 //! - **Memory Safe**: Clean memory management with explicit alloc/dealloc functions
 //! - **Zero JNI**: Works with pure Java WASM runtimes like Endive
@@ -142,10 +142,10 @@ pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
 pub use validation::{validate_flags_config, ValidationError, ValidationResult};
 
-/// Re-exports for external access to allocation functions.
+/// Allocates `len` bytes in WASM linear memory for the host to write into.
 ///
-/// These are the primary memory management functions that should be used
-/// by the host runtime (e.g., Java via Endive).
+/// Together with [`dealloc`], the memory management functions a host runtime
+/// (e.g., Java via Endive) uses to pass strings in and read results out.
 #[no_mangle]
 pub extern "C" fn alloc(len: u32) -> *mut u8 {
     wasm_alloc(len)
@@ -202,17 +202,23 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 ///
 /// # Returns
 /// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the response JSON string. The response includes a list of changed flag keys.
+/// of the response JSON string. The response includes the changed flag keys and the
+/// host caches (pre-evaluated results, required context keys, flag indices, flag-set metadata).
 ///
 /// # Response Format
 /// ```json
 /// {
 ///   "success": true|false,
 ///   "error": null|"error message",
-///   "changedFlags": ["flag1", "flag2", ...]
+///   "changedFlags": ["flag1", "flag2", ...],
+///   "preEvaluated": {"flagKey": {...}},
+///   "requiredContextKeys": {"flagKey": ["key", ...]},
+///   "flagIndices": {"flagKey": 0},
+///   "flagSetMetadata": {...}
 /// }
 /// ```
 ///
+/// The cache fields are omitted when absent (for example on `success: false`).
 /// The `changedFlags` array contains the keys of all flags that were:
 /// - Added (present in new config but not in old)
 /// - Removed (present in old config but not in new)

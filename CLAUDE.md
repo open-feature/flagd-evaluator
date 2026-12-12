@@ -26,9 +26,11 @@ src/
 ├── compile_cache.rs    # Compile cache (prepare_flags, eval_cached_bin / eval_compile_bin)
 ├── memory.rs           # alloc/dealloc, ptr/len packing, string reading
 ├── limits.rs           # Size and depth limits
-├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with, resolve
+├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with, resolve (+ cbor.rs for fractional hashing input)
 ├── model/              # Flag configuration data structures
-└── validation.rs       # JSON Schema validation (boon crate)
+├── types.rs            # EvaluationResult, ResolutionReason, ErrorCode
+├── validation.rs       # JSON Schema validation (boon crate)
+└── yaml.rs             # YAML configuration support
 ```
 
 **Key concepts:**
@@ -44,7 +46,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory 
 
 ### Issue First
 
-Always create a GitHub issue before starting work. This ensures traceability and clear scope.
+Create a GitHub issue before starting work (CONTRIBUTING.md asks for one for significant changes; agents always do). This ensures traceability and clear scope.
 
 ```bash
 gh issue create --title "feat(go): add Go WASM bindings" --body "Description of the work"
@@ -77,12 +79,11 @@ Before writing any code for an issue, **always enter planning mode** first. This
 
 ### Use Sub-Agents
 
-Leverage the `Task` tool with sub-agents liberally:
+Leverage sub-agents (the `Agent` tool) liberally:
 
 - **Explore agents** for codebase research and understanding existing patterns
 - **Plan agents** for designing implementation approaches
-- **Bash agents** for running builds, tests, and git operations
-- **General-purpose agents** for multi-step research tasks
+- **General-purpose agents** can also run builds, tests, and git operations
 
 Launch multiple agents **in parallel** when their work is independent (e.g., researching two different subsystems simultaneously). This maximizes throughput.
 

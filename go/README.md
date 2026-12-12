@@ -69,7 +69,7 @@ The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error)
 func (e *FlagEvaluator) Close() error
 
-func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult
+func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult // JSON or YAML text
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any
 
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) *EvaluationResult
