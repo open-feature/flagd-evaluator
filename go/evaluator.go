@@ -95,9 +95,15 @@ func newContextPlan(keys []string) *contextPlan {
 // Pre-evaluated (static/disabled) flags are served lock-free via atomic cache.
 // Targeting flags evaluate in parallel up to the pool's maximum size.
 type FlagEvaluator struct {
-	ctx      context.Context
-	rt       wazero.Runtime
-	compiled wazero.CompiledModule
+	ctx context.Context
+
+	// The runtime and compiled module instances are created from; replaced
+	// once if a caller's compilation cache stops working (see replaceEngine).
+	engine        atomic.Pointer[wasmEngine]
+	engineMu      sync.Mutex
+	enginesClosed bool          // set by Close, under engineMu
+	oldEngines    []*wasmEngine // replaced engines, closed by Close
+	initialMem    uint32        // a fresh instance's memory size
 
 	// Pool of WASM instances, all spawned from the current cache snapshot's
 	// image (see instancePool).
@@ -153,49 +159,30 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 
 	ctx := context.Background()
 
-	// Create the runtime. With a compilation cache (the default) its engine
-	// lives in the cache, so the module's machine code is shared with every
-	// evaluator using the same cache and survives this runtime's Close.
-	rc := wazero.NewRuntimeConfig()
-	cache := cfg.compilationCache
-	if cache == nil && !cfg.noCompilationCache {
-		cache = sharedCompilationCache()
-	}
-	if cache != nil {
-		rc = rc.WithCompilationCache(cache)
-	}
-	r := wazero.NewRuntimeWithConfig(ctx, rc)
-
-	// The module imports nothing: no host functions to register.
-
-	// Compile the WASM module: a cache hit only decodes it. The compiled
-	// module is never closed: closing it would drop the code from the cache
-	// for every evaluator sharing it; Close closes the runtime only.
-	compiled, err := compileModule(ctx, r, cache != nil)
+	en, err := newEngine(ctx, cfg)
 	if err != nil {
-		r.Close(ctx)
-		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
+		return nil, err
 	}
 
 	e := &FlagEvaluator{
 		ctx:                  ctx,
-		rt:                   r,
-		compiled:             compiled,
+		initialMem:           initialMemoryBytes(en.compiled),
 		permissiveValidation: cfg.permissiveValidation,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
 	}
+	e.engine.Store(en)
 
 	// The first instance is set up; its image is the generation before the
 	// first configuration, and every other instance is spawned from it.
 	first, err := e.setupInstance()
 	if err != nil {
-		r.Close(ctx)
+		e.closeEngines()
 		return nil, fmt.Errorf("failed to create WASM instance: %w", err)
 	}
-	img, err := takeImage(first, initialMemoryBytes(compiled))
+	img, err := takeImage(first, e.initialMem)
 	if err != nil {
-		r.Close(ctx)
+		e.closeEngines()
 		return nil, err
 	}
 	first.image = img
@@ -211,7 +198,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	for len(insts) < pc.min {
 		inst, err := e.spawnFrom(img)
 		if err != nil {
-			r.Close(ctx)
+			e.closeEngines()
 			return nil, fmt.Errorf("failed to create WASM instance %d: %w", len(insts), err)
 		}
 		insts = append(insts, inst)
@@ -219,25 +206,6 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
 
 	return e, nil
-}
-
-// sharedCompilationCache is the process-wide in-memory compilation cache of
-// evaluators without a cache option. It is never closed.
-var sharedCompilationCache = sync.OnceValue(wazero.NewCompilationCache)
-
-// compileMu serializes compilations into a cache: wazero checks the cache
-// before compiling without holding a lock, so evaluators created at once
-// would each compile the module. Behind the lock the first one compiles and
-// the others hit the cache.
-var compileMu sync.Mutex
-
-// compileModule compiles the embedded module, under compileMu when cached.
-func compileModule(ctx context.Context, r wazero.Runtime, cached bool) (wazero.CompiledModule, error) {
-	if cached {
-		compileMu.Lock()
-		defer compileMu.Unlock()
-	}
-	return r.CompileModule(ctx, wasmBytes)
 }
 
 // initialMemoryBytes is the size of a fresh instance's memory.
@@ -265,7 +233,7 @@ func (e *FlagEvaluator) Close() error {
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
-	return e.rt.Close(e.ctx)
+	return e.closeEngines()
 }
 
 // errClosedMessage is the error message of evaluations and updates after Close.
@@ -364,7 +332,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// The loader is idle: its memory is the new generation's image.
 	var img *image
 	err = loaderStep(loader, func() (err error) {
-		img, err = takeImage(loader, initialMemoryBytes(e.compiled))
+		img, err = takeImage(loader, e.initialMem)
 		return err
 	})
 	if err != nil {

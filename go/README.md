@@ -148,22 +148,39 @@ empty map before the first successful update, and replaced only by a successful 
 Compiling the 3.9 MB WASM module to machine code takes about a second. Evaluators share the
 compiled code through a process-wide in-memory wazero `CompilationCache`, so only the first
 evaluator in a process pays for it; every later one decodes the module and sets up its pool in
-tens of milliseconds. The shared code stays in memory for the life of the process, also after
-the last evaluator is closed; `WithoutCompilationCache()` gives an evaluator its own compilation,
-freed by `Close`.
+tens of milliseconds. Evaluators created at once wait for one compilation instead of each
+compiling. The shared code, about 16 MB of machine code, stays in memory for the life of the
+process, also after the last evaluator is closed; `WithoutCompilationCache()` gives an evaluator
+its own compilation, freed by `Close`.
 
-To skip the compilation in later processes too, keep the compiled code on disk:
+To skip the compilation in later processes too, keep the compiled code on disk, in a directory
+only the current user can write:
 
 ```go
-cache, err := wazero.NewCompilationCacheWithDir(filepath.Join(os.TempDir(), "flagd-evaluator"))
+base, err := os.UserCacheDir() // ~/.cache, ~/Library/Caches, %LocalAppData%
+if err != nil { /* ... */ }
+cache, err := wazero.NewCompilationCacheWithDir(filepath.Join(base, "flagd-evaluator"))
 if err != nil { /* ... */ }
 e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
 // Close the cache only after every evaluator using it is closed.
 ```
 
-wazero keys the directory by its version, OS and architecture, and the module by its content, so
-a new module or wazero version compiles once and adds an entry. Keep the directory safe from
-other writers: wazero loads the machine code in it as is.
+- **Trust.** wazero runs the machine code it finds in the directory as is, and accepts an
+  existing directory without checking its owner or mode. A directory other users can write, such
+  as one under `os.TempDir()`, lets them plant code the process runs. Use a per-user directory
+  (created with mode `0700`) and keep other writers out of it.
+- **Keys.** The directory has a subdirectory per wazero version, OS and architecture; an entry's
+  key is the module's content and the CPU's features. A directory shared by machines with
+  different CPUs gets one entry per kind of CPU. Processes can share a directory: wazero writes an
+  entry to a temporary file and renames it.
+- **Size.** An entry is about 16 MB. Every new module (each flagd-evaluator release) and wazero
+  version adds one, and old entries are not removed: clear the directory on upgrades, or put the
+  version in its path.
+- **Failures.** The cache only saves time. If compiling through it fails (a write error such as
+  a read-only directory or a full disk, a corrupt entry, or a cache already closed), the
+  evaluator uses the shared in-memory cache instead. An evaluator whose cache is closed while it
+  is in use keeps evaluating, and moves to the shared cache the next time it creates an instance
+  (an update or pool growth).
 
 `NewFlagEvaluator` on a 16-core machine (`BenchmarkNewFlagEvaluator`, a startup probe, 3 rounds):
 
@@ -202,13 +219,14 @@ whole configuration.
 
 ## How it works
 
-- **Instance pool.** The module is compiled once per process (see [Startup](#startup)). The first instance is set up (context
-  buffer, validation mode); every other instance is *spawned*: instantiated, its memory grown to
-  the snapshot's size, and the snapshot copied in, with no parsing or validation. The snapshot
-  of a generation is the linear memory of an idle instance after a successful `UpdateState`
-  (stateful mode) or after setup (compile-cache mode). Memory is all of an instance's state
-  between calls: the module's only mutable global, the stack pointer, is back at its initial
-  value then (`TestSnapshotGlobals` checks this). The pool is built from spawn and retire:
+- **Instance pool.** The module is compiled once per compilation cache, by default once per process
+  (see [Startup](#startup)). The first instance is set up (context buffer, validation mode); every
+  other instance is *spawned*: instantiated, its memory grown to the snapshot's size, and the
+  snapshot copied in, with no parsing or validation. The snapshot of a generation is the linear
+  memory of an idle instance after a successful `UpdateState` (stateful mode) or after setup
+  (compile-cache mode). Memory is all of an instance's state between calls: the module's only
+  mutable global, the stack pointer, is back at its initial value then (`TestSnapshotGlobals` checks
+  this). The pool is built from spawn and retire:
   - it starts with `WithPoolMin` instances;
   - it grows by one when a goroutine has waited 50 µs for an instance (sustained contention;
     a single collision waits about one evaluation), up to `WithPoolMax`;

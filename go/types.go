@@ -156,13 +156,21 @@ func WithIdleTimeout(d time.Duration) Option {
 
 // WithCompilationCache compiles the WASM module through c instead of the
 // process-wide in-memory cache that evaluators share by default. Use it to
-// keep compiled code on disk across process restarts:
+// keep compiled code on disk across process restarts, in a directory only
+// the current user can write: wazero runs the machine code it finds there
+// as is, so a directory another user can write (such as one in os.TempDir)
+// lets them run code in the process.
 //
-//	cache, err := wazero.NewCompilationCacheWithDir(dir)
+//	base, err := os.UserCacheDir()
+//	cache, err := wazero.NewCompilationCacheWithDir(filepath.Join(base, "flagd-evaluator"))
 //	e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
 //
-// The caller owns c: close it only after every evaluator using it is closed.
-// A nil c keeps the default.
+// The cache only saves time: if compiling through c fails (an I/O error, a
+// corrupt entry, c closed), the evaluator uses the shared in-memory cache
+// instead. The caller owns c and closes it after every evaluator using it
+// is closed; an evaluator whose cache is closed early moves to the shared
+// cache the next time it creates an instance (an update or pool growth),
+// at the cost of at most one compilation. A nil c keeps the default.
 func WithCompilationCache(c wazero.CompilationCache) Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.compilationCache = c
