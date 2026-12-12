@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 )
 
@@ -67,8 +66,15 @@ func takeImage(inst *wasmInstance, initialBytes uint32) (*image, error) {
 // instantiate creates a module instance and binds its exports.
 func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 	name := fmt.Sprintf("flagd_evaluator_%d", e.instanceSeq.Add(1))
-	mod, err := e.rt.InstantiateModule(e.ctx, e.compiled,
-		wazero.NewModuleConfig().WithName(name))
+	en := e.engine.Load()
+	mod, err := en.instantiate(e.ctx, name)
+	if err != nil && en.callerCache {
+		// The caller's cache stopped working (its owner closed it): move to
+		// the shared cache, so updates and pool growth keep working.
+		if cur, rerr := e.replaceEngine(en); rerr == nil {
+			mod, err = cur.instantiate(e.ctx, name)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to instantiate module %q: %w", name, err)
 	}
