@@ -1,6 +1,11 @@
 package evaluator
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"strconv"
+	"time"
+)
 
 // EvaluationResult contains the result of a flag evaluation.
 type EvaluationResult struct {
@@ -15,6 +20,43 @@ type EvaluationResult struct {
 	// resolve operator), passed through as is: a reason that never changes
 	// the outcome, even when spelled like a standard one.
 	ruleReason bool
+
+	// exactInt is Value as an int64 when Value is a JSON integer beyond
+	// ±2^53, which the float64 Value cannot hold exactly (hasExactInt):
+	// ResolveIntValue returns it, so integers convert losslessly.
+	exactInt    int64
+	hasExactInt bool
+}
+
+// exactInteger parses a JSON value that is an integer beyond ±2^53 (an
+// integer a float64 may not hold exactly) and fits an int64.
+func exactInteger(raw []byte) (int64, bool) {
+	n, err := strconv.ParseInt(string(bytes.TrimSpace(raw)), 10, 64)
+	if err != nil || (n >= -(1<<53) && n <= 1<<53) {
+		return 0, false
+	}
+	return n, true
+}
+
+// preEvaluatedResult is a pre-evaluated result of the module's update
+// output, decoded with the exact integer of its value.
+type preEvaluatedResult struct {
+	EvaluationResult
+}
+
+func (p *preEvaluatedResult) UnmarshalJSON(b []byte) error {
+	type plain EvaluationResult // without this method
+	if err := json.Unmarshal(b, (*plain)(&p.EvaluationResult)); err != nil {
+		return err
+	}
+	var raw struct {
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	p.exactInt, p.hasExactInt = exactInteger(raw.Value)
+	return nil
 }
 
 // IsError returns true if the evaluation resulted in an error.
@@ -36,13 +78,13 @@ type UpdateStateResult struct {
 // the data the host builds its caches from (pre-evaluated results, context
 // keys per flag, flag indices, flag-set metadata). It never leaves the package.
 type updateResponse struct {
-	Success             bool                         `json:"success"`
-	Error               string                       `json:"error,omitempty"`
-	ChangedFlags        []string                     `json:"changedFlags,omitempty"`
-	PreEvaluated        map[string]*EvaluationResult `json:"preEvaluated,omitempty"`
-	RequiredContextKeys map[string][]string          `json:"requiredContextKeys,omitempty"`
-	FlagIndices         map[string]uint32            `json:"flagIndices,omitempty"`
-	FlagSetMetadata     map[string]interface{}       `json:"flagSetMetadata,omitempty"`
+	Success             bool                           `json:"success"`
+	Error               string                         `json:"error,omitempty"`
+	ChangedFlags        []string                       `json:"changedFlags,omitempty"`
+	PreEvaluated        map[string]*preEvaluatedResult `json:"preEvaluated,omitempty"`
+	RequiredContextKeys map[string][]string            `json:"requiredContextKeys,omitempty"`
+	FlagIndices         map[string]uint32              `json:"flagIndices,omitempty"`
+	FlagSetMetadata     map[string]interface{}         `json:"flagSetMetadata,omitempty"`
 }
 
 // public returns the caller's result: changed flags as a new, non-nil slice.

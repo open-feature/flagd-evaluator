@@ -418,7 +418,9 @@ func TestFlagdAPITypeMismatchKeepsMetadata(t *testing.T) {
 	    "big":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": 9223372036854775808}, "metadata": {"rank": 3}},
 	    "yes":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": true}, "metadata": {"rank": 4}},
 	    "list":   {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": [1, 2], "o": {"k": 1}}, "metadata": {"rank": 5},
-	               "targeting": {"if": [{"var": "obj"}, "o", "v"]}}
+	               "targeting": {"if": [{"var": "obj"}, "o", "v"]}},
+	    "max":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": 9223372036854775807, "m": -9223372036854775807}, "metadata": {"rank": 6},
+	               "targeting": {"if": [{"var": "neg"}, "m", "v"]}}
 	  }
 	}`
 	for _, m := range apiModes {
@@ -443,6 +445,10 @@ func TestFlagdAPITypeMismatchKeepsMetadata(t *testing.T) {
 				{"bool as float", r(e.ResolveFloatValue(ctx, "yes", nil)), res{0.0, "v", "ERROR", md(4, "core"), "TYPE_MISMATCH"}},
 				{"number as string", r(e.ResolveStringValue(ctx, "two", nil)), res{"", "v", "ERROR", md(2, "core"), "TYPE_MISMATCH"}},
 				{"array as object (targeting)", r(e.ResolveObjectValue(ctx, "list", nil)), res{map[string]any(nil), "v", "ERROR", md(5, "core"), "TYPE_MISMATCH"}},
+				{"i64 max as int (targeting)", r(e.ResolveIntValue(ctx, "max", nil)), res{int64(9223372036854775807), "v", "TARGETING_MATCH", md(6, "core"), ""}},
+				{"-(i64 max) as int (targeting)", r(e.ResolveIntValue(ctx, "max", map[string]any{"neg": true})), res{int64(-9223372036854775807), "m", "TARGETING_MATCH", md(6, "core"), ""}},
+				{"i64 max as float (targeting)", r(e.ResolveFloatValue(ctx, "max", nil)), res{9223372036854775807.0, "v", "TARGETING_MATCH", md(6, "core"), ""}},
+				{"i64 max as string (targeting)", r(e.ResolveStringValue(ctx, "max", nil)), res{"", "v", "ERROR", md(6, "core"), "TYPE_MISMATCH"}},
 				{"object as bool (targeting)", r(e.ResolveBooleanValue(ctx, "list", map[string]any{"obj": true})), res{false, "o", "ERROR", md(5, "core"), "TYPE_MISMATCH"}},
 			}
 			for _, c := range cases {

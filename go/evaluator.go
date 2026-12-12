@@ -428,7 +428,8 @@ func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
 
 	if result.PreEvaluated != nil {
 		snap.preEvaluated = make(map[string]*sharedResult, len(result.PreEvaluated))
-		for key, r := range result.PreEvaluated {
+		for key, pr := range result.PreEvaluated {
+			r := &pr.EvaluationResult
 			r.Reason = publicReason(r.Reason)
 			p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
 			if p.copyValue {

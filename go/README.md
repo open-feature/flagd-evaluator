@@ -291,7 +291,9 @@ const ReasonFallback = "FALLBACK"
   of `FALLBACK`. Only the error code marks a failed evaluation.
 - **Numbers.** As in flagd/core, `ResolveIntValue` accepts any number without a fractional part
   that fits in an int64 (`2.0` is 2); `1.5`, values outside the int64 range and `true` are
-  `TYPE_MISMATCH`, never truncated. `ResolveFloatValue` accepts any number.
+  `TYPE_MISMATCH`, never truncated. Integer variants beyond ±2^53 keep their exact value
+  (`9223372036854775807` resolves as is), although `EvaluateFlag`'s `Value` is their
+  `float64`. `ResolveFloatValue` accepts any number.
 - **Metadata.** The flag-set metadata merged with the flag metadata, and a `resolve` rule's
   metadata on top, also on `TYPE_MISMATCH` (the flag resolved, its value has the wrong type).
   For missing flags and the core's errors it is the flag-set metadata ("best effort", flagd

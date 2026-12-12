@@ -48,7 +48,20 @@ type binaryFlag struct {
 	values   []interface{}
 	copy     []bool // value is an object or array
 	metadata map[string]interface{}
-	deepMeta bool // metadata has an object or array value (permissive validation)
+	deepMeta bool          // metadata has an object or array value (permissive validation)
+	ints     map[int]int64 // exact values of integers beyond ±2^53, by variant index (exactInteger); nil without any
+}
+
+// setExactInts records the exact integers of the raw variant values.
+func (f *binaryFlag) setExactInts(raw []json.RawMessage) {
+	for i, v := range raw {
+		if n, ok := exactInteger(v); ok {
+			if f.ints == nil {
+				f.ints = map[int]int64{}
+			}
+			f.ints[i] = n
+		}
+	}
 }
 
 // variantTableEntry is one entry of the variant_table export's JSON array.
@@ -93,6 +106,7 @@ func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFla
 		e := entries[idx]
 		names := make([]string, len(e.Variants))
 		values := make([]interface{}, len(e.Variants))
+		raw := make([]json.RawMessage, len(e.Variants))
 		for i, pair := range e.Variants {
 			if len(pair) != 2 {
 				return nil, fmt.Errorf("variant table entry %q: malformed variant", key)
@@ -103,8 +117,10 @@ func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFla
 			if err := json.Unmarshal(pair[1], &values[i]); err != nil {
 				return nil, fmt.Errorf("variant table entry %q: %w", key, err)
 			}
+			raw[i] = pair[1]
 		}
 		table[idx] = newBinaryFlag(names, values, e.FlagMetadata)
+		table[idx].setExactInts(raw)
 	}
 	return table, nil
 }
@@ -114,8 +130,8 @@ func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFla
 // as the core does), metadata = the payload's merged metadata.
 func binaryFlagFromPayload(payload []byte) (*binaryFlag, error) {
 	var p struct {
-		Variants map[string]interface{} `json:"variants"`
-		Metadata map[string]interface{} `json:"metadata"`
+		Variants map[string]json.RawMessage `json:"variants"`
+		Metadata map[string]interface{}     `json:"metadata"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil, err
@@ -126,10 +142,16 @@ func binaryFlagFromPayload(payload []byte) (*binaryFlag, error) {
 	}
 	sort.Strings(names)
 	values := make([]interface{}, len(names))
+	raw := make([]json.RawMessage, len(names))
 	for i, name := range names {
-		values[i] = p.Variants[name]
+		raw[i] = p.Variants[name]
+		if err := json.Unmarshal(raw[i], &values[i]); err != nil {
+			return nil, err
+		}
 	}
-	return newBinaryFlag(names, values, p.Metadata), nil
+	f := newBinaryFlag(names, values, p.Metadata)
+	f.setExactInts(raw)
+	return f, nil
 }
 
 // decodeBinary rebuilds the result a code stands for into out, reading the
@@ -169,6 +191,9 @@ func decodeCode(code uint32, message string, f *binaryFlag, out *EvaluationResul
 		}
 		out.Variant = f.names[index]
 		out.Value = f.values[index]
+		if f.ints != nil {
+			out.exactInt, out.hasExactInt = f.ints[int(index)]
+		}
 		if f.copy[index] {
 			out.Value = deepCopyJSON(out.Value)
 		}
