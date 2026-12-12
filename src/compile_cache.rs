@@ -26,6 +26,7 @@ use crate::model::{FeatureFlag, UpdateStateResponse};
 use crate::operators::engine;
 use crate::types::{ErrorCode, EvaluationResult};
 use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -162,8 +163,8 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
         }
         let targeting = match &flag.compiled_targeting {
             Some(logic) => serde_json::from_str::<Value>(&logic.to_json())
-                .unwrap_or_else(|_| flag.targeting.clone().unwrap_or(Value::Null)),
-            None => flag.targeting.clone().unwrap_or(Value::Null),
+                .unwrap_or_else(|_| flag.targeting_value().unwrap_or(Value::Null)),
+            None => flag.targeting_value().unwrap_or(Value::Null),
         };
         let metadata = FlagEvaluator::merge_metadata(&state.flag_set_metadata, &flag.metadata)
             .unwrap_or_default();
@@ -342,14 +343,14 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
             ))
         }
     };
-    if let Some(t) = &flag.targeting {
-        if !t.as_object().is_some_and(|o| o.is_empty()) {
-            match engine().compile_arc(t) {
+    if flag.has_targeting() {
+        if let Some(t) = flag.targeting.as_deref() {
+            match engine().compile_arc(t.get()) {
                 Ok(logic) => {
                     flag.compiled_targeting = Some(logic);
                     // The compiled rule is all evaluation needs; drop the JSON
-                    // tree (a non-empty placeholder keeps "has targeting").
-                    flag.targeting = Some(Value::Bool(true));
+                    // text (a non-empty placeholder keeps "has targeting").
+                    flag.targeting = RawValue::from_string("true".into()).ok();
                 }
                 Err(e) => {
                     return Err(EvaluationResult::error(
