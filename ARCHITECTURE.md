@@ -98,7 +98,8 @@ empty context may be sent as none (pointer and length 0). It passes the current 
 seconds as the `timestamp` argument. The module enriches the context as the
 [flagd provider spec](https://flagd.dev/reference/specifications/providers/#in-process-resolver)
 requires: it adds `$flagd.flagKey` and `$flagd.timestamp` (= `timestamp`), replacing a `$flagd`
-of the caller, and `targetingKey: ""` when the context has no `targetingKey`.
+of the caller. It adds no default `targetingKey`: a context without one is evaluated without one,
+as in flagd and the other providers ([#280](https://github.com/open-feature/flagd-evaluator/issues/280)).
 `requiredContextKeys` never lists `$flagd` (keys that merely start with `$flagd`, such as
 `$flagdUser`, are user keys and are sent).
 
@@ -349,7 +350,7 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 - **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` in `FlagEvaluator::update_state` and `update_state_from_yaml` (on the YAML text before conversion, and again on the converted JSON, so YAML whose JSON form exceeds the limit is rejected too), so the Rust API and Python native enforce it: `success: false`, and the loaded state keeps serving. The WASM exports `update_state`, `prepare_flags` and, for the flag payload, `eval_compile_bin` also check it at the boundary, before reading memory, so a host passing an oversized length gets an error without any memory access.
 - **Context size** (`MAX_CONTEXT_BYTES`): `ERROR` / `INVALID_CONTEXT`, measured on what the rule is evaluated against:
   - a context given as JSON text (the evaluation exports, `evaluate_flag_str`, `evaluate_flag_by_index_str`) by its length as given, before parsing: the text stands for what a host sends, already filtered, so unlike a parsed context no keys are dropped first. The exports check it in `context_from_memory` before reading the bytes;
-  - a parsed context (`evaluate_flag`, `evaluate_flag_ref`, the typed methods; Python native) on the same bytes as a WASM host sends: the context after filtering to the flag's required keys, **before** `$flagd` and the default `targetingKey` are added (a caller's `$flagd` is replaced, so it does not count). The size is summed by `limits::ContextSize` inside the filtering loop (`build_eval_context`, and Python native's `build_filtered_context`), so there is no second walk: each kept value adds a cheap upper bound (6 bytes per string byte, 24 per number, no formatting). Only when the bound passes 1 MB is the exact length counted. Both passes stop early and reject nesting deeper than `MAX_JSON_DEPTH` (`INVALID_CONTEXT`), so a deeply nested value cannot overflow the stack. A pre-enriched context (`evaluate_flag_by_index`, `evaluate_flag_pre_enriched` with `$flagd`) was measured by its host and is not measured again. Static and disabled flags never read the context, so it is not checked for them.
+  - a parsed context (`evaluate_flag`, `evaluate_flag_ref`, the typed methods; Python native) on the same bytes as a WASM host sends: the context after filtering to the flag's required keys, **before** `$flagd` is added (a caller's `$flagd` is replaced, so it does not count). The size is summed by `limits::ContextSize` inside the filtering loop (`build_eval_context`, and Python native's `build_filtered_context`), so there is no second walk: each kept value adds a cheap upper bound (6 bytes per string byte, 24 per number, no formatting). Only when the bound passes 1 MB is the exact length counted. Both passes stop early and reject nesting deeper than `MAX_JSON_DEPTH` (`INVALID_CONTEXT`), so a deeply nested value cannot overflow the stack. A pre-enriched context (`evaluate_flag_by_index`, `evaluate_flag_pre_enriched` with `$flagd`) was measured by its host and is not measured again. Static and disabled flags never read the context, so it is not checked for them.
 - **JSON depth** (`MAX_JSON_DEPTH`): Pre-parse byte scan in `FlagEvaluator::update_state` (see `limits::check_json_depth`). Fires before `serde_json` recursion, preventing stack overflows from adversarial nesting. Also covers YAML configs, since `update_state_from_yaml` converts to JSON first.
 - **`$ref` depth** (`MAX_REF_DEPTH`): Depth counter in `resolve_refs` (see `feature_flag.rs`). Counts only `$ref` hops — JSON structural traversal does not consume the budget.
 
@@ -404,6 +405,21 @@ never folds a literal call into an owned copy, which would lose the marker's add
 
 - **Strict** (default): reject an invalid configuration
 - **Permissive**: accept it with warnings
+
+Strict mode validates against the schema's `flagdConfig` definition, not its root
+(`providerConfig`), so `flags` may be an object keyed by flag key or an array of flags that each
+carry a `key` (flagd's ADR "Support for Duplicate Flag Keys"; flagd-proxy forwards such
+configurations to providers as they are). In both modes:
+
+- an array with a repeated `key`, or an item without a non-empty string `key`, rejects the
+  configuration: one configuration holds one flag per key;
+- a string `defaultVariant` that is not one of the flag's `variants` rejects the configuration
+  (flag-definitions: it "must match the name of one of the variants"), as flagd/core and the JS
+  provider do. An absent, `null` or empty (`""`) `defaultVariant` is valid: it means no default
+  variant (the code default), as in flagd/core.
+
+A rejected configuration leaves the loaded state serving
+([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
 
 ## Results
 

@@ -319,8 +319,8 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 ///
 /// The host sends the context **without** `$flagd` (a caller's `$flagd` is
 /// replaced anyway) and passes the current Unix time in seconds as
-/// `timestamp`: the module adds `$flagd.flagKey`, `$flagd.timestamp` and, if
-/// absent, `targetingKey: ""`. The module has no clock import.
+/// `timestamp`: the module adds `$flagd.flagKey` and `$flagd.timestamp` (no
+/// default `targetingKey`: an absent one stays absent). The module has no clock import.
 ///
 /// # Safety
 /// The caller must ensure `context_ptr` points to `context_len` readable bytes
@@ -1273,7 +1273,7 @@ mod tests {
     }
 
     /// The Rust API and the WASM path agree at the boundary: both measure the
-    /// filtered context before `$flagd` and the default `targetingKey` are
+    /// filtered context before `$flagd` is
     /// added, so a context of exactly `MAX_CONTEXT_BYTES` is evaluated by both
     /// and one byte more is INVALID_CONTEXT in both.
     #[test]

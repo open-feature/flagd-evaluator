@@ -87,7 +87,7 @@ class UpdateResponse {
      * Gets the required context keys per flag, used to filter the context on the host.
      *
      * <p>When present for a flag, the host should only serialize these context keys
-     * before calling evaluate; the module adds {@code $flagd.*} and a default {@code targetingKey}.
+     * before calling evaluate; the module adds {@code $flagd.*}.
      * If a flag is absent from this map, send the full context.
      *
      * @return map of flag key to required context keys, or null if not available

@@ -663,7 +663,7 @@ fn test_update_state_changed_flags_partial_update() {
             "flag1": {
                 "state": "ENABLED",
                 "defaultVariant": "off",
-                "variants": {"on": true}
+                "variants": {"on": true, "off": false}
             },
             "flag2": {
                 "state": "ENABLED",
@@ -912,7 +912,7 @@ fn test_fractional_unequal_weights() {
         "flags": {
             "heavyA": {
                 "state": "ENABLED",
-                "defaultVariant": "off",
+                "defaultVariant": "a",
                 "variants": {"a": "variant-a", "b": "variant-b"},
                 "targeting": {
                     "fractional": [
@@ -1060,11 +1060,10 @@ fn test_memory_consecutive_allocations() {
 
 #[test]
 fn test_empty_variants_map() {
-    use serde_json::json;
-
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
 
-    // Empty variants map - should use default handling
+    // An empty variants map cannot hold the default variant: the configuration
+    // is rejected (#278).
     let config = r#"{
         "flags": {
             "emptyVariants": {
@@ -1075,12 +1074,12 @@ fn test_empty_variants_map() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
-    let result = evaluator.evaluate_flag("emptyVariants", json!({}));
-    // Should return an error since variant doesn't exist
-    assert!(result.error_code.is_some());
+    let response = evaluator.update_state(config).unwrap();
+    assert!(!response.success);
+    assert!(response
+        .error
+        .unwrap_or_default()
+        .contains("defaultVariant 'default' is not one of its variants"));
 }
 
 #[test]
@@ -1963,6 +1962,121 @@ mod resolve_operator {
         assert_eq!(
             extras,
             json!({"reason": "ALLOWLIST", "metadata": {"details": "x", "n": 0.25}})
+        );
+    }
+}
+
+// ============================================================================
+// Configuration acceptance (#278)
+// ============================================================================
+
+mod config_acceptance {
+    use flagd_evaluator::{FlagEvaluator, ValidationMode};
+    use serde_json::json;
+
+    const MODES: [ValidationMode; 2] = [ValidationMode::Strict, ValidationMode::Permissive];
+
+    const VALID: &str = r#"{"flags": {"prev": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}}}"#;
+
+    #[test]
+    fn flags_as_an_array_are_accepted_in_both_modes() {
+        let config = r#"{"flags": [
+            {"key": "a", "state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "on",
+             "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "off", null]}},
+            {"key": "b", "state": "ENABLED", "variants": {"x": "y"}, "defaultVariant": "x"}
+        ]}"#;
+        for mode in MODES {
+            let mut ev = FlagEvaluator::new(mode);
+            let response = ev.update_state(config).unwrap();
+            assert!(response.success, "{mode:?}: {:?}", response.error);
+            assert_eq!(
+                ev.evaluate_flag("a", json!({"tier": "gold"})).value,
+                json!(false)
+            );
+            assert_eq!(ev.evaluate_flag("a", json!({})).value, json!(true));
+            assert_eq!(ev.evaluate_flag("b", json!({})).value, json!("y"));
+        }
+    }
+
+    #[test]
+    fn flags_as_a_yaml_array_are_accepted() {
+        let yaml = "flags:\n  - key: a\n    state: ENABLED\n    variants:\n      on: true\n    defaultVariant: \"on\"\n";
+        for mode in MODES {
+            let mut ev = FlagEvaluator::new(mode);
+            let response = ev.update_state_from_yaml(yaml).unwrap();
+            assert!(response.success, "{mode:?}: {:?}", response.error);
+            assert_eq!(ev.evaluate_flag("a", json!({})).value, json!(true));
+        }
+    }
+
+    /// A rejected update leaves the loaded configuration serving.
+    fn assert_rejected(config: &str, message: &'static str) {
+        assert_rejected_with(config, |_| message);
+    }
+
+    /// [`assert_rejected`] with the expected error message per mode.
+    fn assert_rejected_with(config: &str, message: impl Fn(ValidationMode) -> &'static str) {
+        for mode in MODES {
+            let message = message(mode);
+            let mut ev = FlagEvaluator::new(mode);
+            assert!(ev.update_state(VALID).unwrap().success);
+            let response = ev.update_state(config).unwrap();
+            assert!(!response.success, "{mode:?} accepted {config}");
+            let error = response.error.unwrap_or_default();
+            assert!(error.contains(message), "{mode:?}: {error}");
+            assert_eq!(ev.evaluate_flag("prev", json!({})).value, json!(true));
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_in_a_flags_array_are_rejected() {
+        assert_rejected(
+            r#"{"flags": [
+                {"key": "a", "state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"},
+                {"key": "a", "state": "DISABLED", "variants": {"on": true}, "defaultVariant": "on"}
+            ]}"#,
+            "duplicate flag key 'a'",
+        );
+    }
+
+    #[test]
+    fn an_array_flag_without_a_key_is_rejected() {
+        // Strict mode stops at the schema (`flagsArray` requires `key`);
+        // permissive mode at the parser.
+        assert_rejected_with(
+            r#"{"flags": [{"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}]}"#,
+            |mode| match mode {
+                ValidationMode::Strict => "validation failed",
+                ValidationMode::Permissive => "flags[0]: missing or invalid 'key'",
+            },
+        );
+    }
+
+    #[test]
+    fn an_empty_default_variant_means_no_default_in_both_modes() {
+        // flagd/core skips an empty defaultVariant; the core evaluates it as
+        // "no default variant" (code default), so it is not rejected.
+        let config = r#"{"flags": {
+            "f": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": ""}
+        }}"#;
+        for mode in MODES {
+            let mut ev = FlagEvaluator::new(mode);
+            let response = ev.update_state(config).unwrap();
+            assert!(response.success, "{mode:?}: {:?}", response.error);
+            let result = ev.evaluate_flag("f", json!({}));
+            assert!(result.error_code.is_none(), "{mode:?}: {result:?}");
+            assert_eq!(result.variant, None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_default_variant_not_in_variants_rejects_the_configuration() {
+        assert_rejected(
+            r#"{"flags": {
+                "good": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"},
+                "bad": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "nope"}
+            }}"#,
+            "defaultVariant 'nope' is not one of its variants",
         );
     }
 }

@@ -210,7 +210,7 @@ describe("binary evaluation result", () => {
                 {
                   and: [
                     { "==": [{ var: "$flagd.flagKey" }, "whole"] },
-                    { "==": [{ var: "targetingKey" }, ""] },
+                    { "===": [{ var: "targetingKey" }, null] },
                     { "==": [{ var: { cat: ["oth", "er"] } }, 1] },
                   ],
                 },

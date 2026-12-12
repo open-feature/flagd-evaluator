@@ -80,7 +80,7 @@ rule with the flagd operators and returns `{"success", "result", "error"}`.
 
 `FlagEvaluator` answers static and disabled flags from the `preEvaluated` results of
 `update_state`, converts only a flag's `requiredContextKeys` from the context dict, and adds
-`$flagd` and `targetingKey` itself (see [Context](../ARCHITECTURE.md#wasm-exports) in
+`$flagd` itself (no default `targetingKey`; see [Context](../ARCHITECTURE.md#wasm-exports) in
 ARCHITECTURE.md).
 
 `WasmFlagEvaluator(permissive=False)` takes the configuration as JSON or YAML text, evaluates through the

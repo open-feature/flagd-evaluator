@@ -28,5 +28,6 @@
   {"targetingKey": "abc", "hashing_input": "x", "missing_key": "y", "version": "v1.0.0"},
   {"targetingKey": "some-targeting-key", "cohort": "beta", "customerId": "customer-b", "reason": "DISABLED", "hits": 1, "total": 4},
   {"cohort": "treatment", "customerId": "customer-a", "reason": "FALLBACK", "variant": "on"},
-  {"pick": {"resolve": ["on", "INJECTED"]}}
+  {"pick": {"resolve": ["on", "INJECTED"]}},
+  {"targetingKey": 42, "num": null, "version": "1.0.0+build"}
 ]

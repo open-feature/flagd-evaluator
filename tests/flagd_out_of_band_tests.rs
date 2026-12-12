@@ -1,7 +1,7 @@
 //! `$flagd` is injected by the core (#135): hosts send the context without
 //! `$flagd` and pass the timestamp. The binary path must give what the JSON
-//! path gives for the same context enriched up front (`targetingKey`
-//! defaulted, `$flagd` set), replace a caller's `$flagd`, and reproduce the
+//! path gives for the same context enriched up front (`$flagd` set; no
+//! default `targetingKey`, #280), replace a caller's `$flagd`, and reproduce the
 //! golden results.
 
 use flagd_evaluator::binary_result::{self, VariantTableEntry};
@@ -26,12 +26,10 @@ fn contexts() -> Vec<Value> {
     serde_json::from_str(&text).unwrap()
 }
 
-/// The context enriched up front: `targetingKey` defaulted, `$flagd` set. The
-/// JSON path uses it as given.
+/// The context enriched up front: `$flagd` set (an absent `targetingKey`
+/// stays absent). The JSON path uses it as given.
 fn host_enriched(context: &Value, flag_key: &str) -> String {
     let mut m = context.as_object().cloned().unwrap_or_default();
-    m.entry("targetingKey")
-        .or_insert_with(|| Value::String(String::new()));
     m.insert(
         "$flagd".into(),
         json!({"flagKey": flag_key, "timestamp": TS}),

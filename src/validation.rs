@@ -123,8 +123,15 @@ fn get_compiled_schema() -> Result<(), String> {
             .add_resource("http://example.com/schema", schema_value.clone())
             .map_err(|e| format!("Failed to add flags schema resource: {}", e))?;
 
+        // `flagdConfig`, not the document root (`providerConfig`): the same
+        // configuration with `flags` as an object or an array of flags with a
+        // `key` (flagd ADR "Support for Duplicate Flag Keys", #278). Providers
+        // behind flagd-proxy receive flagd's configurations as they are.
         let schema_index = compiler
-            .compile("http://example.com/schema", &mut schemas)
+            .compile(
+                "http://example.com/schema#/definitions/flagdConfig",
+                &mut schemas,
+            )
             .map_err(|e| format!("Failed to compile flags schema: {}", e))?;
 
         *schema_ref = Some(CompiledSchema {

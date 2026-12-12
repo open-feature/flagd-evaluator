@@ -276,8 +276,8 @@ pub enum ValidationMode {
 ///
 /// The supported Rust API, by who prepares the context:
 ///
-/// - **The evaluator enriches it** (adds `$flagd.flagKey`, `$flagd.timestamp`
-///   and a default `targetingKey`, replacing a caller's `$flagd`):
+/// - **The evaluator enriches it** (adds `$flagd.flagKey` and `$flagd.timestamp`,
+///   replacing a caller's `$flagd`; no default `targetingKey`):
 ///   [`evaluate_flag`](Self::evaluate_flag) (owned `serde_json::Value`),
 ///   [`evaluate_flag_ref`](Self::evaluate_flag_ref) (borrowed; copies only
 ///   the keys the rule reads), and the type-checked
@@ -1206,12 +1206,12 @@ impl FlagEvaluator {
     /// With `required_keys`, only those keys are taken from the caller's context
     /// (retained in an owned one, cloned from a borrowed one); without, the whole
     /// context is used. A non-object context counts as empty. The standard flagd
-    /// fields are then added: `$flagd.flagKey`, `$flagd.timestamp`, and
-    /// `targetingKey` (empty string unless provided).
+    /// fields are then added: `$flagd.flagKey` and `$flagd.timestamp`. An
+    /// absent `targetingKey` stays absent (as in flagd and the other providers).
     ///
     /// This mirrors the filtering the WASM wrappers do on the host side, and
     /// like the WASM exports it measures what a host would send: the filtered
-    /// context, before `$flagd` and the default `targetingKey` are added. The
+    /// context, before `$flagd` is added. The
     /// size is summed while filtering (see [`ContextSize`]), so a typical
     /// context costs no extra walk. Over
     /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) or nested deeper
@@ -1271,18 +1271,12 @@ impl FlagEvaluator {
         // Add $flagd object to context (replaces any user-supplied $flagd)
         enriched.insert("$flagd".to_string(), Value::Object(flagd_props));
 
-        // Ensure targetingKey exists (use existing or empty string)
-        if !enriched.contains_key("targetingKey") {
-            enriched.insert("targetingKey".to_string(), Value::String(String::new()));
-        }
-
         Ok(Value::Object(enriched))
     }
 
     /// [`Self::build_eval_context`] (unfiltered) for an arena context: a new top-level object
-    /// with every input entry except `$flagd`, then `$flagd` and, if the
-    /// input had none, an empty `targetingKey`. A non-object context
-    /// becomes an object holding only those.
+    /// with every input entry except `$flagd`, then `$flagd`. A non-object context
+    /// becomes an object holding only `$flagd`.
     fn enrich_data<'a>(
         flag_key: &str,
         context: &'a DataValue<'a>,
@@ -1291,12 +1285,10 @@ impl FlagEvaluator {
     ) -> &'a DataValue<'a> {
         let entries = context.as_object().unwrap_or(&[]);
         let mut out: Vec<(&'a str, DataValue<'a>)> = Vec::with_capacity(entries.len() + 2);
-        let mut has_targeting_key = false;
         for (key, value) in entries {
             if *key == "$flagd" {
                 continue;
             }
-            has_targeting_key |= *key == "targetingKey";
             out.push((key, *value));
         }
         let flagd = arena.object(&[
@@ -1304,9 +1296,6 @@ impl FlagEvaluator {
             ("timestamp", DataValue::from_i64(timestamp)),
         ]);
         out.push(("$flagd", *flagd));
-        if !has_targeting_key {
-            out.push(("targetingKey", DataValue::String("")));
-        }
         arena.object(&out)
     }
 
@@ -1377,7 +1366,7 @@ impl FlagEvaluator {
     /// Evaluates a flag by its numeric index (from `flag_indices` in `UpdateStateResponse`).
     ///
     /// This is a fast path that avoids flag key string handling by using O(1) Vec lookup.
-    /// The context is expected to be pre-enriched with `$flagd.*` and `targetingKey` by the host.
+    /// The context is expected to be pre-enriched with `$flagd.*` by the host.
     /// A pre-enriched context is not measured against the context limits: the host measured
     /// it while filtering, as a WASM host does (see [`ContextSize`]).
     pub fn evaluate_flag_by_index(&self, index: u32, context: Value) -> EvaluationResult {
@@ -1396,7 +1385,7 @@ impl FlagEvaluator {
 
     /// Evaluates a flag with a pre-enriched context (skips enrichment if `$flagd` is present).
     ///
-    /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`, and `targetingKey`,
+    /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`,
     /// and to have filtered the context to the flag's required keys, and to have measured it
     /// against the context limits with [`ContextSize`] (as a WASM host does), so it is not
     /// measured again. A context without `$flagd` is filtered, measured and enriched like in
@@ -1430,7 +1419,7 @@ impl FlagEvaluator {
 
     /// Evaluates a flag against a context given as JSON text (empty text is
     /// no context). With `always_enrich` the context is always enriched with
-    /// `$flagd` / `targetingKey` (like [`Self::evaluate_flag`]); otherwise
+    /// `$flagd` (like [`Self::evaluate_flag`]); otherwise
     /// only when it has no `$flagd` (like [`Self::evaluate_flag_pre_enriched`]).
     ///
     /// The text stands for what a host sends, already filtered: its length is
@@ -1460,7 +1449,7 @@ impl FlagEvaluator {
     /// The context is always enriched here: `$flagd.flagKey` from the flag,
     /// `$flagd.timestamp` = `timestamp` (Unix seconds, given by the caller,
     /// so the WASM module needs no clock import), a `$flagd` of the caller
-    /// replaced, and `targetingKey: ""` added when absent. Hosts send the
+    /// replaced; no default `targetingKey` is added. Hosts send the
     /// context without `$flagd`.
     ///
     /// A host rebuilds the result from the code and [`Self::variant_table`].
@@ -2076,11 +2065,8 @@ mod tests {
         let context = json!({"tier": "gold", "other": [1, 2]});
         let built =
             FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None).unwrap();
-        assert_eq!(
-            context_keys(&built),
-            vec!["$flagd", "other", "targetingKey", "tier"]
-        );
-        assert_eq!(built["targetingKey"], json!(""));
+        // No default targetingKey: an absent one stays absent (#280).
+        assert_eq!(context_keys(&built), vec!["$flagd", "other", "tier"]);
     }
 
     #[test]
@@ -2093,10 +2079,10 @@ mod tests {
                 Some(required.as_slice()),
             )
             .unwrap();
-            assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
+            assert_eq!(context_keys(&built), vec!["$flagd"]);
             let built =
                 FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None).unwrap();
-            assert_eq!(context_keys(&built), vec!["$flagd", "targetingKey"]);
+            assert_eq!(context_keys(&built), vec!["$flagd"]);
         }
     }
 

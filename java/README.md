@@ -224,8 +224,8 @@ only by a successful one.
 - **Evaluation.** The context is written as UTF-8 JSON straight into the instance's buffer,
   filtered to the flag's `requiredContextKeys` when they are known. The host passes the current
   Unix time as the `timestamp` argument of `eval_cached_bin` / `eval_compile_bin` (compile cache)
-  or `evaluate_by_index_bin` (stateful); the module adds `$flagd` and a
-  default `targetingKey`. The result comes back as one `i32` code that the host rebuilds with the
+  or `evaluate_by_index_bin` (stateful); the module adds `$flagd` (no
+  default `targetingKey`). The result comes back as one `i32` code that the host rebuilds with the
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).

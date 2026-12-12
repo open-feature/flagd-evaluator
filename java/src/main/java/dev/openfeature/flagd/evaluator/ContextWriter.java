@@ -17,8 +17,8 @@ import java.util.Set;
  * once, in {@link Plan}.
  *
  * <p>No {@code $flagd} and no default {@code targetingKey} are written: the WASM module adds
- * {@code $flagd.flagKey}, {@code $flagd.timestamp} (passed as an export argument) and an empty
- * {@code targetingKey} when absent, replacing a caller's {@code $flagd}.
+ * {@code $flagd.flagKey} and {@code $flagd.timestamp} (passed as an export argument), replacing
+ * a caller's {@code $flagd}; an absent {@code targetingKey} stays absent.
  *
  * <p>Not thread-safe: a buffer belongs to one WASM instance, which one thread holds at a time.
  */
@@ -113,14 +113,21 @@ final class ContextWriter {
             if ("$flagd".equals(key)) {
                 continue;
             }
-            Value value = "targetingKey".equals(key) ? null : ctx.getValue(key);
+            // As the filtered path: the attribute as it is, else the context's targeting key,
+            // else nothing (the module adds no default targetingKey, #280).
+            Value value = ctx.getValue(key);
+            if (value == null && "targetingKey".equals(key)) {
+                if (ctx.getTargetingKey() == null) {
+                    continue;
+                }
+                put(TARGETING_KEY_FIELD);
+                targetingKey(ctx);
+                put((byte) ',');
+                continue;
+            }
             string(key);
             put((byte) ':');
-            if (value != null) {
-                value(value);
-            } else {
-                targetingKey(ctx);
-            }
+            value(value);
             put((byte) ',');
         }
         if (!ctx.keySet().contains("targetingKey") && ctx.getTargetingKey() != null) {
@@ -148,9 +155,9 @@ final class ContextWriter {
         return len;
     }
 
+    /** Writes the context's targeting key; callers check that it is set. */
     private void targetingKey(EvaluationContext ctx) {
-        String tk = ctx.getTargetingKey();
-        string(tk != null ? tk : "");
+        string(ctx.getTargetingKey());
     }
 
     // Mirrors Jackson's defaults exactly: WasmBoundaryTest and EvaluationContextSerializerTest assert

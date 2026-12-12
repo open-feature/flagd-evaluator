@@ -147,7 +147,8 @@ fn flags() -> Vec<(&'static str, Value)> {
                 "variants": str_variants(),
                 "defaultVariant": "a",
                 "targeting": {"if": [
-                    {"==": [{"var": "targetingKey"}, ""]},
+                    // No default targetingKey: absent is null, not "" (#280).
+                    {"===": [{"var": "targetingKey"}, null]},
                     "c",
                     {"==": [{"var": "targetingKey"}, "user-1"]},
                     "b",
