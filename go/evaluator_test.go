@@ -44,19 +44,16 @@ func TestSimpleBooleanFlag(t *testing.T) {
 		}
 	}`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful: %s", result.Error)
 	}
 	assertContains(t, result.ChangedFlags, "simple-flag")
 
-	evalResult, err := e.EvaluateFlag("simple-flag", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	evalResult := e.EvaluateFlag("simple-flag", map[string]interface{}{})
 	assertEqual(t, true, evalResult.Value)
 	assertEqual(t, "on", evalResult.Variant)
 	assertEqual(t, "STATIC", evalResult.Reason)
@@ -82,18 +79,15 @@ func TestStringFlag(t *testing.T) {
 		}
 	}`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful: %s", result.Error)
 	}
 
-	evalResult, err := e.EvaluateFlag("color-flag", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	evalResult := e.EvaluateFlag("color-flag", map[string]interface{}{})
 	assertEqual(t, "red", evalResult.Value)
 	assertEqual(t, "red", evalResult.Variant)
 }
@@ -126,27 +120,21 @@ func TestTargetingRule(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	// Matching context
 	ctx := map[string]interface{}{"email": "premium@example.com"}
-	result, err := e.EvaluateFlag("user-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("user-flag", ctx)
 	assertEqual(t, true, result.Value)
 	assertEqual(t, "premium", result.Variant)
 	assertEqual(t, "TARGETING_MATCH", result.Reason)
 
 	// Non-matching context
 	ctx = map[string]interface{}{"email": "regular@example.com"}
-	result, err = e.EvaluateFlag("user-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result = e.EvaluateFlag("user-flag", ctx)
 	assertEqual(t, false, result.Value)
 	assertEqual(t, "default", result.Variant)
 }
@@ -155,15 +143,12 @@ func TestFlagNotFound(t *testing.T) {
 	e := newTestEvaluator(t)
 
 	config := `{"flags": {}}`
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
-	result, err := e.EvaluateFlag("nonexistent-flag", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("nonexistent-flag", map[string]interface{}{})
 	assertEqual(t, "ERROR", result.Reason)
 }
 
@@ -181,16 +166,13 @@ func TestNoVariantReportsDefault(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := e.UpdateState(config)
-		if err != nil || !r.Success {
-			t.Fatalf("UpdateState: %+v %v", r, err)
+		r := e.UpdateState(config)
+		if !r.Success {
+			t.Fatalf("UpdateState: %+v %v", r, r.Error)
 		}
 		assertEqual(t, ReasonDefault, e.cache.Load().preEvaluated["static-nodef"].res.Reason)
 		for key, ctx := range map[string]map[string]interface{}{"static-nodef": {}, "targeted-nodef": {"x": 2.0}} {
-			res, err := e.EvaluateFlag(key, ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			res := e.EvaluateFlag(key, ctx)
 			if res.Reason != ReasonDefault || res.Value != nil || res.Variant != "" || res.ErrorCode != "" {
 				t.Errorf("%s: %+v", key, res)
 			}
@@ -219,15 +201,12 @@ func TestDisabledFlag(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
-	result, err := e.EvaluateFlag("disabled-flag", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("disabled-flag", map[string]interface{}{})
 	if result.Value != nil {
 		t.Errorf("expected nil value for disabled flag, got %v", result.Value)
 	}
@@ -250,15 +229,12 @@ func TestNumericFlag(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
-	result, err := e.EvaluateFlag("number-flag", map[string]interface{}{})
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("number-flag", map[string]interface{}{})
 	// JSON numbers unmarshal as float64
 	assertEqual(t, float64(42), result.Value)
 }
@@ -291,16 +267,13 @@ func TestContextEnrichment(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	ctx := map[string]interface{}{"targetingKey": "user-123"}
-	result, err := e.EvaluateFlag("targeting-key-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("targeting-key-flag", ctx)
 	assertEqual(t, "known-user", result.Value)
 	assertEqual(t, "TARGETING_MATCH", result.Reason)
 }
@@ -318,9 +291,9 @@ func TestUpdateStateChangedFlags(t *testing.T) {
 			}
 		}
 	}`
-	result1, err := e.UpdateState(config1)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result1 := e.UpdateState(config1)
+	if !result1.Success {
+		t.Fatalf("UpdateState failed: %v", result1.Error)
 	}
 	if !result1.Success {
 		t.Fatalf("UpdateState not successful")
@@ -342,9 +315,9 @@ func TestUpdateStateChangedFlags(t *testing.T) {
 			}
 		}
 	}`
-	result2, err := e.UpdateState(config2)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result2 := e.UpdateState(config2)
+	if !result2.Success {
+		t.Fatalf("UpdateState failed: %v", result2.Error)
 	}
 	if !result2.Success {
 		t.Fatalf("UpdateState not successful")
@@ -377,9 +350,9 @@ func TestRequiredContextKeys(t *testing.T) {
 		}
 	}`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")
@@ -424,9 +397,9 @@ func TestFlagIndices(t *testing.T) {
 		}
 	}`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")
@@ -463,9 +436,9 @@ func TestFilteredContextEvaluation(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	// Large context — only "email" matters
@@ -479,10 +452,7 @@ func TestFilteredContextEvaluation(t *testing.T) {
 		"department":   "engineering",
 	}
 
-	result, err := e.EvaluateFlag("email-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("email-flag", ctx)
 	assertEqual(t, true, result.Value)
 	assertEqual(t, "premium", result.Variant)
 	assertEqual(t, "TARGETING_MATCH", result.Reason)
@@ -494,10 +464,7 @@ func TestFilteredContextEvaluation(t *testing.T) {
 		"name":         "Regular User",
 		"age":          25,
 	}
-	result, err = e.EvaluateFlag("email-flag", ctx2)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result = e.EvaluateFlag("email-flag", ctx2)
 	assertEqual(t, false, result.Value)
 	assertEqual(t, "default", result.Variant)
 }
@@ -520,9 +487,9 @@ func TestPreEvaluatedCache(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	// These should be served from pre-evaluated cache
@@ -531,17 +498,11 @@ func TestPreEvaluatedCache(t *testing.T) {
 		"anything":     "value",
 	}
 
-	result, err := e.EvaluateFlag("static-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result := e.EvaluateFlag("static-flag", ctx)
 	assertEqual(t, true, result.Value)
 	assertEqual(t, "STATIC", result.Reason)
 
-	result, err = e.EvaluateFlag("disabled-flag", ctx)
-	if err != nil {
-		t.Fatalf("EvaluateFlag failed: %v", err)
-	}
+	result = e.EvaluateFlag("disabled-flag", ctx)
 	if result.Value != nil {
 		t.Errorf("expected nil value for disabled flag, got %v", result.Value)
 	}
@@ -567,9 +528,9 @@ func TestConcurrentAccess(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	var wg sync.WaitGroup
@@ -580,11 +541,7 @@ func TestConcurrentAccess(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			ctx := map[string]interface{}{"user": "admin"}
-			result, err := e.EvaluateFlag("concurrent-flag", ctx)
-			if err != nil {
-				errs <- err
-				return
-			}
+			result := e.EvaluateFlag("concurrent-flag", ctx)
 			if result.Value != true {
 				errs <- fmt.Errorf("goroutine %d: expected true, got %v", i, result.Value)
 			}
@@ -627,9 +584,9 @@ func TestTypedEvaluators(t *testing.T) {
 		}
 	}`
 
-	_, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(config)
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	ctx := map[string]interface{}{}
@@ -739,8 +696,8 @@ func TestGenerationGuard(t *testing.T) {
 	}
 
 	// Initialize with config A
-	if _, err := e.UpdateState(configA); err != nil {
-		t.Fatalf("initial UpdateState failed: %v", err)
+	if upd := e.UpdateState(configA); !upd.Success {
+		t.Fatalf("initial UpdateState failed: %v", upd.Error)
 	}
 
 	const (
@@ -765,11 +722,7 @@ func TestGenerationGuard(t *testing.T) {
 					return
 				default:
 				}
-				result, err := e.EvaluateFlag("probe", ctx)
-				if err != nil {
-					errs <- fmt.Sprintf("goroutine %d: EvaluateFlag error: %v", id, err)
-					continue
-				}
+				result := e.EvaluateFlag("probe", ctx)
 				if !validValues[result.Value] {
 					errs <- fmt.Sprintf(
 						"goroutine %d: INVALID value %q (variant=%s reason=%s) — possible stale index",
@@ -840,9 +793,9 @@ func TestFlagSetMetadata(t *testing.T) {
 }
 }`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")
@@ -869,9 +822,9 @@ func TestFlagSetMetadataAbsent(t *testing.T) {
 }
 }`
 
-	result, err := e.UpdateState(config)
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	result := e.UpdateState(config)
+	if !result.Success {
+		t.Fatalf("UpdateState failed: %v", result.Error)
 	}
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")

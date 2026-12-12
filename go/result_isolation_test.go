@@ -47,9 +47,9 @@ func newIsolationEvaluator(t *testing.T, config string, opts ...Option) (*FlagEv
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	state, err := e.UpdateState(config)
-	if err != nil || !state.Success {
-		t.Fatalf("UpdateState: %+v, %v", state, err)
+	state := e.UpdateState(config)
+	if !state.Success {
+		t.Fatalf("UpdateState: %+v, %v", state, state.Error)
 	}
 	return e, state
 }
@@ -101,10 +101,7 @@ func TestResultIsolation(t *testing.T) {
 			for _, flag := range []string{"static", "disabled", "indexed", "fullContext"} {
 				t.Run(flag, func(t *testing.T) {
 					e, _ := newIsolationEvaluator(t, isolationConfig, m.opts...)
-					first, err := e.EvaluateFlag(flag, ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
+					first := e.EvaluateFlag(flag, ctx)
 					expected := cloneResult(t, first)
 					// A disabled flag has no value, only metadata.
 					var wantValue interface{} = object
@@ -117,10 +114,7 @@ func TestResultIsolation(t *testing.T) {
 
 					scribble(first)
 
-					second, err := e.EvaluateFlag(flag, ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
+					second := e.EvaluateFlag(flag, ctx)
 					if second == first {
 						t.Fatal("the same result object twice")
 					}
@@ -140,7 +134,7 @@ func TestResultIsolation(t *testing.T) {
 						}
 						scribble(&EvaluationResult{FlagMetadata: md})
 					}
-					if third, _ := e.EvaluateFlag(flag, ctx); !reflect.DeepEqual(third, expected) {
+					if third := e.EvaluateFlag(flag, ctx); !reflect.DeepEqual(third, expected) {
 						t.Fatalf("after changes to a flagd-api result: got %+v, want %+v", third, expected)
 					}
 				})
@@ -163,9 +157,9 @@ func TestResultIsolation(t *testing.T) {
 					list[1] = "scribbled"
 				}
 				for i := 0; i < 3; i++ {
-					r, err := e.EvaluateFlag("list", nil)
-					if err != nil || r.Reason != ReasonStatic {
-						t.Fatalf("got %+v, %v", r, err)
+					r := e.EvaluateFlag("list", nil)
+					if r.Reason != ReasonStatic {
+						t.Fatalf("got %+v, %v", r, r.ErrorMessage)
 					}
 					scribbleList(r.Value)
 				}
@@ -183,13 +177,13 @@ func TestResultIsolation(t *testing.T) {
 
 			t.Run("unknown flag", func(t *testing.T) {
 				e, _ := newIsolationEvaluator(t, isolationConfig, m.opts...)
-				first, err := e.EvaluateFlag("missing", nil)
-				if err != nil || first.ErrorCode != ErrorFlagNotFound {
-					t.Fatalf("got %+v, %v", first, err)
+				first := e.EvaluateFlag("missing", nil)
+				if first.ErrorCode != ErrorFlagNotFound {
+					t.Fatalf("got %+v, %v", first, first.ErrorMessage)
 				}
 				expected := cloneResult(t, first)
 				scribble(first)
-				if got, _ := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got, expected) {
+				if got := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got, expected) {
 					t.Fatalf("got %+v, want %+v", got, expected)
 				}
 				if got := e.FlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
@@ -218,26 +212,26 @@ func TestResultIsolation(t *testing.T) {
 					inner["a"] = 99.0
 				}
 
-				first, _ := e.EvaluateFlag("static", nil)
+				first := e.EvaluateFlag("static", nil)
 				if !reflect.DeepEqual(first.FlagMetadata, nested) {
 					t.Fatalf("first result: %v", first.FlagMetadata)
 				}
 				scribbleNested(first.FlagMetadata, "nested")
-				if got, _ := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got.FlagMetadata, nested) {
+				if got := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got.FlagMetadata, nested) {
 					t.Fatalf("after result changes: %v", got.FlagMetadata)
 				}
 				_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "static", nil)
 				scribbleNested(md, "nested")
-				if got, _ := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got.FlagMetadata, nested) {
+				if got := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got.FlagMetadata, nested) {
 					t.Fatalf("after flagd-api metadata changes: %v", got.FlagMetadata)
 				}
 
 				// A targeting flag's metadata comes from the variant table.
 				gold := map[string]interface{}{"tier": "gold"}
 				for i := 0; i < 2; i++ {
-					r, err := e.EvaluateFlag("indexed", gold)
-					if err != nil || r.Variant != "on" || !reflect.DeepEqual(r.FlagMetadata, nested) {
-						t.Fatalf("indexed (%d): got %+v, %v", i, r, err)
+					r := e.EvaluateFlag("indexed", gold)
+					if r.Variant != "on" || !reflect.DeepEqual(r.FlagMetadata, nested) {
+						t.Fatalf("indexed (%d): got %+v, %v", i, r, r.ErrorMessage)
 					}
 					scribbleNested(r.FlagMetadata, "nested")
 					_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "indexed", gold)
@@ -250,12 +244,12 @@ func TestResultIsolation(t *testing.T) {
 				scribbleNested(e.FlagSetMetadata(), "set")
 				_, _, _, apiMD, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
 				scribbleNested(apiMD, "set")
-				missing, _ := e.EvaluateFlag("missing", nil)
+				missing := e.EvaluateFlag("missing", nil)
 				scribbleNested(missing.FlagMetadata, "set")
 				if got := e.FlagSetMetadata(); !reflect.DeepEqual(got, set) {
 					t.Fatalf("flag-set metadata: %v", got)
 				}
-				if got, _ := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got.FlagMetadata, set) {
+				if got := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got.FlagMetadata, set) {
 					t.Fatalf("FLAG_NOT_FOUND metadata: %v", got.FlagMetadata)
 				}
 			})
@@ -271,9 +265,9 @@ func TestResultIsolationNotFoundWithoutVisibleMetadata(t *testing.T) {
 		t.Run(m.name, func(t *testing.T) {
 			e, _ := newIsolationEvaluator(t, `{"metadata": {"$x": {"a": 1}}, "flags": {}}`,
 				append([]Option{WithPermissiveValidation()}, m.opts...)...)
-			r, err := e.EvaluateFlag("missing", nil)
-			if err != nil || r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata != nil {
-				t.Fatalf("got %+v, %v", r, err)
+			r := e.EvaluateFlag("missing", nil)
+			if r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata != nil {
+				t.Fatalf("got %+v, %v", r, r.ErrorMessage)
 			}
 			for i := 0; i < 2; i++ {
 				_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
@@ -294,10 +288,7 @@ func TestResultIsolationConcurrent(t *testing.T) {
 			e, _ := newIsolationEvaluator(t, isolationConfig, m.opts...)
 			want := map[string]*EvaluationResult{}
 			for _, flag := range []string{"static", "disabled", "missing"} {
-				r, err := e.EvaluateFlag(flag, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
+				r := e.EvaluateFlag(flag, nil)
 				want[flag] = cloneResult(t, r)
 			}
 			var wg sync.WaitGroup
@@ -307,9 +298,9 @@ func TestResultIsolationConcurrent(t *testing.T) {
 					defer wg.Done()
 					for i := 0; i < 200; i++ {
 						for flag, expected := range want {
-							r, err := e.EvaluateFlag(flag, nil)
-							if err != nil || !reflect.DeepEqual(r, expected) {
-								t.Errorf("%s: got %+v, %v", flag, r, err)
+							r := e.EvaluateFlag(flag, nil)
+							if !reflect.DeepEqual(r, expected) {
+								t.Errorf("%s: got %+v, %v", flag, r, r.ErrorMessage)
 								return
 							}
 							scribble(r)

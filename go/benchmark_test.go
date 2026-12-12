@@ -414,8 +414,8 @@ func BenchmarkE12_UnknownFlag(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.Cleanup(func() { e.Close() })
-		if _, err := e.UpdateState(simpleTargetingConfig); err != nil {
-			b.Fatal(err)
+		if upd := e.UpdateState(simpleTargetingConfig); !upd.Success {
+			b.Fatal(upd.Error)
 		}
 		for _, k := range keys {
 			b.Run(m.name+"/"+k.name+"/EvaluateFlag", func(b *testing.B) {
@@ -433,8 +433,8 @@ func BenchmarkE12_UnknownFlag(b *testing.B) {
 		}
 		// With flag-set metadata, which a FLAG_NOT_FOUND result carries: a
 		// copy for EvaluateFlag and the flagd-api, none for the typed methods.
-		if _, err := e.UpdateState(`{"metadata": {"flagSetId": "set-1", "version": "v1"}, "flags": {}}`); err != nil {
-			b.Fatal(err)
+		if upd := e.UpdateState(`{"metadata": {"flagSetId": "set-1", "version": "v1"}, "flags": {}}`); !upd.Success {
+			b.Fatal(upd.Error)
 		}
 		b.Run(m.name+"/metadata/EvaluateFlag", func(b *testing.B) {
 			b.ReportAllocs()

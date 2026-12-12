@@ -53,15 +53,9 @@ func (e *FlagEvaluator) SetFlags(flagConfigurationJSON string) error {
 // keys of the flags that were added, removed or changed (flagd-api). On error
 // the previous configuration stays in effect.
 func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) ([]string, error) {
-	res, err := e.UpdateState(flagConfigurationJSON)
-	if err == nil && !res.Success {
-		err = errors.New(res.Error)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("invalid flag configuration: %w", err)
-	}
-	if res.ChangedFlags == nil {
-		return []string{}, nil
+	res := e.UpdateState(flagConfigurationJSON)
+	if !res.Success {
+		return nil, fmt.Errorf("invalid flag configuration: %w", errors.New(res.Error))
 	}
 	return res.ChangedFlags, nil
 }
@@ -91,10 +85,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// The result is read here only, so it can live on this stack frame; a
 	// fresh result's metadata map is already caller-owned.
 	var buf EvaluationResult
-	res, shared, snap, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
-	if werr != nil {
-		return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(ErrorGeneral, werr.Error())
-	}
+	res, shared, snap := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	// Reasons never decide the outcome on their own: a targeting rule's
 	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
 	// still a successful result.

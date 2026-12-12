@@ -36,13 +36,13 @@ func TestCompileCacheMatchesStateful(t *testing.T) {
 	}
 	defer cached.Close()
 
-	r1, err := stateful.UpdateState(cacheTestConfig)
-	if err != nil {
-		t.Fatal(err)
+	r1 := stateful.UpdateState(cacheTestConfig)
+	if !r1.Success {
+		t.Fatal(r1.Error)
 	}
-	r2, err := cached.UpdateState(cacheTestConfig)
-	if err != nil {
-		t.Fatal(err)
+	r2 := cached.UpdateState(cacheTestConfig)
+	if !r2.Success {
+		t.Fatal(r2.Error)
 	}
 	sort.Strings(r1.ChangedFlags)
 	if !reflect.DeepEqual(r1.ChangedFlags, r2.ChangedFlags) {
@@ -65,14 +65,8 @@ func TestCompileCacheMatchesStateful(t *testing.T) {
 	for _, key := range []string{"simple", "off", "const", "single-bucket", "targeted", "ab", "missing"} {
 		for _, ctx := range ctxs {
 			for i := 0; i < 3; i++ { // miss, then hits on either instance
-				a, err := stateful.EvaluateFlag(key, ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				b, err := cached.EvaluateFlag(key, ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
+				a := stateful.EvaluateFlag(key, ctx)
+				b := cached.EvaluateFlag(key, ctx)
 				if !reflect.DeepEqual(a, b) {
 					t.Errorf("%s %v: stateful %+v, cache %+v", key, ctx, a, b)
 				}
@@ -83,14 +77,14 @@ func TestCompileCacheMatchesStateful(t *testing.T) {
 	// Changed flags across updates.
 	next := strings.Replace(cacheTestConfig, `"granted", null`, `"denied", "granted"`, 1)
 	next = strings.Replace(next, `"off": {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}},`, ``, 1)
-	r1, _ = stateful.UpdateState(next)
-	r2, _ = cached.UpdateState(next)
+	r1 = stateful.UpdateState(next)
+	r2 = cached.UpdateState(next)
 	sort.Strings(r1.ChangedFlags)
 	if !reflect.DeepEqual(r1.ChangedFlags, r2.ChangedFlags) || len(r2.ChangedFlags) != 2 {
 		t.Errorf("changed flags after update: stateful %v, cache %v", r1.ChangedFlags, r2.ChangedFlags)
 	}
-	a, _ := stateful.EvaluateFlag("targeted", ctxs[0])
-	b, _ := cached.EvaluateFlag("targeted", ctxs[0])
+	a := stateful.EvaluateFlag("targeted", ctxs[0])
+	b := cached.EvaluateFlag("targeted", ctxs[0])
 	if !reflect.DeepEqual(a, b) || a.Variant != "denied" {
 		t.Errorf("after update: stateful %+v, cache %+v", a, b)
 	}
@@ -108,8 +102,8 @@ func TestDefaultIsCompileCache(t *testing.T) {
 	if !e.compileCache {
 		t.Fatal("default evaluator is not in compile-cache mode")
 	}
-	if _, err := e.UpdateState(flagConfig("A")); err != nil {
-		t.Fatal(err)
+	if upd := e.UpdateState(flagConfig("A")); !upd.Success {
+		t.Fatal(upd.Error)
 	}
 	if _, ok := e.cache.Load().cacheFlags["f"]; !ok {
 		t.Fatal("default evaluator keeps no compile-cache payload for a targeting flag")
@@ -141,8 +135,8 @@ func TestCommitPreparedBadPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if res, err := e.UpdateState(cacheTestConfig); err != nil || !res.Success {
-		t.Fatalf("UpdateState: %v %+v", err, res)
+	if res := e.UpdateState(cacheTestConfig); !res.Success {
+		t.Fatalf("UpdateState: %v %+v", res.Error, res)
 	}
 	old := e.cache.Load()
 	gen := e.generation.Load()
@@ -196,8 +190,8 @@ func TestCompileCacheLimitBoundsEachInstance(t *testing.T) {
 	}
 	defer stateful.Close()
 	for _, e := range []*FlagEvaluator{unbounded, limited, stateful} {
-		if _, err := e.UpdateState(cacheTestConfig); err != nil {
-			t.Fatal(err)
+		if upd := e.UpdateState(cacheTestConfig); !upd.Success {
+			t.Fatal(upd.Error)
 		}
 	}
 
@@ -215,14 +209,8 @@ func TestCompileCacheLimitBoundsEachInstance(t *testing.T) {
 	}
 
 	for _, k := range keys {
-		want, err := stateful.EvaluateFlag(k, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := limited.EvaluateFlag(k, ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
+		want := stateful.EvaluateFlag(k, ctx)
+		got := limited.EvaluateFlag(k, ctx)
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: limited %+v, stateful %+v", k, got, want)
 		}

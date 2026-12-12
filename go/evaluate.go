@@ -4,20 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
 
-// EvaluateFlag evaluates a flag and returns the full result. The result is
-// the caller's: it, its FlagMetadata and an object or array Value may be
-// modified without affecting later evaluations.
-func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
-	res, shared, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
+// EvaluateFlag evaluates a flag and returns the full result. It never fails:
+// an unknown flag, a context that cannot be serialized or is too large, a
+// trap in the module and a call after Close are all ERROR results with an
+// error code (see the README's error table). The result is the caller's: it,
+// its FlagMetadata and an object or array Value may be modified without
+// affecting later evaluations.
+func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) *EvaluationResult {
+	res, shared, _ := e.evaluateFlagInto(flagKey, ctx, nil)
 	if shared != nil {
 		// Answered from the snapshot: hand out copies, never what it holds.
-		return shared.own(res), nil
+		return shared.own(res)
 	}
-	return res, err
+	return res
 }
 
 // evaluateFlagInto evaluates a flag. A result produced by WASM is written to
@@ -27,13 +31,15 @@ func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{})
 // of FLAG_NOT_FOUND), and read-only: shared then says which, and callers
 // that hand the result out copy those parts (sharedResult.own). With a nil
 // shared the result, its Value and its FlagMetadata are the caller's.
-func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, snap *cacheSnapshot, err error) {
+// snap is the snapshot the result was answered from. Every failure is an
+// ERROR result (errorResult).
+func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, snap *cacheSnapshot) {
 	// Load caches atomically (lock-free)
 	snap = e.cache.Load()
 
 	// Fast path: pre-evaluated cache hit (static/disabled flags)
 	if cached, ok := snap.preEvaluated[flagKey]; ok {
-		return &cached.res, cached, snap, nil
+		return &cached.res, cached, snap
 	}
 
 	// Unknown flags (and every flag before the first configuration) are
@@ -42,11 +48,11 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	if snap.cacheFlags != nil {
 		var ok bool
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
-			return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, snap
 		}
 	} else if _, ok := snap.flagIndex[flagKey]; !ok {
 		// Stateful mode: every flag of the configuration has an index.
-		return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
+		return flagNotFound(snap, flagKey, out), snap.notFound, snap
 	}
 
 	// Acquire an instance of the snapshot's generation. If an UpdateState
@@ -56,7 +62,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// take another. (Compile-cache mode: every generation has the same image.)
 	inst, err := e.pool.get()
 	if err != nil {
-		return nil, nil, snap, err
+		return errorResult(out, ErrorGeneral, "no WASM instance available: "+err.Error()), nil, snap
 	}
 	if inst.image != snap.image {
 		for {
@@ -66,17 +72,17 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 			}
 			e.pool.put(inst)
 			if inst, err = e.pool.get(); err != nil {
-				return nil, nil, snap, err
+				return errorResult(out, ErrorGeneral, "no WASM instance available: "+err.Error()), nil, snap
 			}
 		}
 		// Re-check pre-eval cache — flag may now be static, or gone
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
 			e.pool.put(inst)
-			return &cached.res, cached, snap, nil
+			return &cached.res, cached, snap
 		}
 		if _, ok := snap.flagIndex[flagKey]; !ok {
 			e.pool.put(inst)
-			return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, snap
 		}
 	}
 	// A trapped instance is retired here, never pooled.
@@ -85,15 +91,25 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// Serialize the context into the instance's reusable scratch buffer:
 	// filtered to the flag's required keys when they are known, else in full.
 	// An empty context is sent as none. The module adds $flagd (replacing a
-	// caller's) and targetingKey ("" when absent).
+	// caller's) and targetingKey ("" when absent). A value JSON cannot
+	// represent, and a context over the limit (measured on what is sent),
+	// is INVALID_CONTEXT, without calling the module.
 	var contextBytes []byte
 	if len(ctx) > 0 {
+		var cerr error
 		if plan, filtered := snap.requiredCtxKey[flagKey]; filtered {
-			contextBytes = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
+			contextBytes, cerr = appendFilteredContext(inst.ctxScratch[:0], ctx, plan)
 		} else {
-			contextBytes = appendFullContext(inst.ctxScratch[:0], ctx)
+			contextBytes, cerr = appendFullContext(inst.ctxScratch[:0], ctx)
 		}
 		inst.keepScratch(contextBytes)
+		if cerr != nil {
+			return errorResult(out, ErrorInvalidContext, "evaluation context cannot be serialized: "+cerr.Error()), nil, snap
+		}
+		if len(contextBytes) > maxContextSize {
+			return errorResult(out, ErrorInvalidContext,
+				"evaluation context of "+strconv.Itoa(len(contextBytes))+" bytes exceeds the maximum of "+strconv.Itoa(maxContextSize)+" bytes"), nil, snap
+		}
 	}
 
 	if out == nil {
@@ -110,9 +126,20 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		err = evaluateByIndexBin(e.ctx, inst, flagIndex, flag, contextBytes, out)
 	}
 	if err != nil {
-		return nil, nil, snap, err
+		// A trap (the pool retires the instance) or a failed write.
+		return errorResult(out, ErrorGeneral, err.Error()), nil, snap
 	}
-	return out, nil, snap, nil
+	return out, nil, snap
+}
+
+// errorResult writes an ERROR result with the given code and message to out
+// (allocated when nil), without flag metadata: the failure is not the flag's.
+func errorResult(out *EvaluationResult, code, message string) *EvaluationResult {
+	if out == nil {
+		out = new(EvaluationResult)
+	}
+	*out = EvaluationResult{Reason: ReasonError, ErrorCode: code, ErrorMessage: message}
+	return out
 }
 
 // flagNotFound is the ERROR/FLAG_NOT_FOUND result of the core for a flag that is
@@ -166,8 +193,8 @@ func nowSeconds() uint64 {
 
 // appendFilteredContext appends a JSON context with only the flag's required
 // keys to b; keys come pre-escaped from the plan. The module adds $flagd and
-// a default targetingKey.
-func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) []byte {
+// a default targetingKey. It fails for a value JSON cannot represent.
+func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
 	b = append(b, '{')
 	for i, key := range plan.keys {
 		val, exists := ctx[key]
@@ -175,15 +202,19 @@ func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPl
 			continue
 		}
 		b = append(b, plan.fields[i]...)
-		b = appendJSONValue(b, val)
+		var err error
+		if b, err = appendJSONValue(b, val); err != nil {
+			return b, fmt.Errorf("key %q: %w", key, err)
+		}
 		b = append(b, ',')
 	}
-	return closeObject(b)
+	return closeObject(b), nil
 }
 
 // appendFullContext appends the whole context but a caller's $flagd (the
 // module replaces it anyway). Used for flags whose required keys are unknown.
-func appendFullContext(b []byte, ctx map[string]interface{}) []byte {
+// It fails for a value JSON cannot represent.
+func appendFullContext(b []byte, ctx map[string]interface{}) ([]byte, error) {
 	b = append(b, '{')
 	for key, val := range ctx {
 		if key == "$flagd" {
@@ -192,10 +223,13 @@ func appendFullContext(b []byte, ctx map[string]interface{}) []byte {
 		b = append(b, '"')
 		b = appendEscapedJSONString(b, key)
 		b = append(b, `":`...)
-		b = appendJSONValue(b, val)
+		var err error
+		if b, err = appendJSONValue(b, val); err != nil {
+			return b, fmt.Errorf("key %q: %w", key, err)
+		}
 		b = append(b, ',')
 	}
-	return closeObject(b)
+	return closeObject(b), nil
 }
 
 // closeObject ends an object written as fields that each end with a comma.
@@ -207,34 +241,45 @@ func closeObject(b []byte) []byte {
 	return append(b, '}')
 }
 
-// appendJSONValue appends a JSON-encoded value to b.
-// For simple types it avoids json.Marshal overhead.
-func appendJSONValue(b []byte, val interface{}) []byte {
+// appendJSONValue appends a JSON-encoded value to b. For simple types it
+// avoids json.Marshal overhead. It fails, as json.Marshal does, for a value
+// JSON cannot represent: NaN or an infinity, a cycle, a channel or a function.
+func appendJSONValue(b []byte, val interface{}) ([]byte, error) {
 	switch v := val.(type) {
 	case string:
 		b = append(b, '"')
 		b = appendEscapedJSONString(b, v)
-		return append(b, '"')
+		return append(b, '"'), nil
 	case bool:
-		return strconv.AppendBool(b, v)
+		return strconv.AppendBool(b, v), nil
 	case float64:
-		return strconv.AppendFloat(b, v, 'f', -1, 64)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return b, errUnsupportedFloat(v)
+		}
+		return strconv.AppendFloat(b, v, 'f', -1, 64), nil
 	case float32:
-		return strconv.AppendFloat(b, float64(v), 'f', -1, 32)
+		if f := float64(v); math.IsNaN(f) || math.IsInf(f, 0) {
+			return b, errUnsupportedFloat(f)
+		}
+		return strconv.AppendFloat(b, float64(v), 'f', -1, 32), nil
 	case int:
-		return strconv.AppendInt(b, int64(v), 10)
+		return strconv.AppendInt(b, int64(v), 10), nil
 	case int64:
-		return strconv.AppendInt(b, v, 10)
+		return strconv.AppendInt(b, v, 10), nil
 	case nil:
-		return append(b, "null"...)
+		return append(b, "null"...), nil
 	default:
 		// Fall back to json.Marshal for complex types
 		data, err := json.Marshal(v)
 		if err != nil {
-			return append(b, "null"...)
+			return b, err
 		}
-		return append(b, data...)
+		return append(b, data...), nil
 	}
+}
+
+func errUnsupportedFloat(f float64) error {
+	return fmt.Errorf("unsupported value: %v", f)
 }
 
 // appendEscapedJSONString appends s with JSON special characters escaped.

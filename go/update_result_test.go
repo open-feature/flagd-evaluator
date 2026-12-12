@@ -33,9 +33,9 @@ func TestUpdateResultHasOnlyPublicFields(t *testing.T) {
 			}
 
 			// Nothing changed: still a list, not nil.
-			res, err = e.UpdateState(updateResultConfig)
-			if err != nil || !res.Success || res.ChangedFlags == nil || len(res.ChangedFlags) != 0 {
-				t.Fatalf("unchanged update: %+v, %v", res, err)
+			res = e.UpdateState(updateResultConfig)
+			if !res.Success || res.ChangedFlags == nil || len(res.ChangedFlags) != 0 {
+				t.Fatalf("unchanged update: %+v, %v", res, res.Error)
 			}
 
 			// The host caches are still built from the module's output.
@@ -48,11 +48,11 @@ func TestUpdateResultHasOnlyPublicFields(t *testing.T) {
 			} else {
 				assertContains(t, p.keys, "tier")
 			}
-			if r, err := e.EvaluateFlag("targeted", map[string]interface{}{"tier": "gold"}); err != nil || r.Variant != "on" {
-				t.Errorf("targeted: %+v, %v", r, err)
+			if r := e.EvaluateFlag("targeted", map[string]interface{}{"tier": "gold"}); r.Variant != "on" {
+				t.Errorf("targeted: %+v, %v", r, r.ErrorMessage)
 			}
-			if r, err := e.EvaluateFlag("static", nil); err != nil || r.Reason != ReasonStatic {
-				t.Errorf("static: %+v, %v", r, err)
+			if r := e.EvaluateFlag("static", nil); r.Reason != ReasonStatic {
+				t.Errorf("static: %+v, %v", r, r.ErrorMessage)
 			}
 		})
 	}
@@ -62,10 +62,7 @@ func TestUpdateResultRejectedConfig(t *testing.T) {
 	for _, m := range isolationModes {
 		t.Run(m.name, func(t *testing.T) {
 			e, _ := newIsolationEvaluator(t, updateResultConfig, m.opts...)
-			res, err := e.UpdateState(`{"flags": {"bad": {"state": "NOPE"}}}`)
-			if err != nil {
-				t.Fatal(err)
-			}
+			res := e.UpdateState(`{"flags": {"bad": {"state": "NOPE"}}}`)
 			if res.Success || res.Error == "" || res.ChangedFlags == nil || len(res.ChangedFlags) != 0 {
 				t.Fatalf("got %+v", res)
 			}
@@ -88,15 +85,15 @@ func TestFlagSetMetadataGetter(t *testing.T) {
 				t.Fatalf("before the first update: %#v", md)
 			}
 			// A rejected first update leaves it empty.
-			if res, err := e.UpdateState(`not json`); err != nil || res.Success {
-				t.Fatalf("got %+v, %v", res, err)
+			if res := e.UpdateState(`not json`); res.Success {
+				t.Fatalf("got %+v, %v", res, res.Error)
 			}
 			if md := e.FlagSetMetadata(); md == nil || len(md) != 0 {
 				t.Fatalf("after a rejected first update: %#v", md)
 			}
 
-			if res, err := e.UpdateState(updateResultConfig); err != nil || !res.Success {
-				t.Fatalf("got %+v, %v", res, err)
+			if res := e.UpdateState(updateResultConfig); !res.Success {
+				t.Fatalf("got %+v, %v", res, res.Error)
 			}
 			want := map[string]interface{}{"flagSet": "set-a"} // without $internal
 			md := e.FlagSetMetadata()

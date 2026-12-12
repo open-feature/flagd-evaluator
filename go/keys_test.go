@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -88,9 +89,9 @@ func TestContextKeyEscaping(t *testing.T) {
 				}
 				for i, k := range weirdKeys {
 					key := "k" + string(rune('0'+i))
-					res, err := e.EvaluateFlag(key, ctx)
-					if err != nil || res.ErrorCode != "" || res.Value != want {
-						t.Errorf("context key %q = %q: got %+v / %v, want %s", k, val, res, err, want)
+					res := e.EvaluateFlag(key, ctx)
+					if res.ErrorCode != "" || res.Value != want {
+						t.Errorf("context key %q = %q: got %+v / %v, want %s", k, val, res, res.ErrorMessage, want)
 					}
 					v, _, reason, _, err := e.ResolveStringValue(context.Background(), key, ctx)
 					if err != nil || v != want {
@@ -98,9 +99,9 @@ func TestContextKeyEscaping(t *testing.T) {
 					}
 				}
 			}
-			res, err := e.EvaluateFlag(weirdFlagKey, map[string]any{"targetingKey": "u", `we"ird`: 1.0})
-			if err != nil || res.ErrorCode != "" || res.Value != "on" {
-				t.Errorf("flag key %q in $flagd.flagKey: got %+v / %v", weirdFlagKey, res, err)
+			res := e.EvaluateFlag(weirdFlagKey, map[string]any{"targetingKey": "u", `we"ird`: 1.0})
+			if res.ErrorCode != "" || res.Value != "on" {
+				t.Errorf("flag key %q in $flagd.flagKey: got %+v / %v", weirdFlagKey, res, res.ErrorMessage)
 			}
 			v, _, _, _, err := e.ResolveStringValue(context.Background(), weirdFlagKey, map[string]any{"targetingKey": "u"})
 			if err != nil || v != "on" {
@@ -171,7 +172,7 @@ func TestUnknownFlagKeyAnsweredOnHost(t *testing.T) {
 				var reason string
 				var md map[string]any
 				withoutPool(t, e, func() {
-					got, err = e.EvaluateFlag(key, map[string]any{"targetingKey": "u", "role": "admin"})
+					got = e.EvaluateFlag(key, map[string]any{"targetingKey": "u", "role": "admin"})
 					_, _, reason, md, apiErr = e.ResolveBooleanValue(context.Background(), key, map[string]any{"role": "admin"})
 				})
 				if err != nil || !reflect.DeepEqual(got, want) {
@@ -186,7 +187,7 @@ func TestUnknownFlagKeyAnsweredOnHost(t *testing.T) {
 				}
 				// The shared result is not changed by a caller.
 				md["injected"] = true
-				if again, _ := e.EvaluateFlag(key, nil); again.FlagMetadata["injected"] != nil {
+				if again := e.EvaluateFlag(key, nil); again.FlagMetadata["injected"] != nil {
 					t.Errorf("flagd-api metadata shared with later results")
 				}
 			})
@@ -206,10 +207,10 @@ func TestUnknownFlagKeyBeforeConfiguration(t *testing.T) {
 			defer e.Close()
 			for _, key := range []string{"missing", strings.Repeat("k", 300)} {
 				var res *EvaluationResult
-				withoutPool(t, e, func() { res, err = e.EvaluateFlag(key, nil) })
-				if err != nil || res.ErrorCode != ErrorFlagNotFound || res.Reason != ReasonError ||
+				withoutPool(t, e, func() { res = e.EvaluateFlag(key, nil) })
+				if res.ErrorCode != ErrorFlagNotFound || res.Reason != ReasonError ||
 					res.ErrorMessage != "Flag state not initialized. Call update_state first." {
-					t.Errorf("key %.20q: got %+v / %v, want an error result", key, res, err)
+					t.Errorf("key %.20q: got %+v, want an error result", key, res)
 				}
 			}
 		})
@@ -243,9 +244,9 @@ func TestLongFlagKeyEvaluates(t *testing.T) {
 				t.Fatal("the computed flag's context is filtered; the test needs the unfiltered path")
 			}
 			for _, suffix := range []string{"-static", "-filtered", "-computed", "-flagkey"} {
-				res, err := e.EvaluateFlag(long+suffix, map[string]any{"targetingKey": "u", "role": "admin"})
-				if err != nil || res.ErrorCode != "" || res.Value != "on" {
-					t.Errorf("flag %q: got %+v / %v", suffix, res, err)
+				res := e.EvaluateFlag(long+suffix, map[string]any{"targetingKey": "u", "role": "admin"})
+				if res.ErrorCode != "" || res.Value != "on" {
+					t.Errorf("flag %q: got %+v / %v", suffix, res, res.ErrorMessage)
 				}
 				v, _, _, _, err := e.ResolveStringValue(context.Background(), long+suffix, map[string]any{"role": "admin"})
 				if err != nil || v != "on" {
@@ -253,5 +254,25 @@ func TestLongFlagKeyEvaluates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Both context writers reject a value JSON cannot represent instead of
+// writing null.
+func TestContextWritersRejectUnserializable(t *testing.T) {
+	plan := newContextPlan([]string{"x"})
+	for name, v := range map[string]interface{}{
+		"NaN": math.NaN(), "-Inf": float32(math.Inf(-1)), "chan": make(chan int), "nested": []interface{}{math.Inf(1)},
+	} {
+		ctx := map[string]interface{}{"x": v}
+		if _, err := appendFullContext(nil, ctx); err == nil {
+			t.Errorf("%s: full context: no error", name)
+		}
+		if _, err := appendFilteredContext(nil, ctx, plan); err == nil {
+			t.Errorf("%s: filtered context: no error", name)
+		}
+	}
+	if b, err := appendFullContext(nil, map[string]interface{}{"x": 1.5}); err != nil || string(b) != `{"x":1.5}` {
+		t.Errorf("valid context: %s %v", b, err)
 	}
 }

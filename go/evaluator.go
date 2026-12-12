@@ -213,19 +213,40 @@ func (e *FlagEvaluator) Close() error {
 	return e.rt.Close(e.ctx)
 }
 
-// UpdateState validates and applies a flag configuration.
-// Returns information about changed flags and populates internal caches. A
-// rejected configuration returns a result with Success false and a nil error;
-// the current configuration keeps serving.
-func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, error) {
+// UpdateState validates and applies a flag configuration and returns the
+// keys of the flags that changed. It never fails: a rejected configuration
+// (invalid JSON or YAML, a schema error, a limit), one over the size limit,
+// a trap in the module and an output that does not decode return a result
+// with Success false and the reason in Error; the current configuration,
+// its flag-set metadata and the host-side caches stay unchanged and keep
+// serving.
+func (e *FlagEvaluator) UpdateState(configJSON string) (res *UpdateStateResult) {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
+	defer func() {
+		if r := recover(); r != nil {
+			res = failedUpdate(fmt.Sprintf("WASM panic: %v", r))
+		}
+	}()
 
-	configBytes := []byte(configJSON)
-	if len(configBytes) > maxConfigSize {
-		return nil, fmt.Errorf("config exceeds maximum size of %d bytes", maxConfigSize)
+	if len(configJSON) > maxConfigSize {
+		return failedUpdate(fmt.Sprintf("configuration of %d bytes exceeds the maximum of %d bytes", len(configJSON), maxConfigSize))
 	}
+	res, err := e.updateState([]byte(configJSON))
+	if err != nil {
+		return failedUpdate(err.Error())
+	}
+	return res
+}
 
+// failedUpdate is the result of an update that did not apply.
+func failedUpdate(message string) *UpdateStateResult {
+	return &UpdateStateResult{Success: false, Error: message, ChangedFlags: []string{}}
+}
+
+// updateState applies a configuration within the size limit (UpdateState
+// holds updateMu). An error leaves the current generation serving.
+func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, error) {
 	if e.compileCache {
 		return e.updateStateCached(configBytes)
 	}

@@ -78,10 +78,7 @@ func newEvaluatorImpl() (impl, error) {
 }
 
 func (i *evaluatorImpl) load(config string) error {
-	res, err := i.e.UpdateState(config)
-	if err != nil {
-		return err
-	}
+	res := i.e.UpdateState(config)
 	if !res.Success {
 		return fmt.Errorf("update_state failed: %s", res.Error)
 	}
@@ -89,10 +86,7 @@ func (i *evaluatorImpl) load(config string) error {
 }
 
 func (i *evaluatorImpl) eval(flagKey string, ctx map[string]any) (any, string, error) {
-	res, err := i.e.EvaluateFlag(flagKey, ctx)
-	if err != nil {
-		return nil, "", err
-	}
+	res := i.e.EvaluateFlag(flagKey, ctx)
 	if res.IsError() {
 		return nil, res.Variant, fmt.Errorf("%s: %s", res.ErrorCode, res.ErrorMessage)
 	}
