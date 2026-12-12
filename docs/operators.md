@@ -23,7 +23,16 @@ sum to 0, make the operator return `null`.
 
 ## sem_ver
 
-Semantic version comparison with all standard operators plus caret (`^`) and tilde (`~`) ranges.
+Semantic version comparison: `=`, `!=`, `<`, `<=`, `>`, `>=` by semver precedence, plus `^`
+and `~`, which the flagd spec defines as "match major version" and "match minor version":
+
+- `^`: the major versions are equal (`1.0.0 ^ 1.5.0`, `1.9.0 ^ 1.2.3` and `1.0.0-beta ^ 1` match;
+  `2.0.0-alpha ^ 1.0.0` does not).
+- `~`: the major and minor versions are equal (`1.2.0 ~ 1.2.5` and `1.2.0-rc.1 ~ 1.2.0` match).
+
+They are **not** npm ranges: the version may be below the target, pre-release and build are
+ignored, and `0.x` is not special. This is what flagd/core and the Java and JS providers do
+([#280](https://github.com/open-feature/flagd-evaluator/issues/280)).
 
 ```json
 {"sem_ver": [{"var": "app.version"}, ">=", "2.0.0"]}
@@ -31,6 +40,19 @@ Semantic version comparison with all standard operators plus caret (`^`) and til
 
 Anything but three arguments, a value that is not a semantic version, or an unknown operator
 makes the operator return `null`.
+
+## Standard JSON Logic notes
+
+The standard operators come from datalogic-rs. Where flagd implementations differ, the core
+follows JSON Logic and the decisions of [#280](https://github.com/open-feature/flagd-evaluator/issues/280):
+
+- **`cat`** concatenates its arguments as they are; it never trims whitespace
+  (`{"cat": ["a ", ""]}` is `"a "`). flagd/core's Go jsonlogic trims results of two or more arguments.
+- **Arithmetic** (`+ - * / %`): a missing or `null` operand counts as `0` and a boolean as `0`/`1`; a
+  string that is not a number is a `PARSE_ERROR`. This is what the JS provider's json-logic-engine
+  does. flagd/core fails the flag with `PARSE_ERROR` on a missing operand instead.
+- **`targetingKey`** is not defaulted: a context without one is evaluated without one, so
+  `{"var": "targetingKey"}` is `null` and `{"missing": ["targetingKey"]}` lists it.
 
 ## starts_with / ends_with
 

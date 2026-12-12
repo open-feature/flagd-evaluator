@@ -2,7 +2,8 @@
 
 `flags.json` and `targeting.json` are vendored copies of the flagd flag-definition schemas. The
 evaluator embeds them with `include_str!` (`src/validation.rs`) and validates flag configurations
-against them in strict mode.
+against them in strict mode, at the `flagdConfig` definition (flags as an object or an array), not
+the document root (`providerConfig`, object only).
 
 ## Source
 

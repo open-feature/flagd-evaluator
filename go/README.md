@@ -206,8 +206,8 @@ whole configuration.
 - **Targeting flags.** The context is serialized into a per-instance scratch buffer, filtered to
   the flag's `requiredContextKeys` when the core reports them, and evaluated with
   `eval_cached_bin` / `eval_compile_bin` (compile-cache mode) or `evaluate_by_index_bin`
-  (stateful mode) together with the current Unix time. The core adds `$flagd.flagKey`,
-  `$flagd.timestamp` and a default `targetingKey`. The result comes back as a binary code that
+  (stateful mode) together with the current Unix time. The core adds `$flagd.flagKey` and
+  `$flagd.timestamp` (no default `targetingKey`). The result comes back as a binary code that
   is rebuilt from the flag's variant table (built from its payload in compile-cache mode,
   fetched after each `UpdateState` in stateful mode): one WASM call, no result
   memory. An error message, or the reason and metadata of a `resolve` rule, takes one more call
@@ -369,22 +369,15 @@ contexts. The results are identical except:
 - **Other errors** carry the flag-set metadata only (same spec text); `NewJSON` returns the
   flag's merged metadata.
 - **Arithmetic on a missing context value.** `+ - * / %` on a value the context lacks: the core
-  takes `null` as 0 (JSON Logic); `NewJSON` fails the flag with `PARSE_ERROR`. The testbed
-  scenarios always set the values.
+  takes `null` as 0 (as the JS provider's json-logic-engine does); `NewJSON` fails the flag with
+  `PARSE_ERROR`. Kept by decision ([#280](https://github.com/open-feature/flagd-evaluator/issues/280)).
+  The testbed scenarios always set the values.
 - **The `resolve` operator.** It is in the flagd custom operations spec (testbed `@resolve`
   scenarios) but not in flagd/core v0.19.3, whose `NewJSON` fails those flags; the core resolves
   them.
-- **No `targetingKey` in the context.** The core injects `targetingKey: ""`, so a rule reading
-  `{"var": "targetingKey"}` (e.g. `fractional`) sees `""` instead of `null`. Open question, not
-  covered by the testbed.
-- **`sem_ver` `^` with a pre-release** (`1.0.0-beta` vs `^1`). The core says no match (semver
-  range rules); `NewJSON` says match (major version only). Open question, not covered by the
-  testbed.
-- **Accepted configurations.**
-  - A default variant missing from `variants` makes `NewJSON` reject the whole set. The core
-    loads it and reports `GENERAL` for that flag.
-  - Flags given as an array are accepted by `NewJSON` and rejected by the core; the flagd
-    schema only allows an object.
+- **Flags array with a duplicate key.** `NewJSON` accepts it; one
+  `FlagEvaluator` holds one flag per key, so the core rejects the configuration
+  ([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
 - **No per-request selectors and no OpenTelemetry spans.** `NewJSON` can scope a request with a
   `store.Selector` in the `context.Context`. `FlagEvaluator` holds one flag set; selectors apply
   at sync time.
