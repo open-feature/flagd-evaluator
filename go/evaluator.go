@@ -153,13 +153,25 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 
 	ctx := context.Background()
 
-	// Create runtime
-	r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig())
+	// Create the runtime. With a compilation cache (the default) its engine
+	// lives in the cache, so the module's machine code is shared with every
+	// evaluator using the same cache and survives this runtime's Close.
+	rc := wazero.NewRuntimeConfig()
+	cache := cfg.compilationCache
+	if cache == nil && !cfg.noCompilationCache {
+		cache = sharedCompilationCache()
+	}
+	if cache != nil {
+		rc = rc.WithCompilationCache(cache)
+	}
+	r := wazero.NewRuntimeWithConfig(ctx, rc)
 
 	// The module imports nothing: no host functions to register.
 
-	// Compile WASM module once
-	compiled, err := r.CompileModule(ctx, wasmBytes)
+	// Compile the WASM module: a cache hit only decodes it. The compiled
+	// module is never closed: closing it would drop the code from the cache
+	// for every evaluator sharing it; Close closes the runtime only.
+	compiled, err := compileModule(ctx, r, cache != nil)
 	if err != nil {
 		r.Close(ctx)
 		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
@@ -207,6 +219,25 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
 
 	return e, nil
+}
+
+// sharedCompilationCache is the process-wide in-memory compilation cache of
+// evaluators without a cache option. It is never closed.
+var sharedCompilationCache = sync.OnceValue(wazero.NewCompilationCache)
+
+// compileMu serializes compilations into a cache: wazero checks the cache
+// before compiling without holding a lock, so evaluators created at once
+// would each compile the module. Behind the lock the first one compiles and
+// the others hit the cache.
+var compileMu sync.Mutex
+
+// compileModule compiles the embedded module, under compileMu when cached.
+func compileModule(ctx context.Context, r wazero.Runtime, cached bool) (wazero.CompiledModule, error) {
+	if cached {
+		compileMu.Lock()
+		defer compileMu.Unlock()
+	}
+	return r.CompileModule(ctx, wasmBytes)
 }
 
 // initialMemoryBytes is the size of a fresh instance's memory.
