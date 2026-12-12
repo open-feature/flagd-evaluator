@@ -1419,7 +1419,7 @@ impl FlagEvaluator {
 
     /// Evaluates a flag against a context given as JSON text (empty text is
     /// no context). With `always_enrich` the context is always enriched with
-    /// `$flagd` / `targetingKey` (like [`Self::evaluate_flag`]); otherwise
+    /// `$flagd` (like [`Self::evaluate_flag`]); otherwise
     /// only when it has no `$flagd` (like [`Self::evaluate_flag_pre_enriched`]).
     ///
     /// The text stands for what a host sends, already filtered: its length is

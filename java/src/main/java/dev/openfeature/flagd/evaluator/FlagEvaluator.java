@@ -1303,8 +1303,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Writes the context into the instance's WASM context buffer: filtered to the flag's
-     * required keys when they are known, else in full. The module adds {@code $flagd} and a
-     * default {@code targetingKey}.
+     * required keys when they are known, else in full. The module adds {@code $flagd} (no default
+     * {@code targetingKey}).
      *
      * @return the context length in bytes
      */
