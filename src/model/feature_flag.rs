@@ -279,6 +279,17 @@ impl ParsingResult {
         mut flag: FeatureFlag,
         evaluators: &HashMap<String, serde_json::Value>,
     ) -> Result<FeatureFlag, String> {
+        // flag-definitions: a string `defaultVariant` "must match the name of
+        // one of the variants". Like flagd/core and the JS provider, an invalid
+        // one rejects the whole configuration, in both validation modes (#278).
+        if let Some(default_variant) = &flag.default_variant {
+            if !flag.variants.contains_key(default_variant) {
+                return Err(format!(
+                    "flag '{}': defaultVariant '{}' is not one of its variants",
+                    flag_name, default_variant
+                ));
+            }
+        }
         flag.key = Some(flag_name.to_string());
 
         // Resolve $ref references in targeting rules if evaluators exist.
@@ -330,14 +341,33 @@ impl ParsingResult {
                 HashMap::new()
             };
 
-        let flags_obj = match config.get_mut("flags") {
+        // `flags` is an object keyed by flag key, or (flagd's `flagdConfig`
+        // schema, ADR "Support for Duplicate Flag Keys") an array of flags that
+        // each carry their `key`. One configuration holds one flag per key, so
+        // a key repeated in the array rejects the configuration (#278).
+        let flag_entries: Vec<(String, serde_json::Value)> = match config.get_mut("flags") {
             None => return Err("Missing 'flags' field in configuration".to_string()),
-            Some(serde_json::Value::Object(map)) => std::mem::take(map),
-            Some(_) => return Err("'flags' must be an object".to_string()),
+            Some(serde_json::Value::Object(map)) => std::mem::take(map).into_iter().collect(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut seen = std::collections::HashSet::with_capacity(items.len());
+                let mut entries = Vec::with_capacity(items.len());
+                for (i, item) in std::mem::take(items).into_iter().enumerate() {
+                    let key = match item.get("key") {
+                        Some(serde_json::Value::String(k)) if !k.is_empty() => k.clone(),
+                        _ => return Err(format!("flags[{}]: missing or invalid 'key'", i)),
+                    };
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("duplicate flag key '{}' in flags array", key));
+                    }
+                    entries.push((key, item));
+                }
+                entries
+            }
+            Some(_) => return Err("'flags' must be an object or an array".to_string()),
         };
 
-        let mut flags = HashMap::with_capacity(flags_obj.len());
-        for (flag_name, flag_value) in flags_obj {
+        let mut flags = HashMap::with_capacity(flag_entries.len());
+        for (flag_name, flag_value) in flag_entries {
             let flag: FeatureFlag = serde_json::from_value(flag_value)
                 .map_err(|e| format!("Failed to parse flag '{}': {}", flag_name, e))?;
             let flag = Self::prepare_flag(&flag_name, flag, &evaluators)?;
@@ -667,11 +697,63 @@ mod tests {
     }
 
     #[test]
-    fn test_flags_not_object() {
+    fn test_flags_not_object_or_array() {
         let config = r#"{"flags": "not an object"}"#;
         let result = ParsingResult::parse(config);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("'flags' must be an object"));
+        assert!(result
+            .unwrap_err()
+            .contains("'flags' must be an object or an array"));
+    }
+
+    #[test]
+    fn test_flags_as_array() {
+        let config = r#"{"flags": [
+            {"key": "a", "state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"},
+            {"key": "b", "state": "DISABLED", "variants": {"x": 1}}
+        ]}"#;
+        let result = ParsingResult::parse(config).unwrap();
+        assert_eq!(result.flags.len(), 2);
+        assert_eq!(result.flags["a"].key.as_deref(), Some("a"));
+        assert_eq!(result.flags["b"].state, "DISABLED");
+    }
+
+    #[test]
+    fn test_flags_array_rejects_duplicate_and_missing_keys() {
+        let dup = r#"{"flags": [
+            {"key": "a", "state": "ENABLED", "variants": {"on": true}},
+            {"key": "a", "state": "DISABLED", "variants": {"on": true}}
+        ]}"#;
+        let err = ParsingResult::parse(dup).err().unwrap();
+        assert!(err.contains("duplicate flag key 'a'"), "{err}");
+        for missing in [
+            r#"{"flags": [{"state": "ENABLED", "variants": {"on": true}}]}"#,
+            r#"{"flags": [{"key": "", "state": "ENABLED", "variants": {"on": true}}]}"#,
+            r#"{"flags": [{"key": 1, "state": "ENABLED", "variants": {"on": true}}]}"#,
+            r#"{"flags": ["a"]}"#,
+        ] {
+            let err = ParsingResult::parse(missing).err().unwrap();
+            assert!(err.contains("flags[0]: missing or invalid 'key'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_default_variant_not_in_variants_is_rejected() {
+        let config = r#"{"flags": {
+            "good": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"},
+            "bad": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "nope"}
+        }}"#;
+        let err = ParsingResult::parse(config).err().unwrap();
+        assert!(
+            err.contains("flag 'bad': defaultVariant 'nope' is not one of its variants"),
+            "{err}"
+        );
+        // Absent or null defaultVariant stays valid.
+        let ok = r#"{"flags": {
+            "a": {"state": "ENABLED", "variants": {"on": true}},
+            "b": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": null}
+        }}"#;
+        assert!(ParsingResult::parse(ok).is_ok());
     }
 
     #[test]
