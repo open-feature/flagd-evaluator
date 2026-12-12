@@ -55,7 +55,6 @@ export class WasmBuffer {
   readonly ptr: number;
   readonly capacity: number;
   private readonly memory: WebAssembly.Memory;
-  private readonly label: string;
   private buffer: ArrayBufferLike | null = null;
   private view: Uint8Array = new Uint8Array(0);
 
@@ -63,31 +62,25 @@ export class WasmBuffer {
     memory: WebAssembly.Memory,
     ptr: number,
     capacity: number,
-    label: string,
   ) {
     this.memory = memory;
     this.ptr = ptr;
     this.capacity = capacity;
-    this.label = label;
   }
 
   /**
    * Encode `text` as UTF-8 at the start of the region and return the byte
-   * length. Throws if the encoded text does not fit; never truncates.
+   * length, or -1 if the encoded text does not fit (the region then holds a
+   * truncated prefix).
    */
-  write(text: string): number {
+  tryWrite(text: string): number {
     const buffer = this.memory.buffer;
     if (buffer !== this.buffer) {
       this.buffer = buffer;
       this.view = new Uint8Array(buffer, this.ptr, this.capacity);
     }
     const { read, written } = encoder.encodeInto(text, this.view);
-    if (read !== text.length) {
-      throw new Error(
-        `${this.label} exceeds maximum size of ${this.capacity} bytes`,
-      );
-    }
-    return written;
+    return read === text.length ? written : -1;
   }
 }
 
