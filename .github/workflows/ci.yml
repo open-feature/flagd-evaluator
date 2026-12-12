@@ -326,7 +326,7 @@ jobs:
         run: |
           cd python
           source .venv/bin/activate
-          FLAGD_REQUIRE_WASM=1 pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_basic.py tests/test_flag_evaluation.py -v
+          FLAGD_REQUIRE_WASM=1 pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 
   test-java:
     name: Test Java Library
