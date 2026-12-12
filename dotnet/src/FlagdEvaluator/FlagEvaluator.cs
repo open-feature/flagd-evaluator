@@ -23,6 +23,9 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
     private int _disposed;
+    // In-flight calls plus one reference held by the owner until Dispose. The last one out frees the pool and runtime.
+    private int _active = 1;
+    private int _freed;
 
     // Host-side caches — swapped atomically on UpdateState
     private volatile CacheSnapshot _cache;
@@ -102,10 +105,29 @@ public sealed partial class FlagEvaluator : IDisposable
         ErrorMessage = message,
     };
 
-    private void ThrowIfDisposed()
+    /// <summary>Registers an in-flight call; throws once disposed. Pair with <see cref="Exit"/>.</summary>
+    private void Enter()
     {
+        Interlocked.Increment(ref _active);
         if (Volatile.Read(ref _disposed) != 0)
+        {
+            Exit();
             throw new ObjectDisposedException(nameof(FlagEvaluator));
+        }
+    }
+
+    private void Exit()
+    {
+        if (Interlocked.Decrement(ref _active) == 0)
+            Free();
+    }
+
+    private void Free()
+    {
+        if (Interlocked.Exchange(ref _freed, 1) != 0)
+            return;
+        try { _pool.Dispose(); }
+        finally { _runtime.Dispose(); }
     }
 
     private static EvaluationResult Failed(string message) => new()
@@ -124,7 +146,19 @@ public sealed partial class FlagEvaluator : IDisposable
     public UpdateStateResult UpdateState(string configJson)
     {
         ArgumentNullException.ThrowIfNull(configJson);
-        ThrowIfDisposed();
+        Enter();
+        try
+        {
+            return UpdateStateCore(configJson);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    private UpdateStateResult UpdateStateCore(string configJson)
+    {
         if (_compileCache)
             return UpdateStateCached(configJson);
 
@@ -202,7 +236,20 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         shared = false;
         ArgumentNullException.ThrowIfNull(flagKey);
-        ThrowIfDisposed();
+        Enter();
+        try
+        {
+            return EvaluateCore(flagKey, context, out shared);
+        }
+        finally
+        {
+            Exit();
+        }
+    }
+
+    private EvaluationResult EvaluateCore(string flagKey, Dictionary<string, object?>? context, out bool shared)
+    {
+        shared = false;
 
         // Load cache snapshot (volatile read, lock-free)
         var snap = _cache;
@@ -275,7 +322,9 @@ public sealed partial class FlagEvaluator : IDisposable
         }
         catch (Exception e) when (e is not ObjectDisposedException)
         {
-            // Spawning or any other failure of the call: a result, never an exception.
+            // An unexpected failure may leave the instance mid-operation: retire it, never pool it again.
+            _pool.Retire(inst);
+            inst = null;
             return Failed(e.Message);
         }
         finally
@@ -379,9 +428,10 @@ public sealed partial class FlagEvaluator : IDisposable
                 ? ContextSerializer.SerializeFiltered(context, filter)
                 : ContextSerializer.SerializeFull(context);
         }
-        catch (Exception e) when (e is JsonException or NotSupportedException or InvalidOperationException or ArgumentException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
-            // Cycles, unsupported types: the caller's data, not a programming error of the engine.
+            // Cycles, unsupported types, throwing getters or converters: the caller's data, not a programming error of the engine.
+            // Any exception maps here, so the cached path (which serializes before the take) never throws either.
             throw new ContextException($"The context cannot be serialized: {e.Message}");
         }
     }
@@ -460,11 +510,15 @@ public sealed partial class FlagEvaluator : IDisposable
             Reason = result.Reason,
             ErrorCode = result.ErrorCode,
             ErrorMessage = result.ErrorMessage,
-            FlagMetadata = new Dictionary<string, JsonElement>(result.FlagMetadata),
         };
+        if (result.RawMetadata is { Count: > 0 } meta)
+            details.FlagMetadata = new Dictionary<string, JsonElement>(meta);
         if (result.IsError)
             return details;
-        if (result.Value is not { } raw || raw.ValueKind == JsonValueKind.Null)
+        // A null value with a variant is a real (null) variant value: a type mismatch, as in the core.
+        // The decoder reads a JSON null value as no value, so the variant tells the two apart.
+        var raw = result.Value ?? default;
+        if (result.Variant is null && raw.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
         {
             // No value: the default, as a DEFAULT result with no variant. A disabled flag keeps its reason.
             if (result.Reason != "DISABLED")
@@ -499,7 +553,7 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        _pool.Dispose();
-        _runtime.Dispose();
+        // In-flight calls finish first; the last one out frees the pool and runtime.
+        Exit();
     }
 }

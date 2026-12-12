@@ -26,7 +26,14 @@ public sealed class EvaluationResult
     public string? ErrorMessage { get; set; }
 
     [JsonPropertyName("flagMetadata")]
-    public Dictionary<string, JsonElement> FlagMetadata { get; set; } = new();
+    public Dictionary<string, JsonElement> FlagMetadata
+    {
+        get => _flagMetadata ??= new();
+        set => _flagMetadata = value;
+    }
+
+    private Dictionary<string, JsonElement>? _flagMetadata; // created on first access: most results carry none
+    internal Dictionary<string, JsonElement>? RawMetadata => _flagMetadata;
 
     /// <summary>
     /// Returns true if the evaluation resulted in an error.
@@ -44,7 +51,7 @@ public sealed class EvaluationResult
         Reason = Reason,
         ErrorCode = ErrorCode,
         ErrorMessage = ErrorMessage,
-        FlagMetadata = new Dictionary<string, JsonElement>(FlagMetadata),
+        _flagMetadata = _flagMetadata is { Count: > 0 } m ? new Dictionary<string, JsonElement>(m) : null,
     };
 }
 
@@ -71,7 +78,13 @@ public sealed class EvaluationResult<T>
     public string? ErrorMessage { get; set; }
 
     /// <summary>The flag's metadata; empty when there is none.</summary>
-    public Dictionary<string, JsonElement> FlagMetadata { get; set; } = new();
+    public Dictionary<string, JsonElement> FlagMetadata
+    {
+        get => _flagMetadata ??= new();
+        set => _flagMetadata = value;
+    }
+
+    private Dictionary<string, JsonElement>? _flagMetadata;
 
     /// <summary>Returns true if the evaluation resulted in an error.</summary>
     public bool IsError => !string.IsNullOrEmpty(ErrorCode);

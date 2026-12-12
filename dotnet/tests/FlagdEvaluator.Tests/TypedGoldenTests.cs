@@ -29,6 +29,13 @@ public class TypedGoldenTests
         var root = RepoRoot();
         var lines = File.ReadAllLines(Path.Combine(root, "tests", "fixtures", "typed-golden.jsonl"));
         var header = JsonDocument.Parse(lines[0]).RootElement;
+        header.TryGetProperty("path", out _).Should().BeTrue("the first line is the header");
+        var missingFlag = header.GetProperty("missingFlag").GetString()!;
+        var flagCount = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, header.GetProperty("path").GetString()!)))
+            .RootElement.GetProperty("flags").EnumerateObject().Count();
+        var types = new HashSet<string>();
+        int derived = 0;
+        bool sawMissing = false;
 
         using var ev = new FlagEvaluator(new FlagEvaluatorOptions
         {
@@ -48,6 +55,8 @@ public class TypedGoldenTests
             var type = line.GetProperty("type").GetString()!;
             var def = line.GetProperty("default");
             var expected = line.GetProperty("expected");
+            types.Add(type);
+            sawMissing |= flag == missingFlag;
             var what = $"{flag} as {type} ({(cache ? "compile cache" : "stateful")})";
 
             string? errorCode = Str(expected, "errorCode");
@@ -80,6 +89,7 @@ public class TypedGoldenTests
                     if (value.ValueKind == JsonValueKind.Number
                         && !(value.TryGetInt64(out var l) && l >= int.MinValue && l <= int.MaxValue))
                     {
+                        derived++;
                         (errorCode, reason, variant, value) = ("TYPE_MISMATCH", "ERROR", null, def);
                     }
                     var r = ev.EvaluateInteger(flag, null, def.GetInt32());
@@ -117,7 +127,10 @@ public class TypedGoldenTests
                 Equal(aMeta[k], v, "object").Should().BeTrue($"{what}: metadata {k}");
             compared++;
         }
-        compared.Should().BeGreaterThan(90);
+        compared.Should().Be((flagCount + 1) * 5, "every flag and the missing key, once per type");
+        types.Should().BeEquivalentTo(new[] { "boolean", "string", "integer", "float", "object" });
+        sawMissing.Should().BeTrue();
+        derived.Should().BeGreaterThanOrEqualTo(3, "int-2-pow-31, int-i64-max and int-neg-2-pow-31-minus-1 derive a mismatch");
     }
 
     private static string? Str(JsonElement e, string name) =>

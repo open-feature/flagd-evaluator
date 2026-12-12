@@ -23,6 +23,57 @@ public class ContractTests
         return ev;
     }
 
+    [Fact]
+    public void NullVariantValue_IsATypeMismatch_NotNoValue()
+    {
+        using var ev = new FlagEvaluator(new FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, PermissiveValidation = true });
+        ev.UpdateState("""{"flags": {"n": {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": null}}}}""")
+            .Success.Should().BeTrue();
+        var r = ev.EvaluateBoolean("n", null, true);
+        r.ErrorCode.Should().Be("TYPE_MISMATCH");
+        r.Value.Should().BeTrue();
+    }
+
+    private sealed class Throwing { public int X => throw new FormatException("boom"); }
+
+    [Fact]
+    public void ContextThatThrowsOnSerialization_IsInvalidContext_InCacheMode()
+    {
+        using var ev = new FlagEvaluator(new FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, UseCompileCache = true });
+        ev.UpdateState(Config).Success.Should().BeTrue();
+        var r = ev.EvaluateFlag("targeted", new Dictionary<string, object?> { ["role"] = new Throwing() });
+        r.ErrorCode.Should().Be("INVALID_CONTEXT");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Dispose_WhileEvaluatingAndUpdating_OnlyResultsOrObjectDisposed(bool cache)
+    {
+        var ev = New(cache);
+        var bad = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+        var stop = new ManualResetEventSlim();
+        var threads = Enumerable.Range(0, 6).Select(i => new Thread(() =>
+        {
+            while (!stop.IsSet)
+            {
+                try
+                {
+                    if (i == 0) ev.UpdateState(Config);
+                    else ev.EvaluateFlag("targeted", new Dictionary<string, object?> { ["role"] = "admin" });
+                }
+                catch (ObjectDisposedException) { return; }
+                catch (Exception e) { bad.Add(e); return; }
+            }
+        })).ToList();
+        threads.ForEach(t => t.Start());
+        Thread.Sleep(100);
+        ev.Dispose();
+        stop.Set();
+        threads.ForEach(t => t.Join());
+        bad.Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
