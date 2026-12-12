@@ -22,8 +22,20 @@ func (r *EvaluationResult) IsError() bool {
 	return r.ErrorCode != ""
 }
 
-// UpdateStateResult contains the result of updating flag state.
+// UpdateStateResult is the result of UpdateState: whether the configuration
+// was accepted, the error message when it was not, and the keys of the flags
+// added, removed or changed. ChangedFlags is never nil (empty on failure).
+// The flag-set metadata is read with FlagSetMetadata.
 type UpdateStateResult struct {
+	Success      bool     `json:"success"`
+	Error        string   `json:"error,omitempty"`
+	ChangedFlags []string `json:"changedFlags"`
+}
+
+// updateResponse is the module's update_state output: the public result plus
+// the data the host builds its caches from (pre-evaluated results, context
+// keys per flag, flag indices, flag-set metadata). It never leaves the package.
+type updateResponse struct {
 	Success             bool                         `json:"success"`
 	Error               string                       `json:"error,omitempty"`
 	ChangedFlags        []string                     `json:"changedFlags,omitempty"`
@@ -31,6 +43,13 @@ type UpdateStateResult struct {
 	RequiredContextKeys map[string][]string          `json:"requiredContextKeys,omitempty"`
 	FlagIndices         map[string]uint32            `json:"flagIndices,omitempty"`
 	FlagSetMetadata     map[string]interface{}       `json:"flagSetMetadata,omitempty"`
+}
+
+// public returns the caller's result: changed flags as a new, non-nil slice.
+func (r *updateResponse) public() *UpdateStateResult {
+	changed := make([]string, len(r.ChangedFlags))
+	copy(changed, r.ChangedFlags)
+	return &UpdateStateResult{Success: r.Success, Error: r.Error, ChangedFlags: changed}
 }
 
 // Option configures a FlagEvaluator.

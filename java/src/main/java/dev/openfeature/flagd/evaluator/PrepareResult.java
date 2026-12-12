@@ -9,7 +9,7 @@ import java.util.Map;
  * ({@code cacheFlags}), and a definition hash per flag ({@code hashes}) for host-side
  * {@code changedFlags}.
  */
-final class PrepareResult extends UpdateStateResult {
+final class PrepareResult extends UpdateResponse {
 
     private Map<String, PreparedFlag> cacheFlags;
     private Map<String, String> hashes;

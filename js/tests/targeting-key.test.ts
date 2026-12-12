@@ -35,9 +35,11 @@ describe("targetingKey enrichment", () => {
 
   beforeAll(async () => {
     evaluator = await FlagEvaluator.create(WASM_PATH);
-    const state = evaluator.updateState(config);
-    expect(state.requiredContextKeys?.indexed).toBeDefined();
-    expect(state.requiredContextKeys?.fullContext).toBeUndefined();
+    evaluator.updateState(config);
+    const keys = (evaluator as unknown as { cache: { requiredContextKeys: Map<string, Set<string>> } })
+      .cache.requiredContextKeys;
+    expect(keys.get("indexed")).toBeDefined();
+    expect(keys.get("fullContext")).toBeUndefined();
   });
 
   afterAll(() => evaluator.dispose());

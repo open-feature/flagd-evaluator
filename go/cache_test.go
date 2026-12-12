@@ -49,10 +49,11 @@ func TestCompileCacheMatchesStateful(t *testing.T) {
 		t.Errorf("changed flags: stateful %v, cache %v", r1.ChangedFlags, r2.ChangedFlags)
 	}
 	// Constant folding: "const" is pre-evaluated, "single-bucket" is not.
-	if _, ok := r2.PreEvaluated["const"]; !ok {
+	snap := cached.cache.Load()
+	if _, ok := snap.preEvaluated["const"]; !ok {
 		t.Errorf("const flag not pre-evaluated")
 	}
-	if _, ok := r2.PreEvaluated["single-bucket"]; ok {
+	if _, ok := snap.preEvaluated["single-bucket"]; ok {
 		t.Errorf("single-bucket fractional must not be pre-evaluated")
 	}
 

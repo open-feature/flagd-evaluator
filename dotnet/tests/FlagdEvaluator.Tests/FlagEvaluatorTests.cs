@@ -316,12 +316,13 @@ public class FlagEvaluatorTests : IDisposable
         var result = _evaluator.UpdateState(config);
         result.Success.Should().BeTrue();
 
-        result.RequiredContextKeys.Should().ContainKey("targeted-flag");
-        result.RequiredContextKeys!["targeted-flag"].Should().Contain("email");
-        result.RequiredContextKeys["targeted-flag"].Should().Contain("targetingKey");
+        // The host keeps a context filter for the targeted flag
+        var filters = _evaluator.Cache.ContextFilters;
+        filters.Should().ContainKey("targeted-flag");
+        filters["targeted-flag"].Keys.Should().Contain("email");
 
         // Static flags should not have required context keys
-        result.RequiredContextKeys.Should().NotContainKey("static-flag");
+        filters.Should().NotContainKey("static-flag");
     }
 
     [Fact]
@@ -352,11 +353,12 @@ public class FlagEvaluatorTests : IDisposable
         });
         var result = stateful.UpdateState(config);
         result.Success.Should().BeTrue();
-        result.FlagIndices.Should().ContainKey("flagA");
-        result.FlagIndices.Should().ContainKey("flagB");
+        var indices = stateful.Cache.FlagIndices;
+        indices.Should().ContainKey("flagA");
+        indices.Should().ContainKey("flagB");
         // Indices should be in sorted order
-        result.FlagIndices!["flagA"].Should().Be(0u);
-        result.FlagIndices["flagB"].Should().Be(1u);
+        indices["flagA"].Should().Be(0u);
+        indices["flagB"].Should().Be(1u);
     }
 
     [Fact]
@@ -699,14 +701,14 @@ public class FlagSetMetadataTests : IDisposable
         var result = _evaluator.UpdateState(config);
 
         result.Success.Should().BeTrue();
-        result.FlagSetMetadata.Should().NotBeNull();
-        result.FlagSetMetadata!.Should().ContainKey("flagSet");
-        result.FlagSetMetadata!.Should().ContainKey("version");
-        result.FlagSetMetadata!.Should().ContainKey("environment");
+        var meta = _evaluator.GetFlagSetMetadata();
+        meta.Should().ContainKey("flagSet");
+        meta.Should().ContainKey("version");
+        meta.Should().ContainKey("environment");
     }
 
     [Fact]
-    public void UpdateStateReturnsFlagSetMetadata_IsNullWhenAbsent()
+    public void FlagSetMetadata_IsEmptyWhenAbsent()
     {
         var config = """
         {
@@ -723,7 +725,7 @@ public class FlagSetMetadataTests : IDisposable
         var result = _evaluator.UpdateState(config);
 
         result.Success.Should().BeTrue();
-        result.FlagSetMetadata.Should().BeNull();
+        _evaluator.GetFlagSetMetadata().Should().NotBeNull().And.BeEmpty();
     }
 
     [Fact]
@@ -745,12 +747,11 @@ public class FlagSetMetadataTests : IDisposable
         _evaluator.UpdateState(config);
         var meta = _evaluator.GetFlagSetMetadata();
 
-        meta.Should().NotBeNull();
-        meta!.Should().ContainKey("owner");
+        meta.Should().ContainKey("owner");
     }
 
     [Fact]
-    public void GetFlagSetMetadata_ReturnsNull_WhenNoMetadata()
+    public void GetFlagSetMetadata_ReturnsEmpty_WhenNoMetadata()
     {
         var config = """
         {
@@ -765,6 +766,6 @@ public class FlagSetMetadataTests : IDisposable
         """;
 
         _evaluator.UpdateState(config);
-        _evaluator.GetFlagSetMetadata().Should().BeNull();
+        _evaluator.GetFlagSetMetadata().Should().NotBeNull().And.BeEmpty();
     }
 }

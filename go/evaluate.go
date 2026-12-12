@@ -12,7 +12,7 @@ import (
 // the caller's: it, its FlagMetadata and an object or array Value may be
 // modified without affecting later evaluations.
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
-	res, shared, err := e.evaluateFlagInto(flagKey, ctx, nil)
+	res, shared, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
 	if shared != nil {
 		// Answered from the snapshot: hand out copies, never what it holds.
 		return shared.own(res), nil
@@ -71,7 +71,7 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 
 // evaluateFlag is the internal evaluation pipeline.
 func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error) {
-	res, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
+	res, _, _, err := e.evaluateFlagInto(flagKey, ctx, nil)
 	return res, err
 }
 
@@ -82,13 +82,13 @@ func (e *FlagEvaluator) evaluateFlag(flagKey string, ctx map[string]interface{})
 // of FLAG_NOT_FOUND), and read-only: shared then says which, and callers
 // that hand the result out copy those parts (sharedResult.own). With a nil
 // shared the result, its Value and its FlagMetadata are the caller's.
-func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, err error) {
+func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, snap *cacheSnapshot, err error) {
 	// Load caches atomically (lock-free)
-	snap := e.cache.Load()
+	snap = e.cache.Load()
 
 	// Fast path: pre-evaluated cache hit (static/disabled flags)
 	if cached, ok := snap.preEvaluated[flagKey]; ok {
-		return &cached.res, cached, nil
+		return &cached.res, cached, snap, nil
 	}
 
 	// Unknown flags (and every flag before the first configuration) are
@@ -97,11 +97,11 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	if snap.cacheFlags != nil {
 		var ok bool
 		if entry, ok = snap.cacheFlags[flagKey]; !ok {
-			return flagNotFound(snap, flagKey, out), snap.notFound, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
 		}
 	} else if _, ok := snap.flagIndex[flagKey]; !ok {
 		// Stateful mode: every flag of the configuration has an index.
-		return flagNotFound(snap, flagKey, out), snap.notFound, nil
+		return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
 	}
 
 	// Acquire an instance of the snapshot's generation. If an UpdateState
@@ -111,7 +111,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// take another. (Compile-cache mode: every generation has the same image.)
 	inst, err := e.pool.get()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, snap, err
 	}
 	if inst.image != snap.image {
 		for {
@@ -121,17 +121,17 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 			}
 			e.pool.put(inst)
 			if inst, err = e.pool.get(); err != nil {
-				return nil, nil, err
+				return nil, nil, snap, err
 			}
 		}
 		// Re-check pre-eval cache — flag may now be static, or gone
 		if cached, ok := snap.preEvaluated[flagKey]; ok {
 			e.pool.put(inst)
-			return &cached.res, cached, nil
+			return &cached.res, cached, snap, nil
 		}
 		if _, ok := snap.flagIndex[flagKey]; !ok {
 			e.pool.put(inst)
-			return flagNotFound(snap, flagKey, out), snap.notFound, nil
+			return flagNotFound(snap, flagKey, out), snap.notFound, snap, nil
 		}
 	}
 	// A trapped instance is retired here, never pooled.
@@ -165,9 +165,9 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		err = evaluateByIndexBin(e.ctx, inst, flagIndex, flag, contextBytes, out)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, snap, err
 	}
-	return out, nil, nil
+	return out, nil, snap, nil
 }
 
 // flagNotFound is the ERROR/FLAG_NOT_FOUND result of the core for a flag that is

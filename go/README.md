@@ -67,7 +67,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error)
 func (e *FlagEvaluator) Close() error
 
 func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, error)
-func (e *FlagEvaluator) GetFlagSetMetadata() map[string]interface{}
+func (e *FlagEvaluator) FlagSetMetadata() map[string]any
 
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error)
 func (e *FlagEvaluator) EvaluateBool(flagKey string, ctx map[string]interface{}, defaultValue bool) bool
@@ -81,8 +81,11 @@ func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}
 
 Results are the caller's: `EvaluateFlag` returns a new `EvaluationResult` on every call, also
 for static and disabled flags, with its own `FlagMetadata` map and a copy of an object or array
-value, and `GetFlagSetMetadata` returns a copy. The typed `Evaluate*` methods read the cached
-result without copying it. The evaluator shares no map with the `UpdateStateResult` it returns.
+value. The typed `Evaluate*` methods read the cached result without copying it.
+
+`UpdateStateResult` has `Success`, `Error` and `ChangedFlags` (never nil; empty when the update is
+rejected). `FlagSetMetadata` returns a copy of the flag-set metadata without `$`-prefixed keys: an
+empty map before the first successful update, and replaced only by a successful one.
 
 ### Options
 

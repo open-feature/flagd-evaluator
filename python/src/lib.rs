@@ -237,10 +237,11 @@ impl FlagEvaluator {
     ///     config (str): Flag configuration in JSON or YAML format
     ///
     /// Returns:
-    ///     dict: Update response with changed flag keys, pre-evaluated results,
-    ///           required context keys, and flag indices. An invalid
+    ///     dict: `success`, `error` (None on success) and `changedFlags` (a
+    ///           list, empty when the configuration is rejected). An invalid
     ///           configuration does not raise: `success` is False and `error`
-    ///           holds the message.
+    ///           holds the message; the current configuration, host caches and
+    ///           flag-set metadata keep serving.
     ///
     /// Raises:
     ///     ValueError: If the YAML cannot be parsed
@@ -258,34 +259,39 @@ impl FlagEvaluator {
             ))
         })?;
 
-        if let Some(pre_evaluated) = response.pre_evaluated.take() {
-            response.pre_evaluated = Some(
-                pre_evaluated
-                    .into_iter()
-                    .map(|(key, result)| (key, report_fallback_as_default(result)))
-                    .collect(),
-            );
+        // Only a successful update replaces the host caches and the flag-set
+        // metadata: after a rejected one the core keeps its state, and so do we.
+        if response.success {
+            if let Some(pre_evaluated) = response.pre_evaluated.take() {
+                response.pre_evaluated = Some(
+                    pre_evaluated
+                        .into_iter()
+                        .map(|(key, result)| (key, report_fallback_as_default(result)))
+                        .collect(),
+                );
+            }
+            self.update_caches_from_response(&response);
+            // The flag-set metadata without `$`-prefixed keys.
+            self.flag_set_metadata = response
+                .flag_set_metadata
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(key, _)| !key.starts_with('$'))
+                .collect();
         }
 
-        // Update host-side caches
-        self.update_caches_from_response(&response);
-
-        // Update flag-set metadata cache
-        self.flag_set_metadata = response
-            .flag_set_metadata
-            .as_ref()
-            .cloned()
-            .unwrap_or_default();
-
-        // Convert response to Python dict
-        pythonize::pythonize(py, &response)
-            .map(|bound| bound.unbind())
-            .map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Failed to convert response: {}",
-                    e
-                ))
-            })
+        // The public result: success, error and changedFlags.
+        let result = PyDict::new(py);
+        result.set_item("success", response.success)?;
+        result.set_item("error", response.error)?;
+        let changed = if response.success {
+            response.changed_flags.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        result.set_item("changedFlags", changed)?;
+        Ok(result.into_any().unbind())
     }
 
     /// Evaluate a feature flag
@@ -427,10 +433,35 @@ impl FlagEvaluator {
         }
     }
 
-    /// Get the flag-set level metadata from the most recent update_state() call.
+    /// The host-side caches built from the last successful update_state():
+    /// `preEvaluated`, `requiredContextKeys` (sorted) and `flagIndices`.
+    /// Diagnostics and tests only; not part of the public API.
+    fn _host_caches(&self, py: Python) -> PyResult<Py<PyAny>> {
+        let required: HashMap<&String, Vec<&String>> = self
+            .required_context_keys
+            .iter()
+            .map(|(flag, keys)| {
+                let mut keys: Vec<&String> = keys.iter().collect();
+                keys.sort();
+                (flag, keys)
+            })
+            .collect();
+        let caches = serde_json::json!({
+            "preEvaluated": self.pre_evaluated_cache,
+            "requiredContextKeys": required,
+            "flagIndices": self.flag_indices,
+        });
+        pythonize::pythonize(py, &caches)
+            .map(|bound| bound.unbind())
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
+    }
+
+    /// Get the flag-set metadata of the current configuration.
     ///
     /// Returns:
-    ///     dict: Flag-set metadata, or an empty dict if no metadata was present.
+    ///     dict: A copy of the flag-set metadata without `$`-prefixed keys: empty
+    ///           before the first successful update_state(), and replaced only by
+    ///           a successful one.
     fn get_flag_set_metadata(&self, py: Python) -> PyResult<Py<PyAny>> {
         pythonize::pythonize(py, &self.flag_set_metadata)
             .map(|bound| bound.unbind())

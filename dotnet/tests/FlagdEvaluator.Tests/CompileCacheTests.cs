@@ -155,12 +155,13 @@ public class CompileCacheTests : IDisposable
     [Fact]
     public void ConstantFoldingPreEvaluatesContextIndependentRules()
     {
-        var r = _cached.UpdateState(Config);
-        r.PreEvaluated.Should().ContainKey("const");
-        r.PreEvaluated!["const"].Variant.Should().Be("b");
-        r.PreEvaluated.Should().ContainKey("simple").And.ContainKey("off");
+        _cached.UpdateState(Config);
+        var pre = _cached.Cache.PreEvaluated;
+        pre.Should().ContainKey("const");
+        pre["const"].Variant.Should().Be("b");
+        pre.Should().ContainKey("simple").And.ContainKey("off");
         // A single-bucket fractional depends on the targeting key: never folded.
-        r.PreEvaluated.Should().NotContainKey("single-bucket");
+        pre.Should().NotContainKey("single-bucket");
 
         // Folded flags are served by the host without compiling anything.
         _cached.EvaluateFlag("const", Contexts[0]).Value!.Value.GetString().Should().Be("B");

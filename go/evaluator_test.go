@@ -173,7 +173,7 @@ func TestNoVariantReportsDefault(t *testing.T) {
 		if err != nil || !r.Success {
 			t.Fatalf("UpdateState: %+v %v", r, err)
 		}
-		assertEqual(t, ReasonDefault, r.PreEvaluated["static-nodef"].Reason)
+		assertEqual(t, ReasonDefault, e.cache.Load().preEvaluated["static-nodef"].res.Reason)
 		for key, ctx := range map[string]map[string]interface{}{"static-nodef": {}, "targeted-nodef": {"x": 2.0}} {
 			res, err := e.EvaluateFlag(key, ctx)
 			if err != nil {
@@ -374,19 +374,17 @@ func TestRequiredContextKeys(t *testing.T) {
 		t.Fatalf("UpdateState not successful")
 	}
 
-	// Should have required context keys for the targeted flag
-	if result.RequiredContextKeys == nil {
-		t.Fatal("RequiredContextKeys is nil")
-	}
-	keys, ok := result.RequiredContextKeys["targeted-flag"]
+	// The targeted flag has a context plan built from its required keys
+	plans := e.cache.Load().requiredCtxKey
+	plan, ok := plans["targeted-flag"]
 	if !ok {
-		t.Fatal("targeted-flag not in RequiredContextKeys")
+		t.Fatal("targeted-flag has no context plan")
 	}
-	assertContains(t, keys, "email")
-	assertContains(t, keys, "targetingKey")
+	assertContains(t, plan.keys, "email")
+	assertContains(t, plan.keys, "targetingKey")
 
-	// Static flags should not be in required context keys
-	if _, ok := result.RequiredContextKeys["static-flag"]; ok {
+	// Static flags have no context plan
+	if _, ok := plans["static-flag"]; ok {
 		t.Error("static-flag should not have required context keys")
 	}
 }
@@ -423,18 +421,16 @@ func TestFlagIndices(t *testing.T) {
 		t.Fatalf("UpdateState not successful")
 	}
 
-	if result.FlagIndices == nil {
-		t.Fatal("FlagIndices is nil")
+	indices := e.cache.Load().flagIndex
+	if _, ok := indices["flagA"]; !ok {
+		t.Fatal("flagA has no index")
 	}
-	if _, ok := result.FlagIndices["flagA"]; !ok {
-		t.Fatal("flagA not in FlagIndices")
-	}
-	if _, ok := result.FlagIndices["flagB"]; !ok {
-		t.Fatal("flagB not in FlagIndices")
+	if _, ok := indices["flagB"]; !ok {
+		t.Fatal("flagB has no index")
 	}
 	// Indices should be in sorted order
-	assertEqual(t, uint32(0), result.FlagIndices["flagA"])
-	assertEqual(t, uint32(1), result.FlagIndices["flagB"])
+	assertEqual(t, uint32(0), indices["flagA"])
+	assertEqual(t, uint32(1), indices["flagB"])
 }
 
 func TestFilteredContextEvaluation(t *testing.T) {
@@ -844,23 +840,12 @@ func TestFlagSetMetadata(t *testing.T) {
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")
 	}
-	if result.FlagSetMetadata == nil {
-		t.Fatal("expected FlagSetMetadata to be non-nil")
-	}
-	if result.FlagSetMetadata["flagSet"] != "my-flag-set" {
-		t.Errorf("expected flagSet = 'my-flag-set', got %v", result.FlagSetMetadata["flagSet"])
-	}
-	if result.FlagSetMetadata["version"] != "1.0.0" {
-		t.Errorf("expected version = '1.0.0', got %v", result.FlagSetMetadata["version"])
-	}
-
-	// GetFlagSetMetadata should return the cached metadata
-	meta := e.GetFlagSetMetadata()
-	if meta == nil {
-		t.Fatal("expected GetFlagSetMetadata to return non-nil")
-	}
+	meta := e.FlagSetMetadata()
 	if meta["flagSet"] != "my-flag-set" {
-		t.Errorf("expected cached flagSet = 'my-flag-set', got %v", meta["flagSet"])
+		t.Errorf("expected flagSet = 'my-flag-set', got %v", meta["flagSet"])
+	}
+	if meta["version"] != "1.0.0" {
+		t.Errorf("expected version = '1.0.0', got %v", meta["version"])
 	}
 }
 
@@ -884,11 +869,8 @@ func TestFlagSetMetadataAbsent(t *testing.T) {
 	if !result.Success {
 		t.Fatalf("UpdateState not successful")
 	}
-	if result.FlagSetMetadata != nil {
-		t.Errorf("expected FlagSetMetadata to be nil, got %v", result.FlagSetMetadata)
-	}
-	if e.GetFlagSetMetadata() != nil {
-		t.Errorf("expected GetFlagSetMetadata() to return nil, got %v", e.GetFlagSetMetadata())
+	if md := e.FlagSetMetadata(); md == nil || len(md) != 0 {
+		t.Errorf("expected FlagSetMetadata() to be an empty map, got %#v", md)
 	}
 }
 

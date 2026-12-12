@@ -23,7 +23,7 @@ type cacheFlag struct {
 }
 
 type prepareResult struct {
-	UpdateStateResult
+	updateResponse
 	CacheFlags map[string]cacheFlag `json:"cacheFlags,omitempty"`
 	Hashes     map[string]string    `json:"hashes,omitempty"`
 }
@@ -67,7 +67,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		// Rejected configuration, as in stateful mode: the current
 		// generation keeps serving.
 		evaluatorSource{e}.retire(loader)
-		return &res.UpdateStateResult, nil
+		return res.public(), nil
 	}
 	return e.commitPrepared(old, loader, res)
 }
@@ -97,7 +97,7 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	sort.Strings(changed)
 	res.ChangedFlags = changed
 
-	snap := buildCacheSnapshot(&res.UpdateStateResult)
+	snap := buildCacheSnapshot(&res.updateResponse)
 	snap.hashes = res.Hashes
 	// prepare_flags keeps no state in the instance: every generation of
 	// this mode spawns from the setup image, and instances clear their
@@ -121,7 +121,7 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	if e.pool.adopt(loader) {
 		e.pool.put(loader)
 	}
-	return &res.UpdateStateResult, nil
+	return res.public(), nil
 }
 
 func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*prepareResult, error) {

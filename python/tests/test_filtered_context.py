@@ -171,15 +171,15 @@ def _config(transform):
 @pytest.fixture(scope="module")
 def evaluators():
     filtered = FlagEvaluator(permissive=True)
-    filtered_resp = filtered.update_state(_config(lambda rule: rule))
+    assert filtered.update_state(_config(lambda rule: rule))["success"]
     full = FlagEvaluator(permissive=True)
-    full_resp = full.update_state(_config(_force_full_context))
+    assert full.update_state(_config(_force_full_context))["success"]
 
     # Sanity: the filtered evaluator knows required keys for every targeting
     # flag, the full evaluator knows none.
     targeting_flags = {k for k, f in FLAGS.items() if "targeting" in f}
-    assert set(filtered_resp["requiredContextKeys"]) == targeting_flags
-    assert not (full_resp.get("requiredContextKeys") or {})
+    assert set(filtered._host_caches()["requiredContextKeys"]) == targeting_flags
+    assert not full._host_caches()["requiredContextKeys"]
     return filtered, full
 
 

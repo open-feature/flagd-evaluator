@@ -237,7 +237,7 @@ def test_no_default_variant_reports_default_without_value(make_evaluator):
             },
         }
     }))
-    assert response["preEvaluated"]["static"]["reason"] == "DEFAULT"
+    assert response["success"], response
     static = evaluator.evaluate("static", {})
     assert static["reason"] == "DEFAULT"
     assert static["value"] is None

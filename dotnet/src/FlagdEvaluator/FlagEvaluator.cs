@@ -26,6 +26,9 @@ public sealed partial class FlagEvaluator : IDisposable
     // Host-side caches — swapped atomically on UpdateState
     private volatile CacheSnapshot _cache;
 
+    /// <summary>The current host-side caches (diagnostics and tests).</summary>
+    internal CacheSnapshot Cache => _cache;
+
     // Generation counter — incremented on each UpdateState
     private ulong _generation;
 
@@ -114,15 +117,15 @@ public sealed partial class FlagEvaluator : IDisposable
             var loader = Spawn(_pool.Current);
             try
             {
-                UpdateStateResult result;
+                UpdateStateResponse result;
                 FlagTableEntry[] table;
                 try
                 {
                     var resultJson = loader.CallUpdateState(configJson);
-                    result = JsonSerializer.Deserialize<UpdateStateResult>(resultJson)
+                    result = JsonSerializer.Deserialize<UpdateStateResponse>(resultJson)
                         ?? throw new EvaluatorException("Failed to deserialize update_state result");
                     if (!result.Success)
-                        return result;
+                        return result.ToResult();
                     table = loader.CallVariantTable();
                 }
                 catch (Wasmtime.WasmtimeException e)
@@ -147,7 +150,7 @@ public sealed partial class FlagEvaluator : IDisposable
                 {
                     _cache = cache;
                 }
-                return result;
+                return result.ToResult();
             }
             finally
             {
@@ -157,11 +160,11 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// Returns the flag-set level metadata from the most recent UpdateState call.
-    /// Returns null if no metadata was present or UpdateState has not been called. The dictionary
-    /// is read-only and the evaluator's own: changes to the <see cref="UpdateStateResult"/> don't show in it.
+    /// Returns the flag-set metadata of the current configuration, without <c>$</c>-prefixed keys:
+    /// a read-only dictionary, never null (empty before the first successful UpdateState), and
+    /// replaced only by a successful UpdateState.
     /// </summary>
-    public IReadOnlyDictionary<string, JsonElement>? GetFlagSetMetadata() => _cache.FlagSetMetadata;
+    public IReadOnlyDictionary<string, JsonElement> GetFlagSetMetadata() => _cache.FlagSetMetadata;
 
     /// <summary>
     /// Evaluates a flag and returns the full result. The result is the caller's: it and its

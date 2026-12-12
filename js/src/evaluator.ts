@@ -12,17 +12,18 @@ import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
-import type { EvaluationResult, UpdateStateResult } from "./types.js";
+import type { EvaluationResult, UpdateStateResponse, UpdateStateResult } from "./types.js";
 
 export type { EvaluationResult, UpdateStateResult };
 
-/** Host-side cache built from UpdateStateResult. */
+/** Host-side cache built from the module's update_state output. */
 interface CacheSnapshot {
   preEvaluated: Map<string, EvaluationResult>;
   requiredContextKeys: Map<string, Set<string>>;
   flagIndices: Map<string, number>;
+  /** The flag-set metadata without `$` keys: what getFlagSetMetadata() returns. */
   flagSetMetadata: Record<string, unknown>;
-  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata without `$` keys. */
+  /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata, absent when empty. */
   notFoundMetadata: Record<string, unknown> | undefined;
 }
 
@@ -161,7 +162,7 @@ export class FlagEvaluator {
     }
 
     const wasm = spawn(this.module, this.snapshot);
-    let result: UpdateStateResult;
+    let result: UpdateStateResponse;
     let binaryTable: BinaryFlag[] | undefined;
     try {
       // Allocate and write config
@@ -183,10 +184,10 @@ export class FlagEvaluator {
       if (result.success) binaryTable = fetchBinaryTable(wasm);
     } catch (e) {
       // The loading instance is dropped; the current one keeps serving.
-      return { success: false, error: `update_state failed: ${errorMessage(e)}` };
+      return { success: false, error: `update_state failed: ${errorMessage(e)}`, changedFlags: [] };
     }
 
-    // The returned preEvaluated reports the same reasons as evaluations.
+    // Cached results report the same reasons as evaluations.
     for (const pre of Object.values(result.preEvaluated ?? {})) {
       pre.reason = publicReason(pre.reason);
     }
@@ -203,12 +204,17 @@ export class FlagEvaluator {
       this.loaded = true;
     }
 
-    return result;
+    return {
+      success: result.success,
+      error: result.error ?? null,
+      changedFlags: result.success ? [...(result.changedFlags ?? [])] : [],
+    };
   }
 
   /**
-   * Returns the flag-set level metadata from the most recent updateState()
-   * call, as a copy the caller may modify.
+   * Returns the flag-set metadata of the current configuration without
+   * `$`-prefixed keys, as a copy the caller may modify: empty before the first
+   * successful updateState(), and replaced only by a successful one.
    */
   getFlagSetMetadata(): Record<string, unknown> {
     this.assertNotDisposed();
@@ -387,12 +393,8 @@ function copyMetadata(md: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/**
- * Build a CacheSnapshot from the WASM update_state response. Cached results
- * and metadata are copies: the response is returned to the caller, who may
- * modify it.
- */
-function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
+/** Build a CacheSnapshot from the WASM update_state response. */
+function buildCacheSnapshot(result: UpdateStateResponse): CacheSnapshot {
   const preEvaluated = new Map<string, EvaluationResult>();
   if (result.preEvaluated) {
     for (const [key, val] of Object.entries(result.preEvaluated)) {
@@ -414,9 +416,10 @@ function buildCacheSnapshot(result: UpdateStateResult): CacheSnapshot {
     }
   }
 
-  const flagSetMetadata = cloneJson(result.flagSetMetadata ?? {}) as Record<string, unknown>;
-  // FLAG_NOT_FOUND carries the flag-set metadata without `$` keys (absent when empty).
-  const visible = Object.entries(flagSetMetadata).filter(([key]) => !key.startsWith("$"));
-  const notFoundMetadata = visible.length > 0 ? Object.fromEntries(visible) : undefined;
+  // The flag-set metadata without `$` keys; FLAG_NOT_FOUND carries it too
+  // (absent when empty).
+  const visible = Object.entries(result.flagSetMetadata ?? {}).filter(([key]) => !key.startsWith("$"));
+  const flagSetMetadata = Object.fromEntries(visible);
+  const notFoundMetadata = visible.length > 0 ? flagSetMetadata : undefined;
   return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, notFoundMetadata };
 }

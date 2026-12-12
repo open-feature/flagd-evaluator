@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
+import type { EvaluationResult } from "../src/evaluator.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");
@@ -91,10 +92,10 @@ describe("FlagEvaluator", () => {
   });
 
   it("should return pre-evaluated cache for static flags", () => {
-    const stateResult = evaluator.updateState(simpleFlagConfig);
-    expect(stateResult.preEvaluated).toBeDefined();
-    expect(stateResult.preEvaluated!["simple-flag"]).toBeDefined();
-    expect(stateResult.preEvaluated!["simple-flag"].value).toBe(true);
+    evaluator.updateState(simpleFlagConfig);
+    const pre = cacheOf(evaluator).preEvaluated;
+    expect(pre.get("simple-flag")).toBeDefined();
+    expect(pre.get("simple-flag")!.value).toBe(true);
   });
 
   it("should evaluate targeting rule — match", () => {
@@ -136,9 +137,10 @@ describe("FlagEvaluator", () => {
   });
 
   it("should handle disabled flags via pre-eval cache", () => {
-    const stateResult = evaluator.updateState(mixedConfig);
-    expect(stateResult.preEvaluated!["disabled-flag"]).toBeDefined();
-    expect(stateResult.preEvaluated!["disabled-flag"].reason).toBe("DISABLED");
+    evaluator.updateState(mixedConfig);
+    const pre = cacheOf(evaluator).preEvaluated;
+    expect(pre.get("disabled-flag")).toBeDefined();
+    expect(pre.get("disabled-flag")!.reason).toBe("DISABLED");
   });
 
   it("reports a flag without a variant as DEFAULT everywhere", () => {
@@ -152,8 +154,8 @@ describe("FlagEvaluator", () => {
         },
       },
     });
-    const stateResult = evaluator.updateState(config);
-    expect(stateResult.preEvaluated!["static-nodef"].reason).toBe("DEFAULT");
+    evaluator.updateState(config);
+    expect(cacheOf(evaluator).preEvaluated.get("static-nodef")!.reason).toBe("DEFAULT");
     for (const [key, ctx] of [["static-nodef", {}], ["targeted-nodef", { x: 2 }]] as const) {
       const result = evaluator.evaluateFlag(key, ctx);
       expect(result.reason, key).toBe("DEFAULT");
@@ -197,19 +199,15 @@ describe("FlagEvaluator", () => {
   });
 
   it("should report requiredContextKeys for targeting flags", () => {
-    const stateResult = evaluator.updateState(targetingFlagConfig);
-    expect(stateResult.requiredContextKeys).toBeDefined();
-    const keys = stateResult.requiredContextKeys!["targeting-flag"];
+    evaluator.updateState(targetingFlagConfig);
+    const keys = cacheOf(evaluator).requiredContextKeys.get("targeting-flag");
     expect(keys).toBeDefined();
-    expect(keys).toContain("tier");
+    expect([...keys!]).toContain("tier");
   });
 
   it("should report flagIndices for targeting flags", () => {
-    const stateResult = evaluator.updateState(targetingFlagConfig);
-    expect(stateResult.flagIndices).toBeDefined();
-    expect(
-      typeof stateResult.flagIndices!["targeting-flag"],
-    ).toBe("number");
+    evaluator.updateState(targetingFlagConfig);
+    expect(typeof cacheOf(evaluator).flagIndices.get("targeting-flag")).toBe("number");
   });
 
   it("should work with permissive validation mode", async () => {
@@ -279,13 +277,13 @@ describe("FlagEvaluator - flag-set metadata", () => {
 
     const result = evaluator.updateState(config);
     expect(result.success).toBe(true);
-    expect(result.flagSetMetadata).toBeDefined();
-    expect(result.flagSetMetadata!["flagSet"]).toBe("my-flag-set");
-    expect(result.flagSetMetadata!["version"]).toBe("1.0.0");
-    expect(result.flagSetMetadata!["environment"]).toBe("production");
+    const md = evaluator.getFlagSetMetadata();
+    expect(md["flagSet"]).toBe("my-flag-set");
+    expect(md["version"]).toBe("1.0.0");
+    expect(md["environment"]).toBe("production");
   });
 
-  it("returns undefined flagSetMetadata when not present", () => {
+  it("returns empty flag-set metadata when not present", () => {
     const config = JSON.stringify({
       flags: {
         someFlag: {
@@ -298,7 +296,7 @@ describe("FlagEvaluator - flag-set metadata", () => {
 
     const result = evaluator.updateState(config);
     expect(result.success).toBe(true);
-    expect(result.flagSetMetadata).toBeUndefined();
+    expect(evaluator.getFlagSetMetadata()).toEqual({});
   });
 
   it("exposes flagSetMetadata via getFlagSetMetadata()", () => {
@@ -327,3 +325,8 @@ describe("FlagEvaluator - flag-set metadata", () => {
     expect(meta).toEqual({});
   });
 });
+
+/** The evaluator's host-side caches (internal; built from the module's update output). */
+function cacheOf(evaluator: FlagEvaluator) {
+  return (evaluator as unknown as { cache: { preEvaluated: Map<string, EvaluationResult>; requiredContextKeys: Map<string, Set<string>>; flagIndices: Map<string, number> } }).cache;
+}

@@ -417,13 +417,12 @@ class FlagEvaluatorTest {
         UpdateStateResult result = evaluator.updateState(config);
         assertThat(result.isSuccess()).isTrue();
 
-        // Should have required context keys for the targeted flag
-        assertThat(result.getRequiredContextKeys()).isNotNull();
-        assertThat(result.getRequiredContextKeys()).containsKey("targeted-flag");
-        assertThat(result.getRequiredContextKeys().get("targeted-flag")).contains("email", "targetingKey");
+        // The host keeps the required context keys of the targeted flag
+        assertThat(evaluator.requiredContextKeys()).containsKey("targeted-flag");
+        assertThat(evaluator.requiredContextKeys().get("targeted-flag")).contains("email", "targetingKey");
 
         // Static flags should not be in required context keys
-        assertThat(result.getRequiredContextKeys()).doesNotContainKey("static-flag");
+        assertThat(evaluator.requiredContextKeys()).doesNotContainKey("static-flag");
     }
 
     @Test
@@ -444,22 +443,21 @@ class FlagEvaluatorTest {
                 "}";
 
         // Flag indices are a stateful-mode result: compile-cache mode keys flags by content hash.
-        UpdateStateResult result;
+        Map<String, Integer> indices;
         try (FlagEvaluator stateful = FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
                 .compileCache(false)
                 .build()) {
-            result = stateful.updateState(config);
+            assertThat(stateful.updateState(config).isSuccess()).isTrue();
+            indices = stateful.flagIndices();
         }
-        assertThat(result.isSuccess()).isTrue();
 
         // Should have indices for all flags
-        assertThat(result.getFlagIndices()).isNotNull();
-        assertThat(result.getFlagIndices()).containsKey("flagA");
-        assertThat(result.getFlagIndices()).containsKey("flagB");
+        assertThat(indices).containsKey("flagA");
+        assertThat(indices).containsKey("flagB");
         // Indices should be assigned in sorted order
-        assertThat(result.getFlagIndices().get("flagA")).isEqualTo(0);
-        assertThat(result.getFlagIndices().get("flagB")).isEqualTo(1);
+        assertThat(indices.get("flagA")).isEqualTo(0);
+        assertThat(indices.get("flagB")).isEqualTo(1);
     }
 
     @Test
@@ -760,11 +758,10 @@ class FlagEvaluatorTest {
 
         UpdateStateResult result = evaluator.updateState(config);
         assertThat(result.isSuccess()).isTrue();
-        assertThat(result.getFlagSetMetadata()).isNotNull();
-        assertThat(result.getFlagSetMetadata()).containsKey("flagSet");
-        assertThat(result.getFlagSetMetadata().get("flagSet")).isEqualTo("my-flag-set");
-        assertThat(result.getFlagSetMetadata().get("version")).isEqualTo("1.0.0");
-        assertThat(result.getFlagSetMetadata().get("environment")).isEqualTo("production");
+        Map<String, Object> meta = evaluator.getFlagSetMetadata();
+        assertThat(meta.get("flagSet")).isEqualTo("my-flag-set");
+        assertThat(meta.get("version")).isEqualTo("1.0.0");
+        assertThat(meta.get("environment")).isEqualTo("production");
     }
 
     @Test
@@ -804,7 +801,6 @@ class FlagEvaluatorTest {
 
         UpdateStateResult result = evaluator.updateState(config);
         assertThat(result.isSuccess()).isTrue();
-        assertThat(result.getFlagSetMetadata()).isNull();
-        assertThat(evaluator.getFlagSetMetadata()).isEmpty();
+        assertThat(evaluator.getFlagSetMetadata()).isNotNull().isEmpty();
     }
 }

@@ -189,7 +189,7 @@ class GoldenResultsTest {
             UpdateStateResult update = evaluator.updateState(
                     new String(Files.readAllBytes(ROOT.resolve(file)), StandardCharsets.UTF_8));
             assertThat(update.isSuccess()).isTrue();
-            EvaluationResult<Object> pre = update.getPreEvaluated().get("disabled");
+            EvaluationResult<Object> pre = evaluator.preEvaluatedFlags().get("disabled");
             assertThat(pre).as("disabled is answered on the host").isNotNull();
             assertThat(canonical(pre)).isEqualTo(normalized(MAPPER.convertValue(want.get(0),
                     new TypeReference<Map<String, Object>>() { })));
@@ -211,11 +211,11 @@ class GoldenResultsTest {
             assertThat(resolved.getErrorCode()).isNull();
             assertThat(resolved.getFlagMetadata().getString("owner")).isEqualTo("a");
 
-            // Proof that the host answered: a sentinel planted in the host cache (the update
-            // result's preEvaluated is the cache's map) comes back; WASM could not produce it.
+            // Proof that the host answered: a sentinel planted in the host cache comes back;
+            // WASM could not produce it.
             EvaluationResult<Object> sentinel = new EvaluationResult<>();
             sentinel.setReason("HOST_SENTINEL");
-            update.getPreEvaluated().put("disabled", sentinel);
+            evaluator.preEvaluatedFlags().put("disabled", sentinel);
             assertThat(evaluator.evaluateFlag(Object.class, "disabled", new MutableContext()).getReason())
                     .isEqualTo("HOST_SENTINEL");
             assertThat(evaluator.evaluateFlag(Object.class, "disabled", "{}").getReason())
@@ -229,9 +229,9 @@ class GoldenResultsTest {
         String config = "{\"flags\": {\"nodef\": {\"state\": \"ENABLED\","
                 + " \"variants\": {\"on\": true, \"off\": false}}}}";
         try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
-            UpdateStateResult update = evaluator.updateState(config);
+            evaluator.updateState(config);
             // The core reports FALLBACK; the wrapper reports DEFAULT on its whole public surface.
-            EvaluationResult<Object> pre = update.getPreEvaluated().get("nodef");
+            EvaluationResult<Object> pre = evaluator.preEvaluatedFlags().get("nodef");
             assertThat(pre.getReason()).isEqualTo("DEFAULT");
             assertThat(pre.getValue()).isNull();
             for (EvaluationResult<Boolean> r : List.of(
@@ -274,9 +274,8 @@ class GoldenResultsTest {
                 + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
                 + " {\"==\": [{\"var\": {\"cat\": [\"x\"]}}, \"\\\"q\\\"\"]}]}, \"yes\", \"no\"]}}}}";
         try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
-            UpdateStateResult update = evaluator.updateState(config);
-            assertThat(update.getRequiredContextKeys() == null
-                    || !update.getRequiredContextKeys().containsKey("whole")).isTrue();
+            evaluator.updateState(config);
+            assertThat(evaluator.requiredContextKeys()).doesNotContainKey("whole");
             Map<String, Object> spoofed = Map.of("$flagd", Map.of("flagKey", "spoofed"), "x", "\"q\"");
             assertThat(evaluator.evaluateFlag(Boolean.class, "whole", toContext(spoofed)).getVariant())
                     .isEqualTo("yes");
@@ -298,9 +297,9 @@ class GoldenResultsTest {
                 + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
                 + " {\"==\": [{\"var\": \"$flagdUser\"}, \"u\"]}]}, \"yes\", \"no\"]}}}}";
         try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
-            UpdateStateResult update = evaluator.updateState(config);
-            if (update.getRequiredContextKeys() != null) {
-                assertThat(update.getRequiredContextKeys().get("f")).contains("$flagdUser");
+            evaluator.updateState(config);
+            if (evaluator.requiredContextKeys().containsKey("f")) {
+                assertThat(evaluator.requiredContextKeys().get("f")).contains("$flagdUser");
             }
             Map<String, Object> spoofed = Map.of("$flagd", Map.of("flagKey", "spoofed", "timestamp", 1),
                     "$flagdUser", "u");

@@ -66,14 +66,20 @@ func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) 
 	return res.ChangedFlags, nil
 }
 
-// FlagSetMetadata returns a copy of the flag-set (top-level) metadata of the
-// current configuration (flagd-api). It is never nil.
+// FlagSetMetadata returns the flag-set (top-level) metadata of the current
+// configuration, without $-prefixed keys. It is a copy the caller may modify,
+// never nil (empty before the first successful UpdateState), and only a
+// successful UpdateState replaces it.
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any {
-	md := e.GetFlagSetMetadata() // a copy
-	if md == nil {
-		md = map[string]any{}
+	return flagSetMetadataOf(e.cache.Load())
+}
+
+// flagSetMetadataOf is FlagSetMetadata for a given snapshot.
+func flagSetMetadataOf(snap *cacheSnapshot) map[string]any {
+	if snap == nil || snap.notFoundMeta == nil {
+		return map[string]any{}
 	}
-	return md
+	return copyMetadata(snap.notFoundMeta, snap.notFound.deepMeta)
 }
 
 // resolveAPI evaluates a flag and maps the result onto the flagd-api
@@ -85,9 +91,9 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// The result is read here only, so it can live on this stack frame; a
 	// fresh result's metadata map is already caller-owned.
 	var buf EvaluationResult
-	res, shared, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
+	res, shared, snap, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	if werr != nil {
-		return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(ErrorGeneral, werr.Error())
+		return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(ErrorGeneral, werr.Error())
 	}
 	// Reasons never decide the outcome on their own: a targeting rule's
 	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
@@ -98,7 +104,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		if md == nil {
 			// "erroneous flags return the metadata of the associated flag set"
 			// (flagd providers spec, Flag Metadata).
-			return nil, "", ReasonError, e.FlagSetMetadata(), false, resolutionError(res.ErrorCode, res.ErrorMessage)
+			return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 		}
 		return nil, "", ReasonError, ownMetadata(md, shared), false, resolutionError(res.ErrorCode, res.ErrorMessage)
 	case res.Variant == "":

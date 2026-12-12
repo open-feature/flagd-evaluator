@@ -195,6 +195,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final Map<String, EvaluationResult<Object>> preEvaluated;
         final Map<String, Set<String>> requiredContextKeys;
         final Map<String, Integer> flagIndices;
+        /** Flag-set metadata without {@code $} keys, unmodifiable: what {@code getFlagSetMetadata()} returns. */
         final Map<String, Object> flagSetMetadata;
         /**
          * Per flag of the configuration (stateful mode: every indexed flag; compile-cache mode:
@@ -668,19 +669,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** Stateful update on the loader instance; returns the new generation. */
     private Generation load(WasmInstance loader, byte[] configBytes) throws EvaluatorException {
-        UpdateStateResult result = updateInstance(loader, configBytes);
+        UpdateResponse response = updateInstance(loader, configBytes);
         Map<String, BinaryResult.Flag> binaryFlags = readVariantTable(loader);
         long id = current.id + 1;
-        CacheSnapshot cache = buildCacheSnapshot(id, result, binaryFlags);
+        CacheSnapshot cache = buildCacheSnapshot(id, response, binaryFlags);
         Generation gen = snapshot(loader.memory, id, cache);
-        gen.result = result;
+        gen.result = new UpdateStateResult(true, null, response.getChangedFlags());
         return gen;
     }
 
     /**
      * Updates a single WASM instance with the given config bytes.
      */
-    private static UpdateStateResult updateInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
+    private static UpdateResponse updateInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
         long configPtr = inst.allocFunction.apply(configBytes.length)[0];
         try {
             inst.memory.write((int) configPtr, configBytes);
@@ -689,7 +690,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             int resultLen = len(packedResult);
             String resultJson = inst.memory.readString(resultPtr, resultLen);
             inst.deallocFunction.apply(resultPtr, resultLen);
-            UpdateStateResult result = OBJECT_MAPPER.readValue(resultJson, UpdateStateResult.class);
+            UpdateResponse result = OBJECT_MAPPER.readValue(resultJson, UpdateResponse.class);
             if (!result.isSuccess()) {
                 throw new EvaluatorException(
                         result.getError() != null ? result.getError() : "update_state returned success=false");
@@ -705,10 +706,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Builds an immutable CacheSnapshot from an UpdateStateResult.
+     * Builds an immutable CacheSnapshot from the module's update output.
      */
     private static CacheSnapshot buildCacheSnapshot(
-            long generation, UpdateStateResult result, Map<String, BinaryResult.Flag> binaryFlags) {
+            long generation, UpdateResponse result, Map<String, BinaryResult.Flag> binaryFlags) {
         Map<String, EvaluationResult<Object>> preEval = result.getPreEvaluated();
         if (preEval == null) preEval = Collections.emptyMap();
 
@@ -726,21 +727,51 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, Integer> indices = result.getFlagIndices();
         if (indices == null) indices = Collections.emptyMap();
 
-        Map<String, Object> flagSetMeta = result.getFlagSetMetadata();
-        if (flagSetMeta == null) flagSetMeta = Collections.emptyMap();
+        Map<String, Object> flagSetMeta = visibleMetadata(result.getFlagSetMetadata());
 
         return new CacheSnapshot(generation, preEval, keySets, indices, flagSetMeta, null, null,
                 notFoundMetadata(flagSetMeta), binaryFlags);
     }
 
-    /** The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without {@code $} keys. */
-    private static ImmutableMetadata notFoundMetadata(Map<String, Object> flagSetMetadata) {
+    /**
+     * The flag-set metadata without {@code $} keys, unmodifiable all the way down: nested objects
+     * and arrays (which permissive validation lets through) are frozen copies too. Empty when there
+     * is none.
+     */
+    private static Map<String, Object> visibleMetadata(Map<String, Object> flagSetMetadata) {
+        if (flagSetMetadata == null || flagSetMetadata.isEmpty()) {
+            return Collections.emptyMap();
+        }
         Map<String, Object> visible = new HashMap<>();
         for (Map.Entry<String, Object> e : flagSetMetadata.entrySet()) {
             if (!e.getKey().startsWith("$")) {
-                visible.put(e.getKey(), e.getValue());
+                visible.put(e.getKey(), frozen(e.getValue()));
             }
         }
+        return visible.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(visible);
+    }
+
+    /** An unmodifiable deep copy of a JSON value (maps and lists; scalars are immutable). */
+    private static Object frozen(Object value) {
+        if (value instanceof Map) {
+            Map<String, Object> copy = new HashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet()) {
+                copy.put(String.valueOf(e.getKey()), frozen(e.getValue()));
+            }
+            return Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof List) {
+            List<Object> copy = new ArrayList<>();
+            for (Object item : (List<?>) value) {
+                copy.add(frozen(item));
+            }
+            return Collections.unmodifiableList(copy);
+        }
+        return value;
+    }
+
+    /** The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without {@code $} keys. */
+    private static ImmutableMetadata notFoundMetadata(Map<String, Object> visible) {
         return visible.isEmpty() ? null : OBJECT_MAPPER.convertValue(visible, ImmutableMetadata.class);
     }
 
@@ -1136,17 +1167,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
         }
 
-        UpdateStateResult result = new UpdateStateResult();
-        result.setSuccess(true);
-        result.setChangedFlags(changed);
-        result.setPreEvaluated(prepared.getPreEvaluated());
-        result.setRequiredContextKeys(prepared.getRequiredContextKeys());
-        result.setFlagSetMetadata(prepared.getFlagSetMetadata());
+        // Compile-cache instances hold no flag table: no index-based calls, whatever the module sends.
+        prepared.setFlagIndices(null);
 
         long gen = oldGen.id + 1;
         CacheSnapshot base;
         try {
-            base = buildCacheSnapshot(gen, result, null);
+            base = buildCacheSnapshot(gen, prepared, null);
         } catch (IllegalArgumentException e) {
             throw new EvaluatorException("Failed to convert flag-set metadata", e);
         }
@@ -1157,7 +1184,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // (measured on the loader), whichever is larger.
         Generation next = new Generation(gen, oldGen.memory, oldGen.pages,
                 Math.max(oldGen.pages, inst.memory.pages()), cache);
-        next.result = result;
+        next.result = new UpdateStateResult(true, null, changed);
         return next;
     }
 
@@ -1298,6 +1325,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
+    /** The current host-side pre-evaluated results (diagnostics and tests). */
+    Map<String, EvaluationResult<Object>> preEvaluatedFlags() {
+        return current.cache.preEvaluated;
+    }
+
+    /** The current context keys per flag, used to filter the context on the host (diagnostics and tests). */
+    Map<String, Set<String>> requiredContextKeys() {
+        return current.cache.requiredContextKeys;
+    }
+
+    /** The current flag indices for {@code evaluate_by_index_bin}; stateful mode (diagnostics and tests). */
+    Map<String, Integer> flagIndices() {
+        return current.cache.flagIndices;
+    }
+
     /**
      * Total number of flags compiled across all pool instances (compile-cache mode diagnostics;
      * 0 otherwise). Blocks evaluations while it runs.
@@ -1435,10 +1477,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     @Override
     public List<String> setFlagsAndGetChangedKeys(String flagConfigurationJson) throws FlagStoreException {
-        UpdateStateResult result = updateStateAndHandleErrors(flagConfigurationJson);
-        return result.getChangedFlags() != null ? result.getChangedFlags() : Collections.emptyList();
+        return updateStateAndHandleErrors(flagConfigurationJson).getChangedFlags();
     }
 
+    /**
+     * Returns the flag-set metadata of the current configuration, without {@code $}-prefixed keys:
+     * an unmodifiable map, empty before the first successful update and replaced only by a
+     * successful one.
+     */
     @Override
     public Map<String, Object> getFlagSetMetadata() {
         return current.cache.flagSetMetadata;

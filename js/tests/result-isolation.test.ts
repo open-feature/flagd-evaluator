@@ -72,8 +72,8 @@ describe("result isolation", () => {
   it("a caller mutating the updateState result does not change later results", () => {
     const state = evaluator.updateState(config);
     const expected = structuredClone(evaluator.evaluateFlag("static"));
-    scribble(state.preEvaluated!.static);
-    state.flagSetMetadata!.flagSet = "mallory";
+    state.changedFlags.length = 0;
+    state.changedFlags.push("mallory");
 
     expect(evaluator.evaluateFlag("static")).toEqual(expected);
     expect(evaluator.getFlagSetMetadata()).toEqual({ flagSet: "set-a" });

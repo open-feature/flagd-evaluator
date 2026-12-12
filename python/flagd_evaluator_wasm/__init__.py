@@ -420,7 +420,9 @@ class WasmFlagEvaluator:
     # ------------------------------------------------------------------
 
     def update_state(self, config: str) -> dict:
-        """Update flag configuration from a JSON string; returns the result dict.
+        """Update flag configuration from a JSON string; returns the result dict:
+        ``success``, ``error`` (None on success) and ``changedFlags`` (a list,
+        empty when the configuration is rejected).
 
         JSON or YAML, as the native ``FlagEvaluator.update_state``. A rejected
         configuration is reported in the result (``success`` False, ``error``);
@@ -452,7 +454,7 @@ class WasmFlagEvaluator:
                     # The loading instance is dropped; the current one keeps serving.
                     if str(result.get("error", "")).startswith("Failed to parse YAML"):
                         raise ValueError(f"Failed to update state: {result['error']}")
-                    return result
+                    return {"success": False, "error": result.get("error"), "changedFlags": []}
                 binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()
             except _TRAPS as e:
@@ -483,7 +485,11 @@ class WasmFlagEvaluator:
                 self._binary_table = binary_table
                 self._loaded = True
 
-            return result
+            return {
+                "success": True,
+                "error": None,
+                "changedFlags": list(result.get("changedFlags") or []),
+            }
 
     def evaluate(self, flag_key: str, context: dict) -> dict:
         """Evaluate a flag and return the full result dict."""
@@ -536,6 +542,14 @@ class WasmFlagEvaluator:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
         return default_value
+
+    def get_flag_set_metadata(self) -> dict:
+        """The flag-set metadata of the current configuration without
+        ``$``-prefixed keys, as a copy: empty before the first successful
+        ``update_state``, and replaced only by a successful one."""
+        with self._lock:
+            self._check_open()
+            return _clone_json(self._not_found_metadata or {})
 
     def close(self):
         """Release the instance, the snapshot and the host-side caches.

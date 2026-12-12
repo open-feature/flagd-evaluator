@@ -151,7 +151,7 @@ func TestResultIsolation(t *testing.T) {
 			t.Run("static array value", func(t *testing.T) {
 				const config = `{"flags": {"list": {"state": "ENABLED", "defaultVariant": "l",
 				  "variants": {"l": [{"a": 1}, 2], "m": []}}}}`
-				e, state := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
+				e, _ := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
 				want := []interface{}{map[string]interface{}{"a": 1.0}, 2.0}
 				scribbleList := func(v interface{}) {
 					t.Helper()
@@ -162,7 +162,6 @@ func TestResultIsolation(t *testing.T) {
 					list[0].(map[string]interface{})["a"] = 99.0
 					list[1] = "scribbled"
 				}
-				scribbleList(state.PreEvaluated["list"].Value)
 				for i := 0; i < 3; i++ {
 					r, err := e.EvaluateFlag("list", nil)
 					if err != nil || r.Reason != ReasonStatic {
@@ -172,42 +171,12 @@ func TestResultIsolation(t *testing.T) {
 				}
 			})
 
-			t.Run("UpdateState result", func(t *testing.T) {
-				e, state := newIsolationEvaluator(t, isolationConfig, m.opts...)
-				first, err := e.EvaluateFlag("static", nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				expected := cloneResult(t, first)
-
-				scribble(state.PreEvaluated["static"])
-				scribble(state.PreEvaluated["disabled"])
-				delete(state.PreEvaluated, "static")
-				state.FlagSetMetadata["flagSet"] = "mallory"
-				state.FlagSetMetadata["added"] = true
-				clear(state.FlagIndices)
-				clear(state.RequiredContextKeys)
-
-				if got, _ := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got, expected) {
-					t.Fatalf("static: got %+v, want %+v", got, expected)
-				}
-				if got, _ := e.EvaluateFlag("disabled", nil); got.Reason != ReasonDisabled || !reflect.DeepEqual(got.FlagMetadata, metadata) {
-					t.Fatalf("disabled: got %+v", got)
-				}
-				if got, err := e.EvaluateFlag("indexed", map[string]interface{}{"tier": "gold"}); err != nil || got.Variant != "obj" {
-					t.Fatalf("indexed: got %+v, %v", got, err)
-				}
-				if got := e.GetFlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
-					t.Fatalf("flag-set metadata: %v", got)
-				}
-			})
-
-			t.Run("GetFlagSetMetadata", func(t *testing.T) {
+			t.Run("FlagSetMetadata", func(t *testing.T) {
 				e, _ := newIsolationEvaluator(t, isolationConfig, m.opts...)
-				md := e.GetFlagSetMetadata()
+				md := e.FlagSetMetadata()
 				md["flagSet"] = "mallory"
 				md["added"] = true
-				if got := e.GetFlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
+				if got := e.FlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
 					t.Fatalf("flag-set metadata: %v", got)
 				}
 			})
@@ -223,7 +192,7 @@ func TestResultIsolation(t *testing.T) {
 				if got, _ := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got, expected) {
 					t.Fatalf("got %+v, want %+v", got, expected)
 				}
-				if got := e.GetFlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
+				if got := e.FlagSetMetadata(); !reflect.DeepEqual(got, map[string]interface{}{"flagSet": "set-a"}) {
 					t.Fatalf("flag-set metadata: %v", got)
 				}
 			})
@@ -236,7 +205,7 @@ func TestResultIsolation(t *testing.T) {
 				  "indexed": {"state": "ENABLED", "variants": {"on": true, "off": false}, "defaultVariant": "off",
 				    "metadata": {"nested": {"a": 1}},
 				    "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", "off"]}}}}`
-				e, state := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
+				e, _ := newIsolationEvaluator(t, config, append([]Option{WithPermissiveValidation()}, m.opts...)...)
 				nested := map[string]interface{}{"nested": map[string]interface{}{"a": 1.0},
 					"set": map[string]interface{}{"a": 1.0}}
 				set := map[string]interface{}{"set": map[string]interface{}{"a": 1.0}}
@@ -249,11 +218,9 @@ func TestResultIsolation(t *testing.T) {
 					inner["a"] = 99.0
 				}
 
-				scribbleNested(state.PreEvaluated["static"].FlagMetadata, "nested")
-				scribbleNested(state.FlagSetMetadata, "set")
 				first, _ := e.EvaluateFlag("static", nil)
 				if !reflect.DeepEqual(first.FlagMetadata, nested) {
-					t.Fatalf("after UpdateState result changes: %v", first.FlagMetadata)
+					t.Fatalf("first result: %v", first.FlagMetadata)
 				}
 				scribbleNested(first.FlagMetadata, "nested")
 				if got, _ := e.EvaluateFlag("static", nil); !reflect.DeepEqual(got.FlagMetadata, nested) {
@@ -280,12 +247,12 @@ func TestResultIsolation(t *testing.T) {
 					scribbleNested(md, "nested")
 				}
 
-				scribbleNested(e.GetFlagSetMetadata(), "set")
+				scribbleNested(e.FlagSetMetadata(), "set")
 				_, _, _, apiMD, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
 				scribbleNested(apiMD, "set")
 				missing, _ := e.EvaluateFlag("missing", nil)
 				scribbleNested(missing.FlagMetadata, "set")
-				if got := e.GetFlagSetMetadata(); !reflect.DeepEqual(got, set) {
+				if got := e.FlagSetMetadata(); !reflect.DeepEqual(got, set) {
 					t.Fatalf("flag-set metadata: %v", got)
 				}
 				if got, _ := e.EvaluateFlag("missing", nil); !reflect.DeepEqual(got.FlagMetadata, set) {
@@ -298,7 +265,7 @@ func TestResultIsolation(t *testing.T) {
 
 // Flag-set metadata with nested values under $ keys only: a FLAG_NOT_FOUND
 // result has no metadata (nil, not an empty map), and the flagd-api returns
-// the flag-set metadata.
+// the flag-set metadata, which has no $ keys: an empty map.
 func TestResultIsolationNotFoundWithoutVisibleMetadata(t *testing.T) {
 	for _, m := range isolationModes {
 		t.Run(m.name, func(t *testing.T) {
@@ -308,13 +275,12 @@ func TestResultIsolationNotFoundWithoutVisibleMetadata(t *testing.T) {
 			if err != nil || r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata != nil {
 				t.Fatalf("got %+v, %v", r, err)
 			}
-			want := map[string]interface{}{"$x": map[string]interface{}{"a": 1.0}}
 			for i := 0; i < 2; i++ {
 				_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)
-				if !reflect.DeepEqual(md, want) {
-					t.Fatalf("flagd-api metadata (%d): %v", i, md)
+				if md == nil || len(md) != 0 {
+					t.Fatalf("flagd-api metadata (%d): %#v", i, md)
 				}
-				md["$x"].(map[string]interface{})["a"] = 99.0
+				md["added"] = true
 			}
 		})
 	}
@@ -347,7 +313,7 @@ func TestResultIsolationConcurrent(t *testing.T) {
 								return
 							}
 							scribble(r)
-							e.GetFlagSetMetadata()["flagSet"] = "mallory"
+							e.FlagSetMetadata()["flagSet"] = "mallory"
 							e.EvaluateBool(flag, nil, false)
 						}
 					}

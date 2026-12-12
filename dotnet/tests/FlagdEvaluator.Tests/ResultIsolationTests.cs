@@ -118,25 +118,21 @@ public class ResultIsolationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ACallerMutatingTheUpdateStateResultDoesNotChangeLaterResults(bool cache)
+    public void TheUpdateStateResultIsReadOnly(bool cache)
     {
         using var ev = New(cache, out var state);
         var expectedStatic = Json(ev.EvaluateFlag("static"));
         var expectedDisabled = Json(ev.EvaluateFlag("disabled"));
 
-        Scribble(state.PreEvaluated!["static"]);
-        Scribble(state.PreEvaluated["disabled"]);
-        state.PreEvaluated.Remove("static");
-        state.FlagSetMetadata!["flagSet"] = JsonSerializer.SerializeToElement("mallory");
-        state.FlagSetMetadata["added"] = JsonSerializer.SerializeToElement(true);
-        state.FlagIndices?.Clear();
-        state.RequiredContextKeys?.Clear();
+        (state.ChangedFlags is List<string>).Should().BeFalse("a caller could cast it and write to it");
+        var write = () => ((IList<string>)state.ChangedFlags).Clear();
+        write.Should().Throw<NotSupportedException>();
 
         Json(ev.EvaluateFlag("static")).Should().Be(expectedStatic);
         Json(ev.EvaluateFlag("disabled")).Should().Be(expectedDisabled);
         ev.EvaluateFlag("indexed", Ctx()).Variant.Should().Be("obj");
         ev.EvaluateFlag("missing").FlagMetadata!["flagSet"].GetString().Should().Be("set-a");
-        var md = ev.GetFlagSetMetadata()!;
+        var md = ev.GetFlagSetMetadata();
         md.Should().HaveCount(1);
         md["flagSet"].GetString().Should().Be("set-a");
     }
@@ -146,14 +142,13 @@ public class ResultIsolationTests
     [InlineData(true)]
     public void TheFlagSetMetadataIsReadOnly(bool cache)
     {
-        using var ev = New(cache, out var state);
-        var md = ev.GetFlagSetMetadata()!;
-        md.Should().NotBeSameAs(state.FlagSetMetadata);
+        using var ev = New(cache, out _);
+        var md = ev.GetFlagSetMetadata();
         (md is Dictionary<string, JsonElement>).Should().BeFalse("a caller could cast it and write to it");
         ((IDictionary<string, JsonElement>)md).IsReadOnly.Should().BeTrue();
         var write = () => ((IDictionary<string, JsonElement>)md)["flagSet"] = JsonSerializer.SerializeToElement("mallory");
         write.Should().Throw<NotSupportedException>();
-        ev.GetFlagSetMetadata()!["flagSet"].GetString().Should().Be("set-a");
+        ev.GetFlagSetMetadata()["flagSet"].GetString().Should().Be("set-a");
     }
 
     // Permissive validation lets nested metadata through. Nested values are JsonElements too:
