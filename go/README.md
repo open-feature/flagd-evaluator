@@ -16,6 +16,7 @@ go get github.com/open-feature/flagd-evaluator/go
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
@@ -29,7 +30,7 @@ func main() {
 	}
 	defer e.Close()
 
-	result, err := e.UpdateState(`{
+	result := e.UpdateState(`{
 		"flags": {
 			"my-flag": {
 				"state": "ENABLED",
@@ -41,20 +42,22 @@ func main() {
 			}
 		}
 	}`)
-	if err != nil {
-		log.Fatal(err)
+	if !result.Success {
+		log.Fatal(result.Error) // the previous configuration keeps serving
 	}
 	fmt.Println("Changed flags:", result.ChangedFlags)
 
 	ctx := map[string]interface{}{"targetingKey": "user-123", "email": "admin@example.com"}
-	r, err := e.EvaluateFlag("my-flag", ctx)
-	if err != nil {
-		log.Fatal(err)
+	r := e.EvaluateFlag("my-flag", ctx)
+	if r.IsError() {
+		log.Printf("%s: %s", r.ErrorCode, r.ErrorMessage)
 	}
 	fmt.Printf("Value: %v, Variant: %s, Reason: %s\n", r.Value, r.Variant, r.Reason)
 
-	// Typed convenience methods return the default on error.
-	fmt.Println("Bool value:", e.EvaluateBool("my-flag", ctx, false))
+	// The typed family is the flagd-api Resolve*Value: details, with an
+	// error (*ResolutionError) when the caller's default applies.
+	v, _, reason, _, err := e.ResolveBooleanValue(context.Background(), "my-flag", ctx)
+	fmt.Println("Bool value:", v, reason, err)
 }
 ```
 
@@ -66,22 +69,49 @@ The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error)
 func (e *FlagEvaluator) Close() error
 
-func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, error)
+func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any
 
-func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) (*EvaluationResult, error)
-func (e *FlagEvaluator) EvaluateBool(flagKey string, ctx map[string]interface{}, defaultValue bool) bool
-func (e *FlagEvaluator) EvaluateString(flagKey string, ctx map[string]interface{}, defaultValue string) string
-func (e *FlagEvaluator) EvaluateInt(flagKey string, ctx map[string]interface{}, defaultValue int64) int64
-func (e *FlagEvaluator) EvaluateFloat(flagKey string, ctx map[string]interface{}, defaultValue float64) float64
+func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) *EvaluationResult
 ```
 
-`FlagEvaluator` is safe for concurrent use. It also implements the flagd-api methods described
-[below](#using-with-the-go-flagd-provider-experimental).
+`FlagEvaluator` is safe for concurrent use. `EvaluateFlag` is the untyped evaluation: its
+`Value` is the raw JSON value. The typed family is the flagd-api
+`Resolve{Boolean,String,Int,Float,Object}Value` (`int64` integers), described
+[below](#using-with-the-go-flagd-provider-experimental); there are no methods that return a bare
+value.
 
 Results are the caller's: `EvaluateFlag` returns a new `EvaluationResult` on every call, also
-for static and disabled flags, with its own `FlagMetadata` map and a copy of an object or array
-value. The typed `Evaluate*` methods read the cached result without copying it.
+for static and disabled flags, with its own `FlagMetadata` map (empty, never nil, when there is
+no metadata) and a copy of an object or array value. `Variant` is `""` when there is none.
+
+### Errors
+
+Only `NewFlagEvaluator` returns an `error` (invalid module or options). Everything else is a
+result:
+
+| Case | `EvaluateFlag` | `UpdateState` |
+|------|----------------|---------------|
+| unknown or empty key, no configuration loaded | `ERROR` / `FLAG_NOT_FOUND`, flag-set metadata | |
+| context over 1 MiB (measured on what is sent after filtering) | `ERROR` / `INVALID_CONTEXT` | |
+| context value JSON cannot represent (NaN, ±Inf, a cycle, a channel, a function) | `ERROR` / `INVALID_CONTEXT` | |
+| targeting error, invalid context JSON (from the core) | `ERROR` / `PARSE_ERROR` | |
+| trap in the module (the instance is retired, the pool refills), failed spawn, undecodable result | `ERROR` / `GENERAL` | `Success: false` |
+| rejected configuration (invalid JSON or YAML, schema error in strict mode, limits), over 100 MB, undecodable output | | `Success: false`, the reason in `Error` |
+| after `Close` | `ERROR` / `GENERAL`, "evaluator is closed" | `Success: false`, "evaluator is closed" |
+
+A failed update changes nothing: the configuration, its flag-set metadata and the host-side
+caches keep serving. The `Resolve*Value` methods turn every `ERROR` result into a
+`*ResolutionError` with the same code, and `SetFlags*` return an `error` when `Success` is false:
+the flagd-api idiom on top of these results.
+
+### Close
+
+`Close` is idempotent: later calls return nil. It waits for a running `UpdateState`. Afterwards
+every evaluation, including static, disabled and unknown flags answered on the host, is an
+`ERROR` / `GENERAL` result with an "evaluator is closed" message, and every update returns
+`Success: false`. An evaluation already running finishes, or fails as a `GENERAL` result when its
+instance is closed under it; one waiting for a pool instance stops waiting.
 
 `UpdateStateResult` has `Success`, `Error` and `ChangedFlags` (never nil; empty when the update is
 rejected). `FlagSetMetadata` returns a copy of the flag-set metadata without `$`-prefixed keys: an
@@ -139,8 +169,8 @@ whole configuration.
     a single collision waits about one evaluation), up to `WithPoolMax`;
   - it retires instances idle longer than `WithIdleTimeout`, down to the minimum, checked lazily
     when instances are returned;
-  - an instance whose call failed (a trap) is retired, never pooled; that call returns an error
-    (`GENERAL` in the flagd-api methods);
+  - an instance whose call failed (a trap) is retired, never pooled; that call returns an
+    `ERROR` / `GENERAL` result;
   - an instance returned with more than twice the generation's recycle reference in memory is
     retired (WASM memory never shrinks). The reference is the snapshot's size in stateful mode;
     in compile-cache mode it is the larger of the setup snapshot and the memory `prepare_flags`
@@ -187,7 +217,7 @@ whole configuration.
   returned, so no instance ever mixes generations. Update time does not grow with the pool size.
 
 In both modes a rejected configuration returns `UpdateStateResult{Success: false}` with the
-reason in `Error`, and the current generation keeps serving.
+reason in `Error`, and the current generation keeps serving (see [Errors](#errors)).
 
 For measurements see [BENCHMARKS.md](../BENCHMARKS.md).
 
@@ -243,23 +273,29 @@ const ReasonFallback = "FALLBACK"
   | flag not found | zero | `""` | `ERROR` | `FLAG_NOT_FOUND` |
   | wrong type (a string for `ResolveBooleanValue`, a fraction for `ResolveIntValue`, an array for `ResolveObjectValue`, ...) | zero | the variant | `ERROR` | `TYPE_MISMATCH` |
   | targeting error / unknown variant | zero | `""` | `ERROR` | `PARSE_ERROR` / `GENERAL` |
+  | oversized or unserializable context | zero | `""` | `ERROR` | `INVALID_CONTEXT` |
+  | trap, after `Close` | zero | `""` | `ERROR` | `GENERAL` |
   | `resolve` with a reason | as without the reason | as without the reason | the rule's reason | as without the reason |
 
 - **No default variant.** A flag without a default variant whose targeting (if any) selects no
   variant has no value and no variant: the caller's default applies. The core reports `FALLBACK`;
   the flagd-api methods return `ReasonFallback`, the flagd-api's reason for this case, and
-  `EvaluateFlag`, the typed `Evaluate*` methods and `UpdateState`'s pre-evaluated results report
-  `DEFAULT`.
+  `EvaluateFlag` reports `DEFAULT`. This is the one documented exception to the contract's
+  "`FALLBACK` is reported as `DEFAULT`" (decided in #254): flagd/core's evaluator returns
+  `FALLBACK` at this level too, the flagd-api defines `ReasonFallback` for it, and the flagd
+  api-testkit expects it; the provider reports it as `DEFAULT`.
 - **Rule reasons.** A `resolve` targeting result may give a free-form reason, which every method
   returns as is, also when it is spelled like a standard reason (`DISABLED`, `ERROR`,
   `FALLBACK`, ...). It never changes the outcome: a rule reason `DISABLED` on a variant serves
   the variant, and a `null` variant without a default variant keeps the rule's reason instead
   of `FALLBACK`. Only the error code marks a failed evaluation.
 - **Numbers.** As in flagd/core, `ResolveIntValue` accepts any number without a fractional part
-  that fits in an int64.
+  that fits in an int64 (`2.0` is 2); `1.5`, values outside the int64 range and `true` are
+  `TYPE_MISMATCH`, never truncated. `ResolveFloatValue` accepts any number.
 - **Metadata.** The flag-set metadata merged with the flag metadata, and a `resolve` rule's
-  metadata on top. For missing and erroneous
-  flags it is the flag-set metadata ("best effort", flagd providers spec). Returned metadata
+  metadata on top, also on `TYPE_MISMATCH` (the flag resolved, its value has the wrong type).
+  For missing flags and the core's errors it is the flag-set metadata ("best effort", flagd
+  providers spec). Returned metadata
   maps and object values are copies the caller may modify.
 - **Context.** The evaluation context is passed through as is. The core adds
   `$flagd.flagKey` and `$flagd.timestamp`, replacing a caller-supplied `$flagd`, so the
