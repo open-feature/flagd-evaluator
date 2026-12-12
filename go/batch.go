@@ -128,7 +128,7 @@ func (e *FlagEvaluator) EvaluatePreparedFlags(flags []PreparedFlag, ctx map[stri
 				fail(&out[j], ErrorGeneral, "no WASM instance available: "+err.Error())
 			}
 		} else {
-			inst.preparedLen += e.evaluateBatchOn(e.ctx, inst, &items, ctx, out, batchRun{fail: fail})
+			e.evaluateBatchOn(e.ctx, inst, &items, ctx, out, batchRun{fail: fail, prepared: true})
 			e.pool.put(inst) // a trapped instance is retired, never pooled
 		}
 		for j, i := range pos {
@@ -222,17 +222,22 @@ type batchRun struct {
 	// compile-cache mode (the cache is cleared when the instance holds an
 	// older one), 0 for prepared flags.
 	generation uint64
+	// prepared counts each flag compiled for the batch as a prepared flag
+	// (wasmInstance.preparedLen), right after its compile, as
+	// EvaluatePrepared does: a cache cleared mid-batch resets the count.
+	prepared bool
 }
 
 // evaluateBatchOn evaluates items on a checked-out instance and writes
 // item i's result to out[i] (out zeroed: a result with an empty Reason is
-// not written yet). It returns how many flags the compile cache gained.
+// not written yet).
 //
-// The context is sent once, in full. When it cannot be serialized or is
-// over the limit, each flag is evaluated on its own with its filtered
-// context instead, as a single evaluation would, so the results stay the
-// same. A trap fails the flags not evaluated yet.
-func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance, items *batchItems, evalCtx map[string]interface{}, out []EvaluationResult, run batchRun) (compiled int) {
+// The context is sent once, in full. When it cannot be serialized, is over
+// the limit, or the module rejects it (a value it cannot parse, such as one
+// nested too deep, under a key no rule may read), each flag is evaluated on
+// its own with its filtered context instead, as a single evaluation would,
+// so the results stay the same. A trap fails the flags not evaluated yet.
+func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance, items *batchItems, evalCtx map[string]interface{}, out []EvaluationResult, run batchRun) {
 	failRest := func(err error) {
 		for i := range out {
 			if out[i].Reason == "" {
@@ -251,7 +256,7 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 		clear := run.generation != 0 && inst.cacheGen != run.generation
 		if err := e.tidyCache(ctx, inst, clear); err != nil {
 			failRest(err)
-			return 0
+			return
 		}
 		if run.generation != 0 {
 			inst.cacheGen = run.generation
@@ -260,17 +265,18 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 
 	contextBytes, ok := fullContext(inst, evalCtx)
 	if !ok {
-		return e.evaluateEachOn(ctx, inst, items, evalCtx, out, run)
+		e.evaluateEachOn(ctx, inst, items, evalCtx, out, run)
+		return
 	}
 	contextPtr, contextLen, err := inst.writeContext(contextBytes)
 	if err != nil {
 		failRest(err)
-		return 0
+		return
 	}
 	idsPtr, err := inst.writeBatchIDs(ctx, items.ids)
 	if err != nil {
 		failRest(err)
-		return 0
+		return
 	}
 	fn, name := inst.evalIndexBatchFn, "evaluate_by_index_batch_bin"
 	if cached {
@@ -280,16 +286,23 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 	packed, err := inst.call(ctx, fn, uint64(idsPtr), uint64(len(items.ids)), uint64(contextPtr), uint64(contextLen), now)
 	if err != nil {
 		failRest(fmt.Errorf("%s call failed: %w", name, err))
-		return 0
+		return
 	}
 	ptr, n := unpackPtrLen(packed)
 	// A view of the module's buffer: decode it before the next call (a
-	// compile may grow the memory).
+	// compile may grow the memory). A status word, then the codes.
 	view, ok := inst.module.Memory().Read(ptr, n)
-	if !ok || len(view) < 4*len(out) {
+	if !ok || len(view) < 4+4*len(out) {
 		failRest(fmt.Errorf("%s output of %d bytes at %d is unreadable", name, n, ptr))
-		return 0
+		return
 	}
+	if binary.LittleEndian.Uint32(view) != batchOK {
+		// The module could not parse the full context; the flags' filtered
+		// contexts may be fine.
+		e.evaluateEachOn(ctx, inst, items, evalCtx, out, run)
+		return
+	}
+	view = view[4:]
 	messages := view[4*len(out):]
 	var misses []int
 	for i := range out {
@@ -298,7 +311,7 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 		if code&binHasMessage != 0 {
 			if len(messages) < 4 || uint64(len(messages)-4) < uint64(binary.LittleEndian.Uint32(messages)) {
 				failRest(fmt.Errorf("%s output is truncated", name))
-				return 0
+				return
 			}
 			m := binary.LittleEndian.Uint32(messages)
 			message = string(messages[4 : 4+m])
@@ -325,27 +338,29 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 		if e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit {
 			if err := e.clearCache(ctx, inst); err != nil {
 				failRest(err)
-				return compiled
+				return
 			}
 		}
-		code, c, err := e.compileBin(ctx, inst, items.entries[i], contextPtr, contextLen, now)
+		code, compiled, err := e.compileBin(ctx, inst, items.entries[i], contextPtr, contextLen, now)
 		if err != nil {
 			failRest(err)
-			return compiled
+			return
 		}
-		if c {
-			compiled++
+		if compiled && run.prepared {
+			inst.preparedLen++
 		}
 		decodeBinaryOrError(ctx, inst, code, items.entries[i].bin, &out[i])
 	}
-	return compiled
 }
+
+// batchOK is the status word of a batch output whose context the module
+// read and parsed (binary_result::BATCH_OK).
+const batchOK = 0
 
 // evaluateEachOn evaluates the items one by one on a checked-out instance,
 // each with its filtered context, as single evaluations do (the batch's
-// context cannot be sent in full). It returns how many flags the compile
-// cache gained.
-func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, items *batchItems, evalCtx map[string]interface{}, out []EvaluationResult, run batchRun) (compiled int) {
+// context cannot be sent in full).
+func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, items *batchItems, evalCtx map[string]interface{}, out []EvaluationResult, run batchRun) {
 	cached := items.entries != nil
 	for i := range out {
 		contextBytes, cerr := serializeContext(inst, evalCtx, items.plans[i])
@@ -363,9 +378,9 @@ func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, 
 				if err != nil {
 					return err
 				}
-				c, err := e.evaluateCachedBin(ctx, inst, items.entries[i], contextPtr, contextLen, &out[i])
-				if c {
-					compiled++
+				compiled, err := e.evaluateCachedBin(ctx, inst, items.entries[i], contextPtr, contextLen, &out[i])
+				if compiled && run.prepared {
+					inst.preparedLen++
 				}
 				return err
 			}()
@@ -377,10 +392,9 @@ func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, 
 			for j := i; j < len(out); j++ {
 				run.fail(&out[j], ErrorGeneral, err.Error())
 			}
-			return compiled
+			return
 		}
 	}
-	return compiled
 }
 
 // fullContext serializes the whole context (but a caller's $flagd) into the
@@ -404,13 +418,14 @@ func fullContext(inst *wasmInstance, evalCtx map[string]interface{}) (b []byte, 
 // pointer.
 func (inst *wasmInstance) writeBatchIDs(ctx context.Context, ids []byte) (uint32, error) {
 	if uint64(len(ids)) > uint64(inst.batchCap) {
+		// Geometric growth: a host whose batches grow reallocates rarely.
+		size := max(uint32(len(ids)), 2*inst.batchCap, 1024)
 		if inst.batchCap > 0 {
 			if _, err := inst.call(ctx, inst.deallocFn, uint64(inst.batchPtr), uint64(inst.batchCap)); err != nil {
 				return 0, fmt.Errorf("dealloc call failed: %w", err)
 			}
 			inst.batchPtr, inst.batchCap = 0, 0
 		}
-		size := max(uint32(len(ids)), 1024)
 		ptr, err := inst.call(ctx, inst.allocFn, uint64(size))
 		if err != nil {
 			return 0, fmt.Errorf("alloc call failed: %w", err)

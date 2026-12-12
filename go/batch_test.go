@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -181,13 +182,28 @@ func newBatchEvaluator(t *testing.T, opts ...Option) *FlagEvaluator {
 	return e
 }
 
+// parseErrorOffset is the byte offset in the core's context parse error. A
+// whole context is serialized in map order, so the offset of the same bad
+// value varies from call to call, per flag as in a batch.
+var parseErrorOffset = regexp.MustCompile(`at byte \d+`)
+
+// sameResult compares two results, a context parse error's offset aside.
+func sameResult(got, want *EvaluationResult) bool {
+	g, w := *got, *want
+	if g.ErrorCode == ErrorParseError && w.ErrorCode == ErrorParseError {
+		g.ErrorMessage = parseErrorOffset.ReplaceAllString(g.ErrorMessage, "at byte N")
+		w.ErrorMessage = parseErrorOffset.ReplaceAllString(w.ErrorMessage, "at byte N")
+	}
+	return reflect.DeepEqual(g, w)
+}
+
 // sameAsPerFlag checks EvaluateAll against EvaluateFlag for ctx, and
 // EvaluatePreparedFlags against EvaluatePrepared.
 func sameAsPerFlag(t *testing.T, e *FlagEvaluator, ctx map[string]interface{}) map[string]*EvaluationResult {
 	t.Helper()
 	all := e.EvaluateAll(ctx)
 	for k, got := range all {
-		if want := e.EvaluateFlag(k, ctx); !reflect.DeepEqual(got, want) {
+		if want := e.EvaluateFlag(k, ctx); !sameResult(got, want) {
 			t.Errorf("%s:\n got  %+v\n want %+v", k, got, want)
 		}
 	}
@@ -200,34 +216,67 @@ func sameAsPerFlag(t *testing.T, e *FlagEvaluator, ctx map[string]interface{}) m
 		flags = append(flags, p)
 	}
 	for i, got := range e.EvaluatePreparedFlags(flags, ctx) {
-		if want := e.EvaluatePrepared(flags[i], ctx); !reflect.DeepEqual(got, want) {
+		if want := e.EvaluatePrepared(flags[i], ctx); !sameResult(got, want) {
 			t.Errorf("prepared %s:\n got  %+v\n want %+v", flags[i].Key(), got, want)
 		}
 	}
 	return all
 }
 
-// A context that cannot be sent whole (a value JSON cannot represent, or
-// over the limit, under a key only some rules read) gives every flag the
-// result of its own evaluation: INVALID_CONTEXT only for the flags whose
-// filtered context has it.
+// A context that cannot be sent whole, under a key only some rules read, gives
+// every flag the result of its own evaluation: an error only for the flags
+// whose filtered context has the bad value. The host cannot serialize it (a
+// value JSON cannot represent), it is over the limit, or the module cannot
+// parse it (nested deeper than its parser allows).
 func TestBatchContextFallback(t *testing.T) {
+	deep := interface{}(1.0)
+	for range 5000 {
+		deep = []interface{}{deep}
+	}
 	for _, compileCache := range []bool{true, false} {
 		t.Run(fmt.Sprintf("compileCache=%v", compileCache), func(t *testing.T) {
 			e := newBatchEvaluator(t, WithCompileCache(compileCache))
-			for name, ctx := range map[string]map[string]interface{}{
-				"nan":      {"tier": "gold", "other": math.NaN()},
-				"oversize": {"tier": "gold", "other": strings.Repeat("x", maxContextSize)},
+			for name, c := range map[string]struct {
+				ctx  map[string]interface{}
+				code string // whole's error (it reads the whole context)
+			}{
+				"nan":      {map[string]interface{}{"tier": "gold", "other": math.NaN()}, ErrorInvalidContext},
+				"oversize": {map[string]interface{}{"tier": "gold", "other": strings.Repeat("x", maxContextSize)}, ErrorInvalidContext},
+				"deep":     {map[string]interface{}{"tier": "gold", "other": deep}, ErrorParseError},
 			} {
-				all := sameAsPerFlag(t, e, ctx)
+				all := sameAsPerFlag(t, e, c.ctx)
 				if r := all["tier"]; r.Variant != "on" {
 					t.Errorf("%s: tier: %+v", name, r)
 				}
-				if r := all["whole"]; r.ErrorCode != ErrorInvalidContext {
+				if r := all["obj"]; r.Variant != "b" {
+					t.Errorf("%s: obj: %+v", name, r)
+				}
+				if r := all["whole"]; r.ErrorCode != c.code {
 					t.Errorf("%s: whole: %+v", name, r)
 				}
 			}
 		})
+	}
+}
+
+// A compile cache cleared mid-batch (WithCompileCacheLimit) counts only the
+// prepared flags compiled since: never more than the cache holds.
+func TestBatchPreparedLenAfterClear(t *testing.T) {
+	e := newBatchEvaluator(t, WithCompileCacheLimit(1))
+	prepared, err := e.PrepareFlags(batchConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := []PreparedFlag{prepared["tier"], prepared["obj"], prepared["missing"], prepared["whole"]}
+	for _, ctx := range []map[string]interface{}{{"tier": "gold"}, {"tier": "x", "other": math.NaN()}} {
+		e.EvaluatePreparedFlags(flags, ctx)
+		insts := e.pool.takeIdle()
+		for _, inst := range insts {
+			if inst.preparedLen > inst.cacheLen || inst.cacheLen > 1 {
+				t.Errorf("preparedLen %d, cacheLen %d", inst.preparedLen, inst.cacheLen)
+			}
+			e.pool.put(inst)
+		}
 	}
 }
 
@@ -354,7 +403,12 @@ func TestBatchAfterClose(t *testing.T) {
 }
 
 // All results of one EvaluateAll come from the same configuration, while
-// UpdateState swaps configurations.
+// UpdateState swaps configurations: the flags answered on the host and the
+// ones evaluated in WASM alike. In stateful mode this exercises the re-check
+// of the instance's generation against the snapshot (the indices are the
+// generation's). In compile-cache mode every generation shares one image, so
+// it guards against taking the static results and the payloads from
+// different snapshots.
 func TestEvaluateAllOneConfiguration(t *testing.T) {
 	config := func(version int) string {
 		var b strings.Builder
@@ -362,6 +416,10 @@ func TestEvaluateAllOneConfiguration(t *testing.T) {
 		for i := range 20 {
 			if i > 0 {
 				b.WriteString(",")
+			}
+			if i%2 == 1 { // static: answered on the host
+				fmt.Fprintf(&b, `"f%d": {"state": "ENABLED", "defaultVariant": "w", "variants": {"w": %d}}`, i, version)
+				continue
 			}
 			fmt.Fprintf(&b, `"f%d": {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": %d, "w": %d},
 			  "targeting": {"if": [{"var": "x"}, "w", null]}}`, i, version, version)
