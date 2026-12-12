@@ -47,14 +47,14 @@ fn bench_semver_range(c: &mut Criterion) {
     let logic = create_evaluator();
     let mut group = c.benchmark_group("semver_range");
 
-    // Caret range
+    // Caret (same major)
     let rule_caret = r#"{"sem_ver": [{"var": "version"}, "^", "1.2.0"]}"#;
     let data = r#"{"version": "1.5.3"}"#;
     group.bench_function("caret", |b| {
         b.iter(|| logic.evaluate_json(black_box(rule_caret), black_box(data)))
     });
 
-    // Tilde range
+    // Tilde (same major.minor)
     let rule_tilde = r#"{"sem_ver": [{"var": "version"}, "~", "1.2.0"]}"#;
     let data_tilde = r#"{"version": "1.2.9"}"#;
     group.bench_function("tilde", |b| {

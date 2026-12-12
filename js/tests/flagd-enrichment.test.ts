@@ -24,7 +24,7 @@ const CONFIG = JSON.stringify({
     filtered: rule({
       and: [
         { "==": [{ var: "$flagd.flagKey" }, "filtered"] },
-        { "==": [{ var: "targetingKey" }, ""] },
+        { "===": [{ var: "targetingKey" }, null] },
         { ">": [{ var: "$flagd.timestamp" }, 1_700_000_000] },
       ],
     }),
@@ -32,7 +32,7 @@ const CONFIG = JSON.stringify({
     full: rule({
       and: [
         { "==": [{ var: { cat: ["$flagd.", "flagKey"] } }, "full"] },
-        { "==": [{ var: "targetingKey" }, ""] },
+        { "===": [{ var: "targetingKey" }, null] },
       ],
     }),
   },
@@ -49,7 +49,7 @@ describe("$flagd enrichment in the core", () => {
     ev.dispose();
   });
 
-  it("replaces a caller's $flagd and defaults an unset targetingKey", async () => {
+  it("replaces a caller's $flagd and leaves an unset targetingKey absent", async () => {
     const ev = await FlagEvaluator.create(WASM_PATH);
     expect(ev.updateState(CONFIG).success).toBe(true);
     for (const key of ["filtered", "full"]) {

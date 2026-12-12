@@ -8,9 +8,9 @@ function isEmpty(obj: Record<string, unknown>): boolean {
 
 // The core enriches every context itself: it adds `$flagd.flagKey` and
 // `$flagd.timestamp` (the timestamp is an argument of the evaluation export),
-// replacing a caller's `$flagd`, and an empty `targetingKey` when absent. An
-// unset (undefined) targetingKey is dropped by JSON.stringify, so the core
-// injects "" for it too. The host only serializes.
+// replacing a caller's `$flagd`. It adds no default `targetingKey`: an unset
+// (undefined) one is dropped by JSON.stringify and stays absent, as in flagd.
+// The host only serializes.
 
 /** Serialize the full context; empty or missing: no context (""). */
 export function serializeContext(

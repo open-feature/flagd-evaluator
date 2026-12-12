@@ -271,7 +271,7 @@ class GoldenResultsTest {
                 + " \"variants\": {\"yes\": true, \"no\": false},"
                 + " \"targeting\": {\"if\": [{\"and\": ["
                 + " {\"==\": [{\"var\": \"$flagd.flagKey\"}, \"whole\"]},"
-                + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
+                + " {\"===\": [{\"var\": \"targetingKey\"}, null]},"
                 + " {\"==\": [{\"var\": {\"cat\": [\"x\"]}}, \"\\\"q\\\"\"]}]}, \"yes\", \"no\"]}}}}";
         try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
             evaluator.updateState(config);
@@ -294,7 +294,7 @@ class GoldenResultsTest {
                 + " \"targeting\": {\"if\": [{\"and\": ["
                 + " {\"==\": [{\"var\": \"$flagd.flagKey\"}, \"f\"]},"
                 + " {\">\": [{\"var\": \"$flagd.timestamp\"}, 1700000000]},"
-                + " {\"==\": [{\"var\": \"targetingKey\"}, \"\"]},"
+                + " {\"===\": [{\"var\": \"targetingKey\"}, null]},"
                 + " {\"==\": [{\"var\": \"$flagdUser\"}, \"u\"]}]}, \"yes\", \"no\"]}}}}";
         try (FlagEvaluator evaluator = evaluator(compileCache, false)) {
             evaluator.updateState(config);

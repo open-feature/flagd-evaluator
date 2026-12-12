@@ -465,7 +465,7 @@ class TestFlagdEnrichment:
             "targeting": {"if": [{"and": [
                 {"==": [{"var": "$flagd.flagKey"}, "f"]},
                 {">": [{"var": "$flagd.timestamp"}, now - _HOUR]},
-                {"==": [{"var": "targetingKey"}, ""]},
+                {"===": [{"var": "targetingKey"}, None]},
                 {"==": [{"var": "$flagdUser"}, "u"]},
             ]}, "on", "off"]},
         }}})["success"] is True
@@ -647,7 +647,7 @@ class TestBinaryResult:
                     "defaultVariant": "off",
                     "targeting": {"if": [{"and": [
                         {"==": [{"var": "$flagd.flagKey"}, "whole"]},
-                        {"==": [{"var": "targetingKey"}, ""]},
+                        {"===": [{"var": "targetingKey"}, None]},
                         {"==": [{"var": {"cat": ["oth", "er"]}}, 1]},
                     ]}, "on", "off"]},
                 }

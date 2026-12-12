@@ -76,7 +76,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory 
 
 ## Configuration input
 
-`updateState` takes JSON or YAML text. Validation against the [flagd schemas](schemas/README.md) is **strict** by default (an invalid configuration is rejected) or **permissive** (accepted with warnings).
+`updateState` takes JSON or YAML text. `flags` is an object keyed by flag key or an array of flags with a `key`. Validation against the [flagd schemas](schemas/README.md) is **strict** by default (an invalid configuration is rejected) or **permissive** (accepted with warnings). In both modes a duplicate key in a flags array, or a `defaultVariant` that is not one of the flag's variants, rejects the configuration ([details](ARCHITECTURE.md#validation)).
 
 ## Limits and errors
 
@@ -89,7 +89,7 @@ All [flagd custom operators](https://flagd.dev/reference/specifications/custom-o
 | Operator | Purpose |
 |----------|---------|
 | `fractional` | Consistent-hash bucketing for A/B rollouts; matches every flagd implementation |
-| `sem_ver` | Semantic version comparison, including `^` and `~` ranges |
+| `sem_ver` | Semantic version comparison; `^` matches the major and `~` the minor version |
 | `starts_with` / `ends_with` | Case-sensitive prefix and suffix matching |
 | `resolve` | Terminal result: a variant with optional reason and metadata |
 

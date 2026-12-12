@@ -35,7 +35,7 @@ src/
 - **No imports** — The module imports no host functions; the host passes the Unix time as the `timestamp` argument of the evaluation exports
 - **Binary results** — Evaluation exports return one `i32` code that the host rebuilds with the variant table; JSON-returning exports return a packed u64 (pointer upper 32 bits, length lower 32 bits)
 - **Host-side answers** — Static, disabled and unknown flags are answered by the wrappers without WASM; the host sends only each flag's `requiredContextKeys`
-- **Context enrichment** — The core adds `$flagd.flagKey`, `$flagd.timestamp` and a default `targetingKey`; hosts never send `$flagd`
+- **Context enrichment** — The core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`); hosts never send `$flagd`
 - **Golden results** — `tests/fixtures/evaluation-golden.jsonl` holds the core's results; every wrapper compares against it (regenerate with `UPDATE_GOLDEN=1 cargo test --test golden_results_tests`)
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory model and compile cache.

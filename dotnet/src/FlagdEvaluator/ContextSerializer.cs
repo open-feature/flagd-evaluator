@@ -31,8 +31,8 @@ internal sealed class ContextFilter
 /// the same thread. No allocation per call for the supported value types.
 /// <para>
 /// No <c>$flagd</c> and no default targetingKey are written: the module adds
-/// <c>$flagd.flagKey</c>, <c>$flagd.timestamp</c> (passed as an export argument) and
-/// <c>targetingKey: ""</c> when absent, replacing a caller's <c>$flagd</c>.
+/// <c>$flagd.flagKey</c> and <c>$flagd.timestamp</c> (passed as an export argument),
+/// replacing a caller's <c>$flagd</c>; an absent targetingKey stays absent.
 /// </para>
 /// </summary>
 internal static class ContextSerializer

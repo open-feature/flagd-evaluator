@@ -239,7 +239,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
               "variants": {"on": "on", "off": "off"},
               "targeting": {"if": [{"and": [
                 {"==": [{"var": "$flagd.flagKey"}, "whole"]},
-                {"==": [{"var": "targetingKey"}, ""]},
+                {"===": [{"var": "targetingKey"}, null]},
                 {"==": [{"var": {"cat": ["oth", "er"]}}, 1]}]}, "on", "off"]}}}}
             """).Success.Should().BeTrue();
         var spoofed = new Dictionary<string, object?>
@@ -263,7 +263,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
               "targeting": {"if": [{"and": [
                 {"==": [{"var": "$flagd.flagKey"}, "f"]},
                 {">": [{"var": "$flagd.timestamp"}, 1700000000]},
-                {"==": [{"var": "targetingKey"}, ""]},
+                {"===": [{"var": "targetingKey"}, null]},
                 {"==": [{"var": "$flagdUser"}, "u"]}]}, "on", "off"]}}}}
             """);
         update.Success.Should().BeTrue();

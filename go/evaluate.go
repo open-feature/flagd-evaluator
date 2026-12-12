@@ -126,7 +126,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 // serializeContext serializes ctx into the instance's reusable scratch
 // buffer: filtered to the flag's required keys when they are known (plan
 // non-nil), else in full. An empty context is sent as none. The module adds
-// $flagd (replacing a caller's) and targetingKey ("" when absent). A value
+// $flagd (replacing a caller's), no default targetingKey. A value
 // JSON cannot represent, and a context over the limit (measured on what is
 // sent), return the INVALID_CONTEXT message instead, without calling the
 // module.
@@ -214,8 +214,8 @@ func nowSeconds() uint64 {
 }
 
 // appendFilteredContext appends a JSON context with only the flag's required
-// keys to b; keys come pre-escaped from the plan. The module adds $flagd and
-// a default targetingKey. It fails for a value JSON cannot represent.
+// keys to b; keys come pre-escaped from the plan. The module adds $flagd.
+// It fails for a value JSON cannot represent.
 func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
 	b = append(b, '{')
 	for i, key := range plan.keys {

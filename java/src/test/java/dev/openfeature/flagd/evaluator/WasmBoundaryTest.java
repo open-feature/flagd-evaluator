@@ -112,6 +112,32 @@ class WasmBoundaryTest {
     }
 
     @Test
+    void fullContextWritesTheTargetingKeyLikeTheFilteredPath() throws Exception {
+        // A non-string targetingKey attribute: getTargetingKey() is null. Both paths send the
+        // attribute as it is; neither invents "" (the module adds no default targetingKey, #280).
+        MutableContext numeric = new MutableContext();
+        numeric.add("targetingKey", 42);
+        numeric.add("role", "admin");
+        MutableContext withKey = new MutableContext("user-1");
+        withKey.add("role", "admin");
+        EvaluationContext noKey = new ImmutableContext(Map.of("role", new Value("admin")));
+        for (EvaluationContext ctx : List.of(numeric, withKey, noKey)) {
+            ContextWriter w = new ContextWriter(16);
+            int len = w.writeFull(ctx);
+            com.fasterxml.jackson.databind.JsonNode full =
+                    FlagEvaluator.OBJECT_MAPPER.readTree(new String(w.buffer(), 0, len, StandardCharsets.UTF_8));
+            com.fasterxml.jackson.databind.JsonNode filtered =
+                    FlagEvaluator.OBJECT_MAPPER.readTree(written(ctx, keys("role", "targetingKey")));
+            assertThat(full).as("%s", ctx).isEqualTo(filtered);
+        }
+        ContextWriter w = new ContextWriter(16);
+        int len = w.writeFull(numeric);
+        assertThat(new String(w.buffer(), 0, len, StandardCharsets.UTF_8)).contains("\"targetingKey\":42");
+        len = w.writeFull(noKey);
+        assertThat(new String(w.buffer(), 0, len, StandardCharsets.UTF_8)).doesNotContain("targetingKey");
+    }
+
+    @Test
     void escapesKeyNames() throws Exception {
         MutableContext ctx = new MutableContext("u");
         ctx.add("we\"ird\\key", "v");

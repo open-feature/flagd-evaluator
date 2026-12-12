@@ -73,7 +73,7 @@ type cacheSnapshot struct {
 
 // contextPlan is the precomputed, per-configuration part of a flag's filtered
 // context document: the JSON-escaped field names of the context keys to
-// forward. The module adds $flagd and a default targetingKey.
+// forward. The module adds $flagd.
 type contextPlan struct {
 	keys   []string // context keys to forward, as in the context map
 	fields [][]byte // `"<escaped key>":` for each of keys

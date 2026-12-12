@@ -296,7 +296,7 @@ def test_resolve_rule_reasons_and_metadata_pass_through(make_evaluator):
 
 
 def test_context_enrichment(make_evaluator):
-    """The core adds targetingKey, $flagd.flagKey and $flagd.timestamp."""
+    """The core adds $flagd.flagKey and $flagd.timestamp; targetingKey is the caller's."""
     evaluator = make_evaluator()
     evaluator.update_state(json.dumps({
         "flags": {

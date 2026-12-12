@@ -2,8 +2,8 @@
 //!
 //! Every wrapper evaluates through `evaluate_by_index_bin`: the host filters
 //! the context to the flag's required keys, serializes it to JSON and passes
-//! it with the flag index and the timestamp (the core adds `$flagd` and an
-//! empty `targetingKey` when absent). This bench feeds
+//! it with the flag index and the timestamp (the core adds `$flagd`; no
+//! default `targetingKey`). This bench feeds
 //! [`FlagEvaluator::evaluate_flag_by_index_bin`] exactly those contexts for the
 //! unified scenarios (`benchmarks/shared/SPEC.md`) that reach the core:
 //!

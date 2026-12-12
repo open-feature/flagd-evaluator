@@ -220,8 +220,10 @@ impl PartialOrd for SemVer {
 /// - `"<="` - Less than or equal to
 /// - `">"` - Greater than
 /// - `">="` - Greater than or equal to
-/// - `"^"` - Caret range (compatible with - allows patch and minor updates)
-/// - `"~"` - Tilde range (allows patch updates only)
+/// - `"^"` - Same major version (flagd spec: "match major version")
+/// - `"~"` - Same major and minor version (flagd spec: "match minor version")
+///
+/// `^` and `~` are not npm ranges: `1.0.0 ^ 1.5.0` and `1.0.0-beta ^ 1` match.
 ///
 /// # Example
 /// ```json
@@ -239,35 +241,12 @@ pub fn sem_ver(version: &str, operator: &str, target: &str) -> Result<bool, Stri
         "<=" => version.cmp(&target) != Ordering::Greater,
         ">" => version.cmp(&target) == Ordering::Greater,
         ">=" => version.cmp(&target) != Ordering::Less,
-        "^" => {
-            // Caret range: >=target <next-major (or <next-minor if major is 0)
-            // ^1.2.3 means >=1.2.3 <2.0.0
-            // ^0.2.3 means >=0.2.3 <0.3.0
-            // ^0.0.3 means >=0.0.3 <0.0.4
-            if version.cmp(&target) == Ordering::Less {
-                false
-            } else if target.major == 0 {
-                if target.minor == 0 {
-                    // ^0.0.x allows only patch changes to same patch
-                    version.major == 0 && version.minor == 0 && version.patch == target.patch
-                } else {
-                    // ^0.x.y allows patch changes, same minor
-                    version.major == 0 && version.minor == target.minor
-                }
-            } else {
-                // ^x.y.z allows minor and patch changes, same major
-                version.major == target.major
-            }
-        }
-        "~" => {
-            // Tilde range: allows patch updates only
-            // ~1.2.3 means >=1.2.3 <1.3.0
-            if version.cmp(&target) == Ordering::Less {
-                false
-            } else {
-                version.major == target.major && version.minor == target.minor
-            }
-        }
+        // flagd custom-operations spec: "`~` (match minor version), `^` (match
+        // major version)". Component equality, as flagd/core, the Java and JS
+        // providers do: not npm ranges, so the version may be below the
+        // target and pre-release/build are ignored.
+        "^" => version.major == target.major,
+        "~" => version.major == target.major && version.minor == target.minor,
         _ => return Err(format!("Unknown operator: {}", operator)),
     };
 
@@ -446,34 +425,29 @@ mod tests {
     }
 
     #[test]
-    fn test_sem_ver_caret_range() {
-        // ^1.2.3 means >=1.2.3 <2.0.0
+    fn test_sem_ver_caret_matches_major() {
         assert!(sem_ver("1.2.3", "^", "1.2.3").unwrap());
-        assert!(sem_ver("1.2.4", "^", "1.2.3").unwrap());
         assert!(sem_ver("1.9.0", "^", "1.2.3").unwrap());
         assert!(!sem_ver("2.0.0", "^", "1.2.3").unwrap());
-        assert!(!sem_ver("1.2.2", "^", "1.2.3").unwrap());
-
-        // ^0.2.3 means >=0.2.3 <0.3.0
-        assert!(sem_ver("0.2.3", "^", "0.2.3").unwrap());
-        assert!(sem_ver("0.2.9", "^", "0.2.3").unwrap());
-        assert!(!sem_ver("0.3.0", "^", "0.2.3").unwrap());
+        // Below the target, pre-release and 0.x: still only the major counts.
+        assert!(sem_ver("1.0.0", "^", "1.5.0").unwrap());
+        assert!(sem_ver("1.2.2", "^", "1.2.3").unwrap());
+        assert!(sem_ver("1.0.0-beta", "^", "1.0.0").unwrap());
+        assert!(sem_ver("0.5.0", "^", "0.2.0").unwrap());
+        assert!(sem_ver("0.0.4", "^", "0.0.3").unwrap());
         assert!(!sem_ver("1.0.0", "^", "0.2.3").unwrap());
-
-        // ^0.0.3 means >=0.0.3 <0.0.4 (very strict)
-        assert!(sem_ver("0.0.3", "^", "0.0.3").unwrap());
-        assert!(!sem_ver("0.0.4", "^", "0.0.3").unwrap());
-        assert!(!sem_ver("0.1.0", "^", "0.0.3").unwrap());
+        assert!(!sem_ver("2.0.0-alpha", "^", "1.0.0").unwrap());
     }
 
     #[test]
-    fn test_sem_ver_tilde_range() {
-        // ~1.2.3 means >=1.2.3 <1.3.0
+    fn test_sem_ver_tilde_matches_minor() {
         assert!(sem_ver("1.2.3", "~", "1.2.3").unwrap());
         assert!(sem_ver("1.2.9", "~", "1.2.3").unwrap());
         assert!(!sem_ver("1.3.0", "~", "1.2.3").unwrap());
-        assert!(!sem_ver("1.2.2", "~", "1.2.3").unwrap());
-        assert!(!sem_ver("2.0.0", "~", "1.2.3").unwrap());
+        assert!(!sem_ver("2.2.3", "~", "1.2.3").unwrap());
+        // Below the target and pre-release: still only major.minor counts.
+        assert!(sem_ver("1.2.0", "~", "1.2.5").unwrap());
+        assert!(sem_ver("1.2.0-rc.1", "~", "1.2.0").unwrap());
     }
 
     #[test]

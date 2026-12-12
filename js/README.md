@@ -158,7 +158,7 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
 
 - `updateState` spawns a fresh instance from a snapshot of the current instance's memory, loads and validates the configuration there, and swaps it in (with a new snapshot and host-side cache) only on success.
 - Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
-- The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey`, `$flagd.timestamp` and a default `targetingKey`.
+- The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`).
 - An evaluation is one WASM call (`evaluate_by_index_bin`) returning an `i32` code that the host rebuilds with the variant table.
 - WASM memory never shrinks: an instance whose memory grows past twice the snapshot is replaced after the evaluation.
 

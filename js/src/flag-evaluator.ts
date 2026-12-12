@@ -251,7 +251,7 @@ export class FlagEvaluator {
     if (flagIndex === undefined) return this.flagNotFound(flagKey);
 
     // The context, filtered to the flag's required keys when they are known,
-    // else in full; the core adds `$flagd` and a default targetingKey. Both
+    // else in full; the core adds `$flagd`. Both
     // serializers handle an empty or undefined context.
     // A context that cannot be serialized (a cycle, a BigInt) or is over the
     // size limit is an INVALID_CONTEXT result, not an exception.

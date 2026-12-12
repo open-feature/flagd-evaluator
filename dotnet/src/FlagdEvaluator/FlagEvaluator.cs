@@ -415,7 +415,7 @@ public sealed partial class FlagEvaluator : IDisposable
 
     /// <summary>
     /// Serializes the context: filtered to the flag's required keys when known, else in full. An
-    /// empty context is sent as none. The module adds <c>$flagd</c> and a default targetingKey. The span points into a per-thread buffer, valid until the next
+    /// empty context is sent as none. The module adds <c>$flagd</c>. The span points into a per-thread buffer, valid until the next
     /// serialization on this thread.
     /// </summary>
     private static ReadOnlySpan<byte> SerializeContext(ContextFilter? filter, Dictionary<string, object?>? context)

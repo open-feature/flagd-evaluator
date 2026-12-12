@@ -52,7 +52,7 @@ pub fn check_context_size(len: usize) -> Result<(), String> {
 ///
 /// The size is the length of the object's compact JSON serialization, the
 /// bytes a WASM host would send: the filtered context **before** the core adds
-/// `$flagd` and the default `targetingKey`. A `$flagd` entry of the caller is
+/// `$flagd`. A `$flagd` entry of the caller is
 /// replaced by the core, so it is never counted.
 ///
 /// Filtering touches every kept entry anyway, so the caller passes each one

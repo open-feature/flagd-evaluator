@@ -373,7 +373,7 @@ def test_evaluate_integer_is_lossless(make_evaluator):
 
 def test_context_limit_boundary(make_evaluator):
     """Both measure the bytes a WASM host sends: the filtered context, before
-    $flagd and the default targetingKey. {"role":"…"} is 11 bytes plus the value."""
+    $flagd. {"role":"…"} is 11 bytes plus the value."""
     evaluator = make_evaluator()
     evaluator.update_state(_TARGETED)
     at_limit = evaluator.evaluate("targeted", {"role": "x" * (_MAX_CONTEXT_BYTES - 11)})

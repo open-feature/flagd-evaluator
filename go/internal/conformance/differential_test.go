@@ -68,8 +68,11 @@ type knownDifference struct {
 	// result is the conformant one. Otherwise the difference is a known,
 	// open question about the Rust core (reported, not fixed here).
 	specBacked bool
-	why        string
-	match      func(c diffCase) bool
+	// decided: the issue that recorded a maintainer decision to keep the
+	// core's behaviour although no spec text settles it.
+	decided string
+	why     string
+	match   func(c diffCase) bool
 }
 
 func onlyMetadataDiffers(a, b outcome) bool {
@@ -98,27 +101,12 @@ var knownDifferences = []knownDifference{
 		},
 	},
 	{
-		specBacked: false,
-		why: "No targetingKey in the context: the core injects targetingKey=\"\" before evaluation, so " +
-			"{\"var\":\"targetingKey\"} is \"\" (a valid bucketing string) instead of null. evaluator.JSON then " +
-			"returns the default variant, the core buckets on \"\". Proven equal to evaluator.JSON with targetingKey=\"\". " +
-			"No testbed scenario covers it.",
-		match: func(c diffCase) bool {
-			if _, ok := c.evalCtx["targetingKey"]; ok {
-				return false
-			}
-			withEmpty := map[string]any{"targetingKey": ""}
-			for k, v := range c.evalCtx {
-				withEmpty[k] = v
-			}
-			return reflect.DeepEqual(c.rejson(withEmpty), c.ad)
-		},
-	},
-	{
-		specBacked: false,
-		why: "Arithmetic (+ - * / %) on a context value the context lacks: the core takes null as 0 (JSON Logic); " +
-			"evaluator.JSON fails with PARSE_ERROR. Proven equal to evaluator.JSON with those values set to 0 " +
-			"(and targetingKey=\"\" where the context has none, see above). The testbed scenarios always set them.",
+		decided: "#280",
+		why: "Arithmetic (+ - * / %) on a context value the context lacks: the core takes null as 0 (as the JS " +
+			"flagd-core's json-logic-engine does); evaluator.JSON fails with PARSE_ERROR (jsonlogic's toNumber panics " +
+			"on nil). Proven equal to evaluator.JSON with those values set to 0. The testbed scenarios always set them. " +
+			"Only this direction is matched: the reverse (a non-numeric string operand, which evaluator.JSON takes as 0 " +
+			"and the core fails with PARSE_ERROR, also decided in #280) never occurs in the testbed and would fail here.",
 		match: func(c diffCase) bool {
 			vars := arithmeticVars[c.key]
 			if c.json.Code != "PARSE_ERROR" || len(vars) == 0 {
@@ -134,13 +122,6 @@ var knownDifferences = []knownDifference{
 				}
 				withZeros[v] = 0
 			}
-			if reflect.DeepEqual(c.rejson(withZeros), c.ad) {
-				return true
-			}
-			if _, ok := c.evalCtx["targetingKey"]; ok {
-				return false
-			}
-			withZeros["targetingKey"] = ""
 			return reflect.DeepEqual(c.rejson(withZeros), c.ad)
 		},
 	},
@@ -150,15 +131,6 @@ var knownDifferences = []knownDifference{
 			"flagd/core v0.19.3, whose evaluator.JSON fails these flags with an error; the core resolves them.",
 		match: func(c diffCase) bool {
 			return strings.HasPrefix(c.key, "resolve-") && c.json.Code != "" && c.ad.Code != c.json.Code
-		},
-	},
-	{
-		specBacked: false,
-		why: "sem_ver '^' with a pre-release (1.0.0-beta vs ^1): the core applies semver range rules " +
-			"(1.0.0-beta < 1.0.0, no match); evaluator.JSON compares the major version only (match), which is " +
-			"what the custom-operations spec text says ('^' = match major version). No testbed scenario covers it.",
-		match: func(c diffCase) bool {
-			return c.key == "semver-partial-version-flag" && c.evalCtx["version"] == "1.0.0-beta"
 		},
 	},
 }
@@ -246,7 +218,9 @@ func TestDifferentialTestbed(t *testing.T) {
 			t.Logf("compared %d resolutions", total)
 			for i, d := range knownDifferences {
 				label := "spec-backed deviation"
-				if !d.specBacked {
+				if !d.specBacked && d.decided != "" {
+					label = "decided difference (" + d.decided + ")"
+				} else if !d.specBacked {
 					label = "open difference (not spec-backed)"
 				}
 				t.Logf("%s, %d resolutions: %s", label, hits[i], d.why)
@@ -266,12 +240,16 @@ func TestConfigAcceptance(t *testing.T) {
 		{"valid", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}}}}`, true, true},
 		{"invalid JSON", `{"flags":`, false, false},
 		{"schema violation (state)", `{"flags":{"a":{"state":"SOMETIMES","defaultVariant":"on","variants":{"on":true}}}}`, true, true},
-		// flagd/core rejects the whole set; the core loads it and reports
-		// GENERAL for that flag at evaluation time.
-		{"default variant not in variants", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"x","variants":{"on":true}}}}`, false, true},
-		// flagd/core also accepts flags as an array of {key, ...}; the flagd
-		// schema and the core only accept an object.
-		{"flags as array", `{"flags":[{"key":"a","state":"ENABLED","defaultVariant":"on","variants":{"on":true}}]}`, true, false},
+		// An empty default variant means "no default variant" in both.
+		{"empty default variant", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"","variants":{"on":true}}}}`, true, true},
+		// Both reject the whole set (#278).
+		{"default variant not in variants", `{"flags":{"a":{"state":"ENABLED","defaultVariant":"x","variants":{"on":true}}}}`, false, false},
+		// Both accept flags as an array of {key, ...} (flagdConfig schema, #278).
+		{"flags as array", `{"flags":[{"key":"a","state":"ENABLED","defaultVariant":"on","variants":{"on":true}}]}`, true, true},
+		// flagd/core accepts it (without distinct flagSetIds the last flag
+		// silently wins; with them its store keeps both); one FlagEvaluator
+		// holds one flag per key, so the core rejects the set.
+		{"flags array with a duplicate key", `{"flags":[{"key":"a","state":"ENABLED","defaultVariant":"on","variants":{"on":true}},{"key":"a","state":"DISABLED","defaultVariant":"on","variants":{"on":true}}]}`, true, false},
 		{"$evaluators", `{"$evaluators":{"e":{"in":["a",{"var":"x"}]}},"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"e"},"off",null]}}}}`, true, true},
 	}
 	p := newPair(t, modes[0].opts...)

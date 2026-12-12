@@ -344,7 +344,7 @@ impl FlagEvaluator {
     /// converted, so the cost is independent of the total context size.
     ///
     /// The filtered context is measured against the context limits while it
-    /// is built, before `$flagd` and a default `targetingKey` are added: the
+    /// is built, before `$flagd` is added: the
     /// same bytes a WASM host would send. The core does not measure a
     /// pre-enriched context again. `Err` holds the ERROR/INVALID_CONTEXT
     /// result for a value that cannot be converted to JSON or a context over
@@ -373,14 +373,6 @@ impl FlagEvaluator {
         size.finish(&filtered).map_err(|message| {
             Box::new(EvaluationResult::error(ErrorCode::InvalidContext, message))
         })?;
-
-        // The core adds no default targetingKey to a pre-enriched context:
-        // an empty one when the required keys did not bring the caller's. (The
-        // required keys always hold targetingKey, so the caller's is read above,
-        // and only when it is needed.)
-        if !filtered.contains_key("targetingKey") {
-            filtered.insert("targetingKey".to_string(), Value::String(String::new()));
-        }
 
         // Add $flagd enrichment
         let timestamp = ::flagd_evaluator::get_current_time();

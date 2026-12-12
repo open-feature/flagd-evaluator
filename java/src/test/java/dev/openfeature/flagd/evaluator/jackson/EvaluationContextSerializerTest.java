@@ -413,7 +413,7 @@ class EvaluationContextSerializerTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> result = objectMapper.readValue(json, Map.class);
 
-        // An unset targetingKey is left out: the module defaults it to ""
+        // An unset targetingKey is left out, and the module adds none
         assertThat(result).containsOnlyKeys("email");
     }
 }

@@ -520,7 +520,7 @@ class WasmFlagEvaluator:
     def _serialize_context(context: dict, required_keys) -> bytes:
         """The context as UTF-8 JSON: only the keys the targeting rule
         references when ``required_keys`` is known, else in full. ``$flagd``
-        is left out (the module adds its own, and a default targetingKey).
+        is left out (the module adds its own).
 
         Raises ValueError or TypeError for a context that breaks the context
         rule (see :func:`_check_context_value`).
@@ -726,7 +726,7 @@ class WasmFlagEvaluator:
 
         # The context, filtered to the flag's required keys when they are
         # known, else in full; an empty context is sent as none. The module
-        # adds $flagd (replacing a caller's) and targetingKey ("" when absent).
+        # adds $flagd (replacing a caller's).
         context_bytes = b""
         required_keys = self._required_context_keys.get(flag_key)
         try:
