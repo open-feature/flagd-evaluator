@@ -678,13 +678,27 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 loader.generation = next;
                 this.current = next;
                 published = true;
-                pool.retireStale();
-                pool.adopt(loader);
+                // The update is published: a failure of the pool housekeeping below must not
+                // report it as rejected. A missing instance is spawned on the next demand,
+                // where a persistent failure surfaces.
+                try {
+                    pool.retireStale();
+                } catch (RuntimeException e) {
+                    // stale instances are retired when they are returned
+                }
+                try {
+                    pool.adopt(loader);
+                } catch (RuntimeException e) {
+                    try {
+                        loader.instance.close();
+                    } catch (RuntimeException ignored) {
+                        // already failing; the next demand spawns an instance
+                    }
+                }
                 try {
                     pool.fill();
                 } catch (RuntimeException e) {
-                    // The update is published; a missing instance is spawned on the next demand,
-                    // where a persistent failure surfaces.
+                    // see above
                 }
                 return next.result;
             } finally {
@@ -850,8 +864,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         ensureOpen();
         try {
             return coerceResult(type, evaluateRaw(flagKey, contextJson));
-        } catch (EvaluatorException | StackOverflowError e) {
-            return engineError(e);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            return failure(e);
         }
     }
 
@@ -872,6 +886,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
+    /**
+     * The result for a failure during an evaluation: engine failures (a spawn failure, a trap) are
+     * results; only a closed evaluator throws.
+     */
+    private <T> EvaluationResult<T> failure(Throwable e) {
+        if (closed && e instanceof IllegalStateException) {
+            throw (IllegalStateException) e;
+        }
+        return engineError(e);
+    }
+
     /** The ERROR result for a failure of the engine or the context: INVALID_CONTEXT or GENERAL. */
     private static <T> EvaluationResult<T> engineError(Throwable e) {
         EvaluationResult<T> r = new EvaluationResult<>();
@@ -889,7 +914,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Fast path: return cached result for static/disabled flags
         EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
         if (cached != null) {
-            return fresh(cached);
+            return cached;
         }
 
         // Sent as given: the WASM module adds $flagd (replacing a caller's) and targetingKey.
@@ -921,7 +946,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return fresh(cached);
+                    return cached;
                 }
             }
             FlagPlan plan = snap.plans.get(flagKey);
@@ -933,23 +958,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         } finally {
             release(inst);
         }
-    }
-
-    /** A copy of a shared pre-evaluated result: callers may mutate what they get. */
-    private static <T> EvaluationResult<T> fresh(EvaluationResult<?> shared) {
-        EvaluationResult<T> r = new EvaluationResult<>();
-        r.setValue(copyValue(shared.getValue()));
-        r.setVariant(shared.getVariant());
-        r.setReason(shared.getReason());
-        r.setErrorCode(shared.getErrorCode());
-        r.setErrorMessage(shared.getErrorMessage());
-        r.setFlagMetadata(shared.getFlagMetadata());
-        return r;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T copyValue(Object value) {
-        return (T) BinaryResult.copyJson(value);
     }
 
     /** The UTF-8 bytes of a raw JSON context (the module replaces a caller's {@code $flagd}). */
@@ -1037,9 +1045,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private static int writeContext(WasmInstance inst, FlagPlan plan, EvaluationContext ctx)
             throws EvaluatorException {
-        return copyContextIn(inst, plan != null && plan.context != null
-                ? inst.context.write(plan.context, ctx)
-                : inst.context.writeFull(ctx));
+        final int len;
+        try {
+            len = plan != null && plan.context != null
+                    ? inst.context.write(plan.context, ctx)
+                    : inst.context.writeFull(ctx);
+        } catch (RuntimeException e) {
+            throw new InvalidContextException("Failed to serialize context", e);
+        }
+        return copyContextIn(inst, len);
     }
 
     /** The current Unix time in seconds: {@code $flagd.timestamp}, set by the module. */
@@ -1110,66 +1124,60 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         ensureOpen();
         try {
             return coerceResult(type, evaluateRaw(flagKey, context));
-        } catch (EvaluatorException | StackOverflowError e) {
-            return engineError(e);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            return failure(e);
         }
     }
 
     /** {@link #evaluateFlag(Class, String, EvaluationContext)} with the value as decoded, not converted. */
     private EvaluationResult<Object> evaluateRaw(String flagKey, EvaluationContext context) throws EvaluatorException {
+        // Load cache snapshot (lock-free volatile read)
+        CacheSnapshot snap = current.cache;
+
+        // Fast path: return cached result for static/disabled flags
+        EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        // Compile-cache mode (after the first successful update): host-held state
+        if (snap.cacheFlags != null) {
+            CompiledFlagEntry entry = snap.cacheFlags.get(flagKey);
+            if (entry == null) {
+                return flagNotFound(snap, flagKey);
+            }
+            return evaluateCached(snap, flagKey, entry, context, null);
+        }
+
+        // Unknown flags have no index: answered on the host
+        if (snap.plans.get(flagKey) == null) {
+            return flagNotFound(snap, flagKey);
+        }
+
+        WasmInstance inst = takeInstance();
         try {
-            // Load cache snapshot (lock-free volatile read)
-            CacheSnapshot snap = current.cache;
-
-            // Fast path: return cached result for static/disabled flags
-            EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
-            if (cached != null) {
-                return fresh(cached);
-            }
-
-            // Compile-cache mode (after the first successful update): host-held state
-            if (snap.cacheFlags != null) {
-                CompiledFlagEntry entry = snap.cacheFlags.get(flagKey);
-                if (entry == null) {
-                    return flagNotFound(snap, flagKey);
+            // Generation guard: if the instance is on a different config generation than the
+            // snapshot we read, re-read the snapshot and re-check the pre-evaluated cache.
+            if (snap != inst.generation.cache) {
+                snap = inst.generation.cache;
+                cached = snap.preEvaluated.get(flagKey);
+                if (cached != null) {
+                    return cached;
                 }
-                return evaluateCached(snap, flagKey, entry, context, null);
             }
-
-            // Unknown flags have no index: answered on the host
-            if (snap.plans.get(flagKey) == null) {
+            FlagPlan plan = snap.plans.get(flagKey);
+            if (plan == null) {
                 return flagNotFound(snap, flagKey);
             }
 
-            WasmInstance inst = takeInstance();
-            try {
-                // Generation guard: if the instance is on a different config generation than the
-                // snapshot we read, re-read the snapshot and re-check the pre-evaluated cache.
-                if (snap != inst.generation.cache) {
-                    snap = inst.generation.cache;
-                    cached = snap.preEvaluated.get(flagKey);
-                    if (cached != null) {
-                        return fresh(cached);
-                    }
-                }
-                FlagPlan plan = snap.plans.get(flagKey);
-                if (plan == null) {
-                    return flagNotFound(snap, flagKey);
-                }
-
-                // The context is filtered to the keys the targeting rule references when they
-                // are known; the module adds $flagd.flagKey, $flagd.timestamp (passed as an
-                // argument) and a default targetingKey.
-                EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
-                int contextLen = writeContext(inst, plan, ctx);
-                return evaluateByIndex(plan, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen, inst);
-            } finally {
-                release(inst);
-            }
-        } catch (EvaluatorException | IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new InvalidContextException("Failed to serialize context", e);
+            // The context is filtered to the keys the targeting rule references when they
+            // are known; the module adds $flagd.flagKey, $flagd.timestamp (passed as an
+            // argument) and a default targetingKey.
+            EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
+            int contextLen = writeContext(inst, plan, ctx);
+            return evaluateByIndex(plan, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen, inst);
+        } finally {
+            release(inst);
         }
     }
 
@@ -1323,7 +1331,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return fresh(cached);
+                    return cached;
                 }
                 entry = snap.cacheFlags != null ? snap.cacheFlags.get(flagKey) : null;
                 if (entry == null) {
@@ -1334,10 +1342,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     ? copyContextIn(inst, inst.context.copyOf(rawContext))
                     : fillContext(inst, snap, flagKey, context);
             return evaluateCachedOn(inst, entry, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen);
-        } catch (EvaluatorException | IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new InvalidContextException("Failed to serialize context", e);
         } finally {
             release(inst);
         }
@@ -1618,8 +1622,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final EvaluationResult<Object> result;
         try {
             result = evaluateRaw(flagKey, ctx);
-        } catch (EvaluatorException | StackOverflowError e) {
-            EvaluationResult<Object> error = engineError(e);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            EvaluationResult<Object> error = failure(e);
             return ProviderEvaluation.<T>builder()
                     .value(defaultValue)
                     .reason("ERROR")
@@ -1683,7 +1687,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         if (type == Value.class) {
             if (raw instanceof Map) {
-                return (T) Value.objectToValue(BinaryResult.copyJson(raw));
+                return (T) Value.objectToValue(raw); // builds new structures: no copy needed
             }
             throw new TypeMismatch("expected an object but got " + raw.getClass().getSimpleName());
         }
@@ -1705,6 +1709,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             // Accept other numeric types only when they have no fractional part and fit
             // in an int; a genuinely fractional value (e.g. 2.5) is a type mismatch.
+            if (raw instanceof Long) {
+                long l = (Long) raw;
+                if (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+                    return (T) Integer.valueOf((int) l);
+                }
+                throw new TypeMismatch("expected Integer but got Long");
+            }
+            if (raw instanceof Double) {
+                double d = (Double) raw;
+                // NaN and infinities fail the comparisons
+                if (d == Math.rint(d) && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) {
+                    return (T) Integer.valueOf((int) d);
+                }
+                throw new TypeMismatch("expected Integer but got Double");
+            }
             if (raw instanceof Number) {
                 try {
                     // lossless or it fails: no truncation, no saturation
@@ -1725,7 +1744,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throw new TypeMismatch("expected Double but got " + raw.getClass().getSimpleName());
         }
         if (type.isInstance(raw)) {
-            return (T) raw;
+            // maps and lists may be shared with the pre-evaluated cache: copy those only
+            return (T) BinaryResult.copyJson(raw);
         }
         throw new TypeMismatch("expected " + type.getSimpleName() + " but got " + raw.getClass().getSimpleName());
     }
@@ -1733,24 +1753,27 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Converts the value of a raw result to the requested type for {@code evaluateFlag}. An error
      * result, a result without a value and a value that already has the type are returned as they
-     * are; a converted value comes in a copy, because pre-evaluated results are shared between
-     * callers. A value that does not fit gives reason {@code ERROR} with error code
+     * are; the result is always a new object with the value copied where it is a map or a list,
+     * because pre-evaluated results are shared between callers. A value that does not fit gives reason {@code ERROR} with error code
      * {@code TYPE_MISMATCH}, no value, and the flag metadata.
      */
     @SuppressWarnings("unchecked")
     private static <T> EvaluationResult<T> coerceResult(Class<T> type, EvaluationResult<Object> raw) {
-        Object rawValue = raw.getValue();
-        if (rawValue == null || raw.getErrorCode() != null) {
-            return (EvaluationResult<T>) (EvaluationResult<?>) raw;
-        }
         EvaluationResult<T> result = new EvaluationResult<>();
         result.setFlagMetadata(raw.getFlagMetadata());
+        result.setVariant(raw.getVariant());
+        result.setReason(raw.getReason());
+        result.setErrorCode(raw.getErrorCode());
+        result.setErrorMessage(raw.getErrorMessage());
+        Object rawValue = raw.getValue();
+        if (rawValue == null || raw.getErrorCode() != null) {
+            result.setValue((T) BinaryResult.copyJson(rawValue));
+            return result;
+        }
         try {
-            T value = coerceValue(rawValue, type);
-            result.setValue(value);
-            result.setVariant(raw.getVariant());
-            result.setReason(raw.getReason());
+            result.setValue(coerceValue(rawValue, type));
         } catch (TypeMismatch e) {
+            result.setVariant(null);
             result.setReason("ERROR");
             result.setErrorCode("TYPE_MISMATCH");
             result.setErrorMessage(e.getMessage());

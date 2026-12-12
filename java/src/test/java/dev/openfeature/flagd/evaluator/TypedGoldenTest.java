@@ -35,12 +35,20 @@ class TypedGoldenTest {
     private static final BigDecimal INT_MIN = BigDecimal.valueOf(Integer.MIN_VALUE);
     private static final BigDecimal INT_MAX = BigDecimal.valueOf(Integer.MAX_VALUE);
 
-    private static JsonNode header;
+    private static final List<String> TYPES = List.of("boolean", "string", "integer", "float", "object");
+    private static final JsonNode header;
+    private static final List<String> lines;
+
+    static {
+        try {
+            lines = Files.readAllLines(ROOT.resolve("tests/fixtures/typed-golden.jsonl"), StandardCharsets.UTF_8);
+            header = MAPPER.readTree(lines.get(0));
+        } catch (IOException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
 
     static Stream<Arguments> cases() throws IOException {
-        List<String> lines = Files.readAllLines(ROOT.resolve("tests/fixtures/typed-golden.jsonl"),
-                StandardCharsets.UTF_8);
-        header = MAPPER.readTree(lines.get(0));
         List<Arguments> cases = new ArrayList<>();
         for (String line : lines.subList(1, lines.size())) {
             if (line.isBlank()) {
@@ -49,6 +57,10 @@ class TypedGoldenTest {
             JsonNode c = MAPPER.readTree(line);
             cases.add(Arguments.of(c.get("flag").asText() + " as " + c.get("type").asText(), c));
         }
+        // Guard against an empty or truncated fixture: every flag of the configuration (plus the
+        // missing one) has a line for each of the five types
+        JsonNode flags = MAPPER.readTree(Files.readAllBytes(ROOT.resolve(header.get("path").asText()))).get("flags");
+        assertThat(cases).hasSize(TYPES.size() * (flags.size() + 1));
         return cases.stream();
     }
 
@@ -83,6 +95,8 @@ class TypedGoldenTest {
         String flag = c.get("flag").asText();
         String type = c.get("type").asText();
         JsonNode def = c.get("default");
+        assertThat(def).isEqualTo(header.get("defaults").get(type));
+        assertThat(TYPES).contains(type);
         JsonNode expected = c.get("expected").deepCopy();
         MutableContext ctx = new MutableContext();
 

@@ -92,6 +92,14 @@ answered on the host).
 
 Every result is a fresh copy; the flag metadata is empty, never null. `close()` is idempotent.
 
+Breaking changes from the previous API: `updateState` and `evaluateFlag` no longer declare
+`throws EvaluatorException` (a `catch (EvaluatorException)` around only those calls no longer
+compiles); `EvaluationResult.getFlagMetadata()` never returns null; a null key or configuration
+throws `IllegalArgumentException`, and `resolve*` throws on a null key and after `close()` instead
+of returning an error evaluation; an oversized or unserializable context is `INVALID_CONTEXT`
+(also from `resolve*`, which reported `GENERAL`); the no-configuration `FLAG_NOT_FOUND` message
+changed; results are never the shared pre-evaluated instance.
+
 Through the flagd-api `Evaluator` interface, use `setFlags`,
 `setFlagsAndGetChangedKeys`, `getFlagSetMetadata` and `resolveBooleanValue` etc., which return a
 `ProviderEvaluation` and report `TYPE_MISMATCH` with the caller's default.
