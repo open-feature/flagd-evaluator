@@ -12,9 +12,12 @@ package evaluator
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 type cacheFlag struct {
@@ -50,21 +53,9 @@ func WithCompileCacheLimit(n int) Option {
 }
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
-	// One instance does the parsing: a fresh copy of the setup image, so
-	// its memory afterwards is what prepare_flags needed for this
-	// configuration, not what an earlier compile cache left.
 	old := e.cache.Load()
-	loader, err := e.spawnFrom(old.image)
+	loader, res, err := e.prepareOnLoader(old.image, configBytes)
 	if err != nil {
-		return nil, err
-	}
-	var res *prepareResult
-	err = loaderStep(loader, func() (err error) {
-		res, err = prepareInstance(e.ctx, loader, configBytes)
-		return err
-	})
-	if err != nil {
-		evaluatorSource{e}.retire(loader)
 		return nil, err
 	}
 	if !res.Success {
@@ -74,6 +65,27 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		return res.public(), nil
 	}
 	return e.commitPrepared(old, loader, res)
+}
+
+// prepareOnLoader runs prepare_flags on a loader: a fresh copy of img, so its
+// memory afterwards is what prepare_flags needed for this configuration, not
+// what an earlier compile cache left. On an error the loader is retired;
+// otherwise the caller adopts or retires it.
+func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes []byte) (*wasmInstance, *prepareResult, error) {
+	loader, err := e.spawnFrom(img)
+	if err != nil {
+		return nil, nil, err
+	}
+	var res *prepareResult
+	err = loaderStep(loader, func() (err error) {
+		res, err = prepareInstance(e.ctx, loader, configBytes)
+		return err
+	})
+	if err != nil {
+		evaluatorSource{e}.retire(loader)
+		return nil, nil, err
+	}
+	return loader, res, nil
 }
 
 // commitPrepared turns a successful prepare_flags result into the next
@@ -160,13 +172,10 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 			err = fmt.Errorf("WASM panic: %v", r)
 		}
 	}()
-	if inst.cacheGen != snap.generation || (e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit) {
-		if _, err := inst.call(ctx, inst.clearCacheFn); err != nil {
-			return fmt.Errorf("clear_cache call failed: %w", err)
-		}
-		inst.cacheGen = snap.generation
-		inst.cacheLen = 0
+	if err := e.tidyCache(ctx, inst, inst.cacheGen != snap.generation); err != nil {
+		return err
 	}
+	inst.cacheGen = snap.generation
 
 	contextPtr, contextLen, err := inst.writeContext(contextBytes)
 	if err != nil {
@@ -197,4 +206,89 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 	}
 	decodeBinaryOrError(ctx, inst, uint32(code), entry.bin, out)
 	return nil
+}
+
+// tidyCache gets an instance's compile cache ready for one more flag: it
+// clears the cache when clear is set (a new UpdateState generation) or the
+// cache is at WithCompileCacheLimit, and otherwise drops the hashes Forget
+// logged since the instance last looked.
+func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance, clear bool) error {
+	if clear || (e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit) {
+		epoch := e.forgets.epoch.Load() // the cleared cache holds nothing older
+		if _, err := inst.call(ctx, inst.clearCacheFn); err != nil {
+			return fmt.Errorf("clear_cache call failed: %w", err)
+		}
+		inst.cacheLen = 0
+		inst.forgotEpoch = epoch
+		return nil
+	}
+	if inst.forgotEpoch == e.forgets.epoch.Load() {
+		return nil
+	}
+	hashes, epoch, all := e.forgets.since(inst.forgotEpoch)
+	if all {
+		// The log no longer reaches back to this instance: drop everything.
+		return e.tidyCache(ctx, inst, true)
+	}
+	if len(hashes) > 0 && inst.cacheLen > 0 {
+		buf := make([]byte, 8*len(hashes))
+		for i, h := range hashes {
+			binary.LittleEndian.PutUint64(buf[8*i:], h)
+		}
+		ptr, n, err := inst.write(ctx, buf)
+		if err != nil {
+			return fmt.Errorf("failed to write forgotten hashes: %w", err)
+		}
+		dropped, err := inst.call(ctx, inst.forgetCachedFn, uint64(ptr), uint64(n))
+		_, _ = inst.call(ctx, inst.deallocFn, uint64(ptr), uint64(n))
+		if err != nil {
+			return fmt.Errorf("forget_cached call failed: %w", err)
+		}
+		inst.cacheLen = max(0, inst.cacheLen-int(uint32(dropped)))
+	}
+	inst.forgotEpoch = epoch
+	return nil
+}
+
+// maxForgetLog bounds the forget log: an instance that has not looked at it
+// for this many forgotten hashes clears its whole cache instead.
+const maxForgetLog = 1 << 16
+
+// forgetLog is the evaluator-wide log of hashes Forget dropped. Entry i of
+// hashes is epoch base+i+1; epoch is the latest. Each instance remembers
+// the epoch it has applied (wasmInstance.forgotEpoch) and applies the rest
+// on its next use, so Forget never waits for busy instances.
+type forgetLog struct {
+	mu     sync.Mutex
+	base   uint64
+	hashes []uint64
+	epoch  atomic.Uint64 // base + len(hashes), read without the lock
+}
+
+// add logs hashes.
+func (l *forgetLog) add(hashes []uint64) {
+	if len(hashes) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hashes = append(l.hashes, hashes...)
+	if over := len(l.hashes) - maxForgetLog; over > 0 {
+		drop := max(over, maxForgetLog/2)
+		l.hashes = append([]uint64(nil), l.hashes[drop:]...)
+		l.base += uint64(drop)
+	}
+	l.epoch.Store(l.base + uint64(len(l.hashes)))
+}
+
+// since returns the hashes logged after epoch from, and the latest epoch;
+// all is true when the log no longer holds every hash after from.
+func (l *forgetLog) since(from uint64) (hashes []uint64, epoch uint64, all bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	epoch = l.base + uint64(len(l.hashes))
+	if from < l.base {
+		return nil, epoch, true
+	}
+	return append([]uint64(nil), l.hashes[from-l.base:]...), epoch, false
 }

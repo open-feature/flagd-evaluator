@@ -17,6 +17,16 @@ const wasmPageSize = 65536
 // only way to give it back).
 const recycleFactor = 2
 
+// compiledFlagAllowance is the memory an instance may grow by per flag in its
+// compile cache before it is recycled: prepared flags (PrepareFlags) are not
+// in the generation's recycle reference, so an instance holding many of them
+// would otherwise be retired, and its cache lost, on every return. A
+// compiled flag takes ~1.5 KiB (1,000 simple targeting flags grow an
+// instance by ~22 pages); the allowance leaves room for larger rules. After
+// a Forget the cache shrinks but the memory does not: the instance is then
+// recycled, which gives the memory back.
+const compiledFlagAllowance = 8 << 10
+
 // image is the memory snapshot instances of a generation are spawned from:
 // the linear memory of an idle instance right after a successful
 // update_state (stateful mode) or after setup (compile-cache mode, and
@@ -70,17 +80,20 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		variantTableFn:   mod.ExportedFunction("variant_table"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
+		// The compile cache: UpdateState in compile-cache mode, and prepared
+		// flags (PrepareFlags) in both modes.
+		prepareFn:        mod.ExportedFunction("prepare_flags"),
+		evalCachedBinFn:  mod.ExportedFunction("eval_cached_bin"),
+		evalCompileBinFn: mod.ExportedFunction("eval_compile_bin"),
+		clearCacheFn:     mod.ExportedFunction("clear_cache"),
+		forgetCachedFn:   mod.ExportedFunction("forget_cached"),
+		cacheLenFn:       mod.ExportedFunction("cache_len"),
+		// Its cache is empty: nothing of the forget log applies to it.
+		forgotEpoch: e.forgets.epoch.Load(),
 	}
 	required := []api.Function{inst.allocFn, inst.deallocFn, inst.updateStateFn,
-		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn, inst.setValidationFn}
-	if e.compileCache {
-		inst.prepareFn = mod.ExportedFunction("prepare_flags")
-		inst.evalCachedBinFn = mod.ExportedFunction("eval_cached_bin")
-		inst.evalCompileBinFn = mod.ExportedFunction("eval_compile_bin")
-		inst.clearCacheFn = mod.ExportedFunction("clear_cache")
-		inst.cacheLenFn = mod.ExportedFunction("cache_len")
-		required = append(required, inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn)
-	}
+		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn, inst.setValidationFn,
+		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn}
 	for _, fn := range required {
 		if fn == nil {
 			mod.Close(e.ctx)
@@ -181,5 +194,6 @@ func (s evaluatorSource) reusable(inst *wasmInstance) bool {
 	if inst.trapped || inst.image != snap.image {
 		return false
 	}
-	return uint64(inst.module.Memory().Size()) <= recycleFactor*wasmPageSize*uint64(snap.recyclePages)
+	limit := recycleFactor*wasmPageSize*uint64(snap.recyclePages) + compiledFlagAllowance*uint64(max(0, inst.cacheLen))
+	return uint64(inst.module.Memory().Size()) <= limit
 }

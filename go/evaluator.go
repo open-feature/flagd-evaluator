@@ -24,8 +24,8 @@ type wasmInstance struct {
 	evalByIndexBinFn api.Function
 	variantTableFn   api.Function
 	binMessageFn     api.Function
-	evalCachedBinFn  api.Function // compile-cache mode only
-	evalCompileBinFn api.Function // compile-cache mode only
+	evalCachedBinFn  api.Function // compile cache (see prepareFn)
+	evalCompileBinFn api.Function // compile cache (see prepareFn)
 	setValidationFn  api.Function // set_validation_mode, required in both modes
 	contextBufPtr    uint32
 	image            *image      // the generation's snapshot this instance was spawned from
@@ -38,12 +38,15 @@ type wasmInstance struct {
 	stack      [callStackSize]uint64 // CallWithStack params/results
 	ctxScratch []byte                // serialized context
 
-	// Compile-cache mode; nil with WithCompileCache(false).
-	prepareFn    api.Function
-	clearCacheFn api.Function
-	cacheLenFn   api.Function
-	cacheGen     uint64
-	cacheLen     int
+	// The compile cache: UpdateState's in compile-cache mode, and prepared
+	// flags' in both modes.
+	prepareFn      api.Function
+	clearCacheFn   api.Function
+	forgetCachedFn api.Function
+	cacheLenFn     api.Function
+	cacheGen       uint64 // UpdateState generation the cache holds (compile-cache mode)
+	cacheLen       int    // flags compiled into the cache (an upper bound after a forget)
+	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -117,6 +120,10 @@ type FlagEvaluator struct {
 
 	compileCache      bool
 	compileCacheLimit int
+
+	// Hashes Forget dropped, applied to each instance's compile cache on its
+	// next use.
+	forgets forgetLog
 }
 
 // NewFlagEvaluator creates a new flag evaluator with the given options.
@@ -439,6 +446,35 @@ func copyMetadata(md map[string]interface{}, deep bool) map[string]interface{} {
 	return maps.Clone(md)
 }
 
+// newSharedResult is the shared form of a pre-evaluated result of the
+// module's output (its reason made public); it takes r's value and metadata
+// as copies.
+func newSharedResult(r *EvaluationResult) *sharedResult {
+	r.Reason = publicReason(r.Reason)
+	p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
+	if p.copyValue {
+		p.res.Value = deepCopyJSON(r.Value)
+	}
+	p.res.FlagMetadata = copyMetadata(r.FlagMetadata, p.deepMeta)
+	return p
+}
+
+// contextPlanFor is the context plan of a flag's required context keys as
+// the module lists them: deduplicated, without $flagd (the module's own; it
+// never lists it).
+func contextPlanFor(keys []string) *contextPlan {
+	forward := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k == "$flagd" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		forward = append(forward, k)
+	}
+	return newContextPlan(forward)
+}
+
 // buildCacheSnapshot constructs a cacheSnapshot from the module's update
 // output (stateful or compile-cache mode).
 func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
@@ -452,31 +488,14 @@ func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
 	if result.PreEvaluated != nil {
 		snap.preEvaluated = make(map[string]*sharedResult, len(result.PreEvaluated))
 		for key, pr := range result.PreEvaluated {
-			r := &pr.EvaluationResult
-			r.Reason = publicReason(r.Reason)
-			p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
-			if p.copyValue {
-				p.res.Value = deepCopyJSON(r.Value)
-			}
-			p.res.FlagMetadata = copyMetadata(r.FlagMetadata, p.deepMeta)
-			snap.preEvaluated[key] = p
+			snap.preEvaluated[key] = newSharedResult(&pr.EvaluationResult)
 		}
 	}
 
 	if result.RequiredContextKeys != nil {
 		keyCache := make(map[string]*contextPlan, len(result.RequiredContextKeys))
 		for flagKey, keys := range result.RequiredContextKeys {
-			// Deduplicated; $flagd is the module's (it never lists it).
-			forward := make([]string, 0, len(keys))
-			seen := make(map[string]bool, len(keys))
-			for _, k := range keys {
-				if k == "$flagd" || seen[k] {
-					continue
-				}
-				seen[k] = true
-				forward = append(forward, k)
-			}
-			keyCache[flagKey] = newContextPlan(forward)
+			keyCache[flagKey] = contextPlanFor(keys)
 		}
 		snap.requiredCtxKey = keyCache
 	}
