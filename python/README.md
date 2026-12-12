@@ -101,13 +101,13 @@ snapshot.
 
 ```bash
 cd python
-uv sync --group dev                  # creates .venv with maturin, pytest, wasmtime, openfeature-flagd-core
+uv sync --group dev                  # creates .venv with maturin, pytest, mypy
 source .venv/bin/activate
 maturin develop                      # build and install the extension (release-py profile, panic = unwind)
 pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 ```
 
-The WASM tests need the module next to the wrapper:
+The WASM tests need `wasmtime` (`uv sync --group dev --group wasm`) and the module next to the wrapper:
 
 ```bash
 ../scripts/build-wasm.sh

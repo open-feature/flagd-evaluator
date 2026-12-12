@@ -319,7 +319,7 @@ jobs:
       - name: Install dependencies
         run: |
           cd python
-          uv sync --group dev
+          uv sync --group dev --group wasm
           source .venv/bin/activate
 
       - name: Run WASM tests
