@@ -333,11 +333,11 @@ pub fn clear_cache() -> usize {
 
 /// Drops the cached flags of `hashes` (hashes not cached are ignored);
 /// returns how many were dropped.
-pub fn forget(hashes: &[u64]) -> usize {
+pub fn forget(hashes: impl IntoIterator<Item = u64>) -> usize {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         hashes
-            .iter()
+            .into_iter()
             .filter(|h| c.flags.remove(h).is_some())
             .count()
     })

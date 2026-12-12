@@ -227,7 +227,7 @@ fn forget_drops_only_the_given_hashes() {
     let mut flags = cache_flags.values();
     let gone = flags.next().unwrap();
     // A hash that is not cached and a repeated one count once.
-    assert_eq!(forget(&[gone.hash, gone.hash, 0xdead_beef]), 1);
+    assert_eq!(forget([gone.hash, gone.hash, 0xdead_beef]), 1);
     assert_eq!(cache_len(), cache_flags.len() - 1);
     assert!(eval_cached_bin(gone.hash, "{}", TS).is_none());
     for pf in flags {

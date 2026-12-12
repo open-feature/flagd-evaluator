@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
 // samePrepared fails unless the prepared result equals EvaluateFlag's, field
@@ -181,14 +181,30 @@ func TestPreparedUsesRealFlagKey(t *testing.T) {
 	}
 }
 
-// A static or disabled flag is answered from the value: no instance is
-// checked out, so it answers while every instance is busy.
-func TestPreparedStaticWithoutInstance(t *testing.T) {
+// wasmCalls is the number of WASM calls the pool's instances have made
+// through wasmInstance.call (call it while no evaluation runs).
+func wasmCalls(e *FlagEvaluator) uint64 {
+	var n uint64
+	insts := e.pool.takeIdle()
+	for _, inst := range insts {
+		n += inst.calls
+	}
+	for _, inst := range insts {
+		e.pool.put(inst)
+	}
+	return n
+}
+
+// A static, disabled or constant-folded flag is answered from the value:
+// no WASM call.
+func TestPreparedStaticWithoutWASM(t *testing.T) {
 	const cfg = `{"metadata": {"team": "x"}, "flags": {
 	  "static": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": {"deep": [1]}, "off": {}}},
 	  "off": {"state": "DISABLED", "defaultVariant": "on", "variants": {"on": true}},
 	  "folded": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
-	    "targeting": {"if": [true, "on", "off"]}}}}`
+	    "targeting": {"if": [true, "on", "off"]}},
+	  "targeted": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+	    "targeting": {"if": [{"var": "x"}, "on", "off"]}}}}`
 	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
 	if err != nil {
 		t.Fatal(err)
@@ -198,26 +214,18 @@ func TestPreparedStaticWithoutInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	busy := e.pool.takeIdle()
-	if len(busy) != e.pool.len() {
-		t.Fatalf("%d of %d instances taken", len(busy), e.pool.len())
+	before := wasmCalls(e)
+	got := map[string]*EvaluationResult{}
+	for _, k := range []string{"static", "off", "folded"} {
+		got[k] = e.EvaluatePrepared(prepared[k], map[string]interface{}{"targetingKey": "u"})
 	}
-	done := make(chan map[string]*EvaluationResult)
-	go func() {
-		out := map[string]*EvaluationResult{}
-		for k, p := range prepared {
-			out[k] = e.EvaluatePrepared(p, map[string]interface{}{"targetingKey": "u"})
-		}
-		done <- out
-	}()
-	var got map[string]*EvaluationResult
-	select {
-	case got = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a static flag waited for an instance")
+	if n := wasmCalls(e) - before; n != 0 {
+		t.Fatalf("%d WASM calls for flags answered from the value", n)
 	}
-	for _, inst := range busy {
-		e.pool.put(inst)
+	// The counter counts: a targeting flag calls the module.
+	e.EvaluatePrepared(prepared["targeted"], map[string]interface{}{"x": true})
+	if wasmCalls(e) == before {
+		t.Fatal("no WASM call counted for a targeting flag")
 	}
 	if r := got["static"]; r.Reason != ReasonStatic || r.Variant != "on" || r.FlagMetadata["team"] != "x" {
 		t.Errorf("static: %+v", r)
@@ -318,12 +326,24 @@ func generationConfig(g, n int) string {
 // Prepare, evaluate, Forget, many times over: the compile caches hold at
 // most one generation and the instances' memory stops growing.
 func TestPreparedForgetBoundsMemory(t *testing.T) {
+	for _, compileCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compileCache=%v", compileCache), func(t *testing.T) {
+			testPreparedForgetBoundsMemory(t, compileCache)
+		})
+	}
+}
+
+func testPreparedForgetBoundsMemory(t *testing.T, compileCache bool) {
 	const n, generations = 50, 200
-	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(compileCache))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	// Stateful mode: the image holds a configuration of its own.
+	if r := e.UpdateState(generationConfig(-1, n)); !r.Success {
+		t.Fatal(r.Error)
+	}
 	ctx := map[string]interface{}{"email": "other@example.com"}
 	var prev map[string]PreparedFlag
 	var pages []uint32
@@ -337,9 +357,9 @@ func TestPreparedForgetBoundsMemory(t *testing.T) {
 				t.Fatalf("gen %d %s: %+v", g, k, r)
 			}
 		}
-		if prev != nil {
-			for _, p := range prev {
-				e.Forget(p)
+		for k, old := range prev {
+			if !old.Same(prepared[k]) {
+				e.Forget(old)
 			}
 		}
 		prev = prepared
@@ -394,5 +414,222 @@ func TestPreparedForgetStillInUse(t *testing.T) {
 	samePrepared(t, "after trim", e.EvaluatePrepared(p, ctx), want)
 	if got := e.CompileCacheLen(); got != 1 {
 		t.Fatalf("cache %d, want 1 after a full clear", got)
+	}
+}
+
+// Preparing the same configuration again gives the same values: forgetting
+// the old ones that are not Same evicts nothing, and a changed flag is not
+// Same.
+func TestPreparedSame(t *testing.T) {
+	const cfg = `{"metadata": {"team": "x"}, "flags": {
+	  "static": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false}},
+	  "a": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+	    "targeting": {"if": [{"var": "x"}, "on", "off"]}},
+	  "b": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+	    "targeting": {"if": [{"var": "y"}, "on", "off"]}}}}`
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	old, err := e.PrepareFlags(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range old {
+		e.EvaluatePrepared(p, map[string]interface{}{"x": 1, "y": 1})
+	}
+	again, err := e.PrepareFlags(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, p := range old {
+		if !p.Same(again[k]) {
+			t.Errorf("%s: not Same after preparing the same configuration", k)
+		}
+		if !again[k].Same(p) {
+			t.Errorf("%s: Same is not symmetric", k)
+		}
+		if !old[k].Same(p) {
+			t.Errorf("%s: not Same as itself", k)
+		}
+	}
+	before := e.CompileCacheLen()
+	for k, p := range old {
+		if !p.Same(again[k]) {
+			e.Forget(p)
+		}
+	}
+	for _, p := range again {
+		e.EvaluatePrepared(p, map[string]interface{}{"x": 1, "y": 1})
+	}
+	if got := e.CompileCacheLen(); got != before || before != 2 {
+		t.Fatalf("cache %d after the sync loop, want %d (2)", got, before)
+	}
+
+	// A changed rule, a changed flag-set metadata, another key.
+	changed, err := e.PrepareFlags(strings.Replace(cfg, `{"var": "y"}`, `{"var": "z"}`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed["b"].Same(old["b"]) || !changed["a"].Same(old["a"]) {
+		t.Error("changed rule: b must differ, a must not")
+	}
+	meta, err := e.PrepareFlags(strings.Replace(cfg, `"team": "x"`, `"team": "y"`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta["a"].Same(old["a"]) || meta["static"].Same(old["static"]) {
+		t.Error("changed flag-set metadata: values must differ")
+	}
+	if old["a"].Same(old["b"]) || old["a"].Same(old["static"]) || old["static"].Same(old["a"]) {
+		t.Error("different flags are Same")
+	}
+	var zero PreparedFlag
+	if !zero.IsZero() || old["a"].IsZero() || old["static"].IsZero() || !zero.Same(PreparedFlag{}) || zero.Same(old["a"]) {
+		t.Error("zero value")
+	}
+}
+
+// A small configuration is prepared on a pool instance (no loader); a large
+// one on a loader that then joins the pool, in stateful mode next to the
+// current configuration, which keeps serving from it.
+func TestPreparedLoaderAdopted(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(2), WithCompileCache(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	cfgA := generationConfig(1, 20)
+	if r := e.UpdateState(cfgA); !r.Success {
+		t.Fatal(r.Error)
+	}
+	ctx := map[string]interface{}{"email": "g1-3@example.com"}
+	want := e.EvaluateFlag("flag-3", ctx)
+	if want.Variant != "yes" {
+		t.Fatalf("%+v", want)
+	}
+
+	retired, size := e.retired.Load(), e.pool.len()
+	if _, err := e.PrepareFlags(generationConfig(2, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if e.retired.Load() != retired || e.pool.len() != size {
+		t.Fatalf("small configuration: %d retired, pool %d (was %d, %d)", e.retired.Load(), e.pool.len(), retired, size)
+	}
+
+	big := generationConfig(2, 400)
+	if len(big) <= maxPooledPrepare {
+		t.Fatalf("configuration of %d bytes is not large", len(big))
+	}
+	first := e.pool.takeIdle()
+	if len(first) != 1 {
+		t.Fatalf("%d idle instances, want 1", len(first))
+	}
+	prepared, err := e.PrepareFlags(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.pool.len() != 2 {
+		t.Fatalf("loader not adopted: pool %d", e.pool.len())
+	}
+	// With the first instance held, the evaluations run on the adopted one.
+	samePrepared(t, "cfgA on the adopted loader", e.EvaluateFlag("flag-3", ctx), want)
+	if r := e.EvaluatePrepared(prepared["flag-3"], map[string]interface{}{"email": "g2-3@example.com"}); r.Variant != "yes" {
+		t.Errorf("prepared on the adopted loader: %+v", r)
+	}
+	for _, inst := range first {
+		e.pool.put(inst)
+	}
+}
+
+// EvaluatePrepared and EvaluateFlag in parallel with PrepareFlags,
+// UpdateState and Forget (log trims and the cache limit included): every
+// result stays correct (run with -race).
+func TestPreparedConcurrent(t *testing.T) {
+	for _, compileCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compileCache=%v", compileCache), func(t *testing.T) {
+			e, err := NewFlagEvaluator(WithPoolMin(2), WithPoolMax(4), WithCompileCache(compileCache), WithCompileCacheLimit(40))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			const n = 30
+			if r := e.UpdateState(generationConfig(0, n)); !r.Success {
+				t.Fatal(r.Error)
+			}
+			stable, err := e.PrepareFlags(generationConfig(0, n))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop := make(chan struct{})
+			errs := make(chan error, 8)
+			var wg sync.WaitGroup
+			for w := 0; w < 6; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						k := fmt.Sprintf("flag-%d", (w+i)%n)
+						ctx := map[string]interface{}{"email": fmt.Sprintf("g0-%d@example.com", (w+i)%n)}
+						if r := e.EvaluatePrepared(stable[k], ctx); r.Variant != "yes" {
+							errs <- fmt.Errorf("prepared %s: %+v", k, r)
+							return
+						}
+						if r := e.EvaluateFlag(k, ctx); r.ErrorCode == "" && r.Variant != "yes" && r.Variant != "no" {
+							errs <- fmt.Errorf("evaluate %s: %+v", k, r)
+							return
+						}
+					}
+				}(w)
+			}
+			var prev map[string]PreparedFlag
+			for round := 1; round <= 40; round++ {
+				next, err := e.PrepareFlags(generationConfig(round, n))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r := e.UpdateState(generationConfig(round%3, n)); !r.Success {
+					t.Fatal(r.Error)
+				}
+				for _, p := range prev {
+					e.Forget(p)
+				}
+				e.Forget(stable["flag-1"]) // still in use: compiles again
+				if round%10 == 0 {
+					e.forgets.add(make([]uint64, maxForgetLog+1)) // trim the log
+				}
+				prev = next
+			}
+			close(stop)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Forget after Close does nothing.
+func TestPreparedForgetAfterClose(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := e.PrepareFlags(generationConfig(0, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	epoch := e.forgets.epoch.Load()
+	e.Forget(prepared["flag-0"], prepared["flag-1"])
+	if e.forgets.epoch.Load() != epoch {
+		t.Fatal("Forget after Close logged hashes")
 	}
 }

@@ -181,31 +181,45 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 	if err != nil {
 		return err
 	}
-	return e.evaluateCachedBin(ctx, inst, entry, contextPtr, contextLen, out)
+	_, err = e.evaluateCachedBin(ctx, inst, entry, contextPtr, contextLen, out)
+	return err
 }
 
 // evaluateCachedBin evaluates with binary results: eval_cached_bin, then
-// eval_compile_bin on a miss.
-func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) error {
+// eval_compile_bin on a miss. compiled reports whether the cache gained the
+// flag.
+func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstance, entry cacheEntry, contextPtr, contextLen uint32, out *EvaluationResult) (compiled bool, err error) {
 	now := nowSeconds()
 	code, err := inst.call(ctx, inst.evalCachedBinFn, entry.hash, uint64(contextPtr), uint64(contextLen), now)
 	if err != nil {
-		return fmt.Errorf("eval_cached_bin call failed: %w", err)
+		return false, fmt.Errorf("eval_cached_bin call failed: %w", err)
 	}
 	if uint32(code) == binCacheMiss {
 		flagPtr, flagLen, err := inst.write(ctx, entry.payload)
 		if err != nil {
-			return fmt.Errorf("failed to write flag payload: %w", err)
+			return false, fmt.Errorf("failed to write flag payload: %w", err)
 		}
 		code, err = inst.call(ctx, inst.evalCompileBinFn, entry.hash, uint64(flagPtr), uint64(flagLen), uint64(contextPtr), uint64(contextLen), now)
 		_, _ = inst.call(ctx, inst.deallocFn, uint64(flagPtr), uint64(flagLen))
 		if err != nil {
-			return fmt.Errorf("eval_compile_bin call failed: %w", err)
+			return false, fmt.Errorf("eval_compile_bin call failed: %w", err)
 		}
-		inst.cacheLen++
+		compiled = true
+		if (uint32(code)>>binErrorShift)&binFieldMask != 0 {
+			// An error result: the payload may not have compiled (nothing
+			// cached). Rare; ask the module rather than guess.
+			n, err := inst.call(ctx, inst.cacheLenFn)
+			if err != nil {
+				return false, fmt.Errorf("cache_len call failed: %w", err)
+			}
+			compiled = int(uint32(n)) > inst.cacheLen
+			inst.cacheLen = int(uint32(n))
+		} else {
+			inst.cacheLen++
+		}
 	}
 	decodeBinaryOrError(ctx, inst, uint32(code), entry.bin, out)
-	return nil
+	return compiled, nil
 }
 
 // tidyCache gets an instance's compile cache ready for one more flag: it
@@ -214,38 +228,55 @@ func (e *FlagEvaluator) evaluateCachedBin(ctx context.Context, inst *wasmInstanc
 // logged since the instance last looked.
 func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance, clear bool) error {
 	if clear || (e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit) {
-		epoch := e.forgets.epoch.Load() // the cleared cache holds nothing older
-		if _, err := inst.call(ctx, inst.clearCacheFn); err != nil {
-			return fmt.Errorf("clear_cache call failed: %w", err)
-		}
-		inst.cacheLen = 0
-		inst.forgotEpoch = epoch
-		return nil
+		return e.clearCache(ctx, inst)
 	}
 	if inst.forgotEpoch == e.forgets.epoch.Load() {
 		return nil
 	}
 	hashes, epoch, all := e.forgets.since(inst.forgotEpoch)
-	if all {
-		// The log no longer reaches back to this instance: drop everything.
-		return e.tidyCache(ctx, inst, true)
+	if all || len(hashes) > inst.cacheLen {
+		// The log no longer reaches back to this instance, or it holds more
+		// hashes than the cache has flags: dropping everything is cheaper.
+		return e.clearCache(ctx, inst)
 	}
-	if len(hashes) > 0 && inst.cacheLen > 0 {
-		buf := make([]byte, 8*len(hashes))
-		for i, h := range hashes {
-			binary.LittleEndian.PutUint64(buf[8*i:], h)
+	if inst.cacheLen > 0 {
+		// Through the context buffer, in chunks: no allocation in the
+		// instance, so catching up never grows its memory.
+		const chunk = maxContextSize / 8
+		buf := make([]byte, 8*min(len(hashes), chunk))
+		for len(hashes) > 0 {
+			n := min(len(hashes), chunk)
+			for i, h := range hashes[:n] {
+				binary.LittleEndian.PutUint64(buf[8*i:], h)
+			}
+			hashes = hashes[n:]
+			ptr, length, err := inst.writeContext(buf[:8*n])
+			if err != nil {
+				return err
+			}
+			dropped, err := inst.call(ctx, inst.forgetCachedFn, uint64(ptr), uint64(length))
+			if err != nil {
+				return fmt.Errorf("forget_cached call failed: %w", err)
+			}
+			// Forget is for prepared flags; an UpdateState flag with the same
+			// payload may be dropped too (it compiles again).
+			d := int(uint32(dropped))
+			inst.cacheLen = max(0, inst.cacheLen-d)
+			inst.preparedLen = max(0, min(inst.preparedLen-d, inst.cacheLen))
 		}
-		ptr, n, err := inst.write(ctx, buf)
-		if err != nil {
-			return fmt.Errorf("failed to write forgotten hashes: %w", err)
-		}
-		dropped, err := inst.call(ctx, inst.forgetCachedFn, uint64(ptr), uint64(n))
-		_, _ = inst.call(ctx, inst.deallocFn, uint64(ptr), uint64(n))
-		if err != nil {
-			return fmt.Errorf("forget_cached call failed: %w", err)
-		}
-		inst.cacheLen = max(0, inst.cacheLen-int(uint32(dropped)))
 	}
+	inst.forgotEpoch = epoch
+	return nil
+}
+
+// clearCache drops an instance's whole compile cache.
+func (e *FlagEvaluator) clearCache(ctx context.Context, inst *wasmInstance) error {
+	epoch := e.forgets.epoch.Load() // the cleared cache holds nothing older
+	if _, err := inst.call(ctx, inst.clearCacheFn); err != nil {
+		return fmt.Errorf("clear_cache call failed: %w", err)
+	}
+	inst.cacheLen = 0
+	inst.preparedLen = 0
 	inst.forgotEpoch = epoch
 	return nil
 }

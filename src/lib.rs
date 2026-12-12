@@ -536,13 +536,13 @@ pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
     // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr,
     // and the pointer is not null.
     let bytes = unsafe { std::slice::from_raw_parts(hashes_ptr, hashes_len as usize) };
-    let hashes: Vec<u64> = bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|c| u64::from_le_bytes(*c))
-        .collect();
-    compile_cache::forget(&hashes) as u32
+    compile_cache::forget(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c)),
+    ) as u32
 }
 
 /// Number of flags cached in this instance.
@@ -2239,6 +2239,39 @@ mod adversarial_wasm_tests {
             error.contains("exceeds") || error.contains("size"),
             "Error should describe size limit: {error}"
         );
+    }
+
+    /// `forget_cached` reads little-endian u64 hashes, ignores trailing bytes
+    /// short of a hash, and does nothing for a null pointer or a length under 8.
+    #[test]
+    fn test_forget_cached_export() {
+        let config = r#"{"flags": {
+            "a": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                  "targeting": {"if": [{"var": "x"}, "on", "off"]}},
+            "b": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                  "targeting": {"if": [{"var": "y"}, "on", "off"]}}}}"#;
+        let flags = compile_cache::prepare_flags(config, ValidationMode::Strict)
+            .cache_flags
+            .expect("prepared");
+        compile_cache::clear_cache();
+        for pf in flags.values() {
+            compile_cache::eval_compile_bin(pf.hash, &pf.payload, "{}", 0);
+        }
+        assert_eq!(compile_cache::cache_len(), 2);
+
+        assert_eq!(forget_cached(std::ptr::null(), 0), 0);
+        let a = flags["a"].hash.to_le_bytes();
+        assert_eq!(forget_cached(a.as_ptr(), 7), 0, "under 8 bytes");
+        assert_eq!(compile_cache::cache_len(), 2);
+
+        // Hash a, then 5 trailing bytes that are not a whole hash.
+        let mut bytes = a.to_vec();
+        bytes.extend_from_slice(&flags["b"].hash.to_le_bytes()[..5]);
+        assert_eq!(forget_cached(bytes.as_ptr(), bytes.len() as u32), 1);
+        assert_eq!(compile_cache::cache_len(), 1);
+        assert!(compile_cache::eval_cached_bin(flags["a"].hash, "{}", 0).is_none());
+        assert!(compile_cache::eval_cached_bin(flags["b"].hash, "{}", 0).is_some());
+        compile_cache::clear_cache();
     }
 
     /// Verifies that `prepare_flags` applies the same `MAX_CONFIG_BYTES` check as

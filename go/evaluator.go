@@ -45,8 +45,11 @@ type wasmInstance struct {
 	forgetCachedFn api.Function
 	cacheLenFn     api.Function
 	cacheGen       uint64 // UpdateState generation the cache holds (compile-cache mode)
-	cacheLen       int    // flags compiled into the cache (an upper bound after a forget)
+	cacheLen       int    // flags in the cache (an upper bound after a forget)
+	preparedLen    int    // of those, compiled for prepared flags (see compiledFlagAllowance)
 	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
+
+	calls uint64 // WASM calls made through call (tests: no-WASM-call checks)
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.

@@ -79,6 +79,8 @@ func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag
 func (e *FlagEvaluator) EvaluatePrepared(p PreparedFlag, ctx map[string]interface{}) *EvaluationResult
 func (e *FlagEvaluator) Forget(flags ...PreparedFlag)
 func (p PreparedFlag) Key() string
+func (p PreparedFlag) Same(q PreparedFlag) bool
+func (p PreparedFlag) IsZero() bool
 ```
 
 `FlagEvaluator` is safe for concurrent use. `EvaluateFlag` is the untyped evaluation: its
@@ -242,13 +244,19 @@ uses the evaluator as its rule engine only. It prepares the flags it received an
 prepared, err := e.PrepareFlags(flagSetJSON) // {"flags": {...}, "metadata": {...}}, real keys
 // store prepared[key] with the host's record for key …
 res := e.EvaluatePrepared(record.prepared, evalCtx)
-// when a sync replaces or removes flags:
-e.Forget(replaced...)
+// when a sync prepares the flag set again: forget only what changed or went away
+for key, old := range previous {
+	if next, ok := current[key]; !ok || !old.Same(next) {
+		e.Forget(old)
+	}
+}
 ```
 
 - **Values, not handles.** A `PreparedFlag` is an immutable value with unexported contents. The
   evaluator keeps no table of them, so there is nothing to free. It stays valid across
-  `UpdateState`, other `PrepareFlags` calls and `Forget`.
+  `UpdateState`, other `PrepareFlags` calls and `Forget`. It isn't comparable with `==`: `Same`
+  says whether two values are the same flag definition (same compiled entry), and `IsZero`
+  whether a record holds one.
 - **Real keys.** Each flag is prepared under its key in the configuration. `$flagd.flagKey` and
   the default `fractional` bucketing seed are that key's, so prepare each flag set under its
   own keys rather than under composite ones. `EvaluatePrepared` gives what `EvaluateFlag` gives
@@ -256,11 +264,18 @@ e.Forget(replaced...)
 - **Fast path.** Static, disabled and context-independent flags are answered from the value
   without a pool instance. A targeting flag sends only the context keys its rule reads, then
   evaluates from the instance's compile cache, compiling from the value on a miss.
-- **Incremental.** Prepare only the flags that changed. Unchanged values keep their compiled
-  entries. `PrepareFlags` changes nothing in the evaluator's own configuration.
-- **Eviction.** `Forget` drops the compiled entries of values the host no longer uses. Each
-  instance applies it on its next use, so `Forget` never waits. Forgetting a value that is still
-  in use is safe: it compiles again. `WithCompileCacheLimit` still bounds every cache.
+- **Incremental.** Preparing a flag set again gives unchanged flags a `Same` value, which keeps
+  its compiled entry. A small configuration (up to 64 KiB) is prepared on a pool instance, so a
+  call costs about its own size (~60 µs for one flag); a larger one gets a fresh loader instance
+  (~10 ms more). `PrepareFlags` changes nothing in the evaluator's own configuration.
+- **Eviction.** `Forget` drops the compiled entries of values the host no longer uses. Forget
+  only the old values that aren't `Same` as their replacement: forgetting an unchanged one evicts
+  the entry its replacement uses. Each instance applies `Forget` on its next use, so it never
+  waits. Forgetting a value that is still in use is safe: it compiles again.
+  `WithCompileCacheLimit` still bounds every cache. After `Close`, `Forget` does nothing.
+- **Errors.** `EvaluatePrepared` results have `EvaluateFlag`'s shape, except that errors not
+  from the flag (context, trap, zero value, closed) carry no metadata. Add the flag-set metadata
+  on the host if your protocol needs it.
 
 ## Using with the Go flagd provider (experimental)
 

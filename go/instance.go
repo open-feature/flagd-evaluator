@@ -17,15 +17,16 @@ const wasmPageSize = 65536
 // only way to give it back).
 const recycleFactor = 2
 
-// compiledFlagAllowance is the memory an instance may grow by per flag in its
-// compile cache before it is recycled: prepared flags (PrepareFlags) are not
-// in the generation's recycle reference, so an instance holding many of them
-// would otherwise be retired, and its cache lost, on every return. A
-// compiled flag takes ~1.5 KiB (1,000 simple targeting flags grow an
-// instance by ~22 pages); the allowance leaves room for larger rules. After
-// a Forget the cache shrinks but the memory does not: the instance is then
-// recycled, which gives the memory back.
-const compiledFlagAllowance = 8 << 10
+// compiledFlagAllowance is the memory an instance may grow by per prepared
+// flag (PrepareFlags) in its compile cache before it is recycled. Prepared
+// flags are not in the generation's recycle reference (UpdateState's flags
+// are: in compile-cache mode it is at least what prepare_flags needed), so
+// an instance holding many of them would otherwise be retired, and its
+// cache lost, on every return. A compiled flag takes ~1.5 KiB (1,000 simple
+// targeting flags grow an instance by ~22 pages); the allowance leaves room
+// for larger rules. After a Forget the cache shrinks but the memory does
+// not: the instance is then recycled, which gives the memory back.
+const compiledFlagAllowance = 4 << 10
 
 // image is the memory snapshot instances of a generation are spawned from:
 // the linear memory of an idle instance right after a successful
@@ -194,6 +195,6 @@ func (s evaluatorSource) reusable(inst *wasmInstance) bool {
 	if inst.trapped || inst.image != snap.image {
 		return false
 	}
-	limit := recycleFactor*wasmPageSize*uint64(snap.recyclePages) + compiledFlagAllowance*uint64(max(0, inst.cacheLen))
+	limit := recycleFactor*wasmPageSize*uint64(snap.recyclePages) + compiledFlagAllowance*uint64(max(0, inst.preparedLen))
 	return uint64(inst.module.Memory().Size()) <= limit
 }

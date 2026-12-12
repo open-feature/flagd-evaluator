@@ -254,9 +254,10 @@ context keys) that the host keeps with its flag record. The evaluator keeps no t
 Static, disabled and context-independent flags are answered from the value without WASM; a
 targeting flag is evaluated by hash, compiled from the value's payload on a miss. The payload
 holds the flag key, so `$flagd.flagKey` and the default `fractional` seed are the real key's.
-The host evicts entries it no longer references with `Forget`, which logs the hashes; each
-instance applies the log with `forget_cached` on its next use (an instance too far behind the
-bounded log clears its cache instead).
+The host evicts entries it no longer references with `Forget` (only old values that aren't `Same`
+as their replacement), which logs the hashes. Each instance applies the log on its next use:
+`forget_cached` through its context buffer, so catching up allocates nothing in the instance, or
+`clear_cache` when it is behind the bounded log or the backlog is larger than its cache.
 
 `eval_cached_bin(hash, ctx)` and `eval_compile_bin(hash, payload, ctx)` return the same code
 layout and use the same message export. `eval_cached_bin` returns `CACHE_MISS` when `hash` isn't

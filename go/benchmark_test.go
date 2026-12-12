@@ -889,3 +889,51 @@ func generateFlagConfigWithVariant(n, changedIdx int, variant string) string {
 	buf = append(buf, `}}`...)
 	return string(buf)
 }
+
+// BenchmarkPrepareFlagsOne measures the fixed cost of a PrepareFlags call:
+// a one-flag configuration, as a host preparing one changed flag sends.
+func BenchmarkPrepareFlagsOne(b *testing.B) {
+	for _, compileCache := range []bool{true, false} {
+		b.Run(fmt.Sprintf("compileCache=%v", compileCache), func(b *testing.B) {
+			e, err := NewFlagEvaluator(WithCompileCache(compileCache))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer e.Close()
+			cfg := generationConfig(0, 1)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := e.PrepareFlags(cfg); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkEvaluatePrepared measures EvaluatePrepared on a targeting flag
+// and on a static one (answered from the value).
+func BenchmarkEvaluatePrepared(b *testing.B) {
+	e, err := NewFlagEvaluator()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+	prepared, err := e.PrepareFlags(`{"flags": {
+	  "static": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false}},
+	  "targeted": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+	    "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "on", "off"]}}}}`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, key := range []string{"static", "targeted"} {
+		b.Run(key, func(b *testing.B) {
+			p := prepared[key]
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				e.EvaluatePrepared(p, smallCtx)
+			}
+		})
+	}
+}
