@@ -216,7 +216,10 @@ class EvaluatorPoolTest {
             assertThat(evaluator.generationPages()).as("spawn still starts from the setup memory").isEqualTo(setup);
             int reference = evaluator.recyclePages();
             assertThat(reference).as("reference = pages prepare_flags needed").isGreaterThan(setup);
-            assertThat(evaluator.getPoolSize()).as("the loader is kept").isEqualTo(1);
+            // The loader held only what prepare_flags needed, with an empty compile cache: it is
+            // retired and a fresh instance takes its place (#277).
+            assertThat(reference).isGreaterThan(2 * setup + FlagEvaluator.VALIDATION_ALLOWANCE_PAGES);
+            assertThat(evaluator.getPoolSize()).as("the loader is replaced").isEqualTo(1);
 
             // 1.5x the setup memory, and past 2x the setup memory but within 2x the reference: kept.
             evaluator.growOneInstance(setup * 3 / 2);
@@ -225,8 +228,9 @@ class EvaluatorPoolTest {
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
             assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
 
-            // Past 2x the reference: recycled on return and replaced at once.
-            evaluator.growOneInstance(2 * reference + 1);
+            // Past 2x the reference plus the validation allowance: recycled on return and
+            // replaced at once.
+            evaluator.growOneInstance(2 * reference + FlagEvaluator.VALIDATION_ALLOWANCE_PAGES + 1);
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
             assertThat(evaluator.freeInstances()).isEqualTo(1);
             assertThat(evaluator.evaluateFlag(String.class, "flag-7", "{\"k\":\"v7\"}").getValue()).isEqualTo("B");
