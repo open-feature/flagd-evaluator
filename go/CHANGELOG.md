@@ -1,0 +1,98 @@
+# Changelog
+
+## [0.2.0](https://github.com/open-feature/flagd-evaluator/compare/go/v0.1.0...go/v0.2.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **go:** EvaluateBool, EvaluateString, EvaluateInt and EvaluateFloat are removed. Use ResolveBooleanValue, ResolveStringValue, ResolveIntValue or ResolveFloatValue and apply the default value when they return an error or no variant.
+* UpdateStateResult no longer has PreEvaluated, RequiredContextKeys, FlagIndices or FlagSetMetadata. GetFlagSetMetadata is removed; use FlagSetMetadata, which strips $-prefixed keys and returns an empty map instead of nil.
+* **core:** evaluate_int no longer truncates floats; non-integral or out-of-range values return TYPE_MISMATCH. The Rust API and Python native reject configs over 100 MB (success: false) and evaluate contexts over 1 MB to INVALID_CONTEXT.
+* **core:** disabled flags no longer report errorCode FLAG_NOT_FOUND or an error message; the Rust API returns FLAG_NOT_FOUND instead of GENERAL without a configuration; an oversized context is INVALID_CONTEXT instead of PARSE_ERROR, carried as the new binary error code 5.
+* the contract the bindings are to implement removes the bare-value typed methods, slims the update result to {success, error, changedFlags}, strips `$` keys from the metadata getter, reports disabled flags without an error code, reports no loaded configuration as FLAG_NOT_FOUND, reports an oversized or unserializable context as INVALID_CONTEXT, and turns thrown errors into ERROR results or success:false. The code changes land in #250-#258.
+* the WASM module no longer exports evaluate, evaluate_reusable, evaluate_by_index, eval_cached, eval_compile, wasm_alloc and wasm_dealloc. Hosts use evaluate_by_index_bin, variant_table and binary_result_message (and eval_cached_bin and eval_compile_bin in compile-cache mode); see ARCHITECTURE.md. The JS binaryResult option and the Python binary_result keyword are removed (as are the internal .NET UseBinaryResult, Java binaryResult and Go withJSONResultsOnly switches), and the wrappers reject a module without the binary exports.
+* **core:** rules that relied on sem_ver, starts_with or ends_with returning false (or failing with PARSE_ERROR) for invalid input now get null. As a whole rule, null resolves the default variant with reason DEFAULT instead of a "false" variant or PARSE_ERROR.
+* **core:** the non-spec operators upper, lower, trim, split, length, now and preserve are no longer available. sem_ver with a missing var returns false instead of an error. With duplicate context keys the first one wins.
+* **fractional:** fractional bucket assignments change for effectively all users (re-bucketing), matching flagd#2011; update all flagd components together to keep assignments consistent across runtimes. Shorthand fractional rules no longer bucket a missing or empty targetingKey (previously treated as ""); they fall back to the default variant.
+
+### Features
+
+* core reports FALLBACK and ERROR/FLAG_NOT_FOUND; wrappers report DEFAULT ([#157](https://github.com/open-feature/flagd-evaluator/issues/157)) ([11a8d57](https://github.com/open-feature/flagd-evaluator/commit/11a8d57e952f30c7a3a6be7347d87e351b0f4b25))
+* **core:** datalogic-rs 5.9.0, host-held flag state with compile cache, smaller WASM ([#106](https://github.com/open-feature/flagd-evaluator/issues/106)) ([8446dde](https://github.com/open-feature/flagd-evaluator/commit/8446dde0be2be115f64bdccf5d2ac58ec1a3ebd4))
+* expose flag-set metadata in UpdateStateResponse across all providers ([#16](https://github.com/open-feature/flagd-evaluator/issues/16)) ([4eab93d](https://github.com/open-feature/flagd-evaluator/commit/4eab93d1dad1ec2f51516d2b26145c96bce700be))
+* **go:** elastic instance pool with snapshot spawn, replace on update and recovery ([#164](https://github.com/open-feature/flagd-evaluator/issues/164)) ([8e34bde](https://github.com/open-feature/flagd-evaluator/commit/8e34bdea45358e665ec24c9215a31a8e9c2e2072))
+* **go:** implement the flagd-api Evaluator on FlagEvaluator ([#132](https://github.com/open-feature/flagd-evaluator/issues/132)) ([824d2dd](https://github.com/open-feature/flagd-evaluator/commit/824d2dd4f76066483d0822ca3ec1c803d075bb92))
+* **go:** prepared-flag values for hosts with their own store ([#284](https://github.com/open-feature/flagd-evaluator/issues/284)) ([ba82d81](https://github.com/open-feature/flagd-evaluator/commit/ba82d818f9b3a3515ede6b16fade6b3dd36cad69))
+* make compile-cache mode the default in Go, Java and .NET ([#177](https://github.com/open-feature/flagd-evaluator/issues/177)) ([658bf32](https://github.com/open-feature/flagd-evaluator/commit/658bf32d94b7fc09009ab2cba89b6e6ec4ff138f))
+* support the resolve operator ([#172](https://github.com/open-feature/flagd-evaluator/issues/172)) ([b1ded22](https://github.com/open-feature/flagd-evaluator/commit/b1ded22f1a71dace894852b3e06a8b3c4b5946d4))
+* **wasm:** binary evaluation result export and JS adoption ([#138](https://github.com/open-feature/flagd-evaluator/issues/138)) ([f404416](https://github.com/open-feature/flagd-evaluator/commit/f404416b24179ead7137a52a1157a9d7907193fb))
+
+
+### Bug Fixes
+
+* **core:** conform to the flagd spec and testbed v3.11.0, make Gherkin failures fail ([#122](https://github.com/open-feature/flagd-evaluator/issues/122)) ([8e91b98](https://github.com/open-feature/flagd-evaluator/commit/8e91b98e5d73553fe9f4c85e3d223a3785f431ef))
+* **core:** disabled flags carry no error code; FLAG_NOT_FOUND without config; INVALID_CONTEXT for oversized context ([#262](https://github.com/open-feature/flagd-evaluator/issues/262)) ([2848f95](https://github.com/open-feature/flagd-evaluator/commit/2848f95ddc95cc0a50ff03d97675f5ebd0711ec7))
+* **core:** enforce the config size limit in prepare_flags and eval_compile_bin ([#201](https://github.com/open-feature/flagd-evaluator/issues/201)) ([9aa20e9](https://github.com/open-feature/flagd-evaluator/commit/9aa20e9ed8b762f3d85fc1cb07602bff544aab14))
+* **core:** lossless integer coercion and size limits in the Rust API ([#264](https://github.com/open-feature/flagd-evaluator/issues/264)) ([deb47b0](https://github.com/open-feature/flagd-evaluator/commit/deb47b01d60198c5e939631a5c67a95757dfce76))
+* **core:** make WASM panic handling match panic = "abort" ([#196](https://github.com/open-feature/flagd-evaluator/issues/196)) ([cea55a1](https://github.com/open-feature/flagd-evaluator/commit/cea55a13ed07d6a0779c927003a24e7170b547c3))
+* **fractional:** hash a deterministic CBOR encoding of the bucketing input ([#97](https://github.com/open-feature/flagd-evaluator/issues/97)) ([0496fe2](https://github.com/open-feature/flagd-evaluator/commit/0496fe244b8f5892e41de5f83814a1f3b329d4e0))
+* **go,dotnet:** return fresh results for pre-evaluated flags ([#204](https://github.com/open-feature/flagd-evaluator/issues/204)) ([7fe8738](https://github.com/open-feature/flagd-evaluator/commit/7fe87383e7e28912af71f0a79c2c41540fc25f53))
+* **go:** default the pool maximum to GOMAXPROCS ([#179](https://github.com/open-feature/flagd-evaluator/issues/179)) ([42c7a8f](https://github.com/open-feature/flagd-evaluator/commit/42c7a8f33014adf57023271503a8f6f273dfe8e6))
+* **go:** escape context keys and answer unknown flags on the host ([#149](https://github.com/open-feature/flagd-evaluator/issues/149)) ([09d3a26](https://github.com/open-feature/flagd-evaluator/commit/09d3a265818f327c5e92020327d5f548d0944370))
+* **go:** make TestP99LatencyStabilityConcurrent reliable in CI ([#12](https://github.com/open-feature/flagd-evaluator/issues/12)) ([44fdd89](https://github.com/open-feature/flagd-evaluator/commit/44fdd89aadff0e30efcd1ffedabe8ad01c506e60))
+* **go:** remove WithEvaluationTimeout ([#171](https://github.com/open-feature/flagd-evaluator/issues/171)) ([832dcc6](https://github.com/open-feature/flagd-evaluator/commit/832dcc6237e3568d93b11c32c8d81b85b9c5ba6e)), closes [#167](https://github.com/open-feature/flagd-evaluator/issues/167)
+* **go:** retire old-generation instances a racing update left in the pool ([#231](https://github.com/open-feature/flagd-evaluator/issues/231)) ([a0376bf](https://github.com/open-feature/flagd-evaluator/commit/a0376bf6eaee8749d1b07ec05eebf784c09e3d51))
+* **pool:** refill to poolMin when an instance is retired ([#176](https://github.com/open-feature/flagd-evaluator/issues/176)) ([efe2ae6](https://github.com/open-feature/flagd-evaluator/commit/efe2ae60e40f93c89fd320be9ea8aabc545c0641))
+* return a status code from set_validation_mode ([#174](https://github.com/open-feature/flagd-evaluator/issues/174)) ([0ab2906](https://github.com/open-feature/flagd-evaluator/commit/0ab2906351b4df7739157c118fd4de39ef3c2ec4)), closes [#168](https://github.com/open-feature/flagd-evaluator/issues/168)
+* **validation:** sync targeting schema with upstream flagd-schemas ([#230](https://github.com/open-feature/flagd-evaluator/issues/230)) ([c7dcdc8](https://github.com/open-feature/flagd-evaluator/commit/c7dcdc86cf323876449c10f57b88b2102aa4fc46)), closes [#228](https://github.com/open-feature/flagd-evaluator/issues/228)
+* **wrappers:** add config size guard before alloc() in all language wrappers ([824d1ee](https://github.com/open-feature/flagd-evaluator/commit/824d1eead94e1bf15cdc0bcb514262348b971fbc))
+
+
+### Performance Improvements
+
+* **core:** evaluate the binary result without building EvaluationResult ([#151](https://github.com/open-feature/flagd-evaluator/issues/151)) ([4405597](https://github.com/open-feature/flagd-evaluator/commit/4405597928f2330fee1c3f455531968ff5967876))
+* filter context to required keys in the native Rust API ([#101](https://github.com/open-feature/flagd-evaluator/issues/101)) ([c9bd2a9](https://github.com/open-feature/flagd-evaluator/commit/c9bd2a9d2175b4264d62781a84fab85146e3ecd6))
+* **go:** keep WASM instances cache-hot in the pool ([#152](https://github.com/open-feature/flagd-evaluator/issues/152)) ([6a60ced](https://github.com/open-feature/flagd-evaluator/commit/6a60cede8569d1de77e75eae1dce2c459baae60b))
+* **go:** remove per-call allocations at the WASM boundary ([#142](https://github.com/open-feature/flagd-evaluator/issues/142)) ([0f98eb0](https://github.com/open-feature/flagd-evaluator/commit/0f98eb0b0756099dcf4f76bbb1134c771e6971e7))
+* **go:** use the binary evaluation result ([#144](https://github.com/open-feature/flagd-evaluator/issues/144)) ([df76ca9](https://github.com/open-feature/flagd-evaluator/commit/df76ca98147de94b7bde735d1374b3dd635de65c))
+* inject $flagd in the core instead of the context JSON ([#153](https://github.com/open-feature/flagd-evaluator/issues/153)) ([5779eca](https://github.com/open-feature/flagd-evaluator/commit/5779ecab772ee6ed9e3f4a955b949aac682e6fbf))
+
+
+### Documentation
+
+* add the wrapper API contract to ARCHITECTURE.md ([#260](https://github.com/open-feature/flagd-evaluator/issues/260)) ([e8b2f62](https://github.com/open-feature/flagd-evaluator/commit/e8b2f62a3ae9ca1c54cafaea6f5eea8f847ad4d9))
+* bring the documentation up to date with the current design ([#154](https://github.com/open-feature/flagd-evaluator/issues/154)) ([a8b3e0f](https://github.com/open-feature/flagd-evaluator/commit/a8b3e0f438544c18b7e5bfb2162b4266d235a81f))
+* document pool min = max for steady high-concurrency workloads ([#182](https://github.com/open-feature/flagd-evaluator/issues/182)) ([1451240](https://github.com/open-feature/flagd-evaluator/commit/14512404c72da7c4fa6c11d2a8e27e536a14132f))
+
+
+### Miscellaneous
+
+* **deps:** update go dependencies ([#87](https://github.com/open-feature/flagd-evaluator/issues/87)) ([459342f](https://github.com/open-feature/flagd-evaluator/commit/459342ff571e83c4e7b6438dc5c075c9c8f37c59))
+* **deps:** update rust dependencies and rebuild wasm ([#86](https://github.com/open-feature/flagd-evaluator/issues/86)) ([5afdf14](https://github.com/open-feature/flagd-evaluator/commit/5afdf141aefbd26572f6802e8afac07ec9c4937a))
+* remove orphaned examples, proto and IDE files, and fix contradictory .gitignore rules ([#195](https://github.com/open-feature/flagd-evaluator/issues/195)) ([95621a8](https://github.com/open-feature/flagd-evaluator/commit/95621a816d5f85fe1a782aa7a528337414514ab0))
+
+
+### Code Refactoring
+
+* **core:** remove dead code and trim the public Rust API ([#214](https://github.com/open-feature/flagd-evaluator/issues/214)) ([f689926](https://github.com/open-feature/flagd-evaluator/commit/f689926c94eac67890342719eefd740df93af5d0))
+* **go:** one typed family and result-only errors ([#271](https://github.com/open-feature/flagd-evaluator/issues/271)) ([f662eb9](https://github.com/open-feature/flagd-evaluator/commit/f662eb9e7ced48cb9a84e0c8cc18a017e931cb8a))
+* **go:** unexport spike diagnostics, fail on bad payloads, fix make targets ([#221](https://github.com/open-feature/flagd-evaluator/issues/221)) ([c83491a](https://github.com/open-feature/flagd-evaluator/commit/c83491a4692f666c5c086c1dc3583894f255700c))
+* remove the JSON evaluation exports ([#150](https://github.com/open-feature/flagd-evaluator/issues/150)) ([1346b8b](https://github.com/open-feature/flagd-evaluator/commit/1346b8b3860e69a565059029cc55edb50452e9f8))
+* slim the update result and the flag-set metadata getter in all bindings ([#265](https://github.com/open-feature/flagd-evaluator/issues/265)) ([d705e92](https://github.com/open-feature/flagd-evaluator/commit/d705e9253da4ac21fe181b7bfece299080a7d8b5))
+
+
+### Tests
+
+* **go:** run flagd's api-testkit against FlagEvaluator ([#158](https://github.com/open-feature/flagd-evaluator/issues/158)) ([2f946e3](https://github.com/open-feature/flagd-evaluator/commit/2f946e352cec3aee34e3b77858356d06c3a10f27))
+* unified cross-language benchmarks against published flagd-core libraries ([#100](https://github.com/open-feature/flagd-evaluator/issues/100)) ([e8c9481](https://github.com/open-feature/flagd-evaluator/commit/e8c9481da976b2e95820725e2c500110386508a8))
+* update the flagd-testbed submodule to v4.0.0-beta.3 ([#161](https://github.com/open-feature/flagd-evaluator/issues/161)) ([cb64ec7](https://github.com/open-feature/flagd-evaluator/commit/cb64ec7c59fad90ce7dafd942cf9c82fe65e2fb3))
+
+
+### Continuous Integration
+
+* **go:** widen race coverage, enforce gofmt, build benchmarks/go ([#244](https://github.com/open-feature/flagd-evaluator/issues/244)) ([8d2ff91](https://github.com/open-feature/flagd-evaluator/commit/8d2ff91814d1eee064e2c35bcb2d13451c38e3f2))
+
+
+### Build System
+
+* remap local paths out of the WASM for reproducible builds ([#123](https://github.com/open-feature/flagd-evaluator/issues/123)) ([b5d27bb](https://github.com/open-feature/flagd-evaluator/commit/b5d27bb70def881b016c51a7331071d71ee284ab))
