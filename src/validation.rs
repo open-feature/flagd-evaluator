@@ -209,6 +209,16 @@ fn validate_with_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
 /// assert!(result.is_ok());
 /// ```
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
+    // Valid configurations are checked flag by flag; anything else is
+    // validated as one document below, which also reports the errors.
+    if validate_flag_by_flag(json_str).is_some() {
+        return Ok(());
+    }
+    validate_document(json_str)
+}
+
+/// Validates the configuration as one document.
+fn validate_document(json_str: &str) -> Result<(), ValidationResult> {
     // First, try to parse the JSON
     let config: Value = match serde_json::from_str(json_str) {
         Ok(v) => v,
@@ -228,9 +238,111 @@ pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     validate_with_schema(&config).map_err(ValidationResult::failure)
 }
 
+/// Validates a configuration with `flags` as an object flag by flag, so the
+/// document is never materialised as one `serde_json::Value` (~20x the size
+/// of the JSON text, the high-water mark of a load; #277).
+///
+/// The `flagsMap` schema constrains each property on its own (pattern and
+/// `additionalProperties`), so the document is valid exactly when the
+/// document without its flags (`"flags": {}`) is valid and every
+/// `{"flags": {key: flag}}` is. `Some(())` when valid; `None` when the
+/// configuration is invalid or not of this shape (e.g. `flags` as an array):
+/// the caller then validates the whole document, for the same errors.
+fn validate_flag_by_flag(json_str: &str) -> Option<()> {
+    use serde_json::value::RawValue;
+    use serde_json::Map;
+    use std::collections::BTreeMap;
+
+    get_compiled_schema().ok()?;
+    if !json_str.trim_start().starts_with('{') {
+        return None;
+    }
+    // Duplicate keys: the last one wins, as in a `serde_json::Value`.
+    let mut top: BTreeMap<String, &RawValue> = serde_json::from_str(json_str).ok()?;
+    let flags = top.remove("flags")?;
+    if !flags.get().trim_start().starts_with('{') {
+        return None;
+    }
+    let mut skeleton = Map::new();
+    for (key, raw) in top {
+        skeleton.insert(key, serde_json::from_str(raw.get()).ok()?);
+    }
+    skeleton.insert("flags".into(), Value::Object(Map::new()));
+    validate_with_schema(&Value::Object(skeleton)).ok()?;
+
+    let flags: BTreeMap<String, &RawValue> = serde_json::from_str(flags.get()).ok()?;
+    for (key, raw) in flags {
+        let mut one = Map::new();
+        one.insert(key, serde_json::from_str(raw.get()).ok()?);
+        let mut doc = Map::new();
+        doc.insert("flags".into(), Value::Object(one));
+        validate_with_schema(&Value::Object(doc)).ok()?;
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Flag-by-flag validation accepts exactly the configurations the
+    /// whole-document validation accepts (#277).
+    #[test]
+    fn flag_by_flag_matches_whole_document() {
+        let flag =
+            r#"{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}"#;
+        let mut configs: Vec<String> = vec![
+            format!(r#"{{"flags":{{"a":{flag}}}}}"#),
+            format!(
+                r#"{{"flags":{{"a":{flag},"b":{flag}}},"metadata":{{"flagSetId":"x","n":1}}}}"#
+            ),
+            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"bad":{{"nested":1}}}}}}"#),
+            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"flagSetId":1}}}}"#),
+            format!(r#"{{"flags":{{"":{flag}}}}}"#),
+            format!(
+                r#"{{"flags":{{"
+":{flag}}}}}"#
+            ),
+            format!(r#"{{"flags":{{"a":{flag},"b":{{"state":"ON","variants":{{}}}}}}}}"#),
+            format!(
+                r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{{"in":["@x",{{"var":"email"}}]}}}}}}"#
+            ),
+            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"":true}}}}"#),
+            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":[]}}"#),
+            format!(
+                r#"{{"flags":{{"a":{{"state":"ENABLED","variants":{{"on":1}},"defaultVariant":"on"}},"a":{flag}}}}}"#
+            ),
+            format!(
+                r#"{{"flags":[{{"key":"a",{}}}]}}"#,
+                &flag[1..flag.len() - 1]
+            ),
+            format!(r#"{{"flags":[{flag}]}}"#),
+            r#"{"flags":{}}"#.to_string(),
+            r#"{"flags":null}"#.to_string(),
+            r#"{"flags":{"a":1}}"#.to_string(),
+            r#"{}"#.to_string(),
+            r#"[]"#.to_string(),
+            r#"{"flags":{"a":"#.to_string(),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testbed/flags");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "json") {
+                    configs.push(std::fs::read_to_string(entry.path()).unwrap());
+                }
+            }
+        }
+        for config in &configs {
+            let whole = validate_document(config).is_ok();
+            let by_flag = validate_flag_by_flag(config).is_some();
+            if config.contains("\"flags\":{") || config.contains("\"flags\": {") {
+                assert_eq!(by_flag, whole, "{config}");
+            } else {
+                assert!(!by_flag || whole, "{config}");
+            }
+            assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
+        }
+    }
 
     #[test]
     fn test_valid_configuration() {
