@@ -161,13 +161,13 @@ describe("WASM memory codec", () => {
       expect(undef).toEqual(legacyEvaluate(evaluator, flagKey, undefined));
       expect(undef).toEqual(empty);
     }
-    // No targeting key: fractional bucketing hashes the empty targetingKey.
+    // No targeting key: the fractional shorthand has no input and falls back to the default.
     const noKey = evaluator.evaluateFlag("ab-test", { tier: "premium" });
     expect(noKey).toEqual(legacyEvaluate(evaluator, "ab-test", { tier: "premium" }));
     expect(noKey).toEqual(evaluator.evaluateFlag("ab-test", {}));
   });
 
-  it("serializes no $flagd and no default targetingKey: the core adds them", () => {
+  it("serializes no $flagd and no default targetingKey: the core adds $flagd only", () => {
     const keys = new Set(["tier", "targetingKey", "$flagd.flagKey"]);
     expect(serializeFilteredContext(undefined, keys)).toBe("");
     expect(serializeFilteredContext({}, keys)).toBe("{}");

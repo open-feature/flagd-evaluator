@@ -889,6 +889,148 @@
           ]
         ]
       }
+    },
+    "semver-caret-build-metadata": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              "1.0.0+build",
+              "^",
+              "1.5.0"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "arithmetic-null-operand": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            ">=": [
+              {
+                "+": [
+                  null,
+                  1
+                ]
+              },
+              0
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "arithmetic-missing-times": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            ">=": [
+              {
+                "*": [
+                  {
+                    "var": "num"
+                  },
+                  1
+                ]
+              },
+              0
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "arithmetic-missing-divide": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            ">=": [
+              {
+                "/": [
+                  {
+                    "var": "num"
+                  },
+                  1
+                ]
+              },
+              0
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "targeting-key-full-context": {
+      "state": "ENABLED",
+      "variants": {
+        "absent": "absent",
+        "numeric": "numeric",
+        "other": "other"
+      },
+      "defaultVariant": "other",
+      "targeting": {
+        "if": [
+          {
+            "===": [
+              {
+                "var": {
+                  "cat": [
+                    "targeting",
+                    "Key"
+                  ]
+                }
+              },
+              null
+            ]
+          },
+          "absent",
+          {
+            "===": [
+              {
+                "var": {
+                  "cat": [
+                    "targeting",
+                    "Key"
+                  ]
+                }
+              },
+              42
+            ]
+          },
+          "numeric",
+          "other"
+        ]
+      }
     }
   }
 }

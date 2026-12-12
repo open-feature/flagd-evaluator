@@ -111,7 +111,7 @@ FLAGS = {
         "defaultVariant": "a",
         "targeting": {
             "if": [
-                {"==": [{"var": "targetingKey"}, ""]},
+                {"===": [{"var": "targetingKey"}, None]},
                 "c",
                 {"==": [{"var": "targetingKey"}, "user-1"]},
                 "b",

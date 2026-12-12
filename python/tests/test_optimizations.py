@@ -481,7 +481,7 @@ def test_targeting_key_absent_in_filtered_context():
                 "defaultVariant": "absent",
                 "targeting": {
                     "if": [
-                        {"!=": [{"var": "targetingKey"}, ""]},
+                        {"!==": [{"var": "targetingKey"}, None]},
                         "present",
                         "absent"
                     ]
