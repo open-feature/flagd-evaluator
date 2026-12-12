@@ -79,7 +79,7 @@ fn bench_update_state_scale(c: &mut Criterion) {
             b.iter_batched(
                 || FlagEvaluator::new(ValidationMode::Permissive),
                 |mut evaluator| {
-                    evaluator.update_state(black_box(config)).unwrap();
+                    evaluator.update_state(black_box(config));
                 },
                 criterion::BatchSize::PerIteration,
             )
@@ -98,7 +98,7 @@ fn bench_update_state_scale(c: &mut Criterion) {
 fn bench_evaluate_static_from_10k(c: &mut Criterion) {
     let config = generate_scale_config(10_000);
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(&config).unwrap();
+    evaluator.update_state(&config);
 
     // flag_0000 is a static flag (index 0, 0 % 20 == 0, which is < 14 -> static)
     let context = json!({});
@@ -113,7 +113,7 @@ fn bench_evaluate_static_from_10k(c: &mut Criterion) {
 fn bench_evaluate_targeting_from_10k(c: &mut Criterion) {
     let config = generate_scale_config(10_000);
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(&config).unwrap();
+    evaluator.update_state(&config);
 
     // flag_0014 is a targeting flag (index 14, 14 % 20 == 14, which is >= 14 and < 19 -> targeting)
     let context = json!({"color": "blue", "targetingKey": "user-123"});

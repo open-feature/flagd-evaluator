@@ -26,9 +26,7 @@ fn test_deeply_nested_json_config_rejected() {
     let config = format!(r#"{{"flags": {inner_open}{inner_close}}}"#);
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = evaluator
-        .update_state(&config)
-        .expect("update_state should not panic");
+    let response = evaluator.update_state(&config);
 
     assert!(
         !response.success,
@@ -55,9 +53,7 @@ fn test_json_at_depth_limit_accepted() {
     let config = format!(r#"{{"flags": {inner_open}{inner_close}}}"#);
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = evaluator
-        .update_state(&config)
-        .expect("update_state should not panic");
+    let response = evaluator.update_state(&config);
 
     // Schema/parse errors are expected for this unusual structure — only depth errors are forbidden
     if !response.success {
@@ -109,9 +105,7 @@ fn test_deep_ref_chain_rejected() {
     let config = build_ref_chain_config(depth);
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = evaluator
-        .update_state(&config)
-        .expect("update_state should not panic");
+    let response = evaluator.update_state(&config);
     assert!(response.success, "{:?}", response.error);
 
     let result = evaluator.evaluate_bool("refFlag", serde_json::json!({}));
@@ -125,9 +119,7 @@ fn test_ref_chain_at_limit_accepted() {
     let config = build_ref_chain_config(depth);
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = evaluator
-        .update_state(&config)
-        .expect("update_state should not panic");
+    let response = evaluator.update_state(&config);
 
     // May fail for schema reasons, but must not fail with a depth error
     if !response.success {
@@ -159,9 +151,7 @@ fn test_circular_ref_still_rejected() {
     }"#;
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = evaluator
-        .update_state(config)
-        .expect("update_state should not panic");
+    let response = evaluator.update_state(config);
 
     assert!(response.success, "{:?}", response.error);
 

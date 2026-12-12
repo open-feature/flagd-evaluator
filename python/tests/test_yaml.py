@@ -67,7 +67,7 @@ def test_update_state_yaml_invalid_yaml_is_rejected_in_the_result():
     evaluator = FlagEvaluator()
     result = evaluator.update_state("flags:\n  bad: [unclosed")
     assert result["success"] is False
-    assert "Failed to parse YAML" in result["error"]
+    assert result["error"].startswith("Failed to update state: Failed to parse YAML")
     assert result["changedFlags"] == []
 
 

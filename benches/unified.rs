@@ -164,7 +164,7 @@ fn generate_config(n: usize) -> String {
 
 fn load_evaluator() -> FlagEvaluator {
     let mut e = FlagEvaluator::new(ValidationMode::Strict);
-    let resp = e.update_state(FLAGS_JSON).expect("update_state");
+    let resp = e.update_state(FLAGS_JSON);
     assert!(resp.success, "flags.json failed to load: {:?}", resp.error);
     e
 }
@@ -305,7 +305,7 @@ fn bench_scenarios(c: &mut Criterion) {
     let config_1k = generate_config(1_000);
     {
         let mut e = FlagEvaluator::new(ValidationMode::Strict);
-        let resp = e.update_state(&config_1k).unwrap();
+        let resp = e.update_state(&config_1k);
         assert!(resp.success, "L1 config failed: {:?}", resp.error);
         assert!(is_true(&e.evaluate_flag("flag-0", ctx_empty()).value));
         assert!(is_true(&e.evaluate_flag("flag-1", ctx_small()).value));
@@ -314,7 +314,7 @@ fn bench_scenarios(c: &mut Criterion) {
         b.iter_batched(
             || FlagEvaluator::new(ValidationMode::Strict),
             |mut e| {
-                e.update_state(black_box(&config_1k)).unwrap();
+                e.update_state(black_box(&config_1k));
                 e
             },
             BatchSize::PerIteration,
@@ -350,7 +350,7 @@ fn measure_m1() {
     let config = generate_config(10_000);
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
     let (_, alloc, freed) = count_allocs(|| {
-        let resp = evaluator.update_state(&config).unwrap();
+        let resp = evaluator.update_state(&config);
         assert!(resp.success, "M1 config failed: {:?}", resp.error);
     });
     let (_, _, freed_on_drop) = count_allocs(|| drop(evaluator));

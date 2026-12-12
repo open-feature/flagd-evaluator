@@ -74,7 +74,7 @@ const BENCH_CONFIG: &str = r#"{
 
 fn evaluate_flag_simple(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({});
 
     c.bench_function("evaluate_flag_simple", |b| {
@@ -84,7 +84,7 @@ fn evaluate_flag_simple(c: &mut Criterion) {
 
 fn evaluate_flag_targeting_match(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({"role": "admin"});
 
     c.bench_function("evaluate_flag_targeting_match", |b| {
@@ -94,7 +94,7 @@ fn evaluate_flag_targeting_match(c: &mut Criterion) {
 
 fn evaluate_flag_targeting_no_match(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({"role": "viewer"});
 
     c.bench_function("evaluate_flag_targeting_no_match", |b| {
@@ -104,7 +104,7 @@ fn evaluate_flag_targeting_no_match(c: &mut Criterion) {
 
 fn evaluate_flag_complex_targeting(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({"tier": "standard", "score": 75});
 
     c.bench_function("evaluate_flag_complex_targeting", |b| {
@@ -114,7 +114,7 @@ fn evaluate_flag_complex_targeting(c: &mut Criterion) {
 
 fn evaluate_flag_disabled(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({});
 
     c.bench_function("evaluate_flag_disabled", |b| {
@@ -124,7 +124,7 @@ fn evaluate_flag_disabled(c: &mut Criterion) {
 
 fn evaluate_flag_not_found(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({});
 
     c.bench_function("evaluate_flag_not_found", |b| {
@@ -202,7 +202,7 @@ fn large_context() -> Value {
 /// E2: Simple flag with small context - measures serialization overhead for a typical call.
 fn evaluate_flag_simple_small_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = small_context();
 
     c.bench_function("evaluate_flag_simple_small_ctx", |b| {
@@ -213,7 +213,7 @@ fn evaluate_flag_simple_small_ctx(c: &mut Criterion) {
 /// E3: Simple flag with large context - measures serialization cost dominance.
 fn evaluate_flag_simple_large_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = large_context();
 
     c.bench_function("evaluate_flag_simple_large_ctx", |b| {
@@ -224,7 +224,7 @@ fn evaluate_flag_simple_large_ctx(c: &mut Criterion) {
 /// E4: Simple targeting with small context - measures minimal rule evaluation cost.
 fn evaluate_flag_targeting_small_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = small_context(); // contains "role": "admin" which triggers the match
 
     c.bench_function("evaluate_flag_targeting_small_ctx", |b| {
@@ -235,7 +235,7 @@ fn evaluate_flag_targeting_small_ctx(c: &mut Criterion) {
 /// E5: Simple targeting with large context - measures targeting evaluation with large payloads.
 fn evaluate_flag_targeting_large_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = large_context(); // contains "role": "admin" which triggers the match
 
     c.bench_function("evaluate_flag_targeting_large_ctx", |b| {
@@ -246,7 +246,7 @@ fn evaluate_flag_targeting_large_ctx(c: &mut Criterion) {
 /// E6: Complex targeting with small context - measures rule evaluation cost dominance.
 fn evaluate_flag_complex_targeting_small_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = small_context(); // contains "tier": "premium" and "score": 85
 
     c.bench_function("evaluate_flag_complex_targeting_small_ctx", |b| {
@@ -257,7 +257,7 @@ fn evaluate_flag_complex_targeting_small_ctx(c: &mut Criterion) {
 /// E7: Complex targeting with large context - worst case scenario.
 fn evaluate_flag_complex_targeting_large_ctx(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = large_context(); // contains "tier": "premium" and "score": 85
 
     c.bench_function("evaluate_flag_complex_targeting_large_ctx", |b| {

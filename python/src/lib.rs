@@ -543,17 +543,18 @@ impl FlagEvaluator {
             Err(e) => return rejected(e.to_string()),
         };
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
-        let response = if config.trim_start().starts_with('{') {
+        let mut response = if config.trim_start().starts_with('{') {
             self.inner.update_state(config)
         } else {
             self.inner.update_state_from_yaml(config)
         };
-        let mut response = match response {
-            Ok(response) => response,
-            // A rejected configuration (YAML that does not parse): the core
-            // kept its state, and so do we.
-            Err(e) => return rejected(e),
-        };
+        // YAML that does not parse is a rejected update; the core kept its
+        // state, and so do we. The error keeps the text it always had.
+        if let Some(error) = response.error.as_mut() {
+            if error.starts_with("Failed to parse YAML") {
+                *error = format!("Failed to update state: {}", error);
+            }
+        }
 
         // Only a successful update replaces the host caches and the flag-set
         // metadata: after a rejected one the core keeps its state, and so do we.

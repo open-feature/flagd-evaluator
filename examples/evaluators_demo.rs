@@ -48,9 +48,7 @@ fn main() {
 
     // Create an evaluator instance
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    evaluator
-        .update_state(config)
-        .expect("Failed to update state");
+    evaluator.update_state(config);
 
     let state = evaluator.get_state().expect("Failed to get state");
     let flag = state.flags.get("vipFeatures").expect("Flag not found");

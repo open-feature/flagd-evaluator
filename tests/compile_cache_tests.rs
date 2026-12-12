@@ -38,7 +38,7 @@ fn cache_matches_stateful() {
     assert!(!cache_flags["targeted"].payload.contains("$ref"));
 
     let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
-    let resp = stateful.update_state(CONFIG).unwrap();
+    let resp = stateful.update_state(CONFIG);
     let idx = resp.flag_indices.unwrap();
 
     clear_cache();
@@ -183,11 +183,7 @@ fn prepare_flags_json_errors_unchanged() {
         assert!(!prepared.update.success, "{config}");
         let error = prepared.update.error.unwrap();
         assert!(!error.contains("YAML"), "{error}");
-        let expected = match stateful.update_state(config) {
-            Ok(r) => r.error,
-            Err(e) => Some(e),
-        };
-        assert_eq!(Some(error), expected);
+        assert_eq!(Some(error), stateful.update_state(config).error);
     }
 }
 

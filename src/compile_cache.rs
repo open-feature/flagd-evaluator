@@ -114,10 +114,7 @@ fn sorted_object(map: &HashMap<String, Value>) -> Value {
 /// in `preEvaluated`).
 pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     let mut ev = FlagEvaluator::new(mode);
-    let update = match ev.update_state_json_or_yaml(config) {
-        Ok(r) => r,
-        Err(e) => return PrepareResponse::rejected(e),
-    };
+    let update = ev.update_state_json_or_yaml(config);
     if !update.success {
         return PrepareResponse {
             update,

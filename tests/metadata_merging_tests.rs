@@ -35,7 +35,7 @@ fn test_metadata_merging_flag_priority() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("testFlag", context);
@@ -77,7 +77,7 @@ fn test_metadata_only_flag_set() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("testFlag", context);
@@ -111,7 +111,7 @@ fn test_metadata_only_flag_level() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("testFlag", context);
@@ -147,7 +147,7 @@ fn test_metadata_disabled_flag_returns_metadata() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("testFlag", context);
@@ -180,7 +180,7 @@ fn test_metadata_missing_flag_returns_flag_set_metadata() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("missingFlag", context);
@@ -210,7 +210,7 @@ fn test_metadata_empty_merging() {
         }
     }"#;
 
-    evaluator.update_state(config).unwrap();
+    evaluator.update_state(config);
 
     let context = json!({});
     let result = evaluator.evaluate_flag("testFlag", context);

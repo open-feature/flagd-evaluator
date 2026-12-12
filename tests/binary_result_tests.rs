@@ -125,7 +125,7 @@ fn indexed_binary_results_match_json_results() {
     let mut reasons = HashMap::new();
     for (name, config) in configs() {
         let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-        let response = ev.update_state(&config).unwrap();
+        let response = ev.update_state(&config);
         assert!(response.success, "{name}: {:?}", response.error);
         let table = ev.variant_table();
         let indices = response.flag_indices.unwrap_or_default();
@@ -197,7 +197,7 @@ fn indexed_binary_results_match_json_results() {
 fn variant_table_lists_sorted_variants_and_merged_metadata() {
     let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
     assert!(ev.variant_table().is_empty());
-    let response = ev.update_state(&edge_case_config().to_string()).unwrap();
+    let response = ev.update_state(&edge_case_config().to_string());
     assert!(response.success, "{:?}", response.error);
     let table = serde_json::to_value(ev.variant_table()).unwrap();
     let entry = table
@@ -253,11 +253,7 @@ fn compile_cache_binary_results_match_stateful_json_results() {
             prepared.update.error
         );
         let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
-        let indices = stateful
-            .update_state(&config)
-            .unwrap()
-            .flag_indices
-            .unwrap();
+        let indices = stateful.update_state(&config).flag_indices.unwrap();
         compile_cache::clear_cache();
         for (key, flag) in prepared.cache_flags.unwrap_or_default() {
             // The host builds the table entry from the payload: `variants`

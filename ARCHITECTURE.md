@@ -423,7 +423,7 @@ A rejected configuration leaves the loaded state serving
 
 Every rejection, in `update_state` and in `prepare_flags`, and for YAML that does not parse, is
 the same JSON: `{"success": false, "error": "..."}` with no other key (`UpdateStateResponse::rejected`).
-The Rust methods return `Ok` with that response; they have no `Err` for a bad configuration.
+The Rust methods `update_state`, `update_state_from_yaml` and `update_state_json_or_yaml` return that response directly; they have no error return.
 
 ## Results
 

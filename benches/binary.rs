@@ -39,7 +39,7 @@ const SCENARIOS: &[(&str, &str, &str)] = &[
 
 fn load() -> (FlagEvaluator, std::collections::HashMap<String, u32>) {
     let mut e = FlagEvaluator::new(ValidationMode::Strict);
-    let resp = e.update_state(FLAGS_JSON).expect("update_state");
+    let resp = e.update_state(FLAGS_JSON);
     assert!(resp.success);
     let indices = resp.flag_indices.clone().expect("flagIndices");
     (e, indices)
