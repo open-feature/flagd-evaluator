@@ -35,13 +35,8 @@ serde_yaml = "0.9"
 getrandom = "0.4"
 
 [dev-dependencies]
-wasm-bindgen-test = "0.3"
-assert_cmd = "2.0"
-predicates = "3.0"
 cucumber = "0.23"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
-async-trait = "0.1"
-glob = "0.3"
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]

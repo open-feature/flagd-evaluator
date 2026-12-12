@@ -23,5 +23,5 @@ if [ -d "$CARGO_HOME_DIR" ]; then CARGO_HOME_DIR="$(cd "$CARGO_HOME_DIR" && pwd 
 REMAP="target.wasm32-unknown-unknown.rustflags=[\"--remap-path-prefix=${ROOT}=/build\", \"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo\"]"
 
 cd "$ROOT"
-exec cargo build --target wasm32-unknown-unknown --no-default-features --release --lib \
+exec cargo build --target wasm32-unknown-unknown --release --lib \
     --config "$REMAP" "$@"

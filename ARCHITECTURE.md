@@ -369,7 +369,7 @@ All limit violations return deterministic errors — no panics, no crashes:
 ./scripts/build-wasm.sh   # -> target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
 ```
 
-The script runs `cargo build --target wasm32-unknown-unknown --no-default-features --release --lib`
+The script runs `cargo build --target wasm32-unknown-unknown --release --lib`
 and remaps the checkout and `$CARGO_HOME` paths, so every machine builds the same bytes with the
 toolchain pinned in `rust-toolchain.toml`. The release profile in `Cargo.toml` uses `opt-level = 3`,
 `lto = true`, `codegen-units = 1`, `strip = true` and `panic = "abort"`; releases ship this output
@@ -655,4 +655,4 @@ Until a ticket is closed, its binding or the core differs from this section, and
 | `ahash` | Hash maps, without AES-NI (`compile-time-rng`) |
 | `getrandom` (wasm32 only) | Custom backend for `ahash` seeding |
 
-Dev: `cucumber` and `tokio` (Gherkin tests, see [tests/GHERKIN_TESTS.md](tests/GHERKIN_TESTS.md)), `criterion` (benchmarks), `glob`.
+Dev: `cucumber` and `tokio` (Gherkin tests, see [tests/GHERKIN_TESTS.md](tests/GHERKIN_TESTS.md)), `criterion` (benchmarks).

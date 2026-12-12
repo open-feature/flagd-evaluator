@@ -49,7 +49,7 @@
     },
     {
       "description": "Python: one PR for minor and patch updates",
-      "matchManagers": ["pep621", "pip_requirements"],
+      "matchManagers": ["pep621"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "python dependencies"
     },

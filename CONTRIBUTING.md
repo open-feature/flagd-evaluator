@@ -61,7 +61,7 @@ cargo build --release
 ./scripts/build-wasm.sh
 ```
 
-The script runs `cargo build --target wasm32-unknown-unknown --no-default-features --release --lib`
+The script runs `cargo build --target wasm32-unknown-unknown --release --lib`
 and remaps `$CARGO_HOME` and the checkout path out of the binary, so the same commit builds a
 byte-identical WASM on every machine. The output is
 `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
