@@ -158,7 +158,11 @@ export class FlagEvaluator {
     this.assertNotDisposed();
     const configBytes = new TextEncoder().encode(configJson);
     if (configBytes.byteLength > MAX_CONFIG_SIZE) {
-      throw new Error(`Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`);
+      return {
+        success: false,
+        error: `Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`,
+        changedFlags: [],
+      };
     }
 
     const wasm = spawn(this.module, this.snapshot);
@@ -240,11 +244,66 @@ export class FlagEvaluator {
     // The context, filtered to the flag's required keys when they are known,
     // else in full; the core adds `$flagd` and a default targetingKey. Both
     // serializers handle an empty or undefined context.
+    // A context that cannot be serialized (a cycle, a BigInt) or is over the
+    // size limit is an INVALID_CONTEXT result, not an exception.
     const requiredKeys = this.cache.requiredContextKeys.get(flagKey);
-    const contextJson = requiredKeys
-      ? serializeFilteredContext(context, requiredKeys)
-      : serializeContext(context);
+    let contextJson: string;
+    try {
+      contextJson = requiredKeys
+        ? serializeFilteredContext(context, requiredKeys)
+        : serializeContext(context);
+    } catch (e) {
+      return invalidContext(`Context cannot be serialized: ${errorMessage(e)}`);
+    }
     return this.evaluateBinary(flagIndex, contextJson);
+  }
+
+  /** Evaluate a boolean flag: the flag's value, or `defaultValue` with the reason and error code. */
+  evaluateBoolean(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: boolean): EvaluationResult<boolean> {
+    return this.typed(flagKey, context, defaultValue, "boolean", (v): v is boolean => typeof v === "boolean");
+  }
+
+  /** Evaluate a string flag. */
+  evaluateString(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: string): EvaluationResult<string> {
+    return this.typed(flagKey, context, defaultValue, "string", (v): v is string => typeof v === "string");
+  }
+
+  /** Evaluate a number flag (integer or float: JavaScript has one number type). */
+  evaluateNumber(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: number): EvaluationResult<number> {
+    return this.typed(flagKey, context, defaultValue, "number", (v): v is number => typeof v === "number" && Number.isFinite(v));
+  }
+
+  /** Evaluate an object flag: a JSON object (not an array), as a copy. */
+  evaluateObject<T extends Record<string, unknown> = Record<string, unknown>>(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: T): EvaluationResult<T> {
+    return this.typed(flagKey, context, defaultValue, "object", (v): v is T => v !== null && typeof v === "object" && !Array.isArray(v));
+  }
+
+  /**
+   * The typed details of a flag: a result that carries an error code, or has no
+   * value, returns the caller's default; a value of another type is a
+   * TYPE_MISMATCH with the flag's metadata.
+   */
+  private typed<T>(
+    flagKey: string,
+    context: Record<string, unknown> | undefined,
+    defaultValue: T,
+    type: string,
+    accepts: (value: unknown) => value is T,
+  ): EvaluationResult<T> {
+    const r = this.evaluateFlag(flagKey, context);
+    if (r.errorCode !== undefined) return { ...r, value: defaultValue };
+    if (r.value === null || r.value === undefined) {
+      return { ...r, value: defaultValue, reason: r.reason === "DISABLED" ? "DISABLED" : "DEFAULT" };
+    }
+    if (accepts(r.value)) return { ...r, value: r.value };
+    const { variant: _variant, ...rest } = r;
+    return {
+      ...rest,
+      value: defaultValue,
+      reason: "ERROR",
+      errorCode: "TYPE_MISMATCH",
+      errorMessage: `Flag value has incorrect type. Expected ${type}, got ${jsonType(r.value)}`,
+    };
   }
 
   /**
@@ -284,8 +343,13 @@ export class FlagEvaluator {
     flagIndex: number,
     contextJson: string,
   ): EvaluationResult {
-    // A context that doesn't fit throws here, before any WASM call.
-    const contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
+    // A context that doesn't fit is an INVALID_CONTEXT result, before any WASM call.
+    let contextLen: number;
+    try {
+      contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
+    } catch (e) {
+      return invalidContext(errorMessage(e));
+    }
     const contextPtr = contextLen ? this.contextBuf.ptr : 0;
     const wasm = this.wasm;
     let result: EvaluationResult;
@@ -356,6 +420,14 @@ function fetchBinaryTable(wasm: WasmExports): BinaryFlag[] {
   const json = readString(wasm.memory, ptr, len);
   wasm.dealloc(ptr, len);
   return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
+}
+
+function invalidContext(message: string): EvaluationResult {
+  return { value: null, reason: "ERROR", errorCode: "INVALID_CONTEXT", errorMessage: message };
+}
+
+function jsonType(v: unknown): string {
+  return Array.isArray(v) ? "array" : v === null ? "null" : typeof v;
 }
 
 function errorMessage(e: unknown): string {

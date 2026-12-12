@@ -1,6 +1,6 @@
 /** Result of evaluating a single feature flag. */
-export interface EvaluationResult {
-  value: unknown;
+export interface EvaluationResult<T = unknown> {
+  value: T;
   variant?: string;
   /**
    * STATIC, DEFAULT, TARGETING_MATCH, DISABLED or ERROR (with `errorCode`,

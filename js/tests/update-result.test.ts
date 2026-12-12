@@ -75,3 +75,15 @@ describe("update result contract", () => {
     ev.dispose();
   });
 });
+
+describe("oversized configuration", () => {
+  it("is a rejected update, not an exception", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    ev.updateState(CONFIG);
+    const result = ev.updateState(" ".repeat(100 * 1024 * 1024 + 1));
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("exceeds maximum size");
+    expect(ev.evaluateFlag("static", {}).value).toBe(true);
+    ev.dispose();
+  });
+});

@@ -181,9 +181,9 @@ describe("recovery", () => {
     evaluator.updateState(config("v1"));
     const ev = internals(evaluator);
     const before = ev.wasm;
-    expect(() => evaluator.evaluateFlag("t", { x: "x".repeat(2 * 1024 * 1024) })).toThrow(
-      "Context exceeds maximum size",
-    );
+    const r = evaluator.evaluateFlag("t", { x: "x".repeat(2 * 1024 * 1024) });
+    expect(r.errorCode).toBe("INVALID_CONTEXT");
+    expect(r.errorMessage).toContain("Context exceeds maximum size");
     expect(ev.wasm).toBe(before);
   });
 });
