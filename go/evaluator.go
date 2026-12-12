@@ -95,9 +95,15 @@ func newContextPlan(keys []string) *contextPlan {
 // Pre-evaluated (static/disabled) flags are served lock-free via atomic cache.
 // Targeting flags evaluate in parallel up to the pool's maximum size.
 type FlagEvaluator struct {
-	ctx      context.Context
-	rt       wazero.Runtime
-	compiled wazero.CompiledModule
+	ctx context.Context
+
+	// The runtime and compiled module instances are created from; replaced
+	// once if a caller's compilation cache stops working (see replaceEngine).
+	engine        atomic.Pointer[wasmEngine]
+	engineMu      sync.Mutex
+	enginesClosed bool          // set by Close, under engineMu
+	oldEngines    []*wasmEngine // replaced engines, closed by Close
+	initialMem    uint32        // a fresh instance's memory size
 
 	// Pool of WASM instances, all spawned from the current cache snapshot's
 	// image (see instancePool).
@@ -153,37 +159,30 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 
 	ctx := context.Background()
 
-	// Create runtime
-	r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig())
-
-	// The module imports nothing: no host functions to register.
-
-	// Compile WASM module once
-	compiled, err := r.CompileModule(ctx, wasmBytes)
+	en, err := newEngine(ctx, cfg)
 	if err != nil {
-		r.Close(ctx)
-		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
+		return nil, err
 	}
 
 	e := &FlagEvaluator{
 		ctx:                  ctx,
-		rt:                   r,
-		compiled:             compiled,
+		initialMem:           initialMemoryBytes(en.compiled),
 		permissiveValidation: cfg.permissiveValidation,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
 	}
+	e.engine.Store(en)
 
 	// The first instance is set up; its image is the generation before the
 	// first configuration, and every other instance is spawned from it.
 	first, err := e.setupInstance()
 	if err != nil {
-		r.Close(ctx)
+		e.closeEngines()
 		return nil, fmt.Errorf("failed to create WASM instance: %w", err)
 	}
-	img, err := takeImage(first, initialMemoryBytes(compiled))
+	img, err := takeImage(first, e.initialMem)
 	if err != nil {
-		r.Close(ctx)
+		e.closeEngines()
 		return nil, err
 	}
 	first.image = img
@@ -199,7 +198,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	for len(insts) < pc.min {
 		inst, err := e.spawnFrom(img)
 		if err != nil {
-			r.Close(ctx)
+			e.closeEngines()
 			return nil, fmt.Errorf("failed to create WASM instance %d: %w", len(insts), err)
 		}
 		insts = append(insts, inst)
@@ -234,7 +233,7 @@ func (e *FlagEvaluator) Close() error {
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
-	return e.rt.Close(e.ctx)
+	return e.closeEngines()
 }
 
 // errClosedMessage is the error message of evaluations and updates after Close.
@@ -333,7 +332,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// The loader is idle: its memory is the new generation's image.
 	var img *image
 	err = loaderStep(loader, func() (err error) {
-		img, err = takeImage(loader, initialMemoryBytes(e.compiled))
+		img, err = takeImage(loader, e.initialMem)
 		return err
 	})
 	if err != nil {

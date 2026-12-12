@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/tetratelabs/wazero"
 )
 
 // EvaluationResult contains the result of a flag evaluation.
@@ -111,6 +113,8 @@ type evaluatorConfig struct {
 	clock                func() int64 // pool clock, monotonic nanoseconds (tests)
 	compileCache         bool
 	compileCacheLimit    int
+	compilationCache     wazero.CompilationCache
+	noCompilationCache   bool
 }
 
 // WithPermissiveValidation configures the evaluator to accept invalid flag
@@ -147,6 +151,41 @@ func WithPoolMax(n int) Option {
 func WithIdleTimeout(d time.Duration) Option {
 	return func(c *evaluatorConfig) {
 		c.idleTimeout = d
+	}
+}
+
+// WithCompilationCache compiles the WASM module through c instead of the
+// process-wide in-memory cache that evaluators share by default. Use it to
+// keep compiled code on disk across process restarts, in a directory only
+// the current user can write: wazero runs the machine code it finds there
+// as is, so a directory another user can write (such as one in os.TempDir)
+// lets them run code in the process.
+//
+//	base, err := os.UserCacheDir()
+//	cache, err := wazero.NewCompilationCacheWithDir(filepath.Join(base, "flagd-evaluator"))
+//	e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
+//
+// The cache only saves time: if compiling through c fails (an I/O error, a
+// corrupt entry, c closed), the evaluator uses the shared in-memory cache
+// instead. The caller owns c and closes it after every evaluator using it
+// is closed; an evaluator whose cache is closed early moves to the shared
+// cache the next time it creates an instance (an update or pool growth),
+// at the cost of at most one compilation. A nil c keeps the default.
+func WithCompilationCache(c wazero.CompilationCache) Option {
+	return func(cfg *evaluatorConfig) {
+		cfg.compilationCache = c
+		cfg.noCompilationCache = false
+	}
+}
+
+// WithoutCompilationCache gives the evaluator its own compilation of the WASM
+// module, freed by Close, instead of sharing compiled code with other
+// evaluators. Construction then takes the full compile time (about a second)
+// every time.
+func WithoutCompilationCache() Option {
+	return func(cfg *evaluatorConfig) {
+		cfg.compilationCache = nil
+		cfg.noCompilationCache = true
 	}
 }
 

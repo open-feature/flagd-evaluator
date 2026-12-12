@@ -238,6 +238,11 @@ java -jar target/benchmarks.jar -prof gc                     # with GC profiling
 cd go && make bench
 ```
 
+Construction cost (`NewFlagEvaluator`) is measured by `BenchmarkNewFlagEvaluator`
+(`go test -run '^$' -bench NewFlagEvaluator`): with the shared compilation cache warm it is
+about 28 ms; the first evaluator in a process compiles the module in about 1 s. See
+[go/README.md](go/README.md#startup).
+
 ### .NET
 ```bash
 cd dotnet && make bench
