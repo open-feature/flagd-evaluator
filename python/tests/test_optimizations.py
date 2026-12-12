@@ -97,7 +97,7 @@ def test_disabled_flag_served_from_cache():
 
 
 def test_disabled_flag_bool_returns_default():
-    """Disabled flags should return the caller-supplied default via evaluate_bool."""
+    """Disabled flags should return the caller-supplied default via evaluate_boolean."""
     from flagd_evaluator import FlagEvaluator
 
     evaluator = FlagEvaluator()
@@ -111,8 +111,8 @@ def test_disabled_flag_bool_returns_default():
         }
     }))
 
-    assert evaluator.evaluate_bool("offFlag", {}, True) is True
-    assert evaluator.evaluate_bool("offFlag", {}, False) is False
+    assert evaluator.evaluate_boolean("offFlag", {}, True)["value"] is True
+    assert evaluator.evaluate_boolean("offFlag", {}, False)["value"] is False
 
 
 def test_update_state_returns_required_context_keys():
@@ -461,11 +461,11 @@ def test_evaluate_typed_with_filtered_context():
         }
     }))
 
-    assert evaluator.evaluate_bool("boolTarget", {"role": "admin"}, False) is True
-    assert evaluator.evaluate_bool("boolTarget", {"role": "user"}, False) is False
-    assert evaluator.evaluate_string("stringTarget", {"mood": "happy"}, "x") == "Hello!"
-    assert evaluator.evaluate_int("intTarget", {"level": 10}, 0) == 100
-    assert evaluator.evaluate_int("intTarget", {"level": 1}, 0) == 10
+    assert evaluator.evaluate_boolean("boolTarget", {"role": "admin"}, False)["value"] is True
+    assert evaluator.evaluate_boolean("boolTarget", {"role": "user"}, False)["value"] is False
+    assert evaluator.evaluate_string("stringTarget", {"mood": "happy"}, "x")["value"] == "Hello!"
+    assert evaluator.evaluate_integer("intTarget", {"level": 10}, 0)["value"] == 100
+    assert evaluator.evaluate_integer("intTarget", {"level": 1}, 0)["value"] == 10
 
 
 def test_targeting_key_defaults_to_empty_in_filtered_context():

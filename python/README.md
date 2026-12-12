@@ -27,7 +27,9 @@ evaluator.update_state(json.dumps({
     }
 }))
 
-evaluator.evaluate_bool("myFlag", {}, False)  # True
+evaluator.evaluate_boolean("myFlag", {}, False)
+# {'value': True, 'variant': 'on', 'reason': 'STATIC', 'errorCode': None,
+#  'errorMessage': None, 'flagMetadata': {}}
 evaluator.evaluate("myFlag", {"targetingKey": "user-1"})
 # {'value': True, 'variant': 'on', 'reason': 'STATIC', ...}
 ```
@@ -41,10 +43,32 @@ schema; permissive validation accepts them.
 
 | Method | Returns |
 |--------|---------|
-| `update_state(config: str)` | The `update_state` response as a dict (`success`, `error`, `changedFlags`). `config` is JSON or YAML text (JSON when it starts with `{`). An invalid configuration does not raise: `success` is `False` and `error` holds the message. Only YAML that cannot be parsed raises `ValueError`. |
-| `evaluate(flag_key, context: dict)` | The result dict: `value`, `reason` and, when set, `variant`, `errorCode`, `errorMessage`, `flagMetadata`. Errors (unknown flag, rule errors) are results, not exceptions. |
-| `evaluate_bool` / `evaluate_string` / `evaluate_int` / `evaluate_float` `(flag_key, context, default_value)` | The value, or `default_value` when the result has an error or a value of another type. |
+| `update_state(config: str)` | The `update_state` response as a dict (`success`, `error`, `changedFlags`). `config` is JSON or YAML text (JSON when it starts with `{`). Bad data never raises: an invalid configuration, YAML that cannot be parsed and (WASM) a trap or undecodable output while loading give `success: False` with the message in `error`, and the previous configuration keeps serving. |
+| `evaluate(flag_key, context: dict)` | The core's raw result dict: `value`, `reason` and, when set, `variant`, `errorCode`, `errorMessage`, `flagMetadata`. |
+| `evaluate_boolean` / `evaluate_string` / `evaluate_integer` / `evaluate_float` / `evaluate_object` `(flag_key, context, default_value)` | The details dict, always with all of `value`, `variant`, `reason`, `errorCode`, `errorMessage` (`None` when unset) and `flagMetadata` (`{}` when unset). |
 | `get_flag_set_metadata()` | A copy of the flag-set metadata of the last successful `update_state`, without `$`-prefixed keys (`{}` before the first). |
+| `close()` | Releases the state. Idempotent; every later call raises `RuntimeError("evaluator is closed")`. |
+
+The typed methods apply the contract's [coercion rule](../ARCHITECTURE.md#coercion-rule):
+`evaluate_integer` accepts a number with an integral value in the i64 range (`2.0` is `2`; `1.5`,
+out-of-range values and `True` are not integers), `evaluate_float` any number (as a `float`),
+`evaluate_object` only a dict, and `evaluate_boolean` / `evaluate_string` only their own type.
+Any other value is `reason: "ERROR"`, `errorCode: "TYPE_MISMATCH"`, with `default_value` as value
+and the flag's metadata. On any error, and when the flag has no value (disabled, or no default
+variant, including targeting that returned `null` without one), `value` is `default_value` and
+`variant` is `None`. `default_value` is returned as given: the same object, neither converted
+nor checked. Targeting that returns `null` with a default variant resolves to that variant
+(`DEFAULT`).
+
+Errors are results, not exceptions: an unknown flag, a rule error, or a context that breaks the
+context rule (`INVALID_CONTEXT`). Both evaluators apply the same rule to the values they convert,
+which are only the keys a flag's rule reads when they are known (`$flagd` is never read):
+containers are `dict`, `list` and `tuple` only, with `str` keys, nesting at most 128 levels counting the context itself (a
+cycle hits the limit); scalars are `None`, `bool`, `str` (valid UTF-8), `int` in
+`[-2^63, 2^64)` and finite `float`s. A context over 1 MB, measured on the filtered context as a WASM host
+sends it, is `INVALID_CONTEXT` too. Only caller misuse raises: a `flag_key` that isn't a
+`str` or a `context` that isn't a dict (`TypeError`), and any call after `close()`
+(`RuntimeError`).
 
 `reason` is the core's reason, except that the core's `FALLBACK` (no variant, no value) is
 reported as `DEFAULT`. A `resolve` rule's reason is passed through as is, even when spelled like
@@ -59,12 +83,11 @@ rule with the flagd operators and returns `{"success", "result", "error"}`.
 `$flagd` and `targetingKey` itself (see [Context](../ARCHITECTURE.md#wasm-exports) in
 ARCHITECTURE.md).
 
-`WasmFlagEvaluator(permissive=False)` takes the configuration as a dict, evaluates through the
+`WasmFlagEvaluator(permissive=False)` takes the configuration as JSON or YAML text, evaluates through the
 binary exports (`evaluate_by_index_bin`, `variant_table`, `binary_result_message`, see
 [Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
-`close()` drops the instance, the snapshot and the host-side caches; evaluations and updates
-after it raise `RuntimeError("evaluator is closed")`. It refuses a module that has imports or lacks an export.
+`close()` drops the instance, the snapshot and the host-side caches. It refuses a module that has imports or lacks an export.
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
@@ -89,9 +112,12 @@ The WASM tests need the module next to the wrapper:
 ```bash
 ../scripts/build-wasm.sh
 cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm flagd_evaluator_wasm/
-pytest tests/test_wasm_evaluator.py tests/test_golden_results.py -v
+pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 ```
 
+`tests/test_typed_golden.py` runs both evaluators' typed methods against the typed-evaluation
+golden fixture (`tests/fixtures/typed-golden.jsonl`, see
+[Typed-evaluation golden fixture](../ARCHITECTURE.md#typed-evaluation-golden-fixture)).
 `tests/test_golden_results.py` compares both evaluators, the native `FlagEvaluator` and
 `WasmFlagEvaluator`, with the golden results (`tests/fixtures/evaluation-golden.jsonl`, see
 [Golden results](../ARCHITECTURE.md#golden-results-per-wrapper)); an evaluator that isn't built

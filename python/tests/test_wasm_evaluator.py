@@ -54,7 +54,7 @@ class TestOptimizations:
         assert "staticFlag" in evaluator._pre_evaluated
 
         # Evaluation should still return correct value
-        value = evaluator.evaluate_bool("staticFlag", {}, False)
+        value = evaluator.evaluate_boolean("staticFlag", {}, False)["value"]
         assert value is True
         evaluator.close()
 
@@ -137,11 +137,11 @@ class TestOptimizations:
             with pytest.raises(RuntimeError, match="evaluator is closed"):
                 evaluator.evaluate(key, {"x": True})
         with pytest.raises(RuntimeError, match="evaluator is closed"):
-            evaluator.evaluate_bool("s", {}, False)
+            evaluator.evaluate_boolean("s", {}, False)
         with pytest.raises(RuntimeError, match="evaluator is closed"):
             evaluator.evaluate_string("t", {}, "x")
         with pytest.raises(RuntimeError, match="evaluator is closed"):
-            evaluator.evaluate_int("s", {}, 0)
+            evaluator.evaluate_integer("s", {}, 0)
         with pytest.raises(RuntimeError, match="evaluator is closed"):
             evaluator.evaluate_float("s", {}, 0.0)
         with pytest.raises(RuntimeError, match="evaluator is closed"):
@@ -249,18 +249,22 @@ def _memory_size(evaluator) -> int:
 
 
 def _assert_still_usable(evaluator):
-    assert evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False) is True
-    assert evaluator.evaluate_bool("targeted", {"email": "other@example.com"}, True) is False
+    assert evaluator.evaluate_boolean("targeted", {"email": "admin@example.com"}, False)["value"] is True
+    assert evaluator.evaluate_boolean("targeted", {"email": "other@example.com"}, True)["value"] is False
     assert evaluator.evaluate("missing", {"email": "x"})["errorCode"] == "FLAG_NOT_FOUND"
 
 
+def _assert_too_large(result):
+    assert result["reason"] == "ERROR"
+    assert result["errorCode"] == "INVALID_CONTEXT"
+    assert result["errorMessage"] == f"Context exceeds maximum size of {_MAX_CONTEXT} bytes"
+
+
 class TestBufferBounds:
-    context_error = f"Context exceeds maximum size of {_MAX_CONTEXT} bytes"
 
     def test_context_over_limit_ascii(self, bounded_evaluator):
-        """An ASCII context over the buffer size raises instead of overrunning."""
-        with pytest.raises(ValueError, match=self.context_error):
-            bounded_evaluator.evaluate("targeted", {"email": "a" * (_MAX_CONTEXT + 1)})
+        """An ASCII context over the buffer size is INVALID_CONTEXT instead of overrunning."""
+        _assert_too_large(bounded_evaluator.evaluate("targeted", {"email": "a" * (_MAX_CONTEXT + 1)}))
         _assert_still_usable(bounded_evaluator)
 
     def test_context_over_limit_in_bytes_not_chars(self, bounded_evaluator):
@@ -268,15 +272,13 @@ class TestBufferBounds:
         value = "é" * (_MAX_CONTEXT // 2 + 1)  # 'é': 2 bytes in UTF-8
         assert len(value) < _MAX_CONTEXT
         assert len(value.encode("utf-8")) > _MAX_CONTEXT
-        with pytest.raises(ValueError, match=self.context_error):
-            bounded_evaluator.evaluate("targeted", {"email": value})
+        _assert_too_large(bounded_evaluator.evaluate("targeted", {"email": value}))
         _assert_still_usable(bounded_evaluator)
 
     def test_context_over_limit_four_byte_chars(self, bounded_evaluator):
         value = "\U0001f600" * (_MAX_CONTEXT // 4 + 1)  # 4 bytes in UTF-8
         assert len(value) < _MAX_CONTEXT
-        with pytest.raises(ValueError, match=self.context_error):
-            bounded_evaluator.evaluate_bool("targeted", {"email": value}, False)
+        _assert_too_large(bounded_evaluator.evaluate("targeted", {"email": value}))
         _assert_still_usable(bounded_evaluator)
 
     def test_context_over_limit_unfiltered_path(self, bounded_evaluator):
@@ -285,8 +287,7 @@ class TestBufferBounds:
         assert update(bounded_evaluator, config)["success"] is True
         assert "dynamic" not in bounded_evaluator._required_context_keys
         blob = {"blob": "é" * (_MAX_CONTEXT // 2 + 1)}
-        with pytest.raises(ValueError, match=self.context_error):
-            bounded_evaluator.evaluate("dynamic", blob)
+        _assert_too_large(bounded_evaluator.evaluate("dynamic", blob))
         # An unknown flag is answered on the host: its context is never written.
         assert bounded_evaluator.evaluate("unknown", blob)["errorCode"] == "FLAG_NOT_FOUND"
         _assert_still_usable(bounded_evaluator)
@@ -306,8 +307,8 @@ class TestBufferBounds:
             }
         }
         update(bounded_evaluator, config)
-        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 1000}, "x") == "hit"
-        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 999}, "x") == "miss"
+        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 1000}, "x")["value"] == "hit"
+        assert bounded_evaluator.evaluate_string("echo", {"name": "é\U0001f600" * 999}, "x")["value"] == "miss"
 
     @pytest.mark.parametrize("key", ["k" * 256, "k" * 10_000, "é" * 129], ids=["256", "10000", "multibyte"])
     def test_unknown_flag_key_of_any_length(self, bounded_evaluator, key):
@@ -322,7 +323,7 @@ class TestBufferBounds:
 
     def test_usable_after_memory_growth(self, bounded_evaluator):
         """Results allocated after linear memory grows are still read correctly."""
-        assert bounded_evaluator.evaluate_bool("targeted", {"email": "admin@example.com"}, False)
+        assert bounded_evaluator.evaluate_boolean("targeted", {"email": "admin@example.com"}, False)["value"]
         size_before = _memory_size(bounded_evaluator)
         flags = dict(_BOUNDS_CONFIG["flags"])
         for i in range(5000):
@@ -337,7 +338,7 @@ class TestBufferBounds:
         assert _memory_size(bounded_evaluator) > size_before
         _assert_still_usable(bounded_evaluator)
         key = "bulk-4999-" + "x" * 200
-        assert bounded_evaluator.evaluate_string(key, {"email": "u4999"}, "d") == "v" * 200
+        assert bounded_evaluator.evaluate_string(key, {"email": "u4999"}, "d")["value"] == "v" * 200
         big = {"email": "admin@example.com", "pad": "p" * (_MAX_CONTEXT // 2)}
         assert bounded_evaluator.evaluate("unknown", big)["errorCode"] == "FLAG_NOT_FOUND"
 
@@ -406,7 +407,7 @@ def _assert_host_evaluator_usable(evaluator):
     _assert_still_usable(evaluator)
     assert update(evaluator, _host_config(int(time.time())))["success"] is True
     _assert_still_usable(evaluator)
-    assert evaluator.evaluate_bool("timestamp-window", {}, False) is True
+    assert evaluator.evaluate_boolean("timestamp-window", {}, False)["value"] is True
 
 
 class TestFlagdEnrichment:
@@ -421,9 +422,9 @@ class TestFlagdEnrichment:
     def test_full_context_path(self, host_evaluator):
         """A flag without requiredContextKeys gets the full context."""
         assert "dynamic" not in host_evaluator._required_context_keys
-        assert host_evaluator.evaluate_bool("dynamic", {"role": "admin"}, False) is True
-        assert host_evaluator.evaluate_bool("dynamic", {"role": "user"}, True) is False
-        assert host_evaluator.evaluate_bool("dynamic", {}, True) is False
+        assert host_evaluator.evaluate_boolean("dynamic", {"role": "admin"}, False)["value"] is True
+        assert host_evaluator.evaluate_boolean("dynamic", {"role": "user"}, True)["value"] is False
+        assert host_evaluator.evaluate_boolean("dynamic", {}, True)["value"] is False
         _assert_host_evaluator_usable(host_evaluator)
 
     def test_timestamp_on_the_filtered_path(self, host_evaluator):
@@ -431,13 +432,13 @@ class TestFlagdEnrichment:
         result = host_evaluator.evaluate("timestamp-window", {})
         assert result["reason"] == "TARGETING_MATCH", result
         assert result["value"] is True
-        assert host_evaluator.evaluate_bool("timestamp-past", {}, True) is False
+        assert host_evaluator.evaluate_boolean("timestamp-past", {}, True)["value"] is False
         _assert_host_evaluator_usable(host_evaluator)
 
     def test_timestamp_on_the_full_context_path(self, host_evaluator):
         assert "dynamic-timestamp" not in host_evaluator._required_context_keys
-        assert host_evaluator.evaluate_bool("dynamic-timestamp", {"role": "admin"}, False) is True
-        assert host_evaluator.evaluate_bool("dynamic-timestamp", {}, True) is False
+        assert host_evaluator.evaluate_boolean("dynamic-timestamp", {"role": "admin"}, False)["value"] is True
+        assert host_evaluator.evaluate_boolean("dynamic-timestamp", {}, True)["value"] is False
         _assert_host_evaluator_usable(host_evaluator)
 
     def test_the_module_imports_nothing(self):
@@ -625,7 +626,7 @@ class TestBinaryResult:
         assert golden_evaluator.evaluate("targeted", {"x": 2}) == {
             "value": None, "reason": "DEFAULT", "flagMetadata": {"team": "b"},
         }
-        assert golden_evaluator.evaluate_bool("targeted", {"x": 2}, True) is True
+        assert golden_evaluator.evaluate_boolean("targeted", {"x": 2}, True)["value"] is True
 
     def test_answers_every_flag_before_the_first_update_with_the_cores_error(self):
         evaluator = WasmFlagEvaluator()
@@ -787,7 +788,7 @@ class TestBinaryResult:
                 "reason": reason,
                 "flagMetadata": {"details": "rule"},
             }
-            assert golden_evaluator.evaluate_bool("f", {"r": reason}, False) is True
+            assert golden_evaluator.evaluate_boolean("f", {"r": reason}, False)["value"] is True
 
 # ---------------------------------------------------------------------------
 # Instance lifecycle: spawn from a snapshot, replace on update, recovery from
@@ -1020,7 +1021,7 @@ class TestUpdate:
     def test_keeps_the_current_instance_serving_when_loading_traps(
         self, lifecycle_evaluator, monkeypatch
     ):
-        """A trap while loading raises ValueError (as native does for an internal failure)."""
+        """A trap while loading is success: false; the loader is retired."""
         ev = lifecycle_evaluator
         before = self._state(ev)
         spawn = ev._spawn
@@ -1032,8 +1033,64 @@ class TestUpdate:
             return inst
 
         monkeypatch.setattr(ev, "_spawn", trapping_spawn)
-        with pytest.raises(ValueError, match="out of bounds"):
-            update(ev, _lifecycle_config("v2"))
+        result = update(ev, _lifecycle_config("v2"))
+        assert result["success"] is False
+        assert "out of bounds" in result["error"]
+        assert result["changedFlags"] == []
+        monkeypatch.undo()
+        self._assert_unchanged(ev, before)
+
+    @pytest.mark.parametrize(
+        "output",
+        [b"not json", b"\xff\xfe", b"[1, 2]"],
+        ids=["not-json", "not-utf8", "not-an-object"],
+    )
+    def test_keeps_the_current_instance_serving_when_the_update_output_does_not_decode(
+        self, lifecycle_evaluator, monkeypatch, output
+    ):
+        ev = lifecycle_evaluator
+        before = self._state(ev)
+        spawn = ev._spawn
+
+        def garbling_spawn(snapshot):
+            inst = spawn(snapshot)
+
+            def garbled(store, _ptr, _length):
+                ptr, length = inst.write(output)
+                return (ptr << 32) | length
+
+            inst.update_state = garbled
+            return inst
+
+        monkeypatch.setattr(ev, "_spawn", garbling_spawn)
+        result = update(ev, _lifecycle_config("v2"))
+        assert result["success"] is False
+        assert result["error"].startswith("Failed to update state")
+        assert result["changedFlags"] == []
+        monkeypatch.undo()
+        self._assert_unchanged(ev, before)
+
+    def test_keeps_the_current_instance_serving_when_the_variant_table_does_not_decode(
+        self, lifecycle_evaluator, monkeypatch
+    ):
+        ev = lifecycle_evaluator
+        before = self._state(ev)
+        spawn = ev._spawn
+
+        def garbling_spawn(snapshot):
+            inst = spawn(snapshot)
+
+            def garbled(store):
+                ptr, length = inst.write(b'[{"no-variants": 1}]')
+                return (ptr << 32) | length
+
+            inst.variant_table = garbled
+            return inst
+
+        monkeypatch.setattr(ev, "_spawn", garbling_spawn)
+        result = update(ev, _lifecycle_config("v2"))
+        assert result["success"] is False
+        assert "KeyError" in result["error"]
         monkeypatch.undo()
         self._assert_unchanged(ev, before)
 
@@ -1124,8 +1181,8 @@ class TestRecovery:
         }
         # The typed helpers return the default for a trapped call.
         _trap_next_evaluation(ev._inst)
-        assert ev.evaluate_string("t", {"x": True}, "default") == "default"
-        assert ev.evaluate_string("t", {"x": True}, "default") == "v1"
+        assert ev.evaluate_string("t", {"x": True}, "default")["value"] == "default"
+        assert ev.evaluate_string("t", {"x": True}, "default")["value"] == "v1"
         # The fresh instance is a copy of the snapshot: a later update works too.
         assert update(ev, _lifecycle_config("v2"))["success"] is True
         assert ev.evaluate("t", {"x": True})["value"] == "v2"
@@ -1147,8 +1204,7 @@ class TestRecovery:
     def test_keeps_the_instance_for_a_context_that_is_too_large(self, lifecycle_evaluator):
         ev = lifecycle_evaluator
         before = ev._inst
-        with pytest.raises(ValueError, match="Context exceeds maximum size"):
-            ev.evaluate("t", {"x": "x" * (2 * _MAX_CONTEXT)})
+        _assert_too_large(ev.evaluate("t", {"x": "x" * (2 * _MAX_CONTEXT)}))
         assert ev._inst is before
 
 

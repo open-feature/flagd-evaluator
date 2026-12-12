@@ -22,6 +22,24 @@ class EvaluationResult(TypedDict):
     flagMetadata: NotRequired[dict[str, Any]]
 
 @type_check_only
+class EvaluationDetails(TypedDict):
+    """Result of the typed methods (`evaluate_boolean` ... `evaluate_object`).
+
+    All six keys are always present. `value` is the caller's default, as
+    given, on an error and when the flag has no value (disabled, or no
+    default variant, including targeting that returned null without one).
+    A value of another type than requested is an ERROR/TYPE_MISMATCH result
+    that keeps the flag's metadata.
+    """
+
+    value: Any
+    variant: str | None
+    reason: str
+    errorCode: str | None
+    errorMessage: str | None
+    flagMetadata: dict[str, Any]
+
+@type_check_only
 class UpdateStateResult(TypedDict):
     """Result of `FlagEvaluator.update_state()`.
 
@@ -56,7 +74,7 @@ class FlagEvaluator:
         ...     '{"flags": {"myFlag": {"state": "ENABLED",'
         ...     ' "variants": {"on": true, "off": false}, "defaultVariant": "on"}}}'
         ... )
-        >>> evaluator.evaluate_bool("myFlag", {}, False)
+        >>> evaluator.evaluate_boolean("myFlag", {}, False)["value"]
         True
     """
 
@@ -80,12 +98,12 @@ class FlagEvaluator:
 
         Returns:
             `success`, `error` (None on success) and `changedFlags`. An invalid
-            configuration does not raise: `success` is False, `error` holds the
-            message and the current configuration keeps serving, so check
-            `success`.
+            configuration, including YAML that does not parse, does not raise:
+            `success` is False, `error` holds the message and the current
+            configuration keeps serving, so check `success`.
 
         Raises:
-            ValueError: If the YAML cannot be parsed
+            RuntimeError: After close()
         """
         ...
 
@@ -95,8 +113,12 @@ class FlagEvaluator:
 
         Evaluation errors (for example an unknown flag) do not raise: they are
         reported in the result's `reason`, `errorCode` and `errorMessage`.
-        A context value that cannot be converted to JSON raises; this also
-        holds for the typed `evaluate_*` methods.
+        This includes a context value that isn't JSON (INVALID_CONTEXT): a
+        container other than dict/list/tuple, a non-str key, NaN or
+        Infinity, an int outside [-2^63, 2^64), or nesting over 128 levels
+        (counting the context itself). Only referenced keys are converted
+        when the flag's required keys are known. Raises RuntimeError after
+        close().
 
         Args:
             flag_key: The flag key to evaluate
@@ -107,67 +129,56 @@ class FlagEvaluator:
         """
         ...
 
-    def evaluate_bool(
+    def evaluate_boolean(
         self, flag_key: str, context: dict[str, Any], default_value: bool
-    ) -> bool:
+    ) -> EvaluationDetails:
         """
         Evaluate a boolean flag.
 
         Args:
             flag_key: The flag key to evaluate
             context: Evaluation context
-            default_value: Returned if evaluation fails or the value is not a boolean
+            default_value: The value on an error or when there is no value
 
         Returns:
-            The evaluated boolean value
+            The details; a non-boolean value is TYPE_MISMATCH
         """
         ...
 
     def evaluate_string(
         self, flag_key: str, context: dict[str, Any], default_value: str
-    ) -> str:
-        """
-        Evaluate a string flag.
-
-        Args:
-            flag_key: The flag key to evaluate
-            context: Evaluation context
-            default_value: Returned if evaluation fails or the value is not a string
-
-        Returns:
-            The evaluated string value
-        """
+    ) -> EvaluationDetails:
+        """Evaluate a string flag; a non-string value is TYPE_MISMATCH (no conversion)."""
         ...
 
-    def evaluate_int(
+    def evaluate_integer(
         self, flag_key: str, context: dict[str, Any], default_value: int
-    ) -> int:
+    ) -> EvaluationDetails:
         """
         Evaluate an integer flag.
 
-        Args:
-            flag_key: The flag key to evaluate
-            context: Evaluation context
-            default_value: Returned if evaluation fails or the value is not an integer
-
-        Returns:
-            The evaluated integer value
+        A number with an integral value in the i64 range is accepted (2.0 is
+        2); 1.5, out-of-range values and booleans are TYPE_MISMATCH.
         """
         ...
 
     def evaluate_float(
         self, flag_key: str, context: dict[str, Any], default_value: float
-    ) -> float:
+    ) -> EvaluationDetails:
+        """Evaluate a float flag; any number is accepted and returned as a float."""
+        ...
+
+    def evaluate_object(
+        self, flag_key: str, context: dict[str, Any], default_value: dict[str, Any]
+    ) -> EvaluationDetails:
+        """Evaluate an object flag; only a JSON object is accepted (arrays are TYPE_MISMATCH)."""
+        ...
+
+    def close(self) -> None:
         """
-        Evaluate a float flag.
-
-        Args:
-            flag_key: The flag key to evaluate
-            context: Evaluation context
-            default_value: Returned if evaluation fails or the value is not a number
-
-        Returns:
-            The evaluated float value
+        Release the configuration and the caches. Afterwards every evaluation,
+        update_state() and get_flag_set_metadata() raise RuntimeError.
+        Closing again is a no-op.
         """
         ...
 
