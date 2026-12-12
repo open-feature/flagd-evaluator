@@ -234,3 +234,81 @@ fn forget_drops_only_the_given_hashes() {
     assert!(eval_cached_bin(gone.hash, "{}", TS).is_some());
     clear_cache();
 }
+
+/// A `$ref` chain resolves to a rule nested deeper than serde_json's
+/// recursion limit (128): preparing it must not parse the rule again (a
+/// panic in WASM), hashes stay stable, and the cache evaluates it as the
+/// stateful evaluator does (#277).
+#[test]
+fn deep_ref_chain_prepares() {
+    // Resolving and compiling recurse per level: unoptimized frames need more
+    // than a test thread's default stack.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(deep_ref_chain)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn deep_ref_chain() {
+    // Two JSON levels per hop (object, array): ~260 levels, over the limit.
+    let hops = 64;
+    let mut evaluators = Map::new();
+    for h in 0..hops {
+        let next = if h + 1 < hops {
+            json!({"$ref": format!("e{}", h + 1)})
+        } else {
+            json!({"var": "x"})
+        };
+        evaluators.insert(
+            format!("e{h}"),
+            json!({"if": [{"var": format!("c{h}")}, next, {"var": "y"}]}),
+        );
+    }
+    let config = json!({
+        "$evaluators": evaluators,
+        "flags": {"f": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+            "targeting": {"if": [{"$ref": "e0"}, "on", "off"]}}}
+    })
+    .to_string();
+
+    let prepared = prepare_flags(&config, ValidationMode::Permissive);
+    assert!(prepared.update.success, "{:?}", prepared.update.error);
+    let pf = &prepared.cache_flags.as_ref().unwrap()["f"];
+    let again = prepare_flags(&config, ValidationMode::Permissive);
+    assert_eq!(again.cache_flags.unwrap()["f"].hash, pf.hash);
+    assert_eq!(
+        again.hashes.unwrap()["f"],
+        prepared.hashes.as_ref().unwrap()["f"]
+    );
+
+    let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+    let resp = stateful.update_state(&config);
+    assert!(resp.success, "{:?}", resp.error);
+    let idx = resp.flag_indices.unwrap()["f"];
+    let on = json!(true);
+    let off = json!(false);
+    let entry = VariantTableEntry {
+        key: "f",
+        variants: vec![("off", &off), ("on", &on)],
+        flag_metadata: None,
+    };
+    clear_cache();
+    let mut all_true = Map::new();
+    for h in 0..hops {
+        all_true.insert(format!("c{h}"), json!(true));
+    }
+    all_true.insert("x".into(), json!(true));
+    for ctx in [Value::Object(all_true), json!({"y": true}), json!({})] {
+        let ctx = ctx.to_string();
+        let expected = stateful.evaluate_flag_by_index_str(idx, &ctx);
+        let bin = eval_compile_bin(pf.hash, &pf.payload, &ctx, TS);
+        let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry).unwrap();
+        assert_eq!(
+            serde_json::to_value(got).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "{ctx}"
+        );
+    }
+}
