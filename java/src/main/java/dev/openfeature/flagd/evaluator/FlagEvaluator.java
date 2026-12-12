@@ -322,6 +322,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // first. Replaced atomically on updateState.
     private volatile Generation current;
 
+    // Set by close(); every evaluation and update then throws IllegalStateException
+    private volatile boolean closed;
+
     // Serializes updateState calls
     private final ReentrantLock updateLock = new ReentrantLock();
 
@@ -624,12 +627,39 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * generation are retired when they are returned.
      *
      * @param config the flag configuration as either a JSON or YAML string
-     * @return the update result containing changed flag keys
-     * @throws EvaluatorException if the update fails or the config cannot be parsed
+     * @return the update result: {@code success} with the changed flag keys, or {@code success:false}
+     *         with the error for a rejected configuration (invalid JSON or YAML, schema error, depth
+     *         or {@code $ref} limit, over 100 MB, a trap); the previous state keeps serving
+     * @throws IllegalArgumentException if {@code config} is null
+     * @throws IllegalStateException    if the evaluator is closed
      */
-    public UpdateStateResult updateState(String config) throws EvaluatorException {
+    public UpdateStateResult updateState(String config) {
+        if (config == null) {
+            throw new IllegalArgumentException("config must not be null");
+        }
+        ensureOpen();
         updateLock.lock();
         try {
+            return applyUpdate(config);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            if (e instanceof IllegalStateException && closed) {
+                throw (IllegalStateException) e;
+            }
+            String message = e.getMessage() != null ? e.getMessage() : e.toString();
+            return new UpdateStateResult(false, message, null);
+        } finally {
+            updateLock.unlock();
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("FlagEvaluator is closed");
+        }
+    }
+
+    private UpdateStateResult applyUpdate(String config) throws EvaluatorException {
+        {
             byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
@@ -662,8 +692,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     loader.instance.close();
                 }
             }
-        } finally {
-            updateLock.unlock();
         }
     }
 
@@ -813,10 +841,44 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param flagKey     the key of the flag to evaluate
      * @param contextJson the evaluation context as JSON (use null or "" for empty context)
      * @return the evaluation result containing value, variant, reason, and metadata
-     * @throws EvaluatorException if the evaluation fails
+     * @return a result; engine and context failures are {@code ERROR} results, never exceptions
+     * @throws IllegalArgumentException if {@code flagKey} is null
+     * @throws IllegalStateException    if the evaluator is closed
      */
-    public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, String contextJson) throws EvaluatorException {
-        return coerceResult(type, evaluateRaw(flagKey, contextJson));
+    public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, String contextJson) {
+        checkKey(flagKey);
+        ensureOpen();
+        try {
+            return coerceResult(type, evaluateRaw(flagKey, contextJson));
+        } catch (EvaluatorException | StackOverflowError e) {
+            return engineError(e);
+        }
+    }
+
+    private static void checkKey(String flagKey) {
+        if (flagKey == null) {
+            throw new IllegalArgumentException("flagKey must not be null");
+        }
+    }
+
+    /** A context that cannot be sent: too large or not serializable. */
+    private static final class InvalidContextException extends EvaluatorException {
+        InvalidContextException(String message) {
+            super(message);
+        }
+
+        InvalidContextException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** The ERROR result for a failure of the engine or the context: INVALID_CONTEXT or GENERAL. */
+    private static <T> EvaluationResult<T> engineError(Throwable e) {
+        EvaluationResult<T> r = new EvaluationResult<>();
+        r.setReason("ERROR");
+        r.setErrorCode(e instanceof InvalidContextException ? "INVALID_CONTEXT" : "GENERAL");
+        r.setErrorMessage(e.getMessage() != null ? e.getMessage() : e.toString());
+        return r;
     }
 
     /** {@link #evaluateFlag(Class, String, String)} with the value as decoded, not converted. */
@@ -827,7 +889,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Fast path: return cached result for static/disabled flags
         EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
         if (cached != null) {
-            return cached;
+            return fresh(cached);
         }
 
         // Sent as given: the WASM module adds $flagd (replacing a caller's) and targetingKey.
@@ -842,7 +904,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return evaluateCached(snap, flagKey, entry, null, contextBytes);
         }
         if (contextBytes.length > MAX_CONTEXT_SIZE) {
-            throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+            throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
 
         // Unknown flags have no index: answered on the host
@@ -859,7 +921,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return cached;
+                    return fresh(cached);
                 }
             }
             FlagPlan plan = snap.plans.get(flagKey);
@@ -871,6 +933,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         } finally {
             release(inst);
         }
+    }
+
+    /** A copy of a shared pre-evaluated result: callers may mutate what they get. */
+    private static <T> EvaluationResult<T> fresh(EvaluationResult<?> shared) {
+        EvaluationResult<T> r = new EvaluationResult<>();
+        r.setValue(copyValue(shared.getValue()));
+        r.setVariant(shared.getVariant());
+        r.setReason(shared.getReason());
+        r.setErrorCode(shared.getErrorCode());
+        r.setErrorMessage(shared.getErrorMessage());
+        r.setFlagMetadata(shared.getFlagMetadata());
+        return r;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T copyValue(Object value) {
+        return (T) BinaryResult.copyJson(value);
     }
 
     /** The UTF-8 bytes of a raw JSON context (the module replaces a caller's {@code $flagd}). */
@@ -971,7 +1050,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** Copies the first {@code len} bytes of the instance's context buffer into WASM memory. */
     private static int copyContextIn(WasmInstance inst, int len) throws EvaluatorException {
         if (len > MAX_CONTEXT_SIZE) {
-            throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+            throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
         inst.memory.write((int) inst.contextBufferPtr, inst.context.buffer(), 0, len);
         return len;
@@ -1023,10 +1102,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param flagKey the key of the flag to evaluate
      * @param context the evaluation context
      * @return the evaluation result containing value, variant, reason, and metadata
-     * @throws EvaluatorException if the evaluation or serialization fails
+     * @throws IllegalArgumentException if {@code flagKey} is null
+     * @throws IllegalStateException    if the evaluator is closed
      */
-    public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, EvaluationContext context) throws EvaluatorException {
-        return coerceResult(type, evaluateRaw(flagKey, context));
+    public <T> EvaluationResult<T> evaluateFlag(Class<T> type, String flagKey, EvaluationContext context) {
+        checkKey(flagKey);
+        ensureOpen();
+        try {
+            return coerceResult(type, evaluateRaw(flagKey, context));
+        } catch (EvaluatorException | StackOverflowError e) {
+            return engineError(e);
+        }
     }
 
     /** {@link #evaluateFlag(Class, String, EvaluationContext)} with the value as decoded, not converted. */
@@ -1038,7 +1124,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             // Fast path: return cached result for static/disabled flags
             EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
             if (cached != null) {
-                return cached;
+                return fresh(cached);
             }
 
             // Compile-cache mode (after the first successful update): host-held state
@@ -1063,7 +1149,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     snap = inst.generation.cache;
                     cached = snap.preEvaluated.get(flagKey);
                     if (cached != null) {
-                        return cached;
+                        return fresh(cached);
                     }
                 }
                 FlagPlan plan = snap.plans.get(flagKey);
@@ -1080,10 +1166,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             } finally {
                 release(inst);
             }
-        } catch (EvaluatorException e) {
+        } catch (EvaluatorException | IllegalStateException e) {
             throw e;
         } catch (Exception e) {
-            throw new EvaluatorException("Failed to serialize context", e);
+            throw new InvalidContextException("Failed to serialize context", e);
         }
     }
 
@@ -1197,7 +1283,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         if (snap.generation == 0) {
             r.setReason("ERROR");
             r.setErrorCode("FLAG_NOT_FOUND");
-            r.setErrorMessage("Flag state not initialized. Call update_state first.");
+            r.setErrorMessage("Flag '" + flagKey + "' not found: no configuration is loaded");
             return r;
         }
         r.setReason("ERROR");
@@ -1228,7 +1314,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             CacheSnapshot snap, String flagKey, CompiledFlagEntry entry,
             EvaluationContext context, byte[] rawContext) throws EvaluatorException {
         if (rawContext != null && rawContext.length > MAX_CONTEXT_SIZE) {
-            throw new EvaluatorException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+            throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
         WasmInstance inst = takeInstance();
         try {
@@ -1237,7 +1323,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 snap = inst.generation.cache;
                 EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
                 if (cached != null) {
-                    return cached;
+                    return fresh(cached);
                 }
                 entry = snap.cacheFlags != null ? snap.cacheFlags.get(flagKey) : null;
                 if (entry == null) {
@@ -1248,10 +1334,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     ? copyContextIn(inst, inst.context.copyOf(rawContext))
                     : fillContext(inst, snap, flagKey, context);
             return evaluateCachedOn(inst, entry, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen);
-        } catch (EvaluatorException e) {
+        } catch (EvaluatorException | IllegalStateException e) {
             throw e;
         } catch (Exception e) {
-            throw new EvaluatorException("Failed to evaluate flag: " + flagKey, e);
+            throw new InvalidContextException("Failed to serialize context", e);
         } finally {
             release(inst);
         }
@@ -1455,6 +1541,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** Retires the free instances; instances in use are retired when they are returned. */
     @Override
     public void close() {
+        closed = true;
         pool.close();
     }
 
@@ -1463,11 +1550,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // ─────────────────────────────────────────────────────────
 
     private UpdateStateResult updateStateAndHandleErrors(String flagConfigurationJson) throws FlagStoreException {
-        try {
-            return updateState(flagConfigurationJson);
-        } catch (EvaluatorException e) {
-            throw new FlagStoreException(e.getMessage(), e);
+        UpdateStateResult result = updateState(flagConfigurationJson);
+        if (!result.isSuccess()) {
+            throw new FlagStoreException(result.getError());
         }
+        return result;
     }
 
     @Override
@@ -1526,11 +1613,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private <T> ProviderEvaluation<T> resolveTyped(
             Class<T> type, String flagKey, T defaultValue, EvaluationContext ctx) {
+        checkKey(flagKey);
+        ensureOpen();
         final EvaluationResult<Object> result;
         try {
             result = evaluateRaw(flagKey, ctx);
-        } catch (EvaluatorException e) {
-            return errorEvaluation(defaultValue, e);
+        } catch (EvaluatorException | StackOverflowError e) {
+            EvaluationResult<Object> error = engineError(e);
+            return ProviderEvaluation.<T>builder()
+                    .value(defaultValue)
+                    .reason("ERROR")
+                    .errorCode(mapErrorCode(error.getErrorCode()))
+                    .errorMessage(error.getErrorMessage())
+                    .build();
         }
 
         // Already the reported reason: the core's FALLBACK is mapped to DEFAULT where results are
@@ -1560,6 +1655,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     .reason("ERROR")
                     .errorCode(ErrorCode.TYPE_MISMATCH)
                     .errorMessage(e.getMessage())
+                    .flagMetadata(metadataOf(result))
                     .build();
         }
 
@@ -1586,7 +1682,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return null;
         }
         if (type == Value.class) {
-            return (T) Value.objectToValue(raw);
+            if (raw instanceof Map) {
+                return (T) Value.objectToValue(BinaryResult.copyJson(raw));
+            }
+            throw new TypeMismatch("expected an object but got " + raw.getClass().getSimpleName());
         }
         if (type == Boolean.class) {
             if (raw instanceof Boolean) {
@@ -1607,9 +1706,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             // Accept other numeric types only when they have no fractional part and fit
             // in an int; a genuinely fractional value (e.g. 2.5) is a type mismatch.
             if (raw instanceof Number) {
-                double d = ((Number) raw).doubleValue();
-                if (d == (int) d) {
-                    return (T) Integer.valueOf((int) d);
+                try {
+                    // lossless or it fails: no truncation, no saturation
+                    return (T) Integer.valueOf(new java.math.BigDecimal(raw.toString()).intValueExact());
+                } catch (ArithmeticException | NumberFormatException ignored) {
+                    // falls through to the mismatch
                 }
             }
             throw new TypeMismatch("expected Integer but got " + raw.getClass().getSimpleName());
@@ -1646,9 +1747,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         result.setFlagMetadata(raw.getFlagMetadata());
         try {
             T value = coerceValue(rawValue, type);
-            if (value == rawValue) {
-                return (EvaluationResult<T>) (EvaluationResult<?>) raw;
-            }
             result.setValue(value);
             result.setVariant(raw.getVariant());
             result.setReason(raw.getReason());
@@ -1677,13 +1775,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
-    private <T> ProviderEvaluation<T> errorEvaluation(T defaultValue, EvaluatorException e) {
-        return ProviderEvaluation.<T>builder()
-                .value(defaultValue)
-                .reason("ERROR")
-                .errorCode(ErrorCode.GENERAL)
-                .errorMessage(e.getMessage())
-                .build();
+    private static ImmutableMetadata metadataOf(EvaluationResult<?> result) {
+        return result.getFlagMetadata();
     }
 
     private ErrorCode mapErrorCode(String code) {

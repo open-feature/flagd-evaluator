@@ -66,14 +66,31 @@ try (FlagEvaluator evaluator = new FlagEvaluator()) {
 The value is converted to the requested type:
 
 - `Boolean` and `String` must match.
-- `Integer` accepts a number without a fractional part that fits an `int` (`2.0`, not `2.5`).
+- `Integer` accepts a number without a fractional part that fits an `int` (`2.0`, not `2.5`, `2^31` or `true`); the conversion is lossless or it fails.
 - `Double` accepts any number; an integer beyond 2^53 loses precision.
-- `Value` wraps any value, objects included.
+- `Value` accepts a JSON object only; arrays and primitives are a `TYPE_MISMATCH`.
 - Any other class accepts a value that is an instance of it, so `Object` returns the value as
   decoded.
 
-A value that does not fit gives a result with reason `ERROR` and error code `TYPE_MISMATCH`
-instead of a value; nothing is thrown.
+A value that does not fit gives a result with reason `ERROR`, error code `TYPE_MISMATCH`, no
+variant, and the flag's metadata (the `resolve*` methods return the caller's default as value);
+nothing is thrown.
+
+### Errors
+
+An evaluation always returns a result. It throws only for caller misuse: a null key
+(`IllegalArgumentException`) or a call after `close()` (`IllegalStateException`, also for flags
+answered on the host).
+
+| Situation | Signal |
+|---|---|
+| Rejected configuration (invalid JSON/YAML, schema, limits, over 100 MB, a trap) | `updateState` returns `success: false` with `error`; the previous state keeps serving. `setFlags` throws `FlagStoreException`, as the flagd-api requires |
+| No configuration loaded, unknown or empty key | `ERROR` / `FLAG_NOT_FOUND` (the evaluator has no readiness state) |
+| Context over 1 MB (after filtering) or not serializable | `ERROR` / `INVALID_CONTEXT` |
+| A trap during an evaluation | `ERROR` / `GENERAL`; the instance is retired and the pool refills |
+| A binary result that does not fit the variant table | `ERROR` / `GENERAL` |
+
+Every result is a fresh copy; the flag metadata is empty, never null. `close()` is idempotent.
 
 Through the flagd-api `Evaluator` interface, use `setFlags`,
 `setFlagsAndGetChangedKeys`, `getFlagSetMetadata` and `resolveBooleanValue` etc., which return a
@@ -180,7 +197,7 @@ only by a successful one.
     oldest first. The check runs when an instance is taken or returned; there is no background
     thread.
   - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
-    call throws an `EvaluatorException` (`GENERAL` through the flagd-api methods).
+    evaluation returns an `ERROR` / `GENERAL` result.
   - **Recycle.** An instance whose memory has grown past twice its generation's recycle reference
     is retired when it is returned (WASM memory never shrinks). With the compile cache, the
     reference is the larger of the setup memory and the memory `prepare_flags` needed for the
@@ -206,7 +223,7 @@ only by a successful one.
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
 - **Updates** load and validate the configuration on one new instance, spawned at the current
   generation, so the changed flags are computed against the current state. On failure it is
-  retired, `updateState` throws an `EvaluatorException` and the current generation keeps serving.
+  retired, `updateState` returns `success: false` and the current generation keeps serving.
   On success the snapshot is published with one volatile write as a new generation; the loading
   instance joins the pool, free instances of the previous generation are retired at once and busy
   ones when they are returned. An evaluation answers from the generation of the instance it took,

@@ -281,18 +281,20 @@ class FlagEvaluatorTest {
             Value obj = typed.evaluateFlag(Value.class, "obj", "{}").getValue();
             assertThat(obj.isStructure()).isTrue();
             assertThat(obj.asStructure().getValue("k").asString()).isEqualTo("v");
-            Value text = typed.evaluateFlag(Value.class, "text", new MutableContext()).getValue();
-            assertThat(text.asString()).isEqualTo("hello");
+            // Only objects are accepted: a primitive is a mismatch
+            assertThat(typed.evaluateFlag(Value.class, "text", new MutableContext()).getErrorCode())
+                    .isEqualTo("TYPE_MISMATCH");
         });
     }
 
     @Test
-    void evaluateFlagKeepsAMatchingValueAndTheSharedResult() throws EvaluatorException {
+    void evaluateFlagKeepsAMatchingValueAndAnswersWithACopy() throws EvaluatorException {
         inBothModes(typed -> {
-            // A matching type needs no conversion: the pre-evaluated result is returned as it is
+            // A matching type needs no conversion; the result is a copy, never the shared instance
             EvaluationResult<Object> raw = typed.evaluateFlag(Object.class, "two", "{}");
             assertThat(raw.getValue()).isEqualTo(2.0);
-            assertThat(typed.evaluateFlag(Double.class, "two", "{}")).isSameAs(raw);
+            assertThat(typed.evaluateFlag(Double.class, "two", "{}")).isNotSameAs(raw);
+            assertThat(typed.evaluateFlag(Object.class, "two", "{}")).isNotSameAs(raw);
             String text = typed.evaluateFlag(String.class, "text", "{}").getValue();
             assertThat(text).isEqualTo("hello");
             // Any other class accepts a value that is an instance of it
