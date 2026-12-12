@@ -8,7 +8,6 @@ use ::flagd_evaluator::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
-use pyo3::IntoPyObjectExt;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -235,45 +234,106 @@ fn conversion_error(error: PyErr) -> Box<EvaluationResult> {
     Box::new(invalid_context_result(error.to_string()))
 }
 
-/// Checks that dicts, lists and tuples nest at most `MAX_JSON_DEPTH` deep
-/// below `value`: pythonize recurses without a limit, so a cyclic or very
-/// deep context would overflow the stack. Only containers are descended.
-fn check_depth(value: &Bound<'_, PyAny>, depth: usize) -> Result<(), String> {
-    let nested = |item: Bound<'_, PyAny>| -> Result<(), String> {
-        if item.is_instance_of::<PyDict>()
-            || item.is_instance_of::<PyList>()
-            || item.is_instance_of::<PyTuple>()
-        {
-            if depth >= ::flagd_evaluator::limits::MAX_JSON_DEPTH {
-                return Err(format!(
-                    "nesting deeper than {} levels (or a cycle)",
-                    ::flagd_evaluator::limits::MAX_JSON_DEPTH
-                ));
-            }
-            check_depth(&item, depth + 1)?;
-        }
-        Ok(())
-    };
-    if let Ok(dict) = value.cast::<PyDict>() {
-        for (_, item) in dict.iter() {
-            nested(item)?;
-        }
-    } else if let Ok(list) = value.cast::<PyList>() {
-        for item in list.iter() {
-            nested(item)?;
-        }
-    } else if let Ok(tuple) = value.cast::<PyTuple>() {
-        for item in tuple.iter() {
-            nested(item)?;
-        }
+/// A context value converted to JSON under the context rule both Python
+/// evaluators apply, or the reason it breaks the rule (INVALID_CONTEXT):
+///
+/// - containers are `dict`, `list` and `tuple` (and their subclasses) only;
+///   dict keys are `str`;
+/// - scalars are `None`, `bool`, `str` (encodable as UTF-8), `int` in the
+///   range `[-2^63, 2^64)` and finite `float`s;
+/// - containers nest at most `MAX_JSON_DEPTH` deep, counting the context
+///   itself as depth 1 (a value directly in it is at depth 2), as the core's
+///   `ContextSize` counts.
+///
+/// One walk validates and converts. pythonize is not used here: it descends
+/// any mapping or sequence without a depth limit (a cycle overflows the stack)
+/// and turns NaN into null.
+fn context_to_json(value: &Bound<'_, PyAny>, depth: usize) -> Result<Value, String> {
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
+    const MAX_DEPTH: usize = ::flagd_evaluator::limits::MAX_JSON_DEPTH;
+    if value.is_none() {
+        return Ok(Value::Null);
     }
-    Ok(())
+    if let Ok(b) = value.cast::<PyBool>() {
+        return Ok(Value::Bool(b.is_true()));
+    }
+    if let Ok(s) = value.cast::<PyString>() {
+        return s
+            .to_str()
+            .map(|s| Value::String(s.to_owned()))
+            .map_err(|_| "a string that is not valid UTF-8".to_string());
+    }
+    if value.is_instance_of::<PyInt>() {
+        if let Ok(i) = value.extract::<i64>() {
+            return Ok(Value::Number(i.into()));
+        }
+        return value
+            .extract::<u64>()
+            .map(|u| Value::Number(u.into()))
+            .map_err(|_| "an integer outside [-2^63, 2^64)".to_string());
+    }
+    if let Ok(f) = value.cast::<PyFloat>() {
+        return serde_json::Number::from_f64(f.value())
+            .map(Value::Number)
+            .ok_or_else(|| "a float that is not finite (NaN or Infinity)".to_string());
+    }
+    let container = value.is_instance_of::<PyDict>()
+        || value.is_instance_of::<PyList>()
+        || value.is_instance_of::<PyTuple>();
+    if !container {
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        return Err(format!("unsupported type {}", type_name));
+    }
+    if depth > MAX_DEPTH {
+        return Err(format!(
+            "nesting deeper than {} levels (or a cycle)",
+            MAX_DEPTH
+        ));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        return dict_to_json(dict, depth + 1, None).map(Value::Object);
+    }
+    let items: Vec<Bound<'_, PyAny>> = match value.cast::<PyList>() {
+        Ok(list) => list.iter().collect(),
+        Err(_) => value
+            .cast::<PyTuple>()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .collect(),
+    };
+    items
+        .iter()
+        .map(|item| context_to_json(item, depth + 1))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
 }
 
-/// A context value converted to JSON, or the reason it cannot be.
-fn context_to_json(value: &Bound<'_, PyAny>) -> Result<Value, String> {
-    check_depth(value, 1)?;
-    pythonize::depythonize(value).map_err(|e| e.to_string())
+/// The entries of a dict whose values are at `depth`, under the context rule
+/// of [`context_to_json`]; the key `skip` is left out.
+fn dict_to_json(
+    dict: &Bound<'_, PyDict>,
+    depth: usize,
+    skip: Option<&str>,
+) -> Result<Map<String, Value>, String> {
+    let mut map = Map::new();
+    for (key, item) in dict.iter() {
+        let key = key
+            .cast::<pyo3::types::PyString>()
+            .map_err(|_| "a dict key that is not a str".to_string())?
+            .to_str()
+            .map_err(|_| "a string that is not valid UTF-8".to_string())?
+            .to_owned();
+        if skip == Some(key.as_str()) {
+            continue;
+        }
+        let value = context_to_json(&item, depth)?;
+        map.insert(key, value);
+    }
+    Ok(map)
 }
 
 impl FlagEvaluator {
@@ -299,31 +359,25 @@ impl FlagEvaluator {
 
         // Copy only the required keys from the original context
         for key in required_keys {
-            if key.starts_with("$flagd") {
+            // The evaluator's own $flagd (a user key like `$flagdUser` is read).
+            if key == "$flagd" || key.starts_with("$flagd.") {
                 continue;
             }
             if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
                 let value =
-                    context_to_json(&val).map_err(|e| Box::new(invalid_context_result(e)))?;
+                    context_to_json(&val, 2).map_err(|e| Box::new(invalid_context_result(e)))?;
                 size.add_entry(key, &value);
                 filtered.insert(key.clone(), value);
-            }
-        }
-
-        // The caller's targetingKey is sent; a default one is not.
-        if !filtered.contains_key("targetingKey") {
-            if let Some(val) = context.get_item("targetingKey").map_err(conversion_error)? {
-                let value =
-                    context_to_json(&val).map_err(|e| Box::new(invalid_context_result(e)))?;
-                size.add_entry("targetingKey", &value);
-                filtered.insert("targetingKey".to_string(), value);
             }
         }
         size.finish(&filtered).map_err(|message| {
             Box::new(EvaluationResult::error(ErrorCode::InvalidContext, message))
         })?;
 
-        // Ensure targetingKey is always present (default to empty string)
+        // The core adds no default targetingKey to a pre-enriched context:
+        // an empty one when the required keys did not bring the caller's. (The
+        // required keys always hold targetingKey, so the caller's is read above,
+        // and only when it is needed.)
         if !filtered.contains_key("targetingKey") {
             filtered.insert("targetingKey".to_string(), Value::String(String::new()));
         }
@@ -368,8 +422,9 @@ impl FlagEvaluator {
         }
 
         // Full path (no optimization data available for this flag)
-        Ok(match context_to_json(context.as_any()) {
-            Ok(context) => PreparedEvaluation::Full(context),
+        // A caller's $flagd is left out: the core replaces it anyway.
+        Ok(match dict_to_json(context, 2, Some("$flagd")) {
+            Ok(context) => PreparedEvaluation::Full(Value::Object(context)),
             Err(e) => invalid_context(e),
         })
     }
@@ -475,10 +530,26 @@ impl FlagEvaluator {
     ///
     /// Raises:
     ///     RuntimeError: After close()
-    fn update_state(&mut self, py: Python, config: &str) -> PyResult<Py<PyAny>> {
+    fn update_state(
+        &mut self,
+        py: Python,
+        config: &Bound<'_, pyo3::types::PyString>,
+    ) -> PyResult<Py<PyAny>> {
         if self.closed {
             return Err(closed_error());
         }
+        let rejected = |error: String| -> PyResult<Py<PyAny>> {
+            let result = PyDict::new(py);
+            result.set_item("success", false)?;
+            result.set_item("error", format!("Failed to update state: {}", error))?;
+            result.set_item("changedFlags", Vec::<String>::new())?;
+            Ok(result.into_any().unbind())
+        };
+        // A str that is not valid UTF-8 (lone surrogates) is bad data, not misuse.
+        let config = match config.to_str() {
+            Ok(config) => config,
+            Err(e) => return rejected(e.to_string()),
+        };
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
         let response = if config.trim_start().starts_with('{') {
             self.inner.update_state(config)
@@ -489,13 +560,7 @@ impl FlagEvaluator {
             Ok(response) => response,
             // A rejected configuration (YAML that does not parse): the core
             // kept its state, and so do we.
-            Err(e) => {
-                let result = PyDict::new(py);
-                result.set_item("success", false)?;
-                result.set_item("error", format!("Failed to update state: {}", e))?;
-                result.set_item("changedFlags", Vec::<String>::new())?;
-                return Ok(result.into_any().unbind());
-            }
+            Err(e) => return rejected(e),
         };
 
         // Only a successful update replaces the host caches and the flag-set
@@ -570,7 +635,8 @@ impl FlagEvaluator {
     /// Args:
     ///     flag_key (str): The flag key to evaluate
     ///     context (dict): Evaluation context
-    ///     default_value (bool): The value on an error or when there is no value
+    ///     default_value (bool): The value on an error or when there is no
+    ///         value; returned as given (the same object, not converted)
     ///
     /// Returns:
     ///     dict: The details: `value`, `variant`, `reason`, `errorCode`,
@@ -581,9 +647,8 @@ impl FlagEvaluator {
         py: Python,
         flag_key: &str,
         context: &Bound<'_, PyDict>,
-        default_value: bool,
+        default_value: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let default_value = default_value.into_py_any(py)?;
         self.evaluate_typed(py, flag_key, context, ExpectedType::Boolean, default_value)
     }
 
@@ -594,9 +659,8 @@ impl FlagEvaluator {
         py: Python,
         flag_key: &str,
         context: &Bound<'_, PyDict>,
-        default_value: String,
+        default_value: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let default_value = default_value.into_py_any(py)?;
         self.evaluate_typed(py, flag_key, context, ExpectedType::String, default_value)
     }
 
@@ -608,9 +672,8 @@ impl FlagEvaluator {
         py: Python,
         flag_key: &str,
         context: &Bound<'_, PyDict>,
-        default_value: i64,
+        default_value: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let default_value = default_value.into_py_any(py)?;
         self.evaluate_typed(py, flag_key, context, ExpectedType::Integer, default_value)
     }
 
@@ -621,9 +684,8 @@ impl FlagEvaluator {
         py: Python,
         flag_key: &str,
         context: &Bound<'_, PyDict>,
-        default_value: f64,
+        default_value: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let default_value = default_value.into_py_any(py)?;
         self.evaluate_typed(py, flag_key, context, ExpectedType::Float, default_value)
     }
 
@@ -634,9 +696,8 @@ impl FlagEvaluator {
         py: Python,
         flag_key: &str,
         context: &Bound<'_, PyDict>,
-        default_value: &Bound<'_, PyDict>,
+        default_value: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let default_value = default_value.clone().into_any().unbind();
         self.evaluate_typed(py, flag_key, context, ExpectedType::Object, default_value)
     }
 
@@ -659,6 +720,9 @@ impl FlagEvaluator {
     /// `preEvaluated`, `requiredContextKeys` (sorted) and `flagIndices`.
     /// Diagnostics and tests only; not part of the public API.
     fn _host_caches(&self, py: Python) -> PyResult<Py<PyAny>> {
+        if self.closed {
+            return Err(closed_error());
+        }
         let required: HashMap<&String, Vec<&String>> = self
             .required_context_keys
             .iter()

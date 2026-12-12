@@ -54,13 +54,22 @@ The typed methods apply the contract's [coercion rule](../ARCHITECTURE.md#coerci
 out-of-range values and `True` are not integers), `evaluate_float` any number (as a `float`),
 `evaluate_object` only a dict, and `evaluate_boolean` / `evaluate_string` only their own type.
 Any other value is `reason: "ERROR"`, `errorCode: "TYPE_MISMATCH"`, with `default_value` as value
-and the flag's metadata. On any error, and when the flag has no value (disabled, no default
-variant, targeting returned `null`), `value` is `default_value` and `variant` is `None`.
+and the flag's metadata. On any error, and when the flag has no value (disabled, or no default
+variant, including targeting that returned `null` without one), `value` is `default_value` and
+`variant` is `None`. `default_value` is returned as given: the same object, neither converted
+nor checked. Targeting that returns `null` with a default variant resolves to that variant
+(`DEFAULT`).
 
-Errors are results, not exceptions: an unknown flag, a rule error, a context that cannot be
-converted to JSON (cycles, unsupported types, nesting over 128 levels) or that is over 1 MB
-after filtering (`INVALID_CONTEXT`). Only caller misuse raises: a `flag_key` that isn't a `str`
-or a `context` that isn't a dict (`TypeError`), and any call after `close()` (`RuntimeError`).
+Errors are results, not exceptions: an unknown flag, a rule error, or a context that breaks the
+context rule (`INVALID_CONTEXT`). Both evaluators apply the same rule to the values they convert,
+which are only the keys a flag's rule reads when they are known (`$flagd` is never read):
+containers are `dict`, `list` and `tuple` only, with `str` keys, nesting at most 128 levels counting the context itself (a
+cycle hits the limit); scalars are `None`, `bool`, `str` (valid UTF-8), `int` in
+`[-2^63, 2^64)` and finite `float`s. `WasmFlagEvaluator` also reports a context over 1 MB after
+filtering as `INVALID_CONTEXT`; the native binding gets the same limit from the core when it
+moves onto the core's context-size check. Only caller misuse raises: a `flag_key` that isn't a
+`str` or a `context` that isn't a dict (`TypeError`), and any call after `close()`
+(`RuntimeError`).
 
 `reason` is the core's reason, except that the core's `FALLBACK` (no variant, no value) is
 reported as `DEFAULT`. A `resolve` rule's reason is passed through as is, even when spelled like
@@ -104,7 +113,7 @@ The WASM tests need the module next to the wrapper:
 ```bash
 ../scripts/build-wasm.sh
 cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm flagd_evaluator_wasm/
-pytest tests/test_wasm_evaluator.py tests/test_golden_results.py -v
+pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 ```
 
 `tests/test_typed_golden.py` runs both evaluators' typed methods against the typed-evaluation

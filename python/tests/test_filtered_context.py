@@ -249,10 +249,17 @@ def test_evaluate_parity(evaluators, flag_key, ctx_name):
 def test_typed_parity(evaluators, flag_key, ctx_name):
     filtered, full = evaluators
     ctx = CONTEXTS[ctx_name]
-    assert filtered.evaluate_boolean(flag_key, ctx, False)["value"] == full.evaluate_boolean(flag_key, ctx, False)["value"]
-    assert filtered.evaluate_string(flag_key, ctx, "dflt")["value"] == full.evaluate_string(flag_key, ctx, "dflt")["value"]
-    assert filtered.evaluate_integer(flag_key, ctx, -1)["value"] == full.evaluate_integer(flag_key, ctx, -1)["value"]
-    assert filtered.evaluate_float(flag_key, ctx, -1.5)["value"] == full.evaluate_float(flag_key, ctx, -1.5)["value"]
+    # Whole details: filtering must not change the reason, variant or metadata either.
+    for method, default in (
+        ("evaluate_boolean", False),
+        ("evaluate_string", "dflt"),
+        ("evaluate_integer", -1),
+        ("evaluate_float", -1.5),
+        ("evaluate_object", {"d": 1}),
+    ):
+        assert getattr(filtered, method)(flag_key, ctx, default) == getattr(full, method)(
+            flag_key, ctx, default
+        ), method
 
 
 def test_fractional_distribution_parity(evaluators):

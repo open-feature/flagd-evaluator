@@ -247,6 +247,40 @@ def _typed_details(result: dict, expected: str, default_value) -> dict:
     return details
 
 
+# The deepest a context container may nest, counting the context itself as
+# depth 1, so a value directly in it is at depth 2 (the core's MAX_JSON_DEPTH,
+# counted like the core and the native binding).
+_MAX_CONTEXT_DEPTH = 128
+_U64_END = 2**64
+
+
+def _check_context_value(value, depth: int) -> None:
+    """The context rule both Python evaluators apply (see the native
+    ``context_to_json``): containers are dict, list and tuple only, with str
+    keys, nesting at most ``_MAX_CONTEXT_DEPTH`` deep (a cycle hits the
+    limit); ints are in ``[-2^63, 2^64)``. ``json.dumps`` checks the rest:
+    other types raise TypeError, NaN and Infinity ValueError. Raises
+    ValueError or TypeError when the value breaks the rule."""
+    if value is None or isinstance(value, (bool, str, float)):
+        return
+    if isinstance(value, int):
+        if not _I64_MIN <= value < _U64_END:
+            raise ValueError("an integer outside [-2^63, 2^64)")
+        return
+    if not isinstance(value, (dict, list, tuple)):
+        raise TypeError(f"unsupported type {type(value).__name__}")
+    if depth > _MAX_CONTEXT_DEPTH:
+        raise ValueError(f"nesting deeper than {_MAX_CONTEXT_DEPTH} levels (or a cycle)")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("a dict key that is not a str")
+            _check_context_value(item, depth + 1)
+    else:
+        for item in value:
+            _check_context_value(item, depth + 1)
+
+
 def _invalid_context(message: str) -> dict:
     return {"value": None, "reason": "ERROR", "errorCode": "INVALID_CONTEXT", "errorMessage": message}
 
@@ -483,11 +517,34 @@ class WasmFlagEvaluator:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _serialize_filtered_context(context: dict, required_keys: set) -> bytes:
-        """Serialize only the keys the targeting rule references. The module
-        adds $flagd and a default targetingKey."""
-        filtered = {key: context[key] for key in required_keys if key in context}
-        return json.dumps(filtered, separators=(",", ":")).encode("utf-8")
+    def _serialize_context(context: dict, required_keys) -> bytes:
+        """The context as UTF-8 JSON: only the keys the targeting rule
+        references when ``required_keys`` is known, else in full. ``$flagd``
+        is left out (the module adds its own, and a default targetingKey).
+
+        Raises ValueError or TypeError for a context that breaks the context
+        rule (see :func:`_check_context_value`).
+        """
+        if required_keys is not None:
+            sent = {
+                key: context[key]
+                for key in required_keys
+                if key != "$flagd" and not key.startswith("$flagd.") and key in context
+            }
+        else:
+            sent = {}
+            for key, value in context.items():
+                if not isinstance(key, str):
+                    raise TypeError("a dict key that is not a str")
+                if key != "$flagd":
+                    sent[key] = value
+        for value in sent.values():
+            _check_context_value(value, 2)
+        # allow_nan=False: NaN and Infinity are not JSON. Lone surrogates
+        # fail the encode (UnicodeEncodeError, a ValueError).
+        return json.dumps(
+            sent, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
 
     # ------------------------------------------------------------------
     # Public API
@@ -673,15 +730,10 @@ class WasmFlagEvaluator:
         context_bytes = b""
         required_keys = self._required_context_keys.get(flag_key)
         try:
-            if required_keys is not None and context:
-                context_bytes = self._serialize_filtered_context(context, required_keys)
-            elif context:
-                # A caller's $flagd is left out: the module replaces it anyway.
-                full = {k: v for k, v in context.items() if k != "$flagd"}
-                context_bytes = json.dumps(full, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError, RecursionError) as e:
-            # Cycles, unsupported types, lone surrogates.
-            return _invalid_context(f"Context cannot be serialized to JSON: {e}")
+            if context:
+                context_bytes = self._serialize_context(context, required_keys)
+        except (TypeError, ValueError) as e:
+            return _invalid_context(f"Context cannot be converted to JSON: {e}")
         # The limit is measured on what is sent, after filtering.
         if len(context_bytes) > _MAX_CONTEXT_SIZE:
             return _invalid_context(f"Context exceeds maximum size of {_MAX_CONTEXT_SIZE} bytes")
@@ -706,7 +758,7 @@ class WasmFlagEvaluator:
             "errorMessage": f"Flag '{flag_key}' not found in configuration",
         }
         if self._not_found_metadata is not None:
-            result["flagMetadata"] = dict(self._not_found_metadata)
+            result["flagMetadata"] = _clone_json(self._not_found_metadata)
         return result
 
     def _evaluate_binary(self, flag_index: int, context_bytes: bytes) -> dict:

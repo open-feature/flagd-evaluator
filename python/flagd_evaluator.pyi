@@ -25,10 +25,11 @@ class EvaluationResult(TypedDict):
 class EvaluationDetails(TypedDict):
     """Result of the typed methods (`evaluate_boolean` ... `evaluate_object`).
 
-    All six keys are always present. `value` is the caller's default on an
-    error and when the flag has no value (disabled, no default variant,
-    targeting returned null). A value of another type than requested is an
-    ERROR/TYPE_MISMATCH result that keeps the flag's metadata.
+    All six keys are always present. `value` is the caller's default, as
+    given, on an error and when the flag has no value (disabled, or no
+    default variant, including targeting that returned null without one).
+    A value of another type than requested is an ERROR/TYPE_MISMATCH result
+    that keeps the flag's metadata.
     """
 
     value: Any
@@ -112,9 +113,12 @@ class FlagEvaluator:
 
         Evaluation errors (for example an unknown flag) do not raise: they are
         reported in the result's `reason`, `errorCode` and `errorMessage`.
-        This includes a context that cannot be converted to JSON
-        (INVALID_CONTEXT). Only referenced keys are converted when the flag's
-        required keys are known. Raises RuntimeError after close().
+        This includes a context value that isn't JSON (INVALID_CONTEXT): a
+        container other than dict/list/tuple, a non-str key, NaN or
+        Infinity, an int outside [-2^63, 2^64), or nesting over 128 levels
+        (counting the context itself). Only referenced keys are converted
+        when the flag's required keys are known. Raises RuntimeError after
+        close().
 
         Args:
             flag_key: The flag key to evaluate

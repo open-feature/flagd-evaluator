@@ -114,6 +114,7 @@ def test_matches_the_typed_golden_results(typed_evaluator):
         pytest.param(lambda d: d.update(flagMetadata={}), id="drops-metadata"),
         pytest.param(lambda d: d.update(variant=None), id="drops-variant"),
         pytest.param(lambda d: d.update(errorCode=None) if d["errorCode"] else None, id="drops-error"),
+        pytest.param(lambda d: d.update(reason="STATIC" if d["reason"] != "STATIC" else "DEFAULT"), id="wrong-reason"),
     ],
 )
 def test_comparison_catches_a_wrong_result(typed_evaluator, broken):
