@@ -46,3 +46,67 @@ func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[strin
 	}
 	return nil
 }
+
+// footprint is the memory of one instance (test helper, see footprint_test.go).
+type footprint struct {
+	Pages        uint32 // linear memory size in 64 KiB pages
+	ImageBytes   int    // bytes an instance spawned from the image gets written
+	NonZeroPages int    // 4 KiB pages of the image (or memory) that aren't all zero
+}
+
+func nonZeroPages(b []byte) int {
+	n := 0
+	for off := 0; off < len(b); off += 4096 {
+		end := min(off+4096, len(b))
+		for _, c := range b[off:end] {
+			if c != 0 {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
+// ImageFootprint reports the current generation's image.
+func (e *FlagEvaluator) ImageFootprint() footprint {
+	img := e.cache.Load().image
+	return footprint{Pages: img.pages, ImageBytes: len(img.mem), NonZeroPages: nonZeroPages(img.mem)}
+}
+
+// RecyclePages reports the generation's recycle reference (compile-cache
+// mode: what prepare_flags needed).
+func (e *FlagEvaluator) RecyclePages() uint32 { return e.cache.Load().recyclePages }
+
+// IdleFootprints reports the memory of every idle instance.
+func (e *FlagEvaluator) IdleFootprints() []footprint {
+	var out []footprint
+	for _, inst := range e.pool.takeIdle() {
+		mem := inst.module.Memory()
+		view, _ := mem.Read(0, mem.Size())
+		out = append(out, footprint{Pages: mem.Size() / wasmPageSize, ImageBytes: len(view), NonZeroPages: nonZeroPages(view)})
+		e.pool.put(inst)
+	}
+	return out
+}
+
+// SpawnFromImage spawns n instances from the current image and returns a
+// function that closes them (test helper: resident memory per instance).
+func (e *FlagEvaluator) SpawnFromImage(n int) (func(), error) {
+	img := e.cache.Load().image
+	var insts []*wasmInstance
+	closeAll := func() {
+		for _, inst := range insts {
+			e.closeInstance(inst)
+		}
+	}
+	for i := 0; i < n; i++ {
+		inst, err := e.spawnFrom(img)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		insts = append(insts, inst)
+	}
+	return closeAll, nil
+}
