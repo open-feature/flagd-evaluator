@@ -54,20 +54,17 @@ public class ResultIsolationTests
         r.Reason,
         r.ErrorCode,
         r.ErrorMessage,
-        metadata = r.FlagMetadata?.OrderBy(p => p.Key, StringComparer.Ordinal)
+        metadata = r.FlagMetadata.OrderBy(p => p.Key, StringComparer.Ordinal)
             .Select(p => new[] { p.Key, p.Value.GetRawText() }),
     });
 
     /// <summary>Mutates everything a caller could reach in a result.</summary>
     private static void Scribble(EvaluationResult r)
     {
-        if (r.FlagMetadata != null)
-        {
-            r.FlagMetadata["owner"] = JsonSerializer.SerializeToElement("mallory");
-            r.FlagMetadata.Remove("version");
-            r.FlagMetadata["added"] = JsonSerializer.SerializeToElement(true);
-        }
-        r.FlagMetadata = null;
+        r.FlagMetadata["owner"] = JsonSerializer.SerializeToElement("mallory");
+        r.FlagMetadata.Remove("version");
+        r.FlagMetadata["added"] = JsonSerializer.SerializeToElement(true);
+        r.FlagMetadata = null!;
         r.Value = JsonSerializer.SerializeToElement("scribbled");
         r.Variant = "scribbled";
         r.Reason = "SCRIBBLED";
@@ -186,7 +183,7 @@ public class ResultIsolationTests
                     Json(r).Should().Be(expected[flag]);
                     Scribble(r);
                 }
-                ev.EvaluateBool("static", null, false);
+                ev.EvaluateBoolean("static", null, false);
             }
         });
     }

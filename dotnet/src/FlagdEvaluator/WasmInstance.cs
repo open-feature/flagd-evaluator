@@ -351,7 +351,7 @@ internal sealed class WasmInstance : IDisposable
         if (context.Length == 0)
             return (0, 0);
         if (context.Length > MaxContextSize)
-            throw new EvaluatorException($"Context size {context.Length} bytes exceeds the maximum of {MaxContextSize} bytes");
+            throw new ContextException($"Context size {context.Length} bytes exceeds the maximum of {MaxContextSize} bytes");
         context.CopyTo(_memory.GetSpan(ContextBufferPtr, context.Length));
         return (ContextBufferPtr, context.Length);
     }

@@ -526,16 +526,16 @@ public class FlagEvaluatorTests : IDisposable
         _evaluator.UpdateState(config);
         var ctx = new Dictionary<string, object?>();
 
-        _evaluator.EvaluateBool("bool-flag", ctx, false).Should().BeTrue();
-        _evaluator.EvaluateString("string-flag", ctx, "default").Should().Be("world");
-        _evaluator.EvaluateInt("int-flag", ctx, 0).Should().Be(42);
-        _evaluator.EvaluateDouble("float-flag", ctx, 0.0).Should().Be(3.14);
+        _evaluator.EvaluateBoolean("bool-flag", ctx, false).Value.Should().BeTrue();
+        _evaluator.EvaluateString("string-flag", ctx, "default").Value.Should().Be("world");
+        _evaluator.EvaluateInteger("int-flag", ctx, 0).Value.Should().Be(42);
+        _evaluator.EvaluateDouble("float-flag", ctx, 0.0).Value.Should().Be(3.14);
 
         // Test defaults for missing flags
-        _evaluator.EvaluateBool("missing", ctx, true).Should().BeTrue();
-        _evaluator.EvaluateString("missing", ctx, "fallback").Should().Be("fallback");
-        _evaluator.EvaluateInt("missing", ctx, 99).Should().Be(99);
-        _evaluator.EvaluateDouble("missing", ctx, 1.5).Should().Be(1.5);
+        _evaluator.EvaluateBoolean("missing", ctx, true).Value.Should().BeTrue();
+        _evaluator.EvaluateString("missing", ctx, "fallback").Value.Should().Be("fallback");
+        _evaluator.EvaluateInteger("missing", ctx, 99).Value.Should().Be(99);
+        _evaluator.EvaluateDouble("missing", ctx, 1.5).Value.Should().Be(1.5);
     }
 
     [Fact]

@@ -40,8 +40,9 @@ var context = new Dictionary<string, object?> { ["email"] = "admin@example.com" 
 var eval = evaluator.EvaluateFlag("my-flag", context);
 // eval.Value = true, eval.Variant = "on", eval.Reason = "TARGETING_MATCH"
 
-// Typed convenience methods (return defaultValue on error or type mismatch)
-bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
+// Typed methods return the details: the value, or the default on an error or type mismatch
+EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, defaultValue: false);
+// details.Value, details.Variant, details.Reason, details.ErrorCode, details.FlagMetadata
 ```
 
 ## API Reference
@@ -53,7 +54,7 @@ bool value = evaluator.EvaluateBool("my-flag", context, defaultValue: false);
 | `FlagEvaluator(FlagEvaluatorOptions?)` | Create an evaluator with optional configuration |
 | `UpdateState(string configJson)` | Load a flag configuration; returns `UpdateStateResult` (`Success`, `Error`, and `ChangedFlags`: read-only, never null, empty when rejected) |
 | `EvaluateFlag(string flagKey, Dictionary<string, object?>?)` | Evaluate a flag, returns the full `EvaluationResult` |
-| `EvaluateBool` / `EvaluateString` / `EvaluateInt` / `EvaluateDouble` `(flagKey, context, defaultValue)` | Typed evaluation, `defaultValue` on error or type mismatch |
+| `EvaluateBoolean` / `EvaluateString` / `EvaluateInteger` (`int`) / `EvaluateDouble` / `EvaluateObject` (`JsonElement`) `(flagKey, context, defaultValue)` | Typed evaluation returning `EvaluationResult<T>`; the value is `defaultValue` on an error, a type mismatch (`TYPE_MISMATCH`) or no value |
 | `GetFlagSetMetadata()` | Flag-set metadata of the current configuration without `$`-prefixed keys: read-only, never null (empty before the first successful update), replaced only by a successful update |
 | `Dispose()` | Release all resources |
 
@@ -91,11 +92,11 @@ configuration.
 | Property | Type | Description |
 |----------|------|-------------|
 | `Value` | `JsonElement?` | The resolved flag value |
-| `Variant` | `string` | The variant name |
+| `Variant` | `string?` | The variant name; `null` when there is none |
 | `Reason` | `string` | `STATIC`, `DEFAULT`, `TARGETING_MATCH`, `DISABLED`, `ERROR`, or a `resolve` rule's reason (see below) |
 | `ErrorCode` | `string?` | Error code if evaluation failed |
 | `ErrorMessage` | `string?` | Error description |
-| `FlagMetadata` | `Dictionary<string, JsonElement>?` | Flag metadata |
+| `FlagMetadata` | `Dictionary<string, JsonElement>` | Flag metadata; empty when there is none |
 | `IsError` | `bool` | True if `ErrorCode` is set |
 
 The core reports the flagd-api reasons (`github.com/open-feature/flagd/api`), including `FALLBACK`
@@ -107,7 +108,7 @@ Flagd.Core does:
 | `STATIC` | no targeting, the default variant is used | the default variant |
 | `TARGETING_MATCH` | targeting selected a variant | the selected variant |
 | `DEFAULT` | targeting returned `null`, the default variant is used | the default variant |
-| `DEFAULT` (core: `FALLBACK`) | no default variant, and no targeting or no match | `null` / empty; the typed `Evaluate*` methods return the caller's `defaultValue` |
+| `DEFAULT` (core: `FALLBACK`) | no default variant, and no targeting or no match | `null` / `null`; the typed `Evaluate*` methods return the caller's `defaultValue` |
 | `DISABLED` | the flag is disabled | `null` |
 | `ERROR` | flag not found (`FLAG_NOT_FOUND`), variant not in `variants`, type mismatch, targeting error | `null` |
 
@@ -123,16 +124,20 @@ Only an unusable installation and caller misuse throw:
 
 - the `FlagEvaluator` constructor throws `EvaluatorException` when the embedded WASM module is
   missing, lacks an export or rejects the validation mode;
-- a `null` flag key throws `ArgumentNullException`, and evaluating a targeting flag after
-  `Dispose()` throws `ObjectDisposedException`.
+- a `null` flag key or configuration throws `ArgumentNullException`, and every evaluation
+  (host-answered flags included) and `UpdateState` after `Dispose()` throws
+  `ObjectDisposedException`. `Dispose()` is idempotent.
 
 Everything else is reported in the result, as in the JS wrapper:
 
 - `EvaluateFlag` returns an `EvaluationResult` with reason `ERROR` and an `ErrorCode` (`IsError`)
-  for a flag that isn't found, a type mismatch, a targeting error, a context over 1 MB, a result
-  the wrapper can't decode, and a trapped WASM instance (`GENERAL`; the instance is replaced).
-- `EvaluateBool` / `EvaluateString` / `EvaluateInt` / `EvaluateDouble` return `defaultValue` for
-  every one of these, never throw.
+  for a flag that isn't found, a targeting error, a context over 1 MB or one that can't be
+  serialized (`INVALID_CONTEXT`), a result the wrapper can't decode, and a trapped WASM instance
+  (`GENERAL`; the instance is replaced).
+- The typed `Evaluate*` methods return an `EvaluationResult<T>` with the same error code and
+  `defaultValue` as the value for every one of these, and `TYPE_MISMATCH` when the value doesn't
+  fit the requested type (an integer must be integral and inside the `int` range); they never
+  throw.
 - `UpdateState` returns `Success = false` and an `Error` for an invalid or oversized
   configuration; the previous configuration keeps serving.
 

@@ -22,6 +22,7 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly int _compileCacheLimit;
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
+    private int _disposed;
 
     // Host-side caches — swapped atomically on UpdateState
     private volatile CacheSnapshot _cache;
@@ -94,6 +95,19 @@ public sealed partial class FlagEvaluator : IDisposable
     /// The result of a call that failed without a trap (an oversized context, a binary result
     /// that doesn't fit the variant table): the instance is intact and goes back to the pool.
     /// </summary>
+    private static EvaluationResult InvalidContext(string message) => new()
+    {
+        Reason = "ERROR",
+        ErrorCode = "INVALID_CONTEXT",
+        ErrorMessage = message,
+    };
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(FlagEvaluator));
+    }
+
     private static EvaluationResult Failed(string message) => new()
     {
         Reason = "ERROR",
@@ -109,6 +123,8 @@ public sealed partial class FlagEvaluator : IDisposable
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
+        ArgumentNullException.ThrowIfNull(configJson);
+        ThrowIfDisposed();
         if (_compileCache)
             return UpdateStateCached(configJson);
 
@@ -185,6 +201,8 @@ public sealed partial class FlagEvaluator : IDisposable
     private EvaluationResult Evaluate(string flagKey, Dictionary<string, object?>? context, out bool shared)
     {
         shared = false;
+        ArgumentNullException.ThrowIfNull(flagKey);
+        ThrowIfDisposed();
 
         // Load cache snapshot (volatile read, lock-free)
         var snap = _cache;
@@ -226,7 +244,15 @@ public sealed partial class FlagEvaluator : IDisposable
     /// </summary>
     private EvaluationResult RunOnPooledInstance<TCall>(ref TCall call, ReadOnlySpan<byte> context = default) where TCall : struct, IPooledCall
     {
-        WasmInstance? inst = _pool.Take();
+        WasmInstance? inst;
+        try
+        {
+            inst = _pool.Take();
+        }
+        catch (Exception e) when (e is not ObjectDisposedException)
+        {
+            return Failed($"No instance available: {e.Message}");
+        }
         try
         {
             return call.Run(inst, context);
@@ -238,9 +264,18 @@ public sealed partial class FlagEvaluator : IDisposable
             inst = null;
             return Trapped(e);
         }
+        catch (ContextException e)
+        {
+            return InvalidContext(e.Message);
+        }
         catch (EvaluatorException e)
         {
             // Not a trap: the instance is intact and goes back to the pool in the finally block.
+            return Failed(e.Message);
+        }
+        catch (Exception e) when (e is not ObjectDisposedException)
+        {
+            // Spawning or any other failure of the call: a result, never an exception.
             return Failed(e.Message);
         }
         finally
@@ -325,7 +360,7 @@ public sealed partial class FlagEvaluator : IDisposable
             ErrorMessage = $"Flag '{flagKey}' not found in configuration",
             FlagMetadata = snap.NotFoundMetadata != null
                 ? new Dictionary<string, JsonElement>(snap.NotFoundMetadata)
-                : null,
+                : new Dictionary<string, JsonElement>(),
         };
     }
 
@@ -338,63 +373,132 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         if (context == null || context.Count == 0)
             return ReadOnlySpan<byte>.Empty;
-        if (filter != null)
-            return ContextSerializer.SerializeFiltered(context, filter);
-        return ContextSerializer.SerializeFull(context);
+        try
+        {
+            return filter != null
+                ? ContextSerializer.SerializeFiltered(context, filter)
+                : ContextSerializer.SerializeFull(context);
+        }
+        catch (Exception e) when (e is JsonException or NotSupportedException or InvalidOperationException or ArgumentException)
+        {
+            // Cycles, unsupported types: the caller's data, not a programming error of the engine.
+            throw new ContextException($"The context cannot be serialized: {e.Message}");
+        }
     }
 
-    /// <summary>Evaluates a boolean flag. Returns defaultValue on error or type mismatch.</summary>
-    public bool EvaluateBool(string flagKey, Dictionary<string, object?>? context, bool defaultValue)
+    /// <summary>Evaluates a boolean flag and returns its details.</summary>
+    public EvaluationResult<bool> EvaluateBoolean(string flagKey, Dictionary<string, object?>? context, bool defaultValue) =>
+        Typed(flagKey, context, defaultValue, "boolean", static (JsonElement v, out bool value) =>
+        {
+            value = v.ValueKind == JsonValueKind.True;
+            return v.ValueKind is JsonValueKind.True or JsonValueKind.False;
+        });
+
+    /// <summary>Evaluates a string flag and returns its details.</summary>
+    public EvaluationResult<string> EvaluateString(string flagKey, Dictionary<string, object?>? context, string defaultValue) =>
+        Typed(flagKey, context, defaultValue, "string", static (JsonElement v, out string value) =>
+        {
+            value = v.ValueKind == JsonValueKind.String ? v.GetString()! : "";
+            return v.ValueKind == JsonValueKind.String;
+        });
+
+    /// <summary>
+    /// Evaluates an integer flag and returns its details. An integral number inside the 32-bit
+    /// range is accepted (<c>2</c> and <c>2.0</c>); anything else is a TYPE_MISMATCH.
+    /// </summary>
+    public EvaluationResult<int> EvaluateInteger(string flagKey, Dictionary<string, object?>? context, int defaultValue) =>
+        Typed(flagKey, context, defaultValue, "integer", static (JsonElement v, out int value) =>
+        {
+            value = 0;
+            if (v.ValueKind != JsonValueKind.Number)
+                return false;
+            if (v.TryGetInt32(out value))
+                return true;
+            // 2.0, 2e0: integral but written as a float. Never truncated.
+            if (v.TryGetDouble(out var d) && d == Math.Truncate(d) && d >= int.MinValue && d <= int.MaxValue)
+            {
+                value = (int)d;
+                return true;
+            }
+            return false;
+        });
+
+    /// <summary>Evaluates a float flag and returns its details. Any JSON number is accepted.</summary>
+    public EvaluationResult<double> EvaluateDouble(string flagKey, Dictionary<string, object?>? context, double defaultValue) =>
+        Typed(flagKey, context, defaultValue, "float", static (JsonElement v, out double value) =>
+        {
+            value = 0;
+            return v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out value);
+        });
+
+    /// <summary>
+    /// Evaluates an object flag and returns its details. Only a JSON object is accepted; the value
+    /// is an independent copy.
+    /// </summary>
+    public EvaluationResult<JsonElement> EvaluateObject(string flagKey, Dictionary<string, object?>? context, JsonElement defaultValue) =>
+        Typed(flagKey, context, defaultValue, "object", static (JsonElement v, out JsonElement value) =>
+        {
+            value = v.ValueKind == JsonValueKind.Object ? v.Clone() : default;
+            return v.ValueKind == JsonValueKind.Object;
+        });
+
+    private delegate bool Coerce<T>(JsonElement value, out T coerced);
+
+    /// <summary>
+    /// The one coercion rule (ARCHITECTURE.md, "Coercion rule"): an error result is never coerced;
+    /// no value gives the default with reason DEFAULT; a value of the wrong type is a TYPE_MISMATCH
+    /// with the caller's default and the flag's metadata.
+    /// </summary>
+    private EvaluationResult<T> Typed<T>(string flagKey, Dictionary<string, object?>? context, T defaultValue,
+        string expected, Coerce<T> coerce)
     {
-        var result = Evaluate(flagKey, context, out _); // read only: no copy
-        if (result.IsError || result.Value == null)
-            return defaultValue;
-
-        if (result.Value.Value.ValueKind == JsonValueKind.True) return true;
-        if (result.Value.Value.ValueKind == JsonValueKind.False) return false;
-        return defaultValue;
+        var result = Evaluate(flagKey, context, out _); // read only: the metadata is copied below
+        var details = new EvaluationResult<T>
+        {
+            Value = defaultValue,
+            Variant = result.Variant,
+            Reason = result.Reason,
+            ErrorCode = result.ErrorCode,
+            ErrorMessage = result.ErrorMessage,
+            FlagMetadata = new Dictionary<string, JsonElement>(result.FlagMetadata),
+        };
+        if (result.IsError)
+            return details;
+        if (result.Value is not { } raw || raw.ValueKind == JsonValueKind.Null)
+        {
+            // No value: the default, as a DEFAULT result with no variant. A disabled flag keeps its reason.
+            if (result.Reason != "DISABLED")
+                details.Reason = "DEFAULT";
+            details.Variant = null;
+            return details;
+        }
+        if (coerce(raw, out var value))
+        {
+            details.Value = value;
+            return details;
+        }
+        details.Reason = "ERROR";
+        details.ErrorCode = "TYPE_MISMATCH";
+        details.ErrorMessage = $"Flag value has incorrect type. Expected {expected}, got {KindName(raw)}";
+        details.Variant = null;
+        return details;
     }
 
-    /// <summary>Evaluates a string flag. Returns defaultValue on error or type mismatch.</summary>
-    public string EvaluateString(string flagKey, Dictionary<string, object?>? context, string defaultValue)
+    private static string KindName(JsonElement v) => v.ValueKind switch
     {
-        var result = Evaluate(flagKey, context, out _); // read only: no copy
-        if (result.IsError || result.Value == null)
-            return defaultValue;
+        JsonValueKind.True or JsonValueKind.False => "boolean",
+        JsonValueKind.String => "string",
+        JsonValueKind.Number => v.GetRawText(),
+        JsonValueKind.Array => "array",
+        JsonValueKind.Object => "object",
+        _ => "null",
+    };
 
-        if (result.Value.Value.ValueKind == JsonValueKind.String)
-            return result.Value.Value.GetString() ?? defaultValue;
-        return defaultValue;
-    }
-
-    /// <summary>Evaluates an integer flag. Returns defaultValue on error or type mismatch.</summary>
-    public int EvaluateInt(string flagKey, Dictionary<string, object?>? context, int defaultValue)
-    {
-        var result = Evaluate(flagKey, context, out _); // read only: no copy
-        if (result.IsError || result.Value == null)
-            return defaultValue;
-
-        if (result.Value.Value.ValueKind == JsonValueKind.Number
-            && result.Value.Value.TryGetInt32(out var intValue))
-            return intValue;
-        return defaultValue;
-    }
-
-    /// <summary>Evaluates a double flag. Returns defaultValue on error or type mismatch.</summary>
-    public double EvaluateDouble(string flagKey, Dictionary<string, object?>? context, double defaultValue)
-    {
-        var result = Evaluate(flagKey, context, out _); // read only: no copy
-        if (result.IsError || result.Value == null)
-            return defaultValue;
-
-        if (result.Value.Value.ValueKind == JsonValueKind.Number
-            && result.Value.Value.TryGetDouble(out var doubleValue))
-            return doubleValue;
-        return defaultValue;
-    }
-
+    /// <summary>Idempotent. Afterwards every evaluation and update throws <see cref="ObjectDisposedException"/>.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         _pool.Dispose();
         _runtime.Dispose();
     }

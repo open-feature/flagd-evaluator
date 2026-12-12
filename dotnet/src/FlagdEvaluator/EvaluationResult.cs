@@ -5,7 +5,8 @@ namespace FlagdEvaluator;
 
 /// <summary>
 /// Contains the result of a flag evaluation. Every result the evaluator returns is the caller's:
-/// changing it or its <see cref="FlagMetadata"/> does not affect later evaluations.
+/// changing it or its <see cref="FlagMetadata"/> does not affect later evaluations. The variant is
+/// null when there is none; the metadata is an empty dictionary when there is none.
 /// </summary>
 public sealed class EvaluationResult
 {
@@ -13,7 +14,7 @@ public sealed class EvaluationResult
     public JsonElement? Value { get; set; }
 
     [JsonPropertyName("variant")]
-    public string Variant { get; set; } = "";
+    public string? Variant { get; set; }
 
     [JsonPropertyName("reason")]
     public string Reason { get; set; } = "";
@@ -25,7 +26,7 @@ public sealed class EvaluationResult
     public string? ErrorMessage { get; set; }
 
     [JsonPropertyName("flagMetadata")]
-    public Dictionary<string, JsonElement>? FlagMetadata { get; set; }
+    public Dictionary<string, JsonElement> FlagMetadata { get; set; } = new();
 
     /// <summary>
     /// Returns true if the evaluation resulted in an error.
@@ -43,6 +44,35 @@ public sealed class EvaluationResult
         Reason = Reason,
         ErrorCode = ErrorCode,
         ErrorMessage = ErrorMessage,
-        FlagMetadata = FlagMetadata != null ? new Dictionary<string, JsonElement>(FlagMetadata) : null,
+        FlagMetadata = new Dictionary<string, JsonElement>(FlagMetadata),
     };
+}
+
+/// <summary>
+/// The details a typed evaluation returns (<c>EvaluateBoolean</c> and the others): the value
+/// coerced to the requested type, or the caller's default when there is no value or an error.
+/// The result is the caller's: changing it or its <see cref="FlagMetadata"/> does not affect later
+/// evaluations.
+/// </summary>
+public sealed class EvaluationResult<T>
+{
+    /// <summary>The coerced value; the caller's default when there is no value or an error.</summary>
+    public T Value { get; set; } = default!;
+
+    /// <summary>The variant, null when there is none.</summary>
+    public string? Variant { get; set; }
+
+    public string Reason { get; set; } = "";
+
+    /// <summary>Null on success.</summary>
+    public string? ErrorCode { get; set; }
+
+    /// <summary>Only set when there is an error.</summary>
+    public string? ErrorMessage { get; set; }
+
+    /// <summary>The flag's metadata; empty when there is none.</summary>
+    public Dictionary<string, JsonElement> FlagMetadata { get; set; } = new();
+
+    /// <summary>Returns true if the evaluation resulted in an error.</summary>
+    public bool IsError => !string.IsNullOrEmpty(ErrorCode);
 }
