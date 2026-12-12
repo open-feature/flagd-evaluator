@@ -55,7 +55,9 @@ func (e *FlagEvaluator) SetFlags(flagConfigurationJSON string) error {
 func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) ([]string, error) {
 	res := e.UpdateState(flagConfigurationJSON)
 	if !res.Success {
-		return nil, fmt.Errorf("invalid flag configuration: %w", errors.New(res.Error))
+		// Not always the configuration's fault (a closed evaluator, a trap):
+		// a neutral prefix, the reason after it.
+		return nil, errors.New("flag configuration not applied: " + res.Error)
 	}
 	return res.ChangedFlags, nil
 }

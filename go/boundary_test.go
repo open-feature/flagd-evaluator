@@ -3,6 +3,7 @@ package evaluator_test
 import (
 	"context"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +24,11 @@ const boundaryConfig = `{
   }
 }`
 
+// boundarySetMetadata is boundaryConfig's flag-set metadata: what error
+// results that are not the flag's carry (FLAG_NOT_FOUND, GENERAL,
+// INVALID_CONTEXT), on both surfaces.
+var boundarySetMetadata = map[string]any{"flagSetId": "set"}
+
 func newBoundaryEvaluator(t *testing.T, opts []evaluator.Option) *evaluator.FlagEvaluator {
 	t.Helper()
 	e := newAPIEvaluator(t, opts...)
@@ -39,12 +45,17 @@ func TestBoundaryOversizedContext(t *testing.T) {
 			big := strings.Repeat("x", 1024*1024+1) // > the 1 MiB context buffer
 			res := e.EvaluateFlag("eq", map[string]any{"attr": big, "want": "y"})
 			if res.ErrorCode != evaluator.ErrorInvalidContext || res.Reason != evaluator.ReasonError ||
-				!strings.Contains(res.ErrorMessage, "exceeds the maximum") {
-				t.Fatalf("oversized context: want an INVALID_CONTEXT result, got %+v", res)
+				!strings.Contains(res.ErrorMessage, "exceeds the maximum") || !reflect.DeepEqual(res.FlagMetadata, boundarySetMetadata) {
+				t.Fatalf("oversized context: want an INVALID_CONTEXT result with the flag-set metadata, got %+v", res)
 			}
-			_, _, reason, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": big, "want": "y"})
-			if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError {
-				t.Fatalf("flagd-api oversized context: want INVALID_CONTEXT/ERROR, got %q/%q", code(err), reason)
+			_, _, reason, md, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": big, "want": "y"})
+			if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError || !reflect.DeepEqual(md, boundarySetMetadata) {
+				t.Fatalf("flagd-api oversized context: want INVALID_CONTEXT/ERROR, got %q/%q %v", code(err), reason, md)
+			}
+			// The limit applies to what is sent: "ab" needs targetingKey
+			// alone, so an oversized value under another key is filtered out.
+			if res := e.EvaluateFlag("ab", map[string]any{"attr": big, "targetingKey": "u"}); res.ErrorCode != "" {
+				t.Fatalf("oversized value in a filtered-out key: got %+v", res)
 			}
 			// The instance stays usable, and the next (small) context is not
 			// polluted by the oversized one.
@@ -78,16 +89,18 @@ func TestBoundaryUnserializableContext(t *testing.T) {
 			e := newBoundaryEvaluator(t, m.opts)
 			for name, v := range values {
 				res := e.EvaluateFlag("eq", map[string]any{"attr": v, "want": "y"})
-				if res.ErrorCode != evaluator.ErrorInvalidContext || res.Reason != evaluator.ReasonError || res.ErrorMessage == "" {
-					t.Errorf("%s: got %+v, want INVALID_CONTEXT", name, res)
+				if res.ErrorCode != evaluator.ErrorInvalidContext || res.Reason != evaluator.ReasonError || res.ErrorMessage == "" ||
+					!reflect.DeepEqual(res.FlagMetadata, boundarySetMetadata) {
+					t.Errorf("%s: got %+v, want INVALID_CONTEXT with the flag-set metadata", name, res)
 				}
+				res.FlagMetadata["injected"] = true // a copy: the next result is unchanged
 				// Only what is sent counts: "ab" needs targetingKey alone.
 				if res := e.EvaluateFlag("ab", map[string]any{"attr": v, "targetingKey": "u"}); res.ErrorCode != "" {
 					t.Errorf("%s: a filtered-out value failed the evaluation: %+v", name, res)
 				}
-				_, _, reason, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": v})
-				if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError {
-					t.Errorf("%s: flagd-api got %q/%q, want INVALID_CONTEXT/ERROR", name, code(err), reason)
+				_, _, reason, md, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": v})
+				if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError || !reflect.DeepEqual(md, boundarySetMetadata) {
+					t.Errorf("%s: flagd-api got %q/%q %v, want INVALID_CONTEXT/ERROR with the flag-set metadata", name, code(err), reason, md)
 				}
 			}
 			if v, _, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": "y", "want": "y"}); err != nil || v != "ON" {

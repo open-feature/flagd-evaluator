@@ -897,8 +897,8 @@ func TestCloseSemantics(t *testing.T) {
 			if r := e.UpdateState(config); r.Success || !strings.Contains(r.Error, "closed") || r.ChangedFlags == nil {
 				t.Errorf("UpdateState after Close: %+v", r)
 			}
-			if err := e.SetFlags(config); err == nil {
-				t.Error("SetFlags after Close: no error")
+			if err := e.SetFlags(config); err == nil || err.Error() != "flag configuration not applied: evaluator is closed" {
+				t.Errorf("SetFlags after Close: %v", err)
 			}
 		})
 	}
@@ -963,5 +963,21 @@ func TestEvaluateFlagMetadataNeverNil(t *testing.T) {
 		check("invalid context", e.EvaluateFlag("t", map[string]interface{}{"x": make(chan int)}))
 		e.Close()
 		check("after Close", e.EvaluateFlag("t", nil))
+	}
+}
+
+// A panic in a loader step of an update (before anything is stored) is an
+// error that marks the loader trapped, so UpdateState fails and retires it;
+// steps after the store are not recovered (the update has applied).
+func TestLoaderStepRecoversPanic(t *testing.T) {
+	loader := &wasmInstance{}
+	err := loaderStep(loader, func() error { panic("boom") })
+	if err == nil || !strings.Contains(err.Error(), "boom") || !loader.trapped {
+		t.Fatalf("panic: err %v, trapped %v", err, loader.trapped)
+	}
+	loader = &wasmInstance{}
+	want := errors.New("plain")
+	if err := loaderStep(loader, func() error { return want }); err != want || loader.trapped {
+		t.Fatalf("error: err %v, trapped %v", err, loader.trapped)
 	}
 }

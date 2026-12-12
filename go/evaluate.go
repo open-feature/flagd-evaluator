@@ -40,7 +40,8 @@ func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{})
 // ERROR result (errorResult).
 func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interface{}, out *EvaluationResult) (res *EvaluationResult, shared *sharedResult, snap *cacheSnapshot) {
 	if e.closed.Load() {
-		return errorResult(out, ErrorGeneral, errClosedMessage), nil, e.cache.Load()
+		snap = e.cache.Load()
+		return errorResult(snap, out, ErrorGeneral, errClosedMessage), snap.notFound, snap
 	}
 
 	// Load caches atomically (lock-free)
@@ -71,7 +72,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	// take another. (Compile-cache mode: every generation has the same image.)
 	inst, err := e.pool.get()
 	if err != nil {
-		return errorResult(out, ErrorGeneral, "no WASM instance available: "+err.Error()), nil, snap
+		return errorResult(snap, out, ErrorGeneral, "no WASM instance available: "+err.Error()), snap.notFound, snap
 	}
 	if inst.image != snap.image {
 		for {
@@ -81,7 +82,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 			}
 			e.pool.put(inst)
 			if inst, err = e.pool.get(); err != nil {
-				return errorResult(out, ErrorGeneral, "no WASM instance available: "+err.Error()), nil, snap
+				return errorResult(snap, out, ErrorGeneral, "no WASM instance available: "+err.Error()), snap.notFound, snap
 			}
 		}
 		// Re-check pre-eval cache — flag may now be static, or gone
@@ -113,11 +114,11 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		}
 		inst.keepScratch(contextBytes)
 		if cerr != nil {
-			return errorResult(out, ErrorInvalidContext, "evaluation context cannot be serialized: "+cerr.Error()), nil, snap
+			return errorResult(snap, out, ErrorInvalidContext, "evaluation context cannot be serialized: "+cerr.Error()), snap.notFound, snap
 		}
 		if len(contextBytes) > maxContextSize {
-			return errorResult(out, ErrorInvalidContext,
-				"evaluation context of "+strconv.Itoa(len(contextBytes))+" bytes exceeds the maximum of "+strconv.Itoa(maxContextSize)+" bytes"), nil, snap
+			return errorResult(snap, out, ErrorInvalidContext,
+				"evaluation context of "+strconv.Itoa(len(contextBytes))+" bytes exceeds the maximum of "+strconv.Itoa(maxContextSize)+" bytes"), snap.notFound, snap
 		}
 	}
 
@@ -136,18 +137,21 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 	}
 	if err != nil {
 		// A trap (the pool retires the instance) or a failed write.
-		return errorResult(out, ErrorGeneral, err.Error()), nil, snap
+		return errorResult(snap, out, ErrorGeneral, err.Error()), snap.notFound, snap
 	}
 	return out, nil, snap
 }
 
 // errorResult writes an ERROR result with the given code and message to out
-// (allocated when nil), without flag metadata: the failure is not the flag's.
-func errorResult(out *EvaluationResult, code, message string) *EvaluationResult {
+// (allocated when nil). The failure is not the flag's, so its metadata is
+// the flag set's, as for FLAG_NOT_FOUND: the snapshot's shared map, which
+// snap.notFound says how to copy (return it as the shared result).
+func errorResult(snap *cacheSnapshot, out *EvaluationResult, code, message string) *EvaluationResult {
 	if out == nil {
 		out = new(EvaluationResult)
 	}
-	*out = EvaluationResult{Reason: ReasonError, ErrorCode: code, ErrorMessage: message}
+	*out = EvaluationResult{Reason: ReasonError, ErrorCode: code, ErrorMessage: message,
+		FlagMetadata: snap.notFoundMeta}
 	return out
 }
 

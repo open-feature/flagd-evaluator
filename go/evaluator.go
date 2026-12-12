@@ -237,14 +237,9 @@ const errClosedMessage = "evaluator is closed"
 // with Success false and the reason in Error; the current configuration,
 // its flag-set metadata and the host-side caches stay unchanged and keep
 // serving.
-func (e *FlagEvaluator) UpdateState(configJSON string) (res *UpdateStateResult) {
+func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
-	defer func() {
-		if r := recover(); r != nil {
-			res = failedUpdate(fmt.Sprintf("WASM panic: %v", r))
-		}
-	}()
 
 	if e.closed.Load() {
 		return failedUpdate(errClosedMessage)
@@ -264,6 +259,22 @@ func failedUpdate(message string) *UpdateStateResult {
 	return &UpdateStateResult{Success: false, Error: message, ChangedFlags: []string{}}
 }
 
+// loaderStep runs one step of an update on the loader instance, before
+// anything is stored: a panic in it (a trap wazero did not return as an
+// error) becomes an error and marks the loader trapped, so the update fails
+// with the current generation serving and the caller retires the loader.
+// Nothing after the new snapshot is stored is recovered: from there the
+// update has applied.
+func loaderStep(loader *wasmInstance, step func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			loader.trapped = true
+			err = fmt.Errorf("WASM panic: %v", r)
+		}
+	}()
+	return step()
+}
+
 // updateState applies a configuration within the size limit (UpdateState
 // holds updateMu). An error leaves the current generation serving.
 func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, error) {
@@ -281,7 +292,11 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	}
 	discard := func() { evaluatorSource{e}.retire(loader) }
 
-	result, err := updateInstance(e.ctx, loader, configBytes)
+	var result *updateResponse
+	err = loaderStep(loader, func() (err error) {
+		result, err = updateInstance(e.ctx, loader, configBytes)
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err
@@ -295,14 +310,22 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	}
 
 	// Variant table for binary results, read from the loader.
-	binTable, err := fetchVariantTable(e.ctx, loader, result.FlagIndices)
+	var binTable []*binaryFlag
+	err = loaderStep(loader, func() (err error) {
+		binTable, err = fetchVariantTable(e.ctx, loader, result.FlagIndices)
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err
 	}
 
 	// The loader is idle: its memory is the new generation's image.
-	img, err := takeImage(loader, initialMemoryBytes(e.compiled))
+	var img *image
+	err = loaderStep(loader, func() (err error) {
+		img, err = takeImage(loader, initialMemoryBytes(e.compiled))
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err

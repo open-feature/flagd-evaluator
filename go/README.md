@@ -84,6 +84,9 @@ value.
 Results are the caller's: `EvaluateFlag` returns a new `EvaluationResult` on every call, also
 for static and disabled flags, with its own `FlagMetadata` map (empty, never nil, when there is
 no metadata) and a copy of an object or array value. `Variant` is `""` when there is none.
+`EvaluationResult` has unexported fields (a `resolve` rule's reason, the exact value of an
+integer beyond ±2^53), so compare results field by field rather than with `reflect.DeepEqual`
+against a hand-built one.
 
 ### Errors
 
@@ -93,12 +96,12 @@ result:
 | Case | `EvaluateFlag` | `UpdateState` |
 |------|----------------|---------------|
 | unknown or empty key, no configuration loaded | `ERROR` / `FLAG_NOT_FOUND`, flag-set metadata | |
-| context over 1 MiB (measured on what is sent after filtering) | `ERROR` / `INVALID_CONTEXT` | |
-| context value JSON cannot represent (NaN, ±Inf, a cycle, a channel, a function) | `ERROR` / `INVALID_CONTEXT` | |
+| context over 1 MiB (measured on what is sent after filtering) | `ERROR` / `INVALID_CONTEXT`, flag-set metadata | |
+| context value JSON cannot represent (NaN, ±Inf, a cycle, a channel, a function) | `ERROR` / `INVALID_CONTEXT`, flag-set metadata | |
 | targeting error, invalid context JSON (from the core) | `ERROR` / `PARSE_ERROR` | |
-| trap in the module (the instance is retired, the pool refills), failed spawn, undecodable result | `ERROR` / `GENERAL` | `Success: false` |
+| trap in the module (the instance is retired, the pool refills), failed spawn, undecodable result | `ERROR` / `GENERAL`, flag-set metadata | `Success: false` |
 | rejected configuration (invalid JSON or YAML, schema error in strict mode, limits), over 100 MB, undecodable output | | `Success: false`, the reason in `Error` |
-| after `Close` | `ERROR` / `GENERAL`, "evaluator is closed" | `Success: false`, "evaluator is closed" |
+| after `Close` | `ERROR` / `GENERAL`, "evaluator is closed", flag-set metadata | `Success: false`, "evaluator is closed" |
 
 A failed update changes nothing: the configuration, its flag-set metadata and the host-side
 caches keep serving. The `Resolve*Value` methods turn every `ERROR` result into a

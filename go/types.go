@@ -3,6 +3,7 @@ package evaluator
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strconv"
 	"time"
 )
@@ -48,6 +49,11 @@ func (p *preEvaluatedResult) UnmarshalJSON(b []byte) error {
 	type plain EvaluationResult // without this method
 	if err := json.Unmarshal(b, (*plain)(&p.EvaluationResult)); err != nil {
 		return err
+	}
+	// Only an integral number beyond ±2^53 may have lost digits: decode
+	// the raw value for those alone (most results are not).
+	if f, ok := p.Value.(float64); !ok || math.Abs(f) <= 1<<53 || f != math.Trunc(f) {
+		return nil
 	}
 	var raw struct {
 		Value json.RawMessage `json:"value"`
