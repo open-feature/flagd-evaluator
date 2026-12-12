@@ -131,8 +131,12 @@ export class FlagEvaluator {
     source: WebAssembly.Module | BufferSource,
     options?: FlagEvaluatorOptions,
   ): Promise<FlagEvaluator> {
-    const module =
-      source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source);
+    // A tag check, not `instanceof`: a module from another realm (vm context, iframe) is still one.
+    const isModule =
+      Object.prototype.toString.call(source) === "[object WebAssembly.Module]";
+    const module = isModule
+      ? (source as WebAssembly.Module)
+      : await WebAssembly.compile(source as BufferSource);
     const wasm = instantiate(module);
     const missing = REQUIRED_EXPORTS.filter(
       (name) => typeof wasm[name] !== "function",

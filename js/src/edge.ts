@@ -5,8 +5,4 @@
  * `WebAssembly.Module` the runtime gives for an imported `.wasm` file.
  */
 export { FlagEvaluator } from "./flag-evaluator.js";
-export type {
-  FlagEvaluatorOptions,
-  EvaluationResult,
-  UpdateStateResult,
-} from "./flag-evaluator.js";
+export type * from "./public-types.js";

@@ -107,12 +107,32 @@ evaluator.updateState(flagConfigJson);
 const result = evaluator.evaluateFlag("my-flag", { targetingKey: "user-1" });
 ```
 
+TypeScript needs a declaration for the `.wasm` import, for example in a `.d.ts` file:
+
+```typescript
+declare module "*.wasm" {
+  const module: WebAssembly.Module;
+  export default module;
+}
+```
+
 Runtimes that allow compiling at runtime (Node, Deno, browsers) can also pass the module's bytes.
 
+> **Consumed as TypeScript source.** The package is private and unpublished, and `exports` points
+> at `src/*.ts` (with matching `types` conditions): use it from a monorepo or a vendored copy and
+> let your bundler (wrangler, tsup, esbuild) compile it. Your own `tsc` also type-checks that
+> source under your compiler flags. A `dist` build (JS plus `.d.ts`) is needed before publishing.
+
 - **Size:** the module is 3.9 MB raw, about 1.1 MB gzip, within Workers script limits.
-- **Memory:** an instance needs about 4.5 MiB plus ~4 KiB per flag, so the 128 MB isolate limit
-  holds roughly 10,000 flags per evaluator.
-- Create the evaluator once per isolate and reuse it across requests.
+- **Memory:** an instance's linear memory is about 4.5 MiB plus ~4 KiB per flag (measured in the
+  [#272 research](https://github.com/open-feature/flagd-evaluator/issues/272#issuecomment-7651927889),
+  `results/views-coefficients.txt`), so the 128 MB isolate limit holds roughly 10,000 flags.
+  `updateState` loads the configuration in a second instance next to the serving one, so peak
+  memory during an update is roughly twice that.
+- **Lifecycle:** the evaluator lives in module scope, per isolate. Create it once and reuse it
+  across requests, but isolates are recycled: call `updateState` again on every cold start.
+- **Time:** on Workers `Date.now()` only advances at I/O boundaries, so `$flagd.timestamp` can be
+  stale within one request (a request without I/O sees the time the request started).
 
 ## Error Behaviour
 
