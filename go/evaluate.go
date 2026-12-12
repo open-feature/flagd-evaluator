@@ -12,14 +12,19 @@ import (
 // EvaluateFlag evaluates a flag and returns the full result. It never fails:
 // an unknown flag, a context that cannot be serialized or is too large, a
 // trap in the module and a call after Close are all ERROR results with an
-// error code (see the README's error table). The result is the caller's: it,
-// its FlagMetadata and an object or array Value may be modified without
+// error code (see the README's error table). FlagMetadata is never nil, and
+// Variant is "" when there is none. The result is the caller's: it, its
+// FlagMetadata and an object or array Value may be modified without
 // affecting later evaluations.
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) *EvaluationResult {
 	res, shared, _ := e.evaluateFlagInto(flagKey, ctx, nil)
 	if shared != nil {
 		// Answered from the snapshot: hand out copies, never what it holds.
-		return shared.own(res)
+		res = shared.own(res)
+	}
+	if res.FlagMetadata == nil {
+		// No metadata is an empty map, never nil (OF 1.4.14).
+		res.FlagMetadata = map[string]interface{}{}
 	}
 	return res
 }

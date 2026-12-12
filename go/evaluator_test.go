@@ -935,3 +935,33 @@ func TestCloseWakesWaitingEvaluation(t *testing.T) {
 		e.pool.put(inst)
 	}
 }
+
+// EvaluateFlag's FlagMetadata is an empty map when there is none, never nil
+// (wrapper API contract, Result shape), on every path.
+func TestEvaluateFlagMetadataNeverNil(t *testing.T) {
+	for _, cache := range []bool{false, true} {
+		e, err := NewFlagEvaluator(WithCompileCache(cache))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(what string, r *EvaluationResult) {
+			t.Helper()
+			if r.FlagMetadata == nil || len(r.FlagMetadata) != 0 {
+				t.Errorf("compileCache=%v, %s: metadata %#v", cache, what, r.FlagMetadata)
+			}
+		}
+		check("before configuration", e.EvaluateFlag("f", nil))
+		if r := e.UpdateState(`{"flags": {
+			"static": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true}},
+			"t": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true},
+				"targeting": {"if": [{"var": "x"}, "on", null]}}}}`); !r.Success {
+			t.Fatal(r.Error)
+		}
+		check("unknown flag", e.EvaluateFlag("missing", nil))
+		check("static flag", e.EvaluateFlag("static", nil))
+		check("targeting flag", e.EvaluateFlag("t", map[string]interface{}{"x": true}))
+		check("invalid context", e.EvaluateFlag("t", map[string]interface{}{"x": make(chan int)}))
+		e.Close()
+		check("after Close", e.EvaluateFlag("t", nil))
+	}
+}

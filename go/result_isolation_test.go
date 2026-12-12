@@ -258,16 +258,19 @@ func TestResultIsolation(t *testing.T) {
 }
 
 // Flag-set metadata with nested values under $ keys only: a FLAG_NOT_FOUND
-// result has no metadata (nil, not an empty map), and the flagd-api returns
-// the flag-set metadata, which has no $ keys: an empty map.
+// result has no metadata (an empty map, never nil, fresh per call), and the
+// flagd-api returns the flag-set metadata, which has no $ keys: an empty map.
 func TestResultIsolationNotFoundWithoutVisibleMetadata(t *testing.T) {
 	for _, m := range isolationModes {
 		t.Run(m.name, func(t *testing.T) {
 			e, _ := newIsolationEvaluator(t, `{"metadata": {"$x": {"a": 1}}, "flags": {}}`,
 				append([]Option{WithPermissiveValidation()}, m.opts...)...)
-			r := e.EvaluateFlag("missing", nil)
-			if r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata != nil {
-				t.Fatalf("got %+v, %v", r, r.ErrorMessage)
+			for i := 0; i < 2; i++ {
+				r := e.EvaluateFlag("missing", nil)
+				if r.ErrorCode != ErrorFlagNotFound || r.FlagMetadata == nil || len(r.FlagMetadata) != 0 {
+					t.Fatalf("got %+v, %v", r, r.ErrorMessage)
+				}
+				r.FlagMetadata["added"] = true
 			}
 			for i := 0; i < 2; i++ {
 				_, _, _, md, _ := e.ResolveBooleanValue(context.Background(), "missing", nil)

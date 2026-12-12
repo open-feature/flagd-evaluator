@@ -404,3 +404,52 @@ func TestFlagdAPIConcurrentResolveDuringUpdates(t *testing.T) {
 		})
 	}
 }
+
+// TYPE_MISMATCH keeps the flag's metadata merged over the flag set's
+// (wrapper API contract, Coercion rule): from a static flag answered on the
+// host and from a targeting flag evaluated in WASM. Integers are converted
+// losslessly or not at all.
+func TestFlagdAPITypeMismatchKeepsMetadata(t *testing.T) {
+	const cfg = `{
+	  "metadata": {"flagSetId": "set", "team": "core"},
+	  "flags": {
+	    "half":   {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": 1.5}, "metadata": {"team": "flag", "rank": 1}},
+	    "two":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": 2.0}, "metadata": {"rank": 2}},
+	    "big":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": 9223372036854775808}, "metadata": {"rank": 3}},
+	    "yes":    {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": true}, "metadata": {"rank": 4}},
+	    "list":   {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": [1, 2], "o": {"k": 1}}, "metadata": {"rank": 5},
+	               "targeting": {"if": [{"var": "obj"}, "o", "v"]}}
+	  }
+	}`
+	for _, m := range apiModes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newAPIEvaluator(t, m.opts...)
+			if err := e.SetFlags(cfg); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			md := func(rank float64, team string) map[string]any {
+				return map[string]any{"flagSetId": "set", "team": team, "rank": rank}
+			}
+			cases := []struct {
+				name string
+				got  res
+				want res
+			}{
+				{"1.5 as int", r(e.ResolveIntValue(ctx, "half", nil)), res{int64(0), "v", "ERROR", md(1, "flag"), "TYPE_MISMATCH"}},
+				{"2.0 as int", r(e.ResolveIntValue(ctx, "two", nil)), res{int64(2), "v", "STATIC", md(2, "core"), ""}},
+				{"2^63 as int", r(e.ResolveIntValue(ctx, "big", nil)), res{int64(0), "v", "ERROR", md(3, "core"), "TYPE_MISMATCH"}},
+				{"bool as int", r(e.ResolveIntValue(ctx, "yes", nil)), res{int64(0), "v", "ERROR", md(4, "core"), "TYPE_MISMATCH"}},
+				{"bool as float", r(e.ResolveFloatValue(ctx, "yes", nil)), res{0.0, "v", "ERROR", md(4, "core"), "TYPE_MISMATCH"}},
+				{"number as string", r(e.ResolveStringValue(ctx, "two", nil)), res{"", "v", "ERROR", md(2, "core"), "TYPE_MISMATCH"}},
+				{"array as object (targeting)", r(e.ResolveObjectValue(ctx, "list", nil)), res{map[string]any(nil), "v", "ERROR", md(5, "core"), "TYPE_MISMATCH"}},
+				{"object as bool (targeting)", r(e.ResolveBooleanValue(ctx, "list", map[string]any{"obj": true})), res{false, "o", "ERROR", md(5, "core"), "TYPE_MISMATCH"}},
+			}
+			for _, c := range cases {
+				if !reflect.DeepEqual(c.got, c.want) {
+					t.Errorf("%s:\n got  %+v\n want %+v", c.name, c.got, c.want)
+				}
+			}
+		})
+	}
+}
