@@ -204,9 +204,9 @@ func TestP99LatencyStability(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEvaluator(t)
-			_, err := e.UpdateState(tc.config)
-			if err != nil {
-				t.Fatalf("UpdateState failed: %v", err)
+			upd := e.UpdateState(tc.config)
+			if !upd.Success {
+				t.Fatalf("UpdateState failed: %v", upd.Error)
 			}
 
 			p99s := make([]time.Duration, numWindows)
@@ -219,10 +219,10 @@ func TestP99LatencyStability(t *testing.T) {
 				for time.Now().Before(deadline) {
 					ctx := tc.makeCtx(w*1_000_000 + i)
 					start := time.Now()
-					_, err := e.EvaluateFlag(tc.flagKey, ctx)
+					res := e.EvaluateFlag(tc.flagKey, ctx)
 					latencies = append(latencies, time.Since(start))
-					if err != nil {
-						t.Fatalf("EvaluateFlag failed: %v", err)
+					if res.ErrorCode != "" {
+						t.Fatalf("EvaluateFlag failed: %+v", res)
 					}
 					i++
 				}
@@ -290,9 +290,9 @@ func TestP99LatencyStabilityConcurrent(t *testing.T) {
 	}
 	t.Cleanup(func() { e.Close() })
 
-	_, err = e.UpdateState(generateBigStoreConfig(500))
-	if err != nil {
-		t.Fatalf("UpdateState failed: %v", err)
+	upd := e.UpdateState(generateBigStoreConfig(500))
+	if !upd.Success {
+		t.Fatalf("UpdateState failed: %v", upd.Error)
 	}
 
 	p99s := make([]time.Duration, numWindows)

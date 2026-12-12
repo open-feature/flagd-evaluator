@@ -58,7 +58,11 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 	if err != nil {
 		return nil, err
 	}
-	res, err := prepareInstance(e.ctx, loader, configBytes)
+	var res *prepareResult
+	err = loaderStep(loader, func() (err error) {
+		res, err = prepareInstance(e.ctx, loader, configBytes)
+		return err
+	})
 	if err != nil {
 		evaluatorSource{e}.retire(loader)
 		return nil, err

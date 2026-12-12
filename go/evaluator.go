@@ -103,8 +103,11 @@ type FlagEvaluator struct {
 	// UpdateState, which starts a new generation.
 	cache atomic.Pointer[cacheSnapshot]
 
-	// Serializes UpdateState calls
+	// Serializes UpdateState calls, and Close with them
 	updateMu sync.Mutex
+
+	// Set by Close: evaluations and updates fail as results from then on.
+	closed atomic.Bool
 
 	// Generation counter — incremented on each UpdateState
 	generation atomic.Uint64
@@ -204,28 +207,77 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 	return 0
 }
 
-// Close releases all resources associated with the evaluator. Instances in
-// use are closed with the runtime.
+// Close releases all resources associated with the evaluator. It is
+// idempotent: later calls do nothing and return nil. It waits for a running
+// UpdateState. Afterwards every evaluation, also of a flag answered on the
+// host, is an ERROR/GENERAL result with an "evaluator is closed" message, and
+// every UpdateState returns Success false with that message. An evaluation
+// already running finishes, or fails as a GENERAL result when its instance is
+// closed under it; one waiting for an instance stops waiting.
 func (e *FlagEvaluator) Close() error {
+	e.updateMu.Lock()
+	defer e.updateMu.Unlock()
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	e.pool.close()
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
 	return e.rt.Close(e.ctx)
 }
 
-// UpdateState validates and applies a flag configuration.
-// Returns information about changed flags and populates internal caches. A
-// rejected configuration returns a result with Success false and a nil error;
-// the current configuration keeps serving.
-func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, error) {
+// errClosedMessage is the error message of evaluations and updates after Close.
+const errClosedMessage = "evaluator is closed"
+
+// UpdateState validates and applies a flag configuration and returns the
+// keys of the flags that changed. It never fails: a rejected configuration
+// (invalid JSON or YAML, a schema error, a limit), one over the size limit,
+// a trap in the module and an output that does not decode return a result
+// with Success false and the reason in Error; the current configuration,
+// its flag-set metadata and the host-side caches stay unchanged and keep
+// serving.
+func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
 
-	configBytes := []byte(configJSON)
-	if len(configBytes) > maxConfigSize {
-		return nil, fmt.Errorf("config exceeds maximum size of %d bytes", maxConfigSize)
+	if e.closed.Load() {
+		return failedUpdate(errClosedMessage)
 	}
+	if len(configJSON) > maxConfigSize {
+		return failedUpdate(fmt.Sprintf("configuration of %d bytes exceeds the maximum of %d bytes", len(configJSON), maxConfigSize))
+	}
+	res, err := e.updateState([]byte(configJSON))
+	if err != nil {
+		return failedUpdate(err.Error())
+	}
+	return res
+}
 
+// failedUpdate is the result of an update that did not apply.
+func failedUpdate(message string) *UpdateStateResult {
+	return &UpdateStateResult{Success: false, Error: message, ChangedFlags: []string{}}
+}
+
+// loaderStep runs one step of an update on the loader instance, before
+// anything is stored: a panic in it (a trap wazero did not return as an
+// error) becomes an error and marks the loader trapped, so the update fails
+// with the current generation serving and the caller retires the loader.
+// Nothing after the new snapshot is stored is recovered: from there the
+// update has applied.
+func loaderStep(loader *wasmInstance, step func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			loader.trapped = true
+			err = fmt.Errorf("WASM panic: %v", r)
+		}
+	}()
+	return step()
+}
+
+// updateState applies a configuration within the size limit (UpdateState
+// holds updateMu). An error leaves the current generation serving.
+func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, error) {
 	if e.compileCache {
 		return e.updateStateCached(configBytes)
 	}
@@ -240,7 +292,11 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	}
 	discard := func() { evaluatorSource{e}.retire(loader) }
 
-	result, err := updateInstance(e.ctx, loader, configBytes)
+	var result *updateResponse
+	err = loaderStep(loader, func() (err error) {
+		result, err = updateInstance(e.ctx, loader, configBytes)
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err
@@ -254,14 +310,22 @@ func (e *FlagEvaluator) UpdateState(configJSON string) (*UpdateStateResult, erro
 	}
 
 	// Variant table for binary results, read from the loader.
-	binTable, err := fetchVariantTable(e.ctx, loader, result.FlagIndices)
+	var binTable []*binaryFlag
+	err = loaderStep(loader, func() (err error) {
+		binTable, err = fetchVariantTable(e.ctx, loader, result.FlagIndices)
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err
 	}
 
 	// The loader is idle: its memory is the new generation's image.
-	img, err := takeImage(loader, initialMemoryBytes(e.compiled))
+	var img *image
+	err = loaderStep(loader, func() (err error) {
+		img, err = takeImage(loader, initialMemoryBytes(e.compiled))
+		return err
+	})
 	if err != nil {
 		discard()
 		return nil, err
@@ -387,7 +451,8 @@ func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
 
 	if result.PreEvaluated != nil {
 		snap.preEvaluated = make(map[string]*sharedResult, len(result.PreEvaluated))
-		for key, r := range result.PreEvaluated {
+		for key, pr := range result.PreEvaluated {
+			r := &pr.EvaluationResult
 			r.Reason = publicReason(r.Reason)
 			p := &sharedResult{res: *r, copyValue: isContainer(r.Value), deepMeta: hasContainer(r.FlagMetadata)}
 			if p.copyValue {

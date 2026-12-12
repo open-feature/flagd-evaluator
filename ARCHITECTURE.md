@@ -515,8 +515,9 @@ Every typed method applies this rule in the wrapper; the Rust API's typed evalua
 
 All error codes are from OF `types.md`. The flagd-api adapters (Go `Resolve*`, Java `resolve*`,
 `setFlags`) keep their interface's idiom: Go returns a `*ResolutionError` for every `ERROR` result and
-`setFlags` throws `FlagStoreException` on `success: false`. They are adapters on top of this contract,
-not exceptions to it.
+`setFlags` throws `FlagStoreException` on `success: false`. On `TYPE_MISMATCH` the Go `Resolve*`
+also return the variant, as flagd/core does; providers ignore it on an error, so the result a
+provider reports has no variant. They are adapters on top of this contract, not exceptions to it.
 
 ### Update result
 
@@ -563,9 +564,12 @@ default value.
 | flag metadata | an **empty map when there is none** (OF 1.4.14); a fresh copy per result, never a shared mutable cache object |
 
 The core's `FALLBACK` is reported as `DEFAULT` at the public surface (see [Results](#results)). The
-Go flagd-api adapter's `ReasonFallback` is the one documented exception; whether it stays is decided
-in [#254](https://github.com/open-feature/flagd-evaluator/issues/254), which defaults to `DEFAULT`
-like the testbed and flagd's evaluator.
+one documented exception is the Go flagd-api adapter (`Resolve*Value`), which returns
+`ReasonFallback` (`FALLBACK`) when a flag has no value: it is the flagd-api's reason for that case,
+the reason flagd/core's evaluator returns, and what the flagd api-testkit requires. The provider
+reports it as `DEFAULT`, as the testbed expects (decided in
+[#254](https://github.com/open-feature/flagd-evaluator/issues/254)). The Go `EvaluateFlag` reports
+`DEFAULT`.
 
 ### Lifecycle
 

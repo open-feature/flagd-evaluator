@@ -53,15 +53,11 @@ func (e *FlagEvaluator) SetFlags(flagConfigurationJSON string) error {
 // keys of the flags that were added, removed or changed (flagd-api). On error
 // the previous configuration stays in effect.
 func (e *FlagEvaluator) SetFlagsAndGetChangedKeys(flagConfigurationJSON string) ([]string, error) {
-	res, err := e.UpdateState(flagConfigurationJSON)
-	if err == nil && !res.Success {
-		err = errors.New(res.Error)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("invalid flag configuration: %w", err)
-	}
-	if res.ChangedFlags == nil {
-		return []string{}, nil
+	res := e.UpdateState(flagConfigurationJSON)
+	if !res.Success {
+		// Not always the configuration's fault (a closed evaluator, a trap):
+		// a neutral prefix, the reason after it.
+		return nil, errors.New("flag configuration not applied: " + res.Error)
 	}
 	return res.ChangedFlags, nil
 }
@@ -91,10 +87,7 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 	// The result is read here only, so it can live on this stack frame; a
 	// fresh result's metadata map is already caller-owned.
 	var buf EvaluationResult
-	res, shared, snap, werr := e.evaluateFlagInto(flagKey, evalCtx, &buf)
-	if werr != nil {
-		return nil, "", ReasonError, flagSetMetadataOf(snap), false, resolutionError(ErrorGeneral, werr.Error())
-	}
+	res, shared, snap := e.evaluateFlagInto(flagKey, evalCtx, &buf)
 	// Reasons never decide the outcome on their own: a targeting rule's
 	// reason (resolve) may be spelled DISABLED, ERROR or FALLBACK and is
 	// still a successful result.
@@ -120,8 +113,17 @@ func (e *FlagEvaluator) resolveAPI(flagKey string, evalCtx map[string]any) (
 		}
 		return nil, "", reason, ownMetadata(res.FlagMetadata, shared), false, nil
 	}
-	return res.Value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, shared), true, nil
+	value = res.Value
+	if res.hasExactInt {
+		value = exactInt(res.exactInt)
+	}
+	return value, res.Variant, res.Reason, ownMetadata(res.FlagMetadata, shared), true, nil
 }
+
+// exactInt is resolveAPI's value for an integer beyond ±2^53 (its exact
+// int64): ResolveIntValue returns it, ResolveFloatValue its float64, and
+// every other method reports TYPE_MISMATCH, as for any number.
+type exactInt int64
 
 // ownMetadata returns md as a caller-owned, non-nil map without nil values.
 // A fresh map (built for this call only) is handed over as is when it
@@ -168,6 +170,9 @@ func resolveTyped[T any](e *FlagEvaluator, flagKey string, evalCtx map[string]an
 	if !ok {
 		return value, variant, reason, metadata, err
 	}
+	if exact, isExact := v.(exactInt); isExact {
+		v = float64(exact)
+	}
 	t, isT := v.(T)
 	if !isT {
 		return value, variant, ReasonError, metadata,
@@ -205,9 +210,17 @@ func (e *FlagEvaluator) ResolveFloatValue(_ context.Context, flagKey string, eva
 func (e *FlagEvaluator) ResolveIntValue(_ context.Context, flagKey string, evaluationContext map[string]any) (
 	value int64, variant string, reason string, metadata map[string]any, err error,
 ) {
-	f, variant, reason, md, err := resolveTyped[float64](e, flagKey, evaluationContext)
-	if err != nil || variant == "" {
+	v, variant, reason, md, ok, err := e.resolveAPI(flagKey, evaluationContext)
+	if !ok {
 		return 0, variant, reason, md, err
+	}
+	if exact, isExact := v.(exactInt); isExact {
+		return int64(exact), variant, reason, md, nil
+	}
+	f, isFloat := v.(float64)
+	if !isFloat {
+		return 0, variant, ReasonError, md,
+			resolutionError(ErrorTypeMismatch, fmt.Sprintf("flag %s: variant %q is %T, not int64", flagKey, variant, v))
 	}
 	if f != math.Trunc(f) || f < math.MinInt64 || f >= 1<<63 {
 		return 0, variant, ReasonError, md,

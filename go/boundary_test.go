@@ -2,6 +2,8 @@ package evaluator_test
 
 import (
 	"context"
+	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -22,6 +24,11 @@ const boundaryConfig = `{
   }
 }`
 
+// boundarySetMetadata is boundaryConfig's flag-set metadata: what error
+// results that are not the flag's carry (FLAG_NOT_FOUND, GENERAL,
+// INVALID_CONTEXT), on both surfaces.
+var boundarySetMetadata = map[string]any{"flagSetId": "set"}
+
 func newBoundaryEvaluator(t *testing.T, opts []evaluator.Option) *evaluator.FlagEvaluator {
 	t.Helper()
 	e := newAPIEvaluator(t, opts...)
@@ -36,13 +43,19 @@ func TestBoundaryOversizedContext(t *testing.T) {
 		t.Run(m.name, func(t *testing.T) {
 			e := newBoundaryEvaluator(t, m.opts)
 			big := strings.Repeat("x", 1024*1024+1) // > the 1 MiB context buffer
-			_, err := e.EvaluateFlag("eq", map[string]any{"attr": big, "want": "y"})
-			if err == nil || !strings.Contains(err.Error(), "context too large") {
-				t.Fatalf("oversized context: want a 'context too large' error, got %v", err)
+			res := e.EvaluateFlag("eq", map[string]any{"attr": big, "want": "y"})
+			if res.ErrorCode != evaluator.ErrorInvalidContext || res.Reason != evaluator.ReasonError ||
+				!strings.Contains(res.ErrorMessage, "exceeds the maximum") || !reflect.DeepEqual(res.FlagMetadata, boundarySetMetadata) {
+				t.Fatalf("oversized context: want an INVALID_CONTEXT result with the flag-set metadata, got %+v", res)
 			}
-			_, _, reason, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": big, "want": "y"})
-			if code(err) != evaluator.ErrorGeneral || reason != evaluator.ReasonError {
-				t.Fatalf("flagd-api oversized context: want GENERAL/ERROR, got %q/%q", code(err), reason)
+			_, _, reason, md, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": big, "want": "y"})
+			if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError || !reflect.DeepEqual(md, boundarySetMetadata) {
+				t.Fatalf("flagd-api oversized context: want INVALID_CONTEXT/ERROR, got %q/%q %v", code(err), reason, md)
+			}
+			// The limit applies to what is sent: "ab" needs targetingKey
+			// alone, so an oversized value under another key is filtered out.
+			if res := e.EvaluateFlag("ab", map[string]any{"attr": big, "targetingKey": "u"}); res.ErrorCode != "" {
+				t.Fatalf("oversized value in a filtered-out key: got %+v", res)
 			}
 			// The instance stays usable, and the next (small) context is not
 			// polluted by the oversized one.
@@ -56,15 +69,73 @@ func TestBoundaryOversizedContext(t *testing.T) {
 	}
 }
 
+// A context value JSON cannot represent is an INVALID_CONTEXT result, never a
+// silent null (wrapper API contract, Error signalling); the instance stays
+// usable.
+func TestBoundaryUnserializableContext(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	values := map[string]any{
+		"NaN":     math.NaN(),
+		"+Inf":    math.Inf(1),
+		"float32": float32(math.Inf(-1)),
+		"chan":    make(chan int),
+		"func":    func() {},
+		"cycle":   cyclic,
+		"nested":  []any{1.0, math.NaN()},
+	}
+	for _, m := range apiModes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newBoundaryEvaluator(t, m.opts)
+			for name, v := range values {
+				res := e.EvaluateFlag("eq", map[string]any{"attr": v, "want": "y"})
+				if res.ErrorCode != evaluator.ErrorInvalidContext || res.Reason != evaluator.ReasonError || res.ErrorMessage == "" ||
+					!reflect.DeepEqual(res.FlagMetadata, boundarySetMetadata) {
+					t.Errorf("%s: got %+v, want INVALID_CONTEXT with the flag-set metadata", name, res)
+				}
+				res.FlagMetadata["injected"] = true // a copy: the next result is unchanged
+				// Only what is sent counts: "ab" needs targetingKey alone.
+				if res := e.EvaluateFlag("ab", map[string]any{"attr": v, "targetingKey": "u"}); res.ErrorCode != "" {
+					t.Errorf("%s: a filtered-out value failed the evaluation: %+v", name, res)
+				}
+				_, _, reason, md, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": v})
+				if code(err) != evaluator.ErrorInvalidContext || reason != evaluator.ReasonError || !reflect.DeepEqual(md, boundarySetMetadata) {
+					t.Errorf("%s: flagd-api got %q/%q %v, want INVALID_CONTEXT/ERROR with the flag-set metadata", name, code(err), reason, md)
+				}
+			}
+			if v, _, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": "y", "want": "y"}); err != nil || v != "ON" {
+				t.Fatalf("after an unserializable context: got %q/%v", v, err)
+			}
+		})
+	}
+}
+
+// A configuration over the size limit is a rejected update, not an error;
+// the current configuration keeps serving.
+func TestBoundaryOversizedConfig(t *testing.T) {
+	for _, m := range apiModes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newBoundaryEvaluator(t, m.opts)
+			res := e.UpdateState(strings.Repeat(" ", 100*1024*1024+1))
+			if res.Success || !strings.Contains(res.Error, "exceeds the maximum") || res.ChangedFlags == nil || len(res.ChangedFlags) != 0 {
+				t.Fatalf("got %+v, want a rejected update", res)
+			}
+			if v, _, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": 1, "want": 1}); err != nil || v != "ON" {
+				t.Fatalf("after an oversized configuration: got %q/%v", v, err)
+			}
+		})
+	}
+}
+
 func TestBoundaryOversizedFlagKey(t *testing.T) {
 	long := strings.Repeat("k", 300) // > 256 bytes
 	for _, m := range apiModes {
 		t.Run(m.name, func(t *testing.T) {
 			e := newBoundaryEvaluator(t, m.opts)
 			// Both modes answer unknown flags on the host, whatever the key length.
-			res, err := e.EvaluateFlag(long, map[string]any{"targetingKey": "u"})
-			if err != nil || res.ErrorCode != evaluator.ErrorFlagNotFound {
-				t.Fatalf("want FLAG_NOT_FOUND, got %+v / %v", res, err)
+			res := e.EvaluateFlag(long, map[string]any{"targetingKey": "u"})
+			if res.ErrorCode != evaluator.ErrorFlagNotFound {
+				t.Fatalf("want FLAG_NOT_FOUND, got %+v / %v", res, res.ErrorMessage)
 			}
 			if v, _, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": 1, "want": 1}); err != nil || v != "ON" {
 				t.Fatalf("after oversized key: got %q/%v", v, err)
@@ -124,9 +195,9 @@ func TestBoundaryRepeatedEvaluations(t *testing.T) {
 				}
 				md["owner"] = "mutated"
 				md["injected"] = i
-				full, err := e.EvaluateFlag("eq", ec)
-				if err != nil || full.FlagMetadata["owner"] != "team" || full.FlagMetadata["injected"] != nil {
-					t.Fatalf("iteration %d: metadata shared between calls: %+v / %v", i, full, err)
+				full := e.EvaluateFlag("eq", ec)
+				if full.FlagMetadata["owner"] != "team" || full.FlagMetadata["injected"] != nil {
+					t.Fatalf("iteration %d: metadata shared between calls: %+v / %v", i, full, full.ErrorMessage)
 				}
 				full.FlagMetadata["owner"] = "mutated too"
 			}
@@ -157,8 +228,8 @@ func TestBoundaryAllocations(t *testing.T) {
 				t.Fatal(err)
 			}
 			eval := testing.AllocsPerRun(200, func() {
-				if _, err := e.EvaluateFlag("t", ctx); err != nil {
-					t.Fatal(err)
+				if res := e.EvaluateFlag("t", ctx); res.ErrorCode != "" {
+					t.Fatal(res.ErrorMessage)
 				}
 			})
 			api := testing.AllocsPerRun(200, func() {

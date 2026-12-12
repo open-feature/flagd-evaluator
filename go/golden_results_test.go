@@ -100,8 +100,8 @@ func TestGoldenResults(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v (testbed submodule missing? git submodule update --init testbed)", cfg.Path, err)
 				}
-				if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
-					t.Fatalf("%s: update failed: %+v %v", cfg.Path, r, err)
+				if r := e.UpdateState(string(b)); !r.Success {
+					t.Fatalf("%s: update failed: %+v %v", cfg.Path, r, r.Error)
 				}
 				if m.respawn {
 					retireAll(t, e)
@@ -113,10 +113,7 @@ func TestGoldenResults(t *testing.T) {
 				sort.Strings(keys)
 				for _, key := range keys {
 					for i, ctx := range golden.Contexts {
-						got, err := e.EvaluateFlag(key, ctx)
-						if err != nil {
-							t.Fatalf("%s/%s ctx %d: %v", cfg.Path, key, i, err)
-						}
+						got := e.EvaluateFlag(key, ctx)
 						// The golden file holds the core's reasons; the
 						// evaluator reports the core's FALLBACK as DEFAULT.
 						// The core's own FALLBACK never has a variant: a
@@ -170,7 +167,7 @@ func TestEvaluateBeforeUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Close()
-		r, err := e.EvaluateFlag("any", map[string]interface{}{"targetingKey": "u"})
+		r := e.EvaluateFlag("any", map[string]interface{}{"targetingKey": "u"})
 		if err != nil || r.Reason != ReasonError || r.ErrorCode != ErrorFlagNotFound ||
 			r.ErrorMessage != "Flag state not initialized. Call update_state first." {
 			t.Fatalf("got %+v, %v", r, err)
@@ -193,16 +190,16 @@ func TestFullContextEnrichment(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Close()
-		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
-			t.Fatal(r, err)
+		if r := e.UpdateState(cfg); !r.Success {
+			t.Fatal(r, r.Error)
 		}
 		if _, filtered := e.cache.Load().requiredCtxKey["whole"]; filtered {
 			t.Fatal("expected a flag with unknown required keys")
 		}
 		ctx := map[string]interface{}{"$flagd": map[string]interface{}{"flagKey": "spoofed"}, "x": "\"q\""}
-		r, err := e.EvaluateFlag("whole", ctx)
-		if err != nil || r.Variant != "yes" {
-			t.Fatalf("got %+v, %v", r, err)
+		r := e.EvaluateFlag("whole", ctx)
+		if r.Variant != "yes" {
+			t.Fatalf("got %+v, %v", r, r.ErrorMessage)
 		}
 	}
 }
@@ -224,18 +221,18 @@ func TestFilteredContextEnrichment(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Close()
-		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
-			t.Fatal(r, err)
+		if r := e.UpdateState(cfg); !r.Success {
+			t.Fatal(r, r.Error)
 		}
 		if _, filtered := e.cache.Load().requiredCtxKey["f"]; !filtered {
 			t.Fatal("expected a flag with known required keys")
 		}
 		ctx := map[string]interface{}{"$flagd": map[string]interface{}{"flagKey": "spoofed", "timestamp": 1}, "$flagdUser": "u"}
-		if r, err := e.EvaluateFlag("f", ctx); err != nil || r.Variant != "yes" {
-			t.Fatalf("got %+v, %v", r, err)
+		if r := e.EvaluateFlag("f", ctx); r.Variant != "yes" {
+			t.Fatalf("got %+v, %v", r, r.ErrorMessage)
 		}
-		if r, err := e.EvaluateFlag("f", map[string]interface{}{"$flagdUser": "v"}); err != nil || r.Variant != "no" {
-			t.Fatalf("got %+v, %v", r, err)
+		if r := e.EvaluateFlag("f", map[string]interface{}{"$flagdUser": "v"}); r.Variant != "no" {
+			t.Fatalf("got %+v, %v", r, r.ErrorMessage)
 		}
 	}
 }
@@ -252,17 +249,17 @@ func TestBinaryResultCallerOwned(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Close()
-		if r, err := e.UpdateState(cfg); err != nil || !r.Success {
-			t.Fatal(r, err)
+		if r := e.UpdateState(cfg); !r.Success {
+			t.Fatal(r, r.Error)
 		}
 		ctx := map[string]interface{}{"v": 0}
-		r1, err := e.EvaluateFlag("o", ctx)
-		if err != nil || r1.Variant != "a" {
-			t.Fatalf("got %+v, %v", r1, err)
+		r1 := e.EvaluateFlag("o", ctx)
+		if r1.Variant != "a" {
+			t.Fatalf("got %+v, %v", r1, r1.ErrorMessage)
 		}
 		r1.Value.(map[string]interface{})["k"].([]interface{})[1].(map[string]interface{})["x"] = "mutated"
 		r1.FlagMetadata["owner"] = "mutated"
-		r2, _ := e.EvaluateFlag("o", ctx)
+		r2 := e.EvaluateFlag("o", ctx)
 		if r2.Value.(map[string]interface{})["k"].([]interface{})[1].(map[string]interface{})["x"] != "y" || r2.FlagMetadata["owner"] != "team" {
 			t.Fatalf("table shared with callers: %+v", r2)
 		}
@@ -347,8 +344,8 @@ func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Close()
-		if r, err := e.UpdateState(string(b)); err != nil || !r.Success {
-			t.Fatalf("compileCache=%v: update failed: %+v %v", cache, r, err)
+		if r := e.UpdateState(string(b)); !r.Success {
+			t.Fatalf("compileCache=%v: update failed: %+v %v", cache, r, r.Error)
 		}
 		cached, ok := e.cache.Load().preEvaluated[key]
 		if !ok {
@@ -358,10 +355,7 @@ func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
 			t.Errorf("compileCache=%v: cached\n got  %+v\n want %+v", cache, got, normalized(want[0]))
 		}
 		for i, ctx := range golden.Contexts {
-			got, err := e.EvaluateFlag(key, ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			got := e.EvaluateFlag(key, ctx)
 			if got.Reason != ReasonDisabled || got.ErrorCode != "" || got.ErrorMessage != "" || got.Variant != "" ||
 				!reflect.DeepEqual(normalized(got), normalized(want[i])) {
 				t.Errorf("compileCache=%v ctx %d:\n got  %+v\n want %+v", cache, i, got, want[i])
@@ -375,8 +369,8 @@ func TestDisabledFlagAnsweredOnTheHostIsGolden(t *testing.T) {
 		// Proof that the host answered: a sentinel planted in the host cache
 		// comes back; WASM could not produce it.
 		e.cache.Load().preEvaluated[key] = &sharedResult{res: EvaluationResult{Reason: "HOST_SENTINEL"}}
-		if got, err := e.EvaluateFlag(key, golden.Contexts[1]); err != nil || got.Reason != "HOST_SENTINEL" {
-			t.Errorf("compileCache=%v: not answered from the host cache: %+v %v", cache, got, err)
+		if got := e.EvaluateFlag(key, golden.Contexts[1]); got.Reason != "HOST_SENTINEL" {
+			t.Errorf("compileCache=%v: not answered from the host cache: %+v %v", cache, got, got.ErrorMessage)
 		}
 	}
 }

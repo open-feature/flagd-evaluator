@@ -451,15 +451,15 @@ func TestPoolEvaluatorRefillsAfterUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
-		t.Fatalf("UpdateState: %+v %v", r, err)
+	if r := e.UpdateState(flagConfig("A")); !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, r.Error)
 	}
 	held := make([]*wasmInstance, 4) // grows to max
 	for i := range held {
 		held[i] = mustGet(t, e.pool)
 	}
-	if r, err := e.UpdateState(flagConfig("B")); err != nil || !r.Success {
-		t.Fatalf("UpdateState: %+v %v", r, err)
+	if r := e.UpdateState(flagConfig("B")); !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, r.Error)
 	}
 	for _, inst := range held {
 		e.pool.put(inst)
@@ -477,7 +477,7 @@ func TestPoolEvaluatorRefillsAfterUpdate(t *testing.T) {
 			t.Fatal("a pooled instance is busy or of an old generation")
 		}
 	}
-	if v := e.EvaluateString("f", map[string]interface{}{"tier": "premium"}, "default"); v != "B" {
+	if v := resolveString(e, "f", map[string]interface{}{"tier": "premium"}, "default"); v != "B" {
 		t.Fatalf("got %q, want B", v)
 	}
 }
@@ -625,8 +625,8 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { e.Close() })
-		if _, err := e.UpdateState(flagConfig("A")); err != nil {
-			t.Fatal(err)
+		if upd := e.UpdateState(flagConfig("A")); !upd.Success {
+			t.Fatal(upd.Error)
 		}
 		var stop atomic.Bool
 		var wg sync.WaitGroup
@@ -637,7 +637,7 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 				defer wg.Done()
 				ctx := map[string]interface{}{"tier": "premium"}
 				for !stop.Load() {
-					if v := e.EvaluateString("f", ctx, "default"); v != "A" && v != "B" {
+					if v := resolveString(e, "f", ctx, "default"); v != "A" && v != "B" {
 						bad.Store(v)
 					}
 				}
@@ -648,12 +648,12 @@ func TestPoolEvaluateDuringUpdateState(t *testing.T) {
 			if i%2 == 1 {
 				v = "B"
 			}
-			done := make(chan error, 1)
-			go func() { _, err := e.UpdateState(flagConfig(v)); done <- err }()
+			done := make(chan *UpdateStateResult, 1)
+			go func() { done <- e.UpdateState(flagConfig(v)) }()
 			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
+			case res := <-done:
+				if !res.Success {
+					t.Fatal(res.Error)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("UpdateState starved under evaluation load")
@@ -691,8 +691,8 @@ func testFailedUpdateKeepsGeneration(t *testing.T, opts []Option) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
-		t.Fatalf("UpdateState: %+v %v", r, err)
+	if r := e.UpdateState(flagConfig("A")); !r.Success {
+		t.Fatalf("UpdateState: %+v %v", r, r.Error)
 	}
 	before := e.cache.Load()
 	instances := append([]*wasmInstance(nil), e.pool.instances()...)
@@ -702,14 +702,14 @@ func testFailedUpdateKeepsGeneration(t *testing.T, opts []Option) {
 		`{"flags":{"f":{"state":"BOGUS"}}}`, // rejected by validation (strict)
 		`not json`,
 	} {
-		r, err := e.UpdateState(config)
-		if err != nil || r.Success || r.Error == "" {
-			t.Fatalf("%s: %+v %v, want a rejected result without an error", config, r, err)
+		r := e.UpdateState(config)
+		if r.Success || r.Error == "" {
+			t.Fatalf("%s: %+v %v, want a rejected result", config, r, r.Error)
 		}
 		if e.cache.Load() != before {
 			t.Fatalf("%s: the generation changed", config)
 		}
-		if v := e.EvaluateString("f", premium, "default"); v != "A" {
+		if v := resolveString(e, "f", premium, "default"); v != "A" {
 			t.Fatalf("%s: got %q after a failed update, want A", config, v)
 		}
 	}
@@ -747,12 +747,12 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { e.Close() })
-			if r, err := e.UpdateState(flagConfig("A")); err != nil || !r.Success {
-				t.Fatalf("UpdateState: %+v %v", r, err)
+			if r := e.UpdateState(flagConfig("A")); !r.Success {
+				t.Fatalf("UpdateState: %+v %v", r, r.Error)
 			}
 			premium := map[string]interface{}{"tier": "premium"}
 			// Warm the compile cache, so the trap hits eval_cached_bin.
-			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+			if v := resolveString(e, "f", premium, "default"); v != "A" {
 				t.Fatalf("got %q, want A", v)
 			}
 
@@ -764,9 +764,9 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 			e.pool.put(inst)
 			retired := e.retired.Load()
 
-			_, err = e.EvaluateFlag("f", premium)
-			if err == nil || !strings.Contains(err.Error(), "out of bounds") {
-				t.Fatalf("trapping call: err = %v, want an out of bounds trap", err)
+			res := e.EvaluateFlag("f", premium)
+			if res.ErrorCode != ErrorGeneral || res.Reason != ReasonError || !strings.Contains(res.ErrorMessage, "out of bounds") {
+				t.Fatalf("trapping call: %+v, want a GENERAL result for an out of bounds trap", res)
 			}
 			if e.retired.Load() != retired+1 {
 				t.Fatal("the trapped instance was not retired")
@@ -779,7 +779,7 @@ func TestPoolTrapRetiresInstance(t *testing.T) {
 			if apiErr != nil || reason != ReasonTargetingMatch {
 				t.Fatalf("next evaluation: reason %q, err %v", reason, apiErr)
 			}
-			if v := e.EvaluateString("f", premium, "default"); v != "A" {
+			if v := resolveString(e, "f", premium, "default"); v != "A" {
 				t.Fatalf("next evaluation: got %q, want A", v)
 			}
 			next := e.pool.instances()
@@ -798,8 +798,8 @@ func TestPoolTrapIsGeneralError(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	if _, err := e.UpdateState(flagConfig("A")); err != nil {
-		t.Fatal(err)
+	if upd := e.UpdateState(flagConfig("A")); !upd.Success {
+		t.Fatal(upd.Error)
 	}
 	inst := mustGet(t, e.pool)
 	inst.evalByIndexBinFn = trapFn{inst.evalByIndexBinFn}
@@ -821,8 +821,8 @@ func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.Close() })
-	if _, err := e.UpdateState(flagConfig("A")); err != nil {
-		t.Fatal(err)
+	if upd := e.UpdateState(flagConfig("A")); !upd.Success {
+		t.Fatal(upd.Error)
 	}
 	held := []*wasmInstance{mustGet(t, e.pool), mustGet(t, e.pool), mustGet(t, e.pool)}
 	for _, inst := range held {
@@ -836,7 +836,7 @@ func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 	for _, inst := range e.pool.takeIdle() {
 		res := new(EvaluationResult)
 		snap := e.cache.Load()
-		ctx := appendFullContext(nil, premium)
+		ctx, _ := appendFullContext(nil, premium)
 		idx := snap.flagIndex["f"]
 		if err := evaluateByIndexBin(e.ctx, inst, idx, snap.binTable[idx], ctx, res); err != nil || res.Value != "A" {
 			t.Fatalf("instance %p: %+v %v", inst, res, err)
@@ -871,8 +871,8 @@ func TestPoolCompileCacheRecycleReference(t *testing.T) {
 		fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"off","variants":{"on":"on-%d","off":"off"},"targeting":{"if":[{"==":[{"var":"tier"},"premium-%d"]},"on",null]}}`, i, i, i)
 	}
 	b.WriteString(`}}`)
-	if r, err := e.UpdateState(b.String()); err != nil || !r.Success {
-		t.Fatalf("UpdateState: %v", err)
+	if r := e.UpdateState(b.String()); !r.Success {
+		t.Fatalf("UpdateState: %v", r.Error)
 	}
 	ref := e.cache.Load().recyclePages
 	t.Logf("setup %d pages, prepare_flags %d pages", setup, ref)
@@ -904,7 +904,7 @@ func TestPoolCompileCacheRecycleReference(t *testing.T) {
 	if putAt(2*ref + 1) {
 		t.Fatal("an instance above 2x the recycle reference was kept")
 	}
-	if v := e.EvaluateString("flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
+	if v := resolveString(e, "flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
 		t.Fatalf("after the recycle: got %q", v)
 	}
 }
