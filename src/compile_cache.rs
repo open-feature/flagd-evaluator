@@ -11,6 +11,8 @@
 //!   results, required context keys, flag-set metadata).
 //! - [`eval_cached_bin`]: evaluates a cached flag, or reports a miss.
 //! - [`eval_compile_bin`]: compiles a payload, caches it, evaluates it.
+//! - [`eval_cached_batch_bin`]: evaluates many cached flags against one
+//!   context, parsed once (misses are reported, the host compiles them).
 //! - [`clear_cache`]: drops every cached flag (on configuration change).
 //! - [`forget`]: drops the cached flags of the given hashes (a host that keeps
 //!   prepared flags itself evicts the ones it no longer references).

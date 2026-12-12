@@ -73,10 +73,12 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult // JSO
 func (e *FlagEvaluator) FlagSetMetadata() map[string]any
 
 func (e *FlagEvaluator) EvaluateFlag(flagKey string, ctx map[string]interface{}) *EvaluationResult
+func (e *FlagEvaluator) EvaluateAll(ctx map[string]interface{}) map[string]*EvaluationResult
 
 // Prepared flags, for hosts with their own flag store (see below).
 func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag, error)
 func (e *FlagEvaluator) EvaluatePrepared(p PreparedFlag, ctx map[string]interface{}) *EvaluationResult
+func (e *FlagEvaluator) EvaluatePreparedFlags(flags []PreparedFlag, ctx map[string]interface{}) []*EvaluationResult
 func (e *FlagEvaluator) Forget(flags ...PreparedFlag)
 func (p PreparedFlag) Key() string
 func (p PreparedFlag) Same(q PreparedFlag) bool
@@ -95,6 +97,17 @@ no metadata) and a copy of an object or array value. `Variant` is `""` when ther
 `EvaluationResult` has unexported fields (a `resolve` rule's reason, the exact value of an
 integer beyond ±2^53), so compare results field by field rather than with `reflect.DeepEqual`
 against a hand-built one.
+
+### Bulk evaluation
+
+`EvaluateAll` evaluates every flag of the current configuration (OFREP bulk, flagd's
+`ResolveAll`), and `EvaluatePreparedFlags` evaluates a slice of prepared flags. Each result is the
+one `EvaluateFlag` or `EvaluatePrepared` gives for that flag. Disabled flags are included, with
+reason `DISABLED`; drop them if your protocol leaves them out. A batch takes one pool instance for
+all its targeting flags, sends the context once, and in the steady state makes one call into the
+module. That is much cheaper than a loop of single evaluations, above all when more goroutines
+evaluate than the pool has instances. `EvaluateAll` takes all its results from one configuration,
+even while an `UpdateState` runs.
 
 ### Errors
 
@@ -323,6 +336,8 @@ for key, old := range previous {
   the entry its replacement uses. Each instance applies `Forget` on its next use, so it never
   waits. Forgetting a value that is still in use is safe: it compiles again.
   `WithCompileCacheLimit` still bounds every cache. After `Close`, `Forget` does nothing.
+- **Bulk.** `EvaluatePreparedFlags(flags, ctx)` evaluates many values with one pool instance and
+  one call into the module, with results in the order of `flags`.
 - **Errors.** `EvaluatePrepared` results have `EvaluateFlag`'s shape, except that errors not
   from the flag (context, trap, zero value, closed) carry no metadata. Add the flag-set metadata
   on the host if your protocol needs it.
