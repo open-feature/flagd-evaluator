@@ -1528,32 +1528,56 @@ impl FlagEvaluator {
     /// `i`'s plan, or its code (with any message written to `message`) when
     /// there is none.
     ///
-    /// Writes the batch output to `out` (cleared first): `n` little-endian
-    /// u32 codes, then, for each code with `HAS_MESSAGE` in item order, its
-    /// message as a little-endian u32 byte length and the UTF-8 bytes. A
-    /// context that cannot be read gives every item its error, as each
-    /// single evaluation would.
+    /// Writes the batch output to `out` (cleared first): a little-endian u32
+    /// status ([`binary_result::BATCH_OK`], or
+    /// [`binary_result::BATCH_CONTEXT_REJECTED`] when the context could not
+    /// be read or parsed), `n` little-endian u32 codes, then, for each code
+    /// with `HAS_MESSAGE` in item order, its message as a little-endian u32
+    /// byte length and the UTF-8 bytes.
+    ///
+    /// `context` is the context text, or the error reading it gave (size,
+    /// UTF-8). A rejected context gives each item what its single
+    /// evaluation gives, in the same order of checks: an error reading it
+    /// reaches every item (read before the lookup), an error parsing it
+    /// only the items that have a plan (an item without one gets its own
+    /// code: the lookup comes first). A host that filters contexts per flag
+    /// retries a rejected batch per flag instead (a key no rule reads may be
+    /// what the core rejected).
+    #[allow(clippy::result_large_err)]
     pub(crate) fn evaluate_batch_into<'p>(
         &self,
         n: usize,
         mut lookup: impl FnMut(usize, &mut String) -> Result<&'p BinaryPlan, u32>,
-        context: &str,
+        context: Result<&str, EvaluationResult>,
         timestamp: i64,
         out: &mut Vec<u8>,
     ) {
         out.clear();
-        out.resize(4 * n, 0);
+        out.resize(4 + 4 * n, 0);
         let mut message = String::new();
         with_context_arena(|ctx_arena| {
-            let data = parse_context(context, true, ctx_arena)
+            let unread = context.is_err();
+            let data = context
+                .and_then(|text| parse_context(text, true, ctx_arena))
                 .map(|(data, _)| data)
                 .map_err(BinaryResult::from_variantless);
+            let status = if data.is_ok() {
+                binary_result::BATCH_OK
+            } else {
+                binary_result::BATCH_CONTEXT_REJECTED
+            };
+            out[..4].copy_from_slice(&status.to_le_bytes());
             for i in 0..n {
                 message.clear();
-                let code = match &data {
-                    Err(e) => emit(e, &mut message),
-                    Ok(data) => match lookup(i, &mut message) {
-                        Ok(plan) => with_arena(|arena| {
+                let item = match &data {
+                    Err(e) if unread => Err(emit(e, &mut message)),
+                    _ => lookup(i, &mut message),
+                };
+                let code = match item {
+                    Err(code) => code,
+                    Ok(plan) => match &data {
+                        Err(e) => emit(e, &mut message),
+                        Ok(data) => with_arena(|arena| {
                             self.evaluate_parsed_plan_into(
                                 plan,
                                 data,
@@ -1562,10 +1586,9 @@ impl FlagEvaluator {
                                 &mut message,
                             )
                         }),
-                        Err(code) => code,
                     },
                 };
-                out[4 * i..4 * i + 4].copy_from_slice(&code.to_le_bytes());
+                out[4 + 4 * i..8 + 4 * i].copy_from_slice(&code.to_le_bytes());
                 if code & binary_result::HAS_MESSAGE != 0 {
                     out.extend_from_slice(&(message.len() as u32).to_le_bytes());
                     out.extend_from_slice(message.as_bytes());
@@ -1584,7 +1607,7 @@ impl FlagEvaluator {
         timestamp: i64,
     ) -> Vec<BinaryResult> {
         let mut out = Vec::new();
-        self.evaluate_by_index_batch_into(indices, context, timestamp, &mut out);
+        self.evaluate_by_index_batch_into(indices, Ok(context), timestamp, &mut out);
         binary_result::decode_batch(&out, indices.len())
     }
 
@@ -1593,7 +1616,7 @@ impl FlagEvaluator {
     pub(crate) fn evaluate_by_index_batch_into(
         &self,
         indices: &[u32],
-        context: &str,
+        context: Result<&str, EvaluationResult>,
         timestamp: i64,
         out: &mut Vec<u8>,
     ) {

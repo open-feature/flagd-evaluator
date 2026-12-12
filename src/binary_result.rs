@@ -214,14 +214,30 @@ pub fn variant_index(variant_names: &[String], name: &str) -> Option<usize> {
         .ok()
 }
 
+/// Batch output status: the context was read and parsed.
+pub const BATCH_OK: u32 = 0;
+/// Batch output status: the context could not be read or parsed. Each item
+/// holds what its single evaluation gives with that context; a host that
+/// sends a context filtered per flag retries per flag instead.
+pub const BATCH_CONTEXT_REJECTED: u32 = 1;
+
+/// The status word of a batch output ([`BATCH_OK`] or
+/// [`BATCH_CONTEXT_REJECTED`]); `None` when the output is too short.
+pub fn batch_status(out: &[u8]) -> Option<u32> {
+    out.get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+}
+
 /// Splits a batch output (see the `eval_cached_batch_bin` export) of `n`
 /// items into its binary results. A truncated output gives the missing
 /// items the GENERAL error, never a panic.
 pub fn decode_batch(out: &[u8], n: usize) -> Vec<BinaryResult> {
-    let mut messages = out.get(4 * n..).unwrap_or(&[]);
+    let codes = out.get(4..).unwrap_or(&[]);
+    let mut messages = codes.get(4 * n..).unwrap_or(&[]);
     (0..n)
         .map(|i| {
-            let code = out
+            let code = codes
                 .get(4 * i..4 * i + 4)
                 .and_then(|b| b.try_into().ok())
                 .map(u32::from_le_bytes)

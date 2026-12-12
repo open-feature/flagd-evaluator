@@ -249,7 +249,7 @@ pub fn eval_cached_batch_bin(
     eval_cached_batch_into(
         hashes.iter().copied(),
         hashes.len(),
-        context,
+        Ok(context),
         timestamp,
         &mut out,
     );
@@ -265,7 +265,7 @@ pub fn eval_cached_batch_bin(
 pub(crate) fn eval_cached_batch_into(
     hashes: impl Iterator<Item = u64>,
     n: usize,
-    context: &str,
+    context: Result<&str, EvaluationResult>,
     timestamp: i64,
     out: &mut Vec<u8>,
 ) {

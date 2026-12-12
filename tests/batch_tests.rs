@@ -32,7 +32,18 @@ fn config_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// No context (empty text), then every fixture context as JSON text.
+/// A context the core cannot parse: a value nested past the parser's depth
+/// limit, under a key no rule reads.
+fn deep_context() -> String {
+    format!(
+        r#"{{"tier": "gold", "other": {}1{}}}"#,
+        "[".repeat(5000),
+        "]".repeat(5000)
+    )
+}
+
+/// No context (empty text), then every fixture context as JSON text, then
+/// contexts the core rejects when parsing them.
 fn contexts() -> Vec<String> {
     let text = fs::read_to_string("tests/fixtures/binary-result-contexts.json").unwrap();
     let mut contexts = vec![String::new()];
@@ -42,6 +53,8 @@ fn contexts() -> Vec<String> {
             .iter()
             .map(Value::to_string),
     );
+    contexts.push("{not json".to_string());
+    contexts.push(deep_context());
     contexts
 }
 
@@ -82,7 +95,7 @@ fn cached_batch_matches_single_evaluation() {
         assert!(prepared.update.success, "{}", path.display());
         let mut flags: Vec<_> = prepared.cache_flags.unwrap().into_values().collect();
         flags.sort_by_key(|f| f.hash);
-        let hashes: Vec<u64> = flags.iter().map(|f| f.hash).collect();
+        let mut hashes: Vec<u64> = flags.iter().map(|f| f.hash).collect();
 
         // Nothing cached yet: every hash is a miss.
         compile_cache::clear_cache();
@@ -92,6 +105,7 @@ fn cached_batch_matches_single_evaluation() {
             compile_cache::eval_compile_bin(f.hash, &f.payload, "", TIMESTAMP);
         }
 
+        hashes.push(1); // never cached: a miss, whatever the context
         for context in &contexts {
             let batch = compile_cache::eval_cached_batch_bin(&hashes, context, TIMESTAMP);
             for (hash, got) in hashes.iter().zip(&batch) {
@@ -124,7 +138,7 @@ fn cached_batch_reports_misses_in_place() {
 }
 
 #[test]
-fn batch_context_errors_reach_every_item() {
+fn batch_context_errors_match_single_evaluation() {
     let mut ev = FlagEvaluator::new(ValidationMode::Strict);
     let config = r#"{"flags": {
         "a": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},

@@ -282,6 +282,7 @@ context-independent flags are still answered on the host and are not sent.
 The batch output is a buffer the module owns, valid until the next batch call:
 
 ```
+[status: u32 LE]                                     0 = OK, 1 = context rejected
 [code 0: u32 LE] … [code n-1: u32 LE]                one code per id, in order
 [len: u32 LE][len bytes UTF-8] …                     the message of each code with bit M, in order
 ```
@@ -289,14 +290,22 @@ The batch output is a buffer the module owns, valid until the next batch call:
 Each code is decoded as a single result: a code with bit M set takes the next message, which is
 its error message or its `resolve` extras. `eval_cached_batch_bin` returns `CACHE_MISS` for a hash
 that isn't cached. The host decodes the output first, then calls `eval_compile_bin` for each miss.
-A context that can't be read (too large, invalid UTF-8, invalid JSON) gives every item the error
-a single evaluation would give. Before the first `update_state`, every item of
-`evaluate_by_index_batch_bin` gets the no-state error.
+Before the first `update_state`, every item of `evaluate_by_index_batch_bin` gets the no-state
+error (status 0).
+
+Status 1 means the module could not read or parse the context. The items still hold what each
+single evaluation gives, with the single exports' order of checks:
+- An error *reading* the context (too large, invalid UTF-8) reaches every item.
+- An error *parsing* it (invalid JSON, nesting past the parser's depth limit) reaches only items
+  that have a flag. An uncached hash stays `CACHE_MISS`, and an index without a flag keeps its
+  `FLAG_NOT_FOUND`.
 
 Since the context is parsed once, the host sends it **in full**, not filtered per flag. Filtering
-only saves per-call serialization and parsing, which a batch does once anyway. The Go wrapper falls
-back to per-flag evaluation with filtered contexts when the full context can't be serialized or
-is over the limit, so its batch results always equal per-flag results.
+only saves per-call serialization and parsing, which a batch does once anyway. A full context can
+fail where every filtered one succeeds: a bad value under a key no rule reads. So the Go wrapper
+falls back to per-flag evaluation with filtered contexts, on the same instance, in three cases:
+the full context can't be serialized, it is over the limit, or the module returns status 1. Its
+batch results therefore always equal per-flag results.
 
 ### Golden results, per wrapper
 

@@ -517,18 +517,31 @@ fn run_batch(f: impl FnOnce(&mut Vec<u8>)) -> u64 {
     })
 }
 
-/// Reads `len` bytes at `ptr` as little-endian words of `N` bytes (trailing
-/// bytes short of a word are ignored); empty for a null pointer.
+/// Reads `len` bytes at `ptr` as words of `size` bytes (trailing bytes short
+/// of a word are ignored); none for a null pointer.
 ///
 /// # Safety
 /// `ptr` must point to `len` readable bytes, or be null.
-unsafe fn words_from_memory<'a, const N: usize>(ptr: *const u8, len: u32) -> &'a [[u8; N]] {
-    if ptr.is_null() || (len as usize) < N {
-        return &[];
+unsafe fn words_from_memory<'a>(
+    ptr: *const u8,
+    len: u32,
+    size: usize,
+) -> std::slice::ChunksExact<'a, u8> {
+    if ptr.is_null() {
+        return [].chunks_exact(size);
     }
     // SAFETY: The caller guarantees len readable bytes at ptr, not null.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    bytes.as_chunks::<N>().0
+    unsafe { std::slice::from_raw_parts(ptr, len as usize) }.chunks_exact(size)
+}
+
+/// A little-endian u64 of an 8-byte word.
+fn le_u64(word: &[u8]) -> u64 {
+    u64::from_le_bytes(word.try_into().unwrap_or_default())
+}
+
+/// A little-endian u32 of a 4-byte word.
+fn le_u32(word: &[u8]) -> u32 {
+    u32::from_le_bytes(word.try_into().unwrap_or_default())
 }
 
 /// Evaluates a batch of cached flags against one context: the flags whose
@@ -539,11 +552,15 @@ unsafe fn words_from_memory<'a, const N: usize>(ptr: *const u8, len: u32) -> &'a
 /// # Returns
 /// A packed u64 (pointer upper 32 bits, length lower 32 bits) of the batch
 /// output, in a buffer the module owns (do **not** `dealloc` it; valid until
-/// the next batch call): one little-endian u32 code per hash, in order
-/// (`CACHE_MISS` for a hash not cached: compile it with [`eval_compile_bin`]),
-/// then, for each code with bit 30 (`HAS_MESSAGE`) set, in order, the
-/// message's byte length (little-endian u32) and its UTF-8 bytes. See
-/// ARCHITECTURE.md.
+/// the next batch call): a little-endian u32 status (`BATCH_OK` = 0, or
+/// `BATCH_CONTEXT_REJECTED` = 1 when the context could not be read or
+/// parsed: retry per flag with filtered contexts), one little-endian u32
+/// code per hash, in order (`CACHE_MISS` for a hash not cached: compile it
+/// with [`eval_compile_bin`]), then, for each code with bit 30
+/// (`HAS_MESSAGE`) set, in order, the message's byte length (little-endian
+/// u32) and its UTF-8 bytes. With a rejected context each item holds what
+/// its single evaluation gives (see `FlagEvaluator::evaluate_batch_into`).
+/// See ARCHITECTURE.md.
 ///
 /// # Safety
 /// `hashes_ptr` / `context_ptr` must point to readable bytes of the given
@@ -558,15 +575,12 @@ pub extern "C" fn eval_cached_batch_bin(
     timestamp: i64,
 ) -> u64 {
     // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr.
-    let hashes = unsafe { words_from_memory::<8>(hashes_ptr, hashes_len) };
+    let hashes = unsafe { words_from_memory(hashes_ptr, hashes_len, 8) };
     run_batch(|out| {
         // SAFETY: The caller guarantees valid memory regions
-        let context = match unsafe { context_from_memory(context_ptr, context_len) } {
-            Ok(c) => c,
-            Err(e) => return broadcast_error(e, hashes.len(), out),
-        };
+        let context = unsafe { context_from_memory(context_ptr, context_len) };
         compile_cache::eval_cached_batch_into(
-            hashes.iter().map(|h| u64::from_le_bytes(*h)),
+            hashes.clone().map(le_u64),
             hashes.len(),
             context,
             timestamp,
@@ -596,8 +610,8 @@ pub extern "C" fn evaluate_by_index_batch_bin(
     timestamp: i64,
 ) -> u64 {
     // SAFETY: The caller guarantees indices_len readable bytes at indices_ptr.
-    let words = unsafe { words_from_memory::<4>(indices_ptr, indices_len) };
-    let indices: Vec<u32> = words.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    let words = unsafe { words_from_memory(indices_ptr, indices_len, 4) };
+    let indices: Vec<u32> = words.map(le_u32).collect();
     run_batch(|out| {
         wasm_evaluator::with_evaluator(|eval| {
             // Without state, the single export answers before reading the
@@ -613,19 +627,18 @@ pub extern "C" fn evaluate_by_index_batch_bin(
                 );
             }
             // SAFETY: The caller guarantees valid memory regions
-            let context = match unsafe { context_from_memory(context_ptr, context_len) } {
-                Ok(c) => c,
-                Err(e) => return broadcast_error(e, indices.len(), out),
-            };
+            let context = unsafe { context_from_memory(context_ptr, context_len) };
             eval.evaluate_by_index_batch_into(&indices, context, timestamp, out)
         })
     })
 }
 
-/// Writes a batch output of `n` items that all have the result `e`.
+/// Writes a batch output (status [`binary_result::BATCH_OK`]) of `n` items
+/// that all have the result `e`.
 fn broadcast_error(e: EvaluationResult, n: usize, out: &mut Vec<u8>) {
     let result = binary_result::BinaryResult::from_variantless(e);
     out.clear();
+    out.extend_from_slice(&binary_result::BATCH_OK.to_le_bytes());
     for _ in 0..n {
         out.extend_from_slice(&result.code.to_le_bytes());
     }
@@ -653,19 +666,10 @@ pub extern "C" fn clear_cache() -> u32 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
-    if hashes_ptr.is_null() || hashes_len < 8 {
-        return 0;
-    }
-    // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr,
-    // and the pointer is not null.
-    let bytes = unsafe { std::slice::from_raw_parts(hashes_ptr, hashes_len as usize) };
-    compile_cache::forget(
-        bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c)),
-    ) as u32
+    // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr
+    // (or a null pointer).
+    let hashes = unsafe { words_from_memory(hashes_ptr, hashes_len, 8) };
+    compile_cache::forget(hashes.map(le_u64)) as u32
 }
 
 /// Number of flags cached in this instance.
@@ -1893,12 +1897,28 @@ mod wasm_tests {
         }
         assert!(got[2].message.is_some(), "index 9 has no flag");
 
-        // An oversized context reaches every item, as for single evaluation.
+        let status = || BATCH_OUT.with(|o| binary_result::batch_status(&o.borrow()));
+        assert_eq!(status(), Some(binary_result::BATCH_OK));
+
+        // An oversized context is read before the lookup: its error reaches
+        // every item, as for single evaluation, and the batch is rejected.
         let big = format!(r#"{{"k": "{}"}}"#, "x".repeat(limits::MAX_CONTEXT_BYTES));
-        evaluate_by_index_batch_bin(indices.as_ptr(), 8, big.as_ptr(), big.len() as u32, ts);
-        let single = evaluate_by_index_bin(0, big.as_ptr(), big.len() as u32, ts);
-        for got in batch_out(2) {
+        evaluate_by_index_batch_bin(indices.as_ptr(), 12, big.as_ptr(), big.len() as u32, ts);
+        assert_eq!(status(), Some(binary_result::BATCH_CONTEXT_REJECTED));
+        for (got, index) in batch_out(3).into_iter().zip([0u32, 1, 9]) {
+            let single = evaluate_by_index_bin(index, big.as_ptr(), big.len() as u32, ts);
             assert_eq!(got.code, single);
+            assert_eq!(got.message.unwrap(), binary_message());
+        }
+
+        // A context that does not parse (too deep) is parsed after the
+        // lookup: an index without a flag keeps its own error.
+        let deep = format!(r#"{{"k": {}1{}}}"#, "[".repeat(5000), "]".repeat(5000));
+        evaluate_by_index_batch_bin(indices.as_ptr(), 12, deep.as_ptr(), deep.len() as u32, ts);
+        assert_eq!(status(), Some(binary_result::BATCH_CONTEXT_REJECTED));
+        for (got, index) in batch_out(3).into_iter().zip([0u32, 1, 9]) {
+            let single = evaluate_by_index_bin(index, deep.as_ptr(), deep.len() as u32, ts);
+            assert_eq!(got.code, single, "index {index}");
             assert_eq!(got.message.unwrap(), binary_message());
         }
 
@@ -1915,8 +1935,17 @@ mod wasm_tests {
             eval_cached_bin(f.hash, ctx.as_ptr(), ctx.len() as u32, ts)
         );
         assert_eq!(got[1].code, binary_result::CACHE_MISS);
+        // A miss stays a miss with a context that does not parse.
+        eval_cached_batch_bin(hashes.as_ptr(), 16, deep.as_ptr(), deep.len() as u32, ts);
+        assert_eq!(status(), Some(binary_result::BATCH_CONTEXT_REJECTED));
+        let got = batch_out(2);
+        assert_eq!(
+            got[0].code,
+            eval_cached_bin(f.hash, deep.as_ptr(), deep.len() as u32, ts)
+        );
+        assert_eq!(got[1].code, binary_result::CACHE_MISS);
         eval_cached_batch_bin(std::ptr::null(), 0, std::ptr::null(), 0, ts);
-        assert!(BATCH_OUT.with(|o| o.borrow().is_empty()));
+        assert_eq!(BATCH_OUT.with(|o| o.borrow().len()), 4, "status only");
         compile_cache::clear_cache();
     }
 
