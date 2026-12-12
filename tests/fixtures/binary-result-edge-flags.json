@@ -658,6 +658,237 @@
           ]
         ]
       }
+    },
+    "cat-keeps-whitespace": {
+      "state": "ENABLED",
+      "variants": {
+        "kept": "kept",
+        "trimmed": "trimmed"
+      },
+      "defaultVariant": "trimmed",
+      "targeting": {
+        "if": [
+          {
+            "==": [
+              {
+                "cat": [
+                  "a ",
+                  {
+                    "var": "absent"
+                  }
+                ]
+              },
+              "a "
+            ]
+          },
+          "kept",
+          "trimmed"
+        ]
+      }
+    },
+    "arithmetic-missing-plus": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            ">=": [
+              {
+                "+": [
+                  {
+                    "var": "num"
+                  },
+                  1
+                ]
+              },
+              0
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "arithmetic-missing-minus": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            ">=": [
+              {
+                "-": [
+                  {
+                    "var": "num"
+                  },
+                  1
+                ]
+              },
+              0
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "semver-caret-var": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              {
+                "var": "version"
+              },
+              "^",
+              "1.5.0"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "semver-caret-prerelease": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              "1.0.0-beta",
+              "^",
+              "1"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "semver-caret-zero-major": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              "0.5.0",
+              "^",
+              "0.2.0"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "semver-tilde-below-target": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              "1.2.0",
+              "~",
+              "1.2.5"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "semver-tilde-prerelease": {
+      "state": "ENABLED",
+      "variants": {
+        "match": "match",
+        "no-match": "no-match"
+      },
+      "defaultVariant": "no-match",
+      "targeting": {
+        "if": [
+          {
+            "sem_ver": [
+              "1.2.0-rc.1",
+              "~",
+              "1.2.0"
+            ]
+          },
+          "match",
+          "no-match"
+        ]
+      }
+    },
+    "targeting-key-missing": {
+      "state": "ENABLED",
+      "variants": {
+        "anon": "anon",
+        "known": "known"
+      },
+      "defaultVariant": "known",
+      "targeting": {
+        "if": [
+          {
+            "missing": [
+              "targetingKey"
+            ]
+          },
+          "anon",
+          "known"
+        ]
+      }
+    },
+    "targeting-key-fractional-explicit": {
+      "state": "ENABLED",
+      "variants": {
+        "a": "a",
+        "b": "b",
+        "fallback": "fallback"
+      },
+      "defaultVariant": "fallback",
+      "targeting": {
+        "fractional": [
+          {
+            "var": "targetingKey"
+          },
+          [
+            "a",
+            50
+          ],
+          [
+            "b",
+            50
+          ]
+        ]
+      }
     }
   }
 }

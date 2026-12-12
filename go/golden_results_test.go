@@ -175,14 +175,14 @@ func TestEvaluateBeforeUpdate(t *testing.T) {
 	}
 }
 
-// A caller's $flagd is replaced and a missing targetingKey becomes "", for
+// A caller's $flagd is replaced and a missing targetingKey stays absent, for
 // flags whose required context keys are unknown too (full context).
 func TestFullContextEnrichment(t *testing.T) {
 	const cfg = `{"flags": {"whole": {"state": "ENABLED", "defaultVariant": "no",
 	  "variants": {"yes": true, "no": false},
 	  "targeting": {"if": [{"and": [
 	    {"==": [{"var": "$flagd.flagKey"}, "whole"]},
-	    {"==": [{"var": "targetingKey"}, ""]},
+	    {"===": [{"var": "targetingKey"}, null]},
 	    {"==": [{"var": {"cat": ["x"]}}, "\"q\""]}]}, "yes", "no"]}}}}`
 	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1), WithCompileCache(false)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache(true)}} {
 		e, err := NewFlagEvaluator(opts...)
@@ -205,7 +205,7 @@ func TestFullContextEnrichment(t *testing.T) {
 }
 
 // The module enriches filtered contexts too: a caller's $flagd is replaced,
-// $flagd.timestamp is set, an unset targetingKey becomes "", and keys that
+// $flagd.timestamp is set, an unset targetingKey stays absent, and keys that
 // merely start with "$flagd" are user keys.
 func TestFilteredContextEnrichment(t *testing.T) {
 	const cfg = `{"flags": {"f": {"state": "ENABLED", "defaultVariant": "no",
@@ -213,7 +213,7 @@ func TestFilteredContextEnrichment(t *testing.T) {
 	  "targeting": {"if": [{"and": [
 	    {"==": [{"var": "$flagd.flagKey"}, "f"]},
 	    {">": [{"var": "$flagd.timestamp"}, 1700000000]},
-	    {"==": [{"var": "targetingKey"}, ""]},
+	    {"===": [{"var": "targetingKey"}, null]},
 	    {"==": [{"var": "$flagdUser"}, "u"]}]}, "yes", "no"]}}}}`
 	for _, opts := range [][]Option{{WithPoolMin(1), WithPoolMax(1), WithCompileCache(false)}, {WithPoolMin(1), WithPoolMax(1), WithCompileCache(true)}} {
 		e, err := NewFlagEvaluator(opts...)

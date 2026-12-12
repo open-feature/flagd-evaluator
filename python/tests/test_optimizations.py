@@ -468,8 +468,8 @@ def test_evaluate_typed_with_filtered_context():
     assert evaluator.evaluate_integer("intTarget", {"level": 1}, 0)["value"] == 10
 
 
-def test_targeting_key_defaults_to_empty_in_filtered_context():
-    """When targetingKey is not in the context, it should default to empty string."""
+def test_targeting_key_absent_in_filtered_context():
+    """When targetingKey is not in the context, it stays absent (no default, #280)."""
     from flagd_evaluator import FlagEvaluator
 
     evaluator = FlagEvaluator()
@@ -490,7 +490,7 @@ def test_targeting_key_defaults_to_empty_in_filtered_context():
         }
     }))
 
-    # No targetingKey provided -> should be empty string -> "absent"
+    # No targetingKey provided -> null -> "absent"
     result_no_tk = evaluator.evaluate("tkFlag", {})
     assert result_no_tk["value"] == "no-tk"
 
