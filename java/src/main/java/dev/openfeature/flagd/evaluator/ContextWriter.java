@@ -113,14 +113,21 @@ final class ContextWriter {
             if ("$flagd".equals(key)) {
                 continue;
             }
-            Value value = "targetingKey".equals(key) ? null : ctx.getValue(key);
+            // As the filtered path: the attribute as it is, else the context's targeting key,
+            // else nothing (the module adds no default targetingKey, #280).
+            Value value = ctx.getValue(key);
+            if (value == null && "targetingKey".equals(key)) {
+                if (ctx.getTargetingKey() == null) {
+                    continue;
+                }
+                put(TARGETING_KEY_FIELD);
+                targetingKey(ctx);
+                put((byte) ',');
+                continue;
+            }
             string(key);
             put((byte) ':');
-            if (value != null) {
-                value(value);
-            } else {
-                targetingKey(ctx);
-            }
+            value(value);
             put((byte) ',');
         }
         if (!ctx.keySet().contains("targetingKey") && ctx.getTargetingKey() != null) {
@@ -148,9 +155,9 @@ final class ContextWriter {
         return len;
     }
 
+    /** Writes the context's targeting key; callers check that it is set. */
     private void targetingKey(EvaluationContext ctx) {
-        String tk = ctx.getTargetingKey();
-        string(tk != null ? tk : "");
+        string(ctx.getTargetingKey());
     }
 
     // Mirrors Jackson's defaults exactly: WasmBoundaryTest and EvaluationContextSerializerTest assert
