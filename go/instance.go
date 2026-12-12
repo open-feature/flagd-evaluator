@@ -16,6 +16,14 @@ const wasmPageSize = 65536
 // only way to give it back).
 const recycleFactor = 2
 
+// validationAllowance is the memory an instance may grow by, on top of the
+// recycle reference, for the compiled flag schema: the first
+// prepare_flags or update_state on an instance compiles it (~1 MiB live,
+// ~27 pages at its peak). Without it, an instance running a small
+// PrepareFlags (on a pool instance, see maxPooledPrepare) would be retired
+// each time and the next one would compile the schema again.
+const validationAllowance = 2 << 20
+
 // compiledFlagAllowance is the memory an instance may grow by per prepared
 // flag (PrepareFlags) in its compile cache before it is recycled. Prepared
 // flags are not in the generation's recycle reference (UpdateState's flags
@@ -37,9 +45,10 @@ const compiledFlagAllowance = 4 << 10
 // whenever no call is running (TestSnapshotGlobals checks both); tables are
 // never written.
 type image struct {
-	mem           []byte // memory up to its last non-zero byte (at least the initial memory)
-	pages         uint32 // memory size in pages
-	contextBufPtr uint32 // the instance's pre-allocated context buffer
+	mem            []byte // memory up to its last non-zero byte (at least the initial memory)
+	pages          uint32 // memory size in pages
+	contextBufPtr  uint32 // the instance's pre-allocated context buffer
+	contextBufSize uint32
 }
 
 // takeImage snapshots an idle instance's memory.
@@ -57,9 +66,10 @@ func takeImage(inst *wasmInstance, initialBytes uint32) (*image, error) {
 		n--
 	}
 	return &image{
-		mem:           append([]byte(nil), view[:n]...),
-		pages:         size / wasmPageSize,
-		contextBufPtr: inst.contextBufPtr,
+		mem:            append([]byte(nil), view[:n]...),
+		pages:          size / wasmPageSize,
+		contextBufPtr:  inst.contextBufPtr,
+		contextBufSize: inst.contextBufSize,
 	}, nil
 }
 
@@ -122,12 +132,12 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 	if err != nil {
 		return nil, err
 	}
-	results, err := inst.allocFn.Call(e.ctx, maxContextSize)
+	results, err := inst.allocFn.Call(e.ctx, contextBufSize)
 	if err != nil {
 		inst.module.Close(e.ctx)
 		return nil, fmt.Errorf("failed to allocate context buffer: %w", err)
 	}
-	inst.contextBufPtr = uint32(results[0])
+	inst.contextBufPtr, inst.contextBufSize = uint32(results[0]), contextBufSize
 
 	mode := uint64(0) // strict
 	if e.permissiveValidation {
@@ -173,7 +183,7 @@ func (e *FlagEvaluator) spawnFrom(img *image) (*wasmInstance, error) {
 		return nil, fmt.Errorf("failed to write the memory snapshot (%d bytes)", len(img.mem))
 	}
 	inst.image = img
-	inst.contextBufPtr = img.contextBufPtr
+	inst.contextBufPtr, inst.contextBufSize = img.contextBufPtr, img.contextBufSize
 	return inst, nil
 }
 
@@ -205,6 +215,6 @@ func (s evaluatorSource) reusable(inst *wasmInstance) bool {
 	if inst.trapped || inst.image != snap.image {
 		return false
 	}
-	limit := recycleFactor*wasmPageSize*uint64(snap.recyclePages) + compiledFlagAllowance*uint64(max(0, inst.preparedLen))
+	limit := recycleFactor*wasmPageSize*uint64(snap.recyclePages) + validationAllowance + compiledFlagAllowance*uint64(max(0, inst.preparedLen))
 	return uint64(inst.module.Memory().Size()) <= limit
 }

@@ -853,7 +853,7 @@ func TestPoolEvaluatorGrowsAndShrinks(t *testing.T) {
 // Compile-cache mode: the recycle reference is the larger of the setup
 // snapshot and the memory prepare_flags needed, so an instance holding a
 // large configuration's compile cache is kept, and only one above twice that
-// reference is retired.
+// reference (plus validationAllowance) is retired.
 func TestPoolCompileCacheRecycleReference(t *testing.T) {
 	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(true))
 	if err != nil {
@@ -901,8 +901,8 @@ func TestPoolCompileCacheRecycleReference(t *testing.T) {
 	if !putAt(2*setup + 1) {
 		t.Fatal("an instance above 2x the setup size but within 2x the prepare_flags size was recycled")
 	}
-	if putAt(2*ref + 1) {
-		t.Fatal("an instance above 2x the recycle reference was kept")
+	if putAt(2*ref + validationAllowance/wasmPageSize + 1) {
+		t.Fatal("an instance above 2x the recycle reference plus the validation allowance was kept")
 	}
 	if v := resolveString(e, "flag-7", map[string]interface{}{"tier": "premium-7"}, "default"); v != "on-7" {
 		t.Fatalf("after the recycle: got %q", v)

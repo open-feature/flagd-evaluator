@@ -268,7 +268,7 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 		e.evaluateEachOn(ctx, inst, items, evalCtx, out, run)
 		return
 	}
-	contextPtr, contextLen, err := inst.writeContext(contextBytes)
+	contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
 	if err != nil {
 		failRest(err)
 		return
@@ -374,7 +374,7 @@ func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, 
 				if err := e.tidyCache(ctx, inst, false); err != nil {
 					return err
 				}
-				contextPtr, contextLen, err := inst.writeContext(contextBytes)
+				contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
 				if err != nil {
 					return err
 				}
