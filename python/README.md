@@ -65,9 +65,8 @@ context rule (`INVALID_CONTEXT`). Both evaluators apply the same rule to the val
 which are only the keys a flag's rule reads when they are known (`$flagd` is never read):
 containers are `dict`, `list` and `tuple` only, with `str` keys, nesting at most 128 levels counting the context itself (a
 cycle hits the limit); scalars are `None`, `bool`, `str` (valid UTF-8), `int` in
-`[-2^63, 2^64)` and finite `float`s. `WasmFlagEvaluator` also reports a context over 1 MB after
-filtering as `INVALID_CONTEXT`; the native binding gets the same limit from the core when it
-moves onto the core's context-size check. Only caller misuse raises: a `flag_key` that isn't a
+`[-2^63, 2^64)` and finite `float`s. A context over 1 MB, measured on the filtered context as a WASM host
+sends it, is `INVALID_CONTEXT` too. Only caller misuse raises: a `flag_key` that isn't a
 `str` or a `context` that isn't a dict (`TypeError`), and any call after `close()`
 (`RuntimeError`).
 
