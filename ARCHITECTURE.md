@@ -27,7 +27,7 @@ src/
 ├── memory.rs           # alloc/dealloc, pointer/length packing, reading strings from memory
 ├── limits.rs           # Size and depth limits
 ├── model/              # Flag configuration (FeatureFlag, $ref resolution, UpdateStateResponse)
-├── operators/          # Custom operators (registered via datalogic_rs::Operator)
+├── operators/          # Custom operators (registered via datalogic_rs::CustomOperator)
 │   ├── cbor.rs         # Deterministic CBOR encoding of fractional bucketing inputs
 │   ├── common.rs       # starts_with, ends_with
 │   ├── fractional.rs   # MurmurHash3-over-CBOR consistent bucketing
@@ -625,7 +625,7 @@ Until a ticket is closed, its binding or the core differs from this section, and
 
 ### Adding a custom operator
 
-1. Add a file in `src/operators/` implementing `datalogic_rs::Operator`
+1. Add a file in `src/operators/` implementing `datalogic_rs::CustomOperator`
 2. Register it in `create_evaluator()` in `src/operators/mod.rs`
 3. Add unit tests and tests in `tests/integration_tests.rs`
 4. Document it in README.md under "Custom Operators"

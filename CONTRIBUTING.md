@@ -134,21 +134,21 @@ We aim for >80% test coverage. Consider adding tests for:
 All code must be formatted with `cargo fmt`:
 
 ```bash
-cargo fmt
+cargo fmt --all
 ```
 
 Check formatting without modifying files:
 
 ```bash
-cargo fmt -- --check
+cargo fmt --all -- --check
 ```
 
 ### Linting
 
-All code must pass `cargo clippy` with no warnings:
+All code must pass `cargo clippy` with no warnings (CI runs it on the whole workspace):
 
 ```bash
-cargo clippy -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ### Documentation
@@ -250,13 +250,13 @@ git commit -m "docs: update API examples in README"
 
 ### Before Submitting
 
-1. **Create an issue first** (for significant changes)
+1. **Create an issue first** (for significant changes; agents always do, see CLAUDE.md)
    - Describe the problem or feature
    - Discuss the approach
 
 2. **Fork and branch**
    ```bash
-   git checkout -b feature/my-feature
+   git checkout -b feat/my-feature
    ```
 
 3. **Make your changes**
@@ -266,8 +266,8 @@ git commit -m "docs: update API examples in README"
 
 4. **Verify your changes**
    ```bash
-   cargo fmt
-   cargo clippy -- -D warnings
+   cargo fmt --all
+   cargo clippy --workspace --all-targets -- -D warnings
    cargo test
    ./scripts/build-wasm.sh
    ```
@@ -285,7 +285,7 @@ git commit -m "docs: update API examples in README"
 
 1. Push to your fork:
    ```bash
-   git push origin feature/my-feature
+   git push origin feat/my-feature
    ```
 
 2. Create a Pull Request against `main`. Stacked PRs (a base branch other than `main`) are supported and get the full CI, including the wheel matrix.

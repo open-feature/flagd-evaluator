@@ -52,7 +52,7 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 | Member | Description |
 |--------|-------------|
 | `FlagEvaluator(FlagEvaluatorOptions?)` | Create an evaluator with optional configuration |
-| `UpdateState(string configJson)` | Load a flag configuration; returns `UpdateStateResult` (`Success`, `Error`, and `ChangedFlags`: read-only, never null, empty when rejected) |
+| `UpdateState(string configJson)` | Load a flag configuration (JSON or YAML text); returns `UpdateStateResult` (`Success`, `Error`, and `ChangedFlags`: read-only, never null, empty when rejected) |
 | `EvaluateFlag(string flagKey, Dictionary<string, object?>?)` | Evaluate a flag, returns the full `EvaluationResult` |
 | `EvaluateBoolean` / `EvaluateString` / `EvaluateInteger` (`int`) / `EvaluateDouble` / `EvaluateObject` (`JsonElement`) `(flagKey, context, defaultValue)` | Typed evaluation returning `EvaluationResult<T>`; the value is `defaultValue` on an error, a type mismatch (`TYPE_MISMATCH`) or no value |
 | `GetFlagSetMetadata()` | Flag-set metadata of the current configuration without `$`-prefixed keys: read-only, never null (empty before the first successful update), replaced only by a successful update |

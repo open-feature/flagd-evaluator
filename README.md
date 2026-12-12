@@ -98,7 +98,7 @@ All [flagd custom operators](https://flagd.dev/reference/specifications/custom-o
 ```bash
 cargo build && cargo test                  # dev build and tests (the testbed submodule is required)
 ./scripts/build-wasm.sh                    # reproducible WASM build
-cargo fmt && cargo clippy -- -D warnings   # lint, required before commit
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # lint, required before commit
 ```
 
 When the Rust code changes, copy the new module to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (CI checks both). [CONTRIBUTING.md](CONTRIBUTING.md) covers the wrappers' tests and the commit and PR process.
