@@ -24,8 +24,8 @@
 //! - `update_state`, `set_validation_mode`: load the flag configuration
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
-//! - `prepare_flags`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`, `cache_len`: the
-//!   per-instance compile cache
+//! - `prepare_flags`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`, `forget_cached`,
+//!   `cache_len`: the per-instance compile cache
 //!
 //! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
 //!
@@ -518,6 +518,31 @@ pub extern "C" fn eval_compile_bin(
 #[no_mangle]
 pub extern "C" fn clear_cache() -> u32 {
     compile_cache::clear_cache() as u32
+}
+
+/// Drops the cached flags whose hashes are at `hashes_ptr`: `hashes_len`
+/// bytes of little-endian u64 hashes (trailing bytes short of a hash are
+/// ignored). Returns how many were cached and are dropped now.
+///
+/// # Safety
+/// `hashes_ptr` must point to `hashes_len` readable bytes (or be null with
+/// a length of 0).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
+    if hashes_ptr.is_null() || hashes_len < 8 {
+        return 0;
+    }
+    // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr,
+    // and the pointer is not null.
+    let bytes = unsafe { std::slice::from_raw_parts(hashes_ptr, hashes_len as usize) };
+    let hashes: Vec<u64> = bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    compile_cache::forget(&hashes) as u32
 }
 
 /// Number of flags cached in this instance.
