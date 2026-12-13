@@ -210,7 +210,8 @@ public class BoundaryTests
             {
                 Interlocked.CompareExchange(ref failure, e, null);
             }
-        }) { IsBackground = true }).ToArray();
+        })
+        { IsBackground = true }).ToArray();
         foreach (var th in threads) th.Start();
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
         foreach (var th in threads)

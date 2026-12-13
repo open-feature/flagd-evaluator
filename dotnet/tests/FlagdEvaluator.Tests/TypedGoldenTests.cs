@@ -70,47 +70,47 @@ public class TypedGoldenTests
             switch (type)
             {
                 case "boolean":
-                {
-                    var r = ev.EvaluateBoolean(flag, null, def.GetBoolean());
-                    (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
-                    actualValue = JsonSerializer.SerializeToElement(r.Value);
-                    break;
-                }
-                case "string":
-                {
-                    var r = ev.EvaluateString(flag, null, def.GetString()!);
-                    (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
-                    actualValue = JsonSerializer.SerializeToElement(r.Value);
-                    break;
-                }
-                case "integer":
-                {
-                    // The file holds i64 results: outside int32 this binding must mismatch.
-                    if (value.ValueKind == JsonValueKind.Number
-                        && !(value.TryGetInt64(out var l) && l >= int.MinValue && l <= int.MaxValue))
                     {
-                        derived++;
-                        (errorCode, reason, variant, value) = ("TYPE_MISMATCH", "ERROR", null, def);
+                        var r = ev.EvaluateBoolean(flag, null, def.GetBoolean());
+                        (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
+                        actualValue = JsonSerializer.SerializeToElement(r.Value);
+                        break;
                     }
-                    var r = ev.EvaluateInteger(flag, null, def.GetInt32());
-                    (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
-                    actualValue = JsonSerializer.SerializeToElement(r.Value);
-                    break;
-                }
+                case "string":
+                    {
+                        var r = ev.EvaluateString(flag, null, def.GetString()!);
+                        (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
+                        actualValue = JsonSerializer.SerializeToElement(r.Value);
+                        break;
+                    }
+                case "integer":
+                    {
+                        // The file holds i64 results: outside int32 this binding must mismatch.
+                        if (value.ValueKind == JsonValueKind.Number
+                            && !(value.TryGetInt64(out var l) && l >= int.MinValue && l <= int.MaxValue))
+                        {
+                            derived++;
+                            (errorCode, reason, variant, value) = ("TYPE_MISMATCH", "ERROR", null, def);
+                        }
+                        var r = ev.EvaluateInteger(flag, null, def.GetInt32());
+                        (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
+                        actualValue = JsonSerializer.SerializeToElement(r.Value);
+                        break;
+                    }
                 case "float":
-                {
-                    var r = ev.EvaluateDouble(flag, null, def.GetDouble());
-                    (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
-                    actualValue = JsonSerializer.SerializeToElement(r.Value);
-                    break;
-                }
+                    {
+                        var r = ev.EvaluateDouble(flag, null, def.GetDouble());
+                        (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
+                        actualValue = JsonSerializer.SerializeToElement(r.Value);
+                        break;
+                    }
                 case "object":
-                {
-                    var r = ev.EvaluateObject(flag, null, def);
-                    (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
-                    actualValue = r.Value;
-                    break;
-                }
+                    {
+                        var r = ev.EvaluateObject(flag, null, def);
+                        (aVariant, aReason, aError, aMeta) = (r.Variant, r.Reason, r.ErrorCode, r.FlagMetadata);
+                        actualValue = r.Value;
+                        break;
+                    }
                 default:
                     throw new InvalidOperationException($"unknown type {type}");
             }

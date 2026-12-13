@@ -13,7 +13,7 @@ namespace FlagdEvaluator;
 internal sealed class WasmInstance : IDisposable
 {
     internal const int MaxContextSize = 1024 * 1024;       // 1MB
-    internal const int MaxConfigSize  = 100 * 1024 * 1024; // 100MB
+    internal const int MaxConfigSize = 100 * 1024 * 1024; // 100MB
 
     // The context buffer an instance starts with. It grows on demand up to MaxContextSize, and
     // only on the instance that needs it: a buffer of MaxContextSize took 16 of an idle
