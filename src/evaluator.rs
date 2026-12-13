@@ -535,6 +535,12 @@ impl FlagEvaluator {
         let changed_flags = self.detect_changed_flags(&new_parsing_result);
         crate::alloc_stats::phase("changes");
 
+        // Nothing below fails: the previous state is freed before the new
+        // one's plans and maps are built, so they reuse its memory instead
+        // of adding to a reload's high-water mark (#309).
+        self.clear_state();
+        crate::alloc_stats::phase("drop_old");
+
         // Binary result plans per flag index (flag keys in sorted order)
         let mut index_to_key: Vec<String> = new_parsing_result.flags.keys().cloned().collect();
         index_to_key.sort();
@@ -669,10 +675,11 @@ impl FlagEvaluator {
 
     /// Clears the flag state.
     pub fn clear_state(&mut self) {
+        // Assigned, not cleared: the memory is given back, not kept for reuse.
         self.state = None;
-        self.flag_index_map.clear();
-        self.required_context_keys.clear();
-        self.binary_plans.clear();
+        self.flag_index_map = Vec::new();
+        self.required_context_keys = HashMap::new();
+        self.binary_plans = Vec::new();
     }
 
     // =========================================================================
