@@ -209,7 +209,7 @@ func validationStackUsed(t *testing.T, cfg string, permissive bool, stackSize in
 		t.Fatal(err)
 	}
 	defer e.closeInstance(inst)
-	if _, err := updateInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
+	if _, err := loadInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
 		t.Fatal(err)
 	}
 	mem := inst.module.Memory()
@@ -217,7 +217,7 @@ func validationStackUsed(t *testing.T, cfg string, permissive bool, stackSize in
 		t.Fatal("cannot zero the stack")
 	}
 	msg := ""
-	if res, err := updateInstance(e.ctx, inst, []byte(cfg)); err != nil {
+	if res, err := loadInstance(e.ctx, inst, []byte(cfg)); err != nil {
 		msg = err.Error()
 	} else if !res.Success {
 		msg = res.Error
