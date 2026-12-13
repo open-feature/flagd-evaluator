@@ -85,6 +85,29 @@ after loading 10,000 flags, roughly `MEM2`).
 | MEM5 | Per-evaluate memory overhead | Transient allocations per evaluation call |
 | MEM6 | Leak check (10K evaluations) | Memory stability over sustained use |
 
+#### WASM instance footprint (Go harness)
+
+Two opt-in tests in `go/footprint_test.go` measure what one WASM instance holds, at 100, 1k and
+10k flags in stateful and compile-cache mode (#277, #309):
+
+```bash
+cd go
+# Pages and resident memory per instance, with the embedded module.
+FLAGD_FOOTPRINT=1 go test -run '^TestFootprint$' -v
+
+# Where a load's memory goes, with a module built with the alloc-stats feature (counting
+# allocator, phase marks and the alloc_stats exports; never in a release build).
+../scripts/build-wasm.sh --features alloc-stats --target-dir target/alloc-stats
+FLAGD_FOOTPRINT_STATS=1 \
+  FLAGD_WASM=$PWD/../target/alloc-stats/wasm32-unknown-unknown/release/flagd_evaluator.wasm \
+  go test -run '^TestFootprintStats$' -v
+```
+
+`TestFootprintStats` prints the live bytes against the pages after a load, the phases of a
+10k-flag load (live bytes, peak, live allocations and pages after each), the retained bytes per
+flag by component, the pages after reloads, and a permissive load with an invalid flag. Its
+`distinct` configuration has no two equal targeting rules, the `mixed` one repeats them.
+
 ### Concurrency Benchmarks
 
 | ID | Scenario | Threads | What it measures |
