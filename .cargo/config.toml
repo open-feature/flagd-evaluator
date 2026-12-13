@@ -5,8 +5,15 @@
 # Use "custom" getrandom backend: ahash's runtime-rng feature calls getrandom to
 # augment its compile-time seed. We provide a stub that fills with zeros — safe for
 # HashMap seeding in a deterministic evaluator, and avoids pulling in wasm-bindgen.
+#
+# Shadow stack: 512 KiB instead of the linker's 1 MiB default. Every instance
+# holds it resident (spawned instances copy it from the image), so each KiB
+# saved is saved per instance. Schema validation at MAX_RULE_DEPTH (20) is the
+# deepest path, at ~78%; Go's TestStackHeadroom measures every path at its
+# limits and keeps them under 85% (#318, #309).
 [target.wasm32-unknown-unknown]
 rustflags = [
     "-C", "target-feature=-simd128",
+    "-C", "link-arg=-zstack-size=524288",
     "--cfg", "getrandom_backend=\"custom\""
 ]

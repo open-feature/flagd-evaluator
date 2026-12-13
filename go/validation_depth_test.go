@@ -9,7 +9,7 @@ import (
 
 // maxRuleDepth mirrors the core's MAX_RULE_DEPTH: the deepest nesting of
 // objects in a targeting rule that schema validation accepts.
-const maxRuleDepth = 40
+const maxRuleDepth = 20
 
 // ruleShape nests an operation `n` times around a leaf: pre*n leaf post*n.
 type ruleShape struct{ name, pre, post, leaf string }
@@ -101,7 +101,7 @@ func TestRuleDeeperThanValidationSupports(t *testing.T) {
 								if r.Success {
 									t.Fatal("strict mode accepted a rule deeper than MAX_RULE_DEPTH")
 								}
-								if !strings.Contains(r.Error, "deeper than the maximum of 40 objects") {
+								if !strings.Contains(r.Error, fmt.Sprintf("deeper than the maximum of %d objects", maxRuleDepth)) {
 									t.Fatalf("want the rule depth error, got: %s", r.Error)
 								}
 							}
@@ -144,94 +144,6 @@ func TestRuleDeeperThanValidationSupportsAtJSONDepthLimit(t *testing.T) {
 		}
 		e.Close()
 	}
-}
-
-// The worst shapes at exactly MAX_RULE_DEPTH validate with stack to spare:
-// the high-water mark of the loader's shadow stack stays under 85%. A boon,
-// schema or compiler change that makes validation frames larger fails here
-// before it brings back the trap.
-func TestValidationStackHeadroom(t *testing.T) {
-	var stackSize int64
-	for _, g := range parseGlobals(t, wasmBytes) {
-		if g.mutable {
-			stackSize = g.init // __stack_pointer starts at the top of the stack, which starts at 0
-		}
-	}
-	if stackSize <= 0 {
-		t.Fatal("no stack pointer global")
-	}
-	// The stack must come first in memory (the stack pointer starts at its
-	// top, the data above it), or zeroing [0, stackSize) below would wipe
-	// static data and the measurement would be wrong.
-	if lowest := lowestDataOffset(t, wasmBytes); lowest < stackSize {
-		t.Fatalf("data segment at %d, below the stack top %d: the stack is not first", lowest, stackSize)
-	}
-	for _, shape := range deepRuleShapes {
-		for _, permissive := range []bool{false, true} {
-			for _, inEvaluators := range []bool{false, true} {
-				objects := maxRuleDepth
-				for depthOf(deepRuleConfig(shape.rule(objects), false)) > 128 {
-					objects-- // fractional-bucket: 3 JSON levels per object
-				}
-				cfg := deepRuleConfig(shape.rule(objects), inEvaluators)
-				used, msg := validationStackUsed(t, cfg, permissive, int(stackSize))
-				pct := float64(used) * 100 / float64(stackSize)
-				t.Logf("%-31s objects=%d permissive=%-5v evaluators=%-5v %7d bytes (%.0f%%)", shape.name, objects, permissive, inEvaluators, used, pct)
-				if strings.Contains(msg, "out of bounds") || strings.Contains(msg, "deeper than") || strings.Contains(msg, "nesting depth") {
-					t.Fatalf("%s: %s", shape.name, msg)
-				}
-				if pct > 85 {
-					t.Errorf("%s permissive=%v evaluators=%v: %d of %d bytes of stack (%.0f%%), want at most 85%%",
-						shape.name, permissive, inEvaluators, used, stackSize, pct)
-				}
-			}
-		}
-	}
-}
-
-// validationStackUsed loads cfg into a fresh loader instance whose stack was
-// zeroed after a warm-up load (which compiles the schema) and returns the
-// stack's high-water mark: the stack grows down from stackSize, so it is
-// stackSize minus the lowest non-zero byte.
-func validationStackUsed(t *testing.T, cfg string, permissive bool, stackSize int) (int, string) {
-	t.Helper()
-	var opts []Option
-	if permissive {
-		opts = append(opts, WithPermissiveValidation())
-	}
-	e, err := NewFlagEvaluator(opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	inst, err := e.spawnFrom(e.cache.Load().image)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.closeInstance(inst)
-	if _, err := loadInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
-		t.Fatal(err)
-	}
-	mem := inst.module.Memory()
-	if !mem.Write(0, make([]byte, stackSize)) {
-		t.Fatal("cannot zero the stack")
-	}
-	msg := ""
-	if res, err := loadInstance(e.ctx, inst, []byte(cfg)); err != nil {
-		msg = err.Error()
-	} else if !res.Success {
-		msg = res.Error
-	}
-	stack, ok := mem.Read(0, uint32(stackSize))
-	if !ok {
-		t.Fatal("cannot read the stack")
-	}
-	for i, b := range stack {
-		if b != 0 {
-			return stackSize - i, msg
-		}
-	}
-	return 0, msg
 }
 
 // lowestDataOffset is the lowest offset of the module's active data
