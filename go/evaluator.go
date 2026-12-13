@@ -250,6 +250,7 @@ func (e *FlagEvaluator) Close() error {
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
+	e.validator = nil // a closed evaluator that is still referenced holds no image
 	return e.closeEngines()
 }
 

@@ -256,6 +256,26 @@ func TestCompileCacheOversizedLoaderIsRetired(t *testing.T) {
 		}
 	}
 
+	// A PrepareFlags over maxPooledPrepare runs on a loader of its own,
+	// spawned from the validator image, which is retired even when it is
+	// small enough to join the pool (#309).
+	mid := footprintConfig(400)
+	if len(mid) <= maxPooledPrepare {
+		t.Fatalf("the PrepareFlags configuration has %d bytes, not over %d: the test proves nothing", len(mid), maxPooledPrepare)
+	}
+	retired = e.retired.Load()
+	if _, err := e.PrepareFlags(mid); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.retired.Load(); got != retired+1 {
+		t.Errorf("PrepareFlags: %d instances retired, want 1 (the loader)", got-retired)
+	}
+	for _, fp := range e.IdleFootprints() {
+		if fp.Pages != setup {
+			t.Errorf("PrepareFlags: a pool instance has %d pages, want the setup image's %d", fp.Pages, setup)
+		}
+	}
+
 	// Large: the loader outgrows the limit and is retired.
 	retired = e.retired.Load()
 	if r := e.UpdateState(footprintConfig(3000)); !r.Success {

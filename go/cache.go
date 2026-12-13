@@ -93,7 +93,7 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes []byte) (*wasmIn
 
 // commitPrepared turns a successful prepare_flags result into the next
 // generation: it builds the host-side entries, stores the snapshot and
-// adopts the loader. When a payload does not parse it retires the loader
+// retires the loader. When a payload does not parse it retires the loader
 // and returns an error; the current generation keeps serving and the
 // generation counter is untouched.
 func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult) (*UpdateStateResult, error) {
@@ -129,23 +129,6 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	evaluatorSource{e}.retire(loader)
 	_ = e.pool.fill() // a failed spawn is retried on demand
 	return res.public(), nil
-}
-
-// adoptLoader adds a prepare_flags loader to the pool if there is room and
-// it is not much larger than a fresh instance; otherwise it retires it.
-// prepare_flags leaves nothing in the instance (its compile cache is
-// empty), so a loader grown by a large configuration would only hold that
-// memory: ~30 MiB at 10,000 flags, against ~2 MiB for a fresh one (#277).
-func (e *FlagEvaluator) adoptLoader(loader *wasmInstance) {
-	limit := recycleFactor*wasmPageSize*uint64(loader.image.pages) + validationAllowance
-	if uint64(loader.module.Memory().Size()) > limit {
-		evaluatorSource{e}.retire(loader)
-		_ = e.pool.fill() // a failed spawn is retried on demand
-		return
-	}
-	if e.pool.adopt(loader) {
-		e.pool.put(loader)
-	}
 }
 
 func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*prepareResult, error) {
