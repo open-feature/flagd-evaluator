@@ -170,7 +170,11 @@ pub fn json_to_memory<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64, se
 
     let mut count = Count(0);
     serde_json::to_writer(&mut count, value)?;
-    let mut buf = Vec::with_capacity(count.0);
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(count.0).is_err() {
+        // Out of memory: 0, as `string_to_memory` returns when `alloc` fails.
+        return Ok(0);
+    }
     serde_json::to_writer(&mut buf, value)?;
     if buf.is_empty() || buf.len() != buf.capacity() {
         // Not the buffer `dealloc(ptr, len)` frees: hand over a copy.

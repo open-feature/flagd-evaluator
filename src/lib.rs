@@ -284,6 +284,10 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
 }
 
 /// Internal implementation of update_state, writing its JSON to `sink`.
+///
+/// The new state is stored before the response is written. Should writing
+/// it fail, the result is a rejection while the new state serves: as before
+/// #309, and not reachable with these types (string keys, finite numbers).
 fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32) -> S::Out {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
