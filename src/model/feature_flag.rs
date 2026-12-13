@@ -182,6 +182,78 @@ impl FeatureFlag {
     }
 }
 
+/// The compiled targeting rules of one parse, by canonical rule text: flags
+/// with equal rules share one compiled [`Logic`] (#309). A rule's compiled
+/// form depends on its text only (`$flagd.flagKey` and the context are read
+/// when it is evaluated).
+///
+/// It keeps the name of the first flag of each rule, not the rule: a lookup
+/// compares the text with that flag's (already parsed) text and takes its
+/// compiled rule. Three allocations however many rules: the names one after
+/// another, the entries, and the first entry per text hash (entries with the
+/// same hash are chained). Copying each rule's text into a key per rule cost
+/// a compile-cache load of 10k distinct flags 51 pages (small holes the
+/// load's later large buffers can't reuse), and a reload 20 (the copies
+/// overlap the previous state).
+#[derive(Default)]
+struct Rules {
+    names: String,
+    entries: Vec<RuleEntry>,
+    first: HashMap<u64, u32>,
+}
+
+/// A flag whose rule is compiled: its name's range in [`Rules::names`], and
+/// the next entry with the same text hash.
+struct RuleEntry {
+    name: std::ops::Range<usize>,
+    next: Option<u32>,
+}
+
+impl Rules {
+    fn hash(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The compiled rule of a flag in `flags` whose rule text is `text`.
+    fn get(&self, text: &str, flags: &HashMap<String, FeatureFlag>) -> Option<Arc<Logic>> {
+        let mut next = self.first.get(&Self::hash(text)).copied();
+        while let Some(index) = next {
+            let entry = self.entries.get(index as usize)?;
+            let flag = self
+                .names
+                .get(entry.name.clone())
+                .and_then(|name| flags.get(name));
+            if let Some(flag) = flag {
+                if flag.targeting.as_deref().map(RawValue::get) == Some(text) {
+                    if let Some(logic) = &flag.compiled_targeting {
+                        return Some(Arc::clone(logic));
+                    }
+                }
+            }
+            next = entry.next;
+        }
+        None
+    }
+
+    /// Records that flag `name` (added to the flags next) has the compiled
+    /// rule of `text`.
+    fn insert(&mut self, text: &str, name: &str) {
+        let Ok(index) = u32::try_from(self.entries.len()) else {
+            return; // not shared: compiling it again is still correct
+        };
+        let next = self.first.insert(Self::hash(text), index);
+        let start = self.names.len();
+        self.names.push_str(name);
+        self.entries.push(RuleEntry {
+            name: start..self.names.len(),
+            next,
+        });
+    }
+}
+
 /// Result of parsing a flagd configuration file.
 ///
 /// Contains the map of feature flags and optional metadata about the flag set.
@@ -294,9 +366,18 @@ impl ParsingResult {
 
         let mut budget = resolve_budget(json_str.len());
         let mut flags = HashMap::with_capacity(raw_flags.len());
+        let mut rules = Rules::default();
         for (flag_name, flag_raw) in raw_flags {
             let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
-            let flag = Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget).ok()?;
+            let flag = Self::prepare_flag(
+                &flag_name,
+                flag,
+                &evaluators,
+                &mut budget,
+                &mut rules,
+                &flags,
+            )
+            .ok()?;
             flags.insert(flag_name, flag);
         }
 
@@ -311,12 +392,16 @@ impl ParsingResult {
         })
     }
 
-    /// Sets the flag key, resolves `$ref`s and pre-compiles the targeting rule.
+    /// Sets the flag key, resolves `$ref`s and pre-compiles the targeting
+    /// rule, or takes the compiled rule of a flag in `flags` (the parse's
+    /// flags so far, see `rules`) whose rule has the same canonical text.
     fn prepare_flag(
         flag_name: &str,
         mut flag: FeatureFlag,
         evaluators: &HashMap<String, serde_json::Value>,
         budget: &mut usize,
+        rules: &mut Rules,
+        flags: &HashMap<String, FeatureFlag>,
     ) -> Result<FeatureFlag, String> {
         // flag-definitions: a string `defaultVariant` "must match the name of
         // one of the variants". Like flagd/core and the JS provider, an invalid
@@ -398,10 +483,21 @@ impl ParsingResult {
             }
         }
 
+        // serde_json's map is sorted: the text is canonical.
+        let text = serde_json::value::to_raw_value(&targeting)
+            .map_err(|e| format!("flag '{}': invalid targeting: {}", flag_name, e))?;
+
         // Pre-compile targeting rules for fast evaluation (non-empty rules only)
-        if compile && !targeting.as_object().is_some_and(|o| o.is_empty()) {
+        if !compile || targeting.as_object().is_some_and(|o| o.is_empty()) {
+            // Not compiled: see above.
+        } else if let Some(compiled) = rules.get(text.get(), flags) {
+            flag.compiled_targeting = Some(compiled);
+        } else {
             match engine().compile_arc(&targeting) {
-                Ok(compiled) => flag.compiled_targeting = Some(compiled),
+                Ok(compiled) => {
+                    rules.insert(text.get(), flag_name);
+                    flag.compiled_targeting = Some(compiled);
+                }
                 Err(e) => {
                     // Log warning but don't fail - fall back to runtime compilation
                     eprintln!(
@@ -411,11 +507,7 @@ impl ParsingResult {
                 }
             }
         }
-        // serde_json's map is sorted: the text is canonical.
-        flag.targeting = Some(
-            serde_json::value::to_raw_value(&targeting)
-                .map_err(|e| format!("flag '{}': invalid targeting: {}", flag_name, e))?,
-        );
+        flag.targeting = Some(text);
         Ok(flag)
     }
 
@@ -469,10 +561,18 @@ impl ParsingResult {
         };
 
         let mut flags = HashMap::with_capacity(flag_entries.len());
+        let mut rules = Rules::default();
         for (flag_name, flag_value) in flag_entries {
             let flag: FeatureFlag = serde_json::from_value(flag_value)
                 .map_err(|e| format!("Failed to parse flag '{}': {}", flag_name, e))?;
-            let flag = Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget)?;
+            let flag = Self::prepare_flag(
+                &flag_name,
+                flag,
+                &evaluators,
+                &mut budget,
+                &mut rules,
+                &flags,
+            )?;
             flags.insert(flag_name, flag);
         }
 
@@ -640,6 +740,31 @@ enum ResolveError {
 #[cfg(test)]
 mod streaming_parse_tests {
     use super::*;
+
+    /// Flags with equal rules (after `$ref` resolution, in canonical text)
+    /// share one compiled rule; different rules don't (#309).
+    #[test]
+    fn equal_rules_share_one_compiled_rule() {
+        let config = r#"{
+            "$evaluators": {"premium": {"==": [{"var": "tier"}, "premium"]}},
+            "flags": {
+                "a": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                      "targeting": {"if": [{"==": [{"var": "tier"}, "premium"]}, "on", "off"]}},
+                "b": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                      "targeting": {"if": [{"$ref": "premium"}, "on", "off"]}},
+                "c": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                      "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", "off"]}}
+            }
+        }"#;
+        for parsed in [
+            ParsingResult::parse(config).unwrap(),
+            ParsingResult::from_value(serde_json::from_str(config).unwrap()).unwrap(),
+        ] {
+            let rule = |key: &str| parsed.flags[key].compiled_targeting.clone().unwrap();
+            assert!(Arc::ptr_eq(&rule("a"), &rule("b")), "equal rules");
+            assert!(!Arc::ptr_eq(&rule("a"), &rule("c")), "different rules");
+        }
+    }
 
     fn via_value(json: &str) -> Result<ParsingResult, String> {
         let config: serde_json::Value =

@@ -149,7 +149,7 @@ func footprintConfigDistinct(n, changeEvery int) string {
 		case 1:
 			fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"and":[{"==":[{"var":"tier"},"%s-%d"]},{"in":[{"var":"email"},["a%d@x.io","b@x.io"]]}]},"on","off"]},"metadata":{"team":"t%d"}}`, i, tier, i, i, i%7)
 		case 2:
-			fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"red","variants":{"red":"#f00","green":"#0f0","blue":"#00f"},"targeting":{"fractional":[{"cat":[{"var":"$flagd.flagKey"},{"var":"targetingKey"}]},["red",%d],["green",30],["blue",20]]}}`, i, 1+i%97)
+			fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"red","variants":{"red":"#f00","green":"#0f0","blue":"#00f"},"targeting":{"fractional":[{"cat":[{"var":"$flagd.flagKey"},{"var":"targetingKey"}]},["red",50],["green",30],["blue",%d]]}}`, i, 20+i)
 		case 3:
 			fmt.Fprintf(&b, `"flag-%d":{"state":"ENABLED","defaultVariant":"v1","variants":{"v1":{"limit":10,"name":"basic"},"v2":{"limit":100,"name":"pro"}},"targeting":{"if":[{"sem_ver":[{"var":"version"},">=","2.%d.0"]},"v2",{"starts_with":[{"var":"email"},"%s%d"]},"v2","v1"]}}`, i, i, tier, i)
 		case 4:
@@ -253,7 +253,7 @@ func TestFootprintStats(t *testing.T) {
 	}
 
 	fmt.Println("\n## (3) retained bytes per flag by component (stateful evaluator, wasm32)")
-	fmt.Printf("| config | flags | rules | evaluator | parsing_result | logic/rule | targeting_text | variants | metadata | key_copy | binary_plans | required_context_keys | optimization_maps (transient) |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Printf("| config | flags | rules | evaluator | parsing_result | logic/rule | targeting_text | variants | metadata | key_copy | binary_plans | required_context_keys |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, c := range configs {
 		for _, n := range []int{1000, 10000} {
 			e := newEval(false)
@@ -262,9 +262,9 @@ func TestFootprintStats(t *testing.T) {
 				t.Fatal(err)
 			}
 			per := func(k string) int { return bd[k] / bd["flags"] }
-			fmt.Printf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |\n", c.name, bd["flags"], bd["rules"],
+			fmt.Printf("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |\n", c.name, bd["flags"], bd["rules"],
 				per("evaluator"), per("parsing_result"), bd["logic"]/max(1, bd["rules"]), per("targeting_text"), per("variants"),
-				per("metadata"), per("key_copy"), per("binary_plans"), per("required_context_keys"), per("optimization_maps"))
+				per("metadata"), per("key_copy"), per("binary_plans"), per("required_context_keys"))
 			e.Close()
 		}
 	}
