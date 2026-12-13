@@ -280,7 +280,7 @@ public class GoldenResultsTests(ITestOutputHelper output)
         var r = ev.EvaluateFlag("any", new() { ["targetingKey"] = "u" });
         r.Reason.Should().Be("ERROR");
         r.ErrorCode.Should().Be("FLAG_NOT_FOUND");
-        r.ErrorMessage.Should().Be("Flag state not initialized. Call update_state first.");
+        r.ErrorMessage.Should().Be("Flag state not initialized. Load a flag configuration first.");
     }
 
     [Theory]

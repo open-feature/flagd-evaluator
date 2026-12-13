@@ -2097,7 +2097,7 @@ mod wasm_tests {
         assert_ne!(code & HAS_MESSAGE, 0);
         assert_eq!(
             message(),
-            "Flag state not initialized. Call update_state first."
+            "Flag state not initialized. Load a flag configuration first."
         );
         assert_eq!(
             code,

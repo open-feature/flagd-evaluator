@@ -175,7 +175,7 @@ func flagNotFound(snap *cacheSnapshot, flagKey string, out *EvaluationResult) *E
 	}
 	if !snap.loaded {
 		*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,
-			ErrorMessage: "Flag state not initialized. Call update_state first."}
+			ErrorMessage: "Flag state not initialized. Load a flag configuration first."}
 		return out
 	}
 	*out = EvaluationResult{Reason: ReasonError, ErrorCode: ErrorFlagNotFound,

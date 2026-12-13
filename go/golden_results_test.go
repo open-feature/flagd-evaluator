@@ -169,7 +169,7 @@ func TestEvaluateBeforeUpdate(t *testing.T) {
 		defer e.Close()
 		r := e.EvaluateFlag("any", map[string]interface{}{"targetingKey": "u"})
 		if err != nil || r.Reason != ReasonError || r.ErrorCode != ErrorFlagNotFound ||
-			r.ErrorMessage != "Flag state not initialized. Call update_state first." {
+			r.ErrorMessage != "Flag state not initialized. Load a flag configuration first." {
 			t.Fatalf("got %+v, %v", r, err)
 		}
 	}

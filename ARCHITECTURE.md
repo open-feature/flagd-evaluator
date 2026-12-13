@@ -115,7 +115,7 @@ without one isn't in the configuration. Wrappers answer it on the host, without 
 result: reason `ERROR`, error code `FLAG_NOT_FOUND`, message `Flag '<key>' not found in configuration`
 and the flag-set metadata without `$`-prefixed keys (absent when empty). Before the first
 successful `load_flags`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
-message `Flag state not initialized. Call update_state first.`
+message `Flag state not initialized. Load a flag configuration first.`
 
 **Context.** The host sends the caller's context as JSON, filtered to the flag's
 `requiredContextKeys` when the flag has them and in full otherwise, **without** `$flagd`; an

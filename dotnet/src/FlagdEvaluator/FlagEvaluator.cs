@@ -426,7 +426,7 @@ public sealed partial class FlagEvaluator : IDisposable
             {
                 Reason = "ERROR",
                 ErrorCode = "FLAG_NOT_FOUND",
-                ErrorMessage = "Flag state not initialized. Call update_state first.",
+                ErrorMessage = "Flag state not initialized. Load a flag configuration first.",
             };
         }
         return new EvaluationResult

@@ -28,7 +28,7 @@ thread_local! {
 /// The error message of every evaluation before the first successful update
 /// (error code `FLAG_NOT_FOUND`), in the Rust API, the WASM exports and every
 /// wrapper alike.
-pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Call update_state first.";
+pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Load a flag configuration first.";
 /// Runs `f` with this thread's evaluation arena, freshly reset.
 fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
     ARENA.with(|cell| match cell.try_borrow_mut() {

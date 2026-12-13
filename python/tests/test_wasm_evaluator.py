@@ -634,7 +634,7 @@ class TestBinaryResult:
             "value": None,
             "reason": "ERROR",
             "errorCode": "FLAG_NOT_FOUND",
-            "errorMessage": "Flag state not initialized. Call update_state first.",
+            "errorMessage": "Flag state not initialized. Load a flag configuration first.",
         }
         evaluator.close()
 
