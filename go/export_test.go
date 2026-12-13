@@ -1,6 +1,9 @@
 package evaluator
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // Test helpers. Call them only while no evaluation is running.
 
@@ -122,4 +125,90 @@ func (e *FlagEvaluator) MaxInstanceMemoryBytes() uint32 {
 		e.pool.put(inst)
 	}
 	return max
+}
+
+// allocStats is what the alloc_stats export of a module built with the
+// alloc-stats feature reports (footprint harness, #309).
+type allocStats struct {
+	Live, Peak, Allocs, Blocks, Pages int
+	Phases                            []struct {
+		Name                      string
+		Live, Peak, Blocks, Pages int
+	}
+}
+
+// callJSON calls an export that returns packed JSON and decodes it into out.
+func callJSON(e *FlagEvaluator, inst *wasmInstance, name string, out any, params ...uint64) error {
+	fn := inst.module.ExportedFunction(name)
+	if fn == nil {
+		return fmt.Errorf("no export %q: load a module built with --features alloc-stats (FLAGD_WASM)", name)
+	}
+	r, err := fn.Call(e.ctx, params...)
+	if err != nil {
+		return err
+	}
+	ptr, n := unpackPtrLen(r[0])
+	b, err := readFromWasm(inst.module, ptr, n)
+	if err != nil {
+		return err
+	}
+	inst.deallocFn.Call(e.ctx, uint64(ptr), uint64(n))
+	return json.Unmarshal(b, out)
+}
+
+// LoaderStats repeats what a load does on a fresh loader spawned from the
+// current image (stateful: update_state and variant_table; compile-cache:
+// prepare_flags) and reports its allocation statistics and memory size in
+// pages. The evaluator's state is left alone.
+func (e *FlagEvaluator) LoaderStats(config string) (*allocStats, uint32, error) {
+	inst, err := e.spawnFrom(e.cache.Load().image)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer e.closeInstance(inst)
+	reset := inst.module.ExportedFunction("alloc_stats_reset")
+	if reset == nil {
+		return nil, 0, fmt.Errorf("no export alloc_stats_reset: load a module built with --features alloc-stats (FLAGD_WASM)")
+	}
+	if _, err := reset.Call(e.ctx); err != nil {
+		return nil, 0, err
+	}
+	if e.compileCache {
+		if _, err := prepareInstance(e.ctx, inst, []byte(config)); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		res, err := updateInstance(e.ctx, inst, []byte(config))
+		if err != nil {
+			return nil, 0, err
+		}
+		if res.Success {
+			if _, err := fetchVariantTable(e.ctx, inst, res.FlagIndices); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	var st allocStats
+	if err := callJSON(e, inst, "alloc_stats", &st); err != nil {
+		return nil, 0, err
+	}
+	return &st, inst.module.Memory().Size() / wasmPageSize, nil
+}
+
+// FootprintBreakdown reports the retained bytes of config by component
+// (the footprint_breakdown export), on an instance spawned from the
+// current image.
+func (e *FlagEvaluator) FootprintBreakdown(config string) (map[string]int, error) {
+	inst, err := e.spawnFrom(e.cache.Load().image)
+	if err != nil {
+		return nil, err
+	}
+	defer e.closeInstance(inst)
+	ptr, n, err := inst.write(e.ctx, []byte(config))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	err = callJSON(e, inst, "footprint_breakdown", &out, uint64(ptr), uint64(n))
+	return out, err
 }

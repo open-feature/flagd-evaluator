@@ -103,6 +103,7 @@ mod wasm_evaluator {
     }
 }
 
+pub mod alloc_stats;
 pub mod binary_result;
 pub mod compile_cache;
 pub mod evaluator;
@@ -231,8 +232,11 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// - The caller will free the returned memory using `dealloc`
 #[no_mangle]
 pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
+    alloc_stats::phase("entry");
     let response = update_state_internal(config_ptr, config_len);
-    string_to_memory(&response)
+    let packed = string_to_memory(&response);
+    alloc_stats::phase("export_copy");
+    packed
 }
 
 /// Internal implementation of update_state.
@@ -256,8 +260,12 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        serde_json::to_string(&eval.update_state_json_or_yaml(config_str))
-            .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e)))
+        let response = eval.update_state_json_or_yaml(config_str);
+        alloc_stats::phase("response_struct");
+        let json = serde_json::to_string(&response)
+            .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e)));
+        alloc_stats::phase("response_json");
+        json
     })
 }
 
@@ -386,10 +394,16 @@ pub extern "C" fn binary_result_message() -> u64 {
 /// the JSON text. The caller must free it with `dealloc`.
 #[no_mangle]
 pub extern "C" fn variant_table() -> u64 {
+    alloc_stats::phase("vt_entry");
     let json = wasm_evaluator::with_evaluator(|eval| {
-        serde_json::to_string(&eval.variant_table()).unwrap_or_else(|_| "[]".to_string())
+        let table = eval.variant_table();
+        alloc_stats::phase("vt_table");
+        serde_json::to_string(&table).unwrap_or_else(|_| "[]".to_string())
     });
-    string_to_memory(&json)
+    alloc_stats::phase("vt_json");
+    let packed = string_to_memory(&json);
+    alloc_stats::phase("vt_copy");
+    packed
 }
 
 // ============================================================================
@@ -406,7 +420,12 @@ pub extern "C" fn variant_table() -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
-    string_to_memory(&prepare_flags_internal(config_ptr, config_len))
+    alloc_stats::phase("entry");
+    let json = prepare_flags_internal(config_ptr, config_len);
+    alloc_stats::phase("prep_json");
+    let packed = string_to_memory(&json);
+    alloc_stats::phase("export_copy");
+    packed
 }
 
 /// Internal implementation of prepare_flags.
@@ -419,8 +438,9 @@ fn prepare_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-            serde_json::to_string(&compile_cache::prepare_flags(config, mode))
-                .unwrap_or_else(|e| rejected_json(e.to_string()))
+            let response = compile_cache::prepare_flags(config, mode);
+            alloc_stats::phase("prep_payloads");
+            serde_json::to_string(&response).unwrap_or_else(|e| rejected_json(e.to_string()))
         }
         Err(e) => rejected_json(e),
     }
@@ -682,6 +702,46 @@ pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn cache_len() -> u32 {
     compile_cache::cache_len() as u32
+}
+
+/// The allocation statistics since the last [`alloc_stats_reset`] as JSON
+/// (see [`alloc_stats::snapshot_json`]). Only in a build with the
+/// `alloc-stats` feature (footprint harness, #309); the caller frees the
+/// result with `dealloc`.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+pub extern "C" fn alloc_stats() -> u64 {
+    string_to_memory(&alloc_stats::snapshot_json())
+}
+
+/// Clears the recorded phases; the peak restarts at the live bytes.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+pub extern "C" fn alloc_stats_reset() {
+    alloc_stats::reset()
+}
+
+/// The retained bytes of `config` by component as a JSON object (see
+/// [`evaluator::footprint_breakdown`]). Leaves this instance's state alone.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn footprint_breakdown(config_ptr: *const u8, config_len: u32) -> u64 {
+    // SAFETY: the caller guarantees `config_len` readable bytes at `config_ptr`.
+    let json = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => {
+            let parts: Vec<String> = evaluator::footprint_breakdown(config)
+                .iter()
+                .map(|(name, bytes)| format!(r#""{name}":{bytes}"#))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Err(e) => format!(r#"{{"error":"{e}"}}"#),
+    };
+    string_to_memory(&json)
 }
 
 /// Reads an evaluation context (JSON text) from a WASM memory pointer,

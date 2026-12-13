@@ -422,9 +422,11 @@ impl FlagEvaluator {
         {
             return UpdateStateResponse::rejected(e);
         }
+        crate::alloc_stats::phase("checks");
 
         // Validate the configuration
         let validation_result = validate_flags_config(json_config);
+        crate::alloc_stats::phase("validate");
 
         match self.validation_mode {
             ValidationMode::Strict => {
@@ -449,16 +451,20 @@ impl FlagEvaluator {
                 return UpdateStateResponse::rejected(e);
             }
         };
+        crate::alloc_stats::phase("parse");
 
         // Detect changed flags
         let changed_flags = self.detect_changed_flags(&new_parsing_result);
+        crate::alloc_stats::phase("changes");
 
         // Pre-evaluate static and disabled flags (no targeting rules needed)
         let pre_evaluated = self.pre_evaluate_static_flags(&new_parsing_result);
+        crate::alloc_stats::phase("pre_evaluate");
 
         // Build required_context_keys and flag_indices for targeting flags
         let (required_context_keys, flag_indices, index_to_key) =
             Self::build_optimization_maps(&new_parsing_result);
+        crate::alloc_stats::phase("maps");
 
         // Capture flag-set metadata before moving new_parsing_result into self.state
         let flag_set_metadata = if new_parsing_result.flag_set_metadata.is_empty() {
@@ -473,6 +479,7 @@ impl FlagEvaluator {
             .iter()
             .map(|key| BinaryPlan::new(engine, &new_parsing_result.flags[key], key))
             .collect();
+        crate::alloc_stats::phase("plans");
 
         // Store the index-to-key mapping for evaluate_by_index_bin lookups
         self.flag_index_map = index_to_key;
@@ -485,6 +492,7 @@ impl FlagEvaluator {
 
         // Store the new state
         self.state = Some(new_parsing_result);
+        crate::alloc_stats::phase("store");
 
         UpdateStateResponse {
             success: true,
@@ -1836,6 +1844,110 @@ impl Default for FlagEvaluator {
     fn default() -> Self {
         Self::new(ValidationMode::Strict)
     }
+}
+
+/// The retained bytes of a loaded configuration by component (#309), as
+/// `(component, bytes)`: each component is built on its own and measured as
+/// the change in live bytes, less the `Vec` that holds the copies. Needs the
+/// `alloc-stats` counting allocator.
+///
+/// - `evaluator`: what a `FlagEvaluator` keeps after `update_state` (the
+///   compiled schema and the engine are warmed up first, so not counted);
+/// - `parsing_result`: the parsed flags (compiled rules included);
+/// - `logic`, `targeting_text`, `variants`, `metadata`, `key_copy`: one copy
+///   of each per flag;
+/// - `binary_plans`: the plans, sharing the parsed rules;
+/// - `required_context_keys`: the evaluator's map;
+/// - `optimization_maps`: the transient maps of a load.
+#[cfg(feature = "alloc-stats")]
+pub fn footprint_breakdown(config: &str) -> Vec<(&'static str, usize)> {
+    use crate::alloc_stats::live;
+    use std::mem::size_of;
+
+    fn measure<T>(f: impl FnOnce() -> Vec<T>) -> (usize, Vec<T>) {
+        let before = live();
+        let v = f();
+        let bytes = live().saturating_sub(before) - v.capacity() * size_of::<T>();
+        (bytes, v)
+    }
+
+    let mut out = Vec::new();
+    // Warm up: the engine, the compiled schema and the arenas.
+    let mut warm = FlagEvaluator::new(ValidationMode::Permissive);
+    warm.update_state(r#"{"flags":{"w":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true},"targeting":{"==":[1,1]}}}}"#);
+    let engine = warm.logic();
+
+    let before = live();
+    let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
+    let response = ev.update_state(config);
+    drop(response);
+    out.push(("evaluator", live().saturating_sub(before)));
+    drop(ev);
+
+    let before = live();
+    let Ok(parsed) = ParsingResult::parse(config) else {
+        return out;
+    };
+    out.push(("parsing_result", live().saturating_sub(before)));
+    out.push(("flags", parsed.flags.len()));
+    out.push((
+        "rules",
+        parsed
+            .flags
+            .values()
+            .filter(|f| f.compiled_targeting.is_some())
+            .count(),
+    ));
+
+    let flags: Vec<(&String, &FeatureFlag)> = parsed.flags.iter().collect();
+    let (b, logic) = measure(|| {
+        flags
+            .iter()
+            .filter_map(|(_, f)| f.targeting.as_ref())
+            .filter_map(|t| engine.compile_arc(t.get()).ok())
+            .collect()
+    });
+    out.push(("logic", b));
+    drop(logic);
+    let (b, v) = measure(|| {
+        flags
+            .iter()
+            .filter_map(|(_, f)| f.targeting.clone())
+            .collect()
+    });
+    out.push(("targeting_text", b));
+    drop(v);
+    let (b, v) = measure(|| flags.iter().map(|(_, f)| f.variants.clone()).collect());
+    out.push(("variants", b));
+    drop(v);
+    let (b, v) = measure(|| flags.iter().map(|(_, f)| f.metadata.clone()).collect());
+    out.push(("metadata", b));
+    drop(v);
+    let (b, v) = measure(|| flags.iter().map(|(k, _)| (*k).clone()).collect());
+    out.push(("key_copy", b));
+    drop(v);
+    let (b, v) = measure(|| {
+        flags
+            .iter()
+            .map(|(k, f)| BinaryPlan::new(engine, f, k))
+            .collect()
+    });
+    out.push(("binary_plans", b));
+    drop(v);
+
+    let before = live();
+    let maps = FlagEvaluator::build_optimization_maps(&parsed);
+    out.push(("optimization_maps", live().saturating_sub(before)));
+    let before = live();
+    let required: HashMap<String, Box<[String]>> = maps
+        .0
+        .iter()
+        .map(|(key, keys)| (key.clone(), keys.clone().into_boxed_slice()))
+        .collect();
+    out.push(("required_context_keys", live().saturating_sub(before)));
+    drop(required);
+    drop(maps);
+    out
 }
 
 /// Why a targeting rule could not be evaluated.
