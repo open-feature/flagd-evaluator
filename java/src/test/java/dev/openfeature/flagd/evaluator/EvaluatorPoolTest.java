@@ -220,6 +220,9 @@ class EvaluatorPoolTest {
             // retired and a fresh instance takes its place (#277).
             assertThat(reference).isGreaterThan(2 * setup + FlagEvaluator.VALIDATION_ALLOWANCE_PAGES);
             assertThat(evaluator.getPoolSize()).as("the loader is replaced").isEqualTo(1);
+            assertThat(evaluator.maxInstancePages())
+                    .as("the pool's instance is a fresh one, not the oversized loader")
+                    .isLessThanOrEqualTo(2 * setup + FlagEvaluator.VALIDATION_ALLOWANCE_PAGES);
 
             // 1.5x the setup memory, and past 2x the setup memory but within 2x the reference: kept.
             evaluator.growOneInstance(setup * 3 / 2);
