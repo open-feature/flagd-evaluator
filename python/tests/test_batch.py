@@ -169,3 +169,58 @@ def test_wasm_batch_is_one_call_and_static_flags_need_no_wasm():
         assert sorted(evaluator.evaluate_all({"a": 1})) == ["d", "s"]
     finally:
         evaluator.close()
+
+
+_rule_error = json.loads(CONFIG)
+_rule_error["flags"]["boom"] = {
+    "state": "ENABLED",
+    "variants": {"a": "a", "b": "b"},
+    "defaultVariant": "a",
+    "targeting": {"throw": "boom"},
+}
+RULE_ERROR_CONFIG = json.dumps(_rule_error)
+
+
+def test_native_a_rule_error_keeps_the_batch():
+    """A rule's own error (PARSE_ERROR) is that flag's result, not a rejected context."""
+    evaluator = native_class()(permissive=True)
+    try:
+        assert evaluator.update_state(RULE_ERROR_CONFIG)["success"]
+        context = {"tier": "gold", "region": "de"}
+        results = evaluator.evaluate_all(context)
+        assert results["boom"]["reason"] == "ERROR"
+        for flag, result in results.items():
+            assert canonical(result) == canonical(evaluator.evaluate(flag, context))
+        assert evaluator._batch_fallbacks() == 0
+        # A rejected context still redoes the batch per flag (once).
+        evaluator.evaluate_all({"tier": "gold", "junk": "x" * (1024 * 1024 + 10)})
+        assert evaluator._batch_fallbacks() == 1
+    finally:
+        evaluator.close()
+
+
+@pytest.mark.parametrize("failure", ["trap", "alloc"])
+def test_wasm_batch_trap_gives_general_errors_then_recovers(failure):
+    """A trap in the batch call (or a failed ids alloc) fails every WASM flag with GENERAL,
+    retires the instance, and the next batch works on a fresh one."""
+    import wasmtime
+
+    evaluator = wasm_class()(permissive=True)
+    try:
+        assert evaluator.update_state(CONFIG)["success"]
+        inst = evaluator._inst
+        if failure == "trap":
+            def boom(*_):
+                raise wasmtime.Trap("unreachable")
+            inst.evaluate_by_index_batch_bin = boom
+        else:
+            inst.alloc = lambda *_: 0
+        results = evaluator.evaluate_all({"tier": "gold"})
+        for flag in ("tier", "region"):
+            assert results[flag]["reason"] == "ERROR" and results[flag]["errorCode"] == "GENERAL"
+        assert results["static"]["reason"] == "STATIC"
+        assert evaluator._inst is not inst
+        again = evaluator.evaluate_all({"tier": "gold", "region": "de"})
+        assert again["tier"]["variant"] == "gold" and again["region"]["variant"] == "eu"
+    finally:
+        evaluator.close()

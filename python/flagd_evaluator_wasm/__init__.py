@@ -298,6 +298,10 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
+class _BatchAllocError(wasmtime.WasmtimeError):
+    """The module could not allocate the batch ids buffer (handled like a trap)."""
+
+
 def _set_validation_mode(inst: "_Instance", mode: int) -> None:
     """Call the set_validation_mode export, which returns a status: 0 when the
     mode is set, 1 when the mode is invalid."""
@@ -365,7 +369,10 @@ class _Instance:
             if self.batch_cap:
                 self.dealloc(self.store, self.batch_ptr, self.batch_cap)
                 self.batch_ptr = self.batch_cap = 0
-            self.batch_ptr = self.alloc(self.store, size)
+            ptr = self.alloc(self.store, size)
+            if ptr == 0:
+                raise _BatchAllocError(f"alloc of {size} bytes failed")
+            self.batch_ptr = ptr
             self.batch_cap = size
             self.refresh_view()
         self.view[self.batch_ptr : self.batch_ptr + len(ids)] = ids
@@ -498,6 +505,7 @@ class WasmFlagEvaluator:
         self._pre_evaluated: dict = {}
         self._required_context_keys: dict = {}
         self._flag_indices: dict = {}
+        self._batch_layout = None  # (pending, ids) of evaluate_all, per configuration
         # Metadata of an ERROR/FLAG_NOT_FOUND result: flag-set metadata without $ keys.
         self._not_found_metadata = None
         # Variant table per flag index, for binary results.
@@ -640,6 +648,7 @@ class WasmFlagEvaluator:
                 self._pre_evaluated = pre_evaluated
                 self._required_context_keys = required_context_keys
                 self._flag_indices = result.get("flagIndices") or {}
+                self._batch_layout = None
                 self._not_found_metadata = visible or None
                 self._binary_table = binary_table
                 self._loaded = True
@@ -681,17 +690,20 @@ class WasmFlagEvaluator:
         if not isinstance(context, dict):
             raise TypeError(f"context must be a dict, not {type(context).__name__}")
         results = {key: _fresh_cached_result(cached) for key, cached in self._pre_evaluated.items()}
-        pending = sorted(
-            (index, key) for key, index in self._flag_indices.items() if key not in self._pre_evaluated
-        )
+        if self._batch_layout is None:
+            pending = sorted(
+                (index, key) for key, index in self._flag_indices.items() if key not in self._pre_evaluated
+            )
+            self._batch_layout = (pending, struct.pack(f"<{len(pending)}I", *(i for i, _ in pending)))
+        pending, ids = self._batch_layout
         if pending:
-            batch = self._evaluate_batch(pending, context)
+            batch = self._evaluate_batch(pending, ids, context)
             if batch is None:
                 batch = [self._evaluate_locked(key, context) for _, key in pending]
             results.update(zip((key for _, key in pending), batch))
         return dict(sorted(results.items()))
 
-    def _evaluate_batch(self, pending: list, context: dict):
+    def _evaluate_batch(self, pending: list, ids: bytes, context: dict):
         """The results of ``pending`` ((index, key) pairs) from one batch call,
         or None when each flag must be evaluated on its own. Caller holds
         self._lock."""
@@ -709,7 +721,6 @@ class WasmFlagEvaluator:
         if context_bytes:
             context_ptr = self._context_buf_ptr
             inst.view[context_ptr : context_ptr + len(context_bytes)] = context_bytes
-        ids = struct.pack(f"<{n}I", *(index for index, _ in pending))
         failure = None
         try:
             ids_ptr = inst.write_batch_ids(ids)
@@ -823,6 +834,7 @@ class WasmFlagEvaluator:
             self._pre_evaluated = {}
             self._required_context_keys = {}
             self._flag_indices = {}
+            self._batch_layout = None
             self._not_found_metadata = None
             self._binary_table = []
 

@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The binding reports the core's FALLBACK (no variant, no value: the
 /// caller's default applies) as DEFAULT, the reason flagd providers report.
@@ -204,6 +205,8 @@ struct FlagEvaluator {
 
     /// Set by close(): every later call raises RuntimeError.
     closed: bool,
+    /// Batches redone per flag because the context was rejected (a test hook).
+    batch_fallbacks: AtomicU64,
 }
 
 /// Work prepared (while holding the GIL) for a single flag evaluation.
@@ -514,6 +517,7 @@ impl FlagEvaluator {
         match batched {
             Some(evaluated) => results.extend(batched_pairs(&batch, evaluated)),
             None => {
+                self.batch_fallbacks.fetch_add(1, Ordering::Relaxed);
                 for (key, _) in &batch {
                     results.push(((*key).clone(), self.evaluate_optimized(key, context)?));
                 }
@@ -547,14 +551,31 @@ impl FlagEvaluator {
                     entry,
                 )
             })?;
-            if matches!(
-                result.error_code,
-                Some(ErrorCode::InvalidContext) | Some(ErrorCode::ParseError)
-            ) {
-                return None;
-            }
-            evaluated.push(report_fallback_as_default(result));
+            evaluated.push(result);
         }
+        // The public batch API drops the status word. A rejected context (one
+        // the module cannot read or parse) gives EVERY item the same error,
+        // since every item has a flag; a rule's own error (also reported as
+        // PARSE_ERROR) reaches only its flag. So redo the batch per flag only
+        // when all items are one and the same context error. The test can say
+        // "rejected" for a batch of identical rule errors: that costs speed,
+        // never correctness, as the redo gives the per-flag results.
+        let same_error = outputs
+            .windows(2)
+            .all(|w| w[0].code == w[1].code && w[0].message == w[1].message);
+        if same_error
+            && !evaluated.is_empty()
+            && matches!(
+                evaluated[0].error_code,
+                Some(ErrorCode::InvalidContext) | Some(ErrorCode::ParseError)
+            )
+        {
+            return None;
+        }
+        let evaluated = evaluated
+            .into_iter()
+            .map(report_fallback_as_default)
+            .collect();
         Some(evaluated)
     }
 
@@ -596,6 +617,7 @@ impl FlagEvaluator {
             flag_indices: HashMap::new(),
             flag_set_metadata: HashMap::new(),
             closed: false,
+            batch_fallbacks: AtomicU64::new(0),
         }
     }
 
@@ -836,6 +858,11 @@ impl FlagEvaluator {
         self.required_context_keys = HashMap::new();
         self.flag_indices = HashMap::new();
         self.flag_set_metadata = HashMap::new();
+    }
+
+    /// How many `evaluate_all` batches were redone per flag (test hook).
+    fn _batch_fallbacks(&self) -> u64 {
+        self.batch_fallbacks.load(Ordering::Relaxed)
     }
 
     /// The host-side caches built from the last successful update_state():
