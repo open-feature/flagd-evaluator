@@ -9,11 +9,14 @@ flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces
 ## Quick Reference
 
 ```bash
+just                                                                     # list every recipe (one entry point for all languages, see CONTRIBUTING.md)
+just build-wasm                                                          # reproducible WASM build, copied to both committed locations
+just lint && just fmt                                                    # clippy, go vet, tsc; rustfmt, gofmt, dotnet format
+just test-rust                                                           # also: test-go, test-js, test-dotnet, test-java, test-python (native bindings), test-python-wasm, test
 cargo build                                                              # dev build
-./scripts/build-wasm.sh                                                  # WASM build (reproducible, remaps local paths)
-cargo test                                                               # all tests
+./scripts/build-wasm.sh                                                  # the WASM build alone (build-wasm also copies it)
+cargo test                                                               # all Rust tests
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings  # lint (required before commit)
-cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py  # python bindings
 ```
 
 ## Architecture at a Glance

@@ -55,10 +55,20 @@ cargo build
 cargo build --release
 ```
 
+### Task runner
+
+A root [`justfile`](justfile) is the one entry point for every language. Install [just](https://github.com/casey/just)
+(`cargo install just --locked`) and run `just` to list the recipes: `build`, `build-wasm`, `check-wasm`,
+`test-rust`, `test-go`, `test-js`, `test-dotnet`, `test-java`, `test-python`, `test-python-wasm` (`test` runs all of
+them), `lint`, `fmt` and `fmt-check`. The recipes run the same commands as CI; CI calls the tools directly. The
+Makefiles in `go/`, `js/` and `dotnet/` remain as per-language shortcuts. `just fmt-check` includes
+`dotnet format whitespace`, so it needs the .NET SDK, and the test recipes need the `testbed` submodule and each
+language's toolchain.
+
 ### WASM Build
 
 ```bash
-./scripts/build-wasm.sh
+just build-wasm        # or ./scripts/build-wasm.sh, then the two copies below by hand
 ```
 
 The script runs `cargo build --target wasm32-unknown-unknown --release --lib`
@@ -67,9 +77,10 @@ byte-identical WASM on every machine. The output is
 `target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
 
 After changing Rust code, a dependency, the build flags or the toolchain in `rust-toolchain.toml`,
-copy it to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` in the same PR. The
+copy it to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` in the same PR
+(`just build-wasm` builds and copies). The
 `wasm-staleness` job of the CI workflow fails when either differs from its own build; check
-locally with `./scripts/check-wasm-staleness.sh`.
+locally with `just check-wasm` (or `./scripts/check-wasm-staleness.sh`).
 
 ## Testing
 
