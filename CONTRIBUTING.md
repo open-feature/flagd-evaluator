@@ -155,8 +155,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 CI also checks dependency licenses, bans and sources (`cargo deny check bans licenses sources`, configured in
 `deny.toml`), security advisories (`cargo deny check advisories`, a separate workflow that is not part of the
-required check), the dependencies a pull request adds (GitHub's dependency review), `gofmt` for Go and
-`dotnet format whitespace dotnet/dotnet.sln --verify-no-changes` for .NET. JavaScript, Java and Python have no
+required check), `gofmt` for Go and `dotnet format whitespace dotnet/dotnet.sln --verify-no-changes`
+for .NET. JavaScript, Java and Python have no
 configured formatter.
 
 ### Documentation
