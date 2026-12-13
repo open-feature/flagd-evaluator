@@ -276,8 +276,12 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// nothing per plain object or array; mixed shapes cost the average. Within
 /// [`MAX_JSON_DEPTH`], `{"!": {...}}` (one JSON level per operation) trapped
 /// from about 68 levels, in both validation modes (#303). 40 operations use
-/// at most ~810 KiB, about 77% of the stack (Go's
-/// `TestValidationStackHeadroom` keeps the worst shapes below 85%). A deeper
+/// at most ~790 KiB (the fractional variant position), about 77% of the
+/// stack; Go's `TestValidationStackHeadroom` measures the worst shapes at
+/// this bound and keeps them below 85%. Validation time is polynomial in the
+/// nesting (the targeting schema tells `fractional`'s and terminal `if`'s
+/// forms apart with `if`/`then`/`else`, #308), so the bound also bounds the
+/// time spent per rule. A deeper
 /// rule is not run through the validator: it is a validation error (strict
 /// mode rejects the configuration; permissive mode loads it as before).
 pub const MAX_RULE_DEPTH: usize = 40;
