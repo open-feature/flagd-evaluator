@@ -1143,6 +1143,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         long idsPtr = writeBatchIds(inst, batch.ids);
         long now = nowSeconds();
+        if (trapNextBatch) {
+            // Test hook: a context pointer past the end of memory, so the guest traps reading it.
+            trapNextBatch = false;
+            contextPtr = 0x7FFF_0000L;
+            contextLen = 64;
+        }
         ExportFunction fn = cached ? inst.evalCachedBatchFunction : inst.evaluateByIndexBatchFunction;
         long packed = fn.apply(idsPtr, batch.ids.length, contextPtr, contextLen, now)[0];
         int outLen = len(packed);
@@ -1809,6 +1815,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         inst.deallocFunction.apply(flagPtr, entry.payload.length);
         return code;
     }
+
+    /** Test hook: the next batch call into the module traps (see {@link #evaluateOutOfBounds}). */
+    volatile boolean trapNextBatch;
 
     /**
      * Test hook: evaluates a targeting flag with a context pointer past the end of linear memory,

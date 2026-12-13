@@ -211,4 +211,61 @@ class BatchTest {
             }).isInstanceOf(IllegalStateException.class);
         }
     }
+
+    private static String flipConfig(String value) {
+        return "{\"flags\":{"
+                + "\"s\":{\"state\":\"ENABLED\",\"variants\":{\"v\":\"" + value + "\"},\"defaultVariant\":\"v\"},"
+                + "\"t\":{\"state\":\"ENABLED\",\"variants\":{\"v\":\"" + value + "\"},\"defaultVariant\":\"v\","
+                + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"k\"},1]},\"v\",null]}}}}";
+    }
+
+    /** One snapshot per batch: a static and a targeting flag always agree while UpdateState flips configs. */
+    @ParameterizedTest(name = "compileCache={0}")
+    @ValueSource(booleans = {false, true})
+    void neverMixesConfigurationsWhileUpdateStateRuns(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .poolMin(2).poolMax(2).compileCache(compileCache).build()) {
+            evaluator.updateState(flipConfig("a"));
+            java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+            Thread updater = new Thread(() -> {
+                for (int i = 0; !stop.get(); i++) {
+                    evaluator.updateState(flipConfig(i % 2 == 0 ? "b" : "a"));
+                }
+            });
+            updater.start();
+            try {
+                EvaluationContext ctx = new MutableContext().add("k", 1);
+                for (int i = 0; i < 300; i++) {
+                    Map<String, EvaluationResult<Object>> all = evaluator.evaluateAll(ctx);
+                    assertThat(all.get("t").getValue()).isEqualTo(all.get("s").getValue());
+                    assertThat(all.get("t").getErrorCode()).isNull();
+                }
+            } finally {
+                stop.set(true);
+                updater.join();
+            }
+        }
+    }
+
+    /** A trap in the batch call: every WASM flag gets a GENERAL error, the instance is retired, the next batch works. */
+    @ParameterizedTest(name = "compileCache={0}")
+    @ValueSource(booleans = {false, true})
+    void aTrapInTheBatchFailsTheWasmFlagsAndTheNextBatchWorks(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .poolMin(1).poolMax(1).compileCache(compileCache).build()) {
+            evaluator.updateState(flipConfig("a"));
+            EvaluationContext ctx = new MutableContext().add("k", 1);
+            evaluator.trapNextBatch = true;
+            Map<String, EvaluationResult<Object>> all = evaluator.evaluateAll(ctx);
+            assertThat(all.get("t").getErrorCode()).isNotNull();
+            assertThat(all.get("t").getReason()).isEqualTo("ERROR");
+            assertThat(all.get("s").getReason()).isEqualTo("STATIC");
+
+            Map<String, EvaluationResult<Object>> again = evaluator.evaluateAll(ctx);
+            assertThat(again.get("t").getErrorCode()).isNull();
+            assertThat(again.get("t").getValue()).isEqualTo("a");
+        }
+    }
 }
