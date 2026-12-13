@@ -332,6 +332,66 @@ impl serde::Serialize for LoadedResponse<'_> {
     }
 }
 
+/// A [`VariantTableEntry`] as the WASM export writes it, borrowed from the
+/// state: the variants are written in `names` order and the metadata merged
+/// as it is written, so no entry is copied (#309).
+struct VariantTableJsonEntry<'a> {
+    key: &'a str,
+    names: &'a [String],
+    variants: &'a HashMap<String, JsonValue>,
+    metadata: MergedMetadata<'a>,
+}
+
+impl serde::Serialize for VariantTableJsonEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        struct Pairs<'a>(&'a [String], &'a HashMap<String, JsonValue>);
+        impl serde::Serialize for Pairs<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(
+                    self.0
+                        .iter()
+                        .map(|name| (name.as_str(), self.1.get(name).unwrap_or(&JsonValue::Null))),
+                )
+            }
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("key", self.key)?;
+        map.serialize_entry("variants", &Pairs(self.names, self.variants))?;
+        if !self.metadata.is_empty() {
+            map.serialize_entry("flagMetadata", &self.metadata)?;
+        }
+        map.end()
+    }
+}
+
+/// [`FlagEvaluator::merge_metadata`] as a JSON object written from both maps:
+/// the flag-set entries not starting with `$` that the flag does not
+/// override, then the flag's own.
+pub(crate) struct MergedMetadata<'a> {
+    pub(crate) flag_set: &'a HashMap<String, JsonValue>,
+    pub(crate) flag: &'a HashMap<String, JsonValue>,
+}
+
+impl MergedMetadata<'_> {
+    fn inherited(&self) -> impl Iterator<Item = (&String, &JsonValue)> {
+        self.flag_set
+            .iter()
+            .filter(|(key, _)| !key.starts_with('$') && !self.flag.contains_key(*key))
+    }
+
+    /// True when the merged map is empty (`merge_metadata` returns `None`).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flag.is_empty() && self.inherited().next().is_none()
+    }
+}
+
+impl serde::Serialize for MergedMetadata<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.inherited().chain(self.flag.iter()))
+    }
+}
+
 /// Writes a precomputed binary result: its code, and its message into `message`.
 fn emit(result: &BinaryResult, message: &mut String) -> u32 {
     if let Some(m) = &result.message {
@@ -1871,7 +1931,23 @@ impl FlagEvaluator {
         struct Table<'a>(&'a FlagEvaluator);
         impl serde::Serialize for Table<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(self.0.variant_table_entries())
+                let Some(state) = self.0.state.as_ref() else {
+                    return serializer.collect_seq(std::iter::empty::<()>());
+                };
+                serializer.collect_seq(self.0.flag_index_map.iter().zip(&self.0.binary_plans).map(
+                    |(key, plan)| {
+                        let flag = &state.flags[key];
+                        VariantTableJsonEntry {
+                            key,
+                            names: &plan.variant_names,
+                            variants: &flag.variants,
+                            metadata: MergedMetadata {
+                                flag_set: &state.flag_set_metadata,
+                                flag: &flag.metadata,
+                            },
+                        }
+                    },
+                ))
             }
         }
         Table(self)
@@ -2189,6 +2265,41 @@ mod tests {
     /// `variant_table`: for every testbed configuration
     /// loaded after the previous one (changed flags), YAML, and rejections,
     /// in both modes (#309).
+    /// Flags with the same rule share one compiled rule (#309), and the rule
+    /// still reads each flag's own `$flagd.flagKey` when it is evaluated: the
+    /// same targeting key lands in different buckets for the two flags.
+    #[test]
+    fn a_shared_rule_buckets_per_flag_key() {
+        let rule = serde_json::json!({"fractional": [
+            {"cat": [{"var": "$flagd.flagKey"}, {"var": "targetingKey"}]},
+            ["on", 50], ["off", 50]
+        ]});
+        let flag = |rule: &serde_json::Value| {
+            serde_json::json!({
+                "state": "ENABLED",
+                "variants": {"on": true, "off": false},
+                "defaultVariant": "off",
+                "targeting": rule
+            })
+        };
+        let config = serde_json::json!({"flags": {"a": flag(&rule), "b": flag(&rule)}});
+        let mut ev = FlagEvaluator::new(ValidationMode::Strict);
+        assert!(ev.update_state(&config.to_string()).success);
+
+        let flags = &ev.get_state().unwrap().flags;
+        let (a, b) = (&flags["a"], &flags["b"]);
+        assert!(Arc::ptr_eq(
+            a.compiled_targeting.as_ref().unwrap(),
+            b.compiled_targeting.as_ref().unwrap()
+        ));
+
+        let differs = (0..64).any(|i| {
+            let context = serde_json::json!({"targetingKey": format!("user-{i}")});
+            ev.evaluate_flag("a", context.clone()).variant != ev.evaluate_flag("b", context).variant
+        });
+        assert!(differs, "both flags bucketed every key alike");
+    }
+
     #[test]
     fn loaded_response_is_the_update_state_response() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testbed/flags");
@@ -2267,41 +2378,6 @@ mod tests {
             None
         );
         // datalogic-rs 5 folds the `cat` into a literal but keeps the `var`
-    /// Flags with the same rule share one compiled rule (#309), and the rule
-    /// still reads each flag's own `$flagd.flagKey` when it is evaluated: the
-    /// same targeting key lands in different buckets for the two flags.
-    #[test]
-    fn a_shared_rule_buckets_per_flag_key() {
-        let rule = serde_json::json!({"fractional": [
-            {"cat": [{"var": "$flagd.flagKey"}, {"var": "targetingKey"}]},
-            ["on", 50], ["off", 50]
-        ]});
-        let flag = |rule: &serde_json::Value| {
-            serde_json::json!({
-                "state": "ENABLED",
-                "variants": {"on": true, "off": false},
-                "defaultVariant": "off",
-                "targeting": rule
-            })
-        };
-        let config = serde_json::json!({"flags": {"a": flag(&rule), "b": flag(&rule)}});
-        let mut ev = FlagEvaluator::new(ValidationMode::Strict);
-        assert!(ev.update_state(&config.to_string()).success);
-
-        let flags = &ev.get_state().unwrap().flags;
-        let (a, b) = (&flags["a"], &flags["b"]);
-        assert!(Arc::ptr_eq(
-            a.compiled_targeting.as_ref().unwrap(),
-            b.compiled_targeting.as_ref().unwrap()
-        ));
-
-        let differs = (0..64).any(|i| {
-            let context = serde_json::json!({"targetingKey": format!("user-{i}")});
-            ev.evaluate_flag("a", context.clone()).variant != ev.evaluate_flag("b", context).variant
-        });
-        assert!(differs, "both flags bucketed every key alike");
-    }
-
         // lookup dynamic (datalogic-rs 4 folded it into a static path), so a
         // path built from literals only also falls back to the full context.
         assert_eq!(
