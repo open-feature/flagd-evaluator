@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.3.0](https://github.com/open-feature/flagd-evaluator/compare/go/v0.2.0...go/v0.3.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** strict mode rejects targeting rules and $evaluators entries nested 21 to 40 objects deep; permissive mode still loads them.
+* the WASM module exports load_flags instead of update_state and variant_table, with the response above. Hosts need the matching wrapper version.
+* **core:** strict mode rejects rules nested deeper than 48 operations, including ones that used to load (e.g. and nested 49-63 deep).
+* FeatureFlag::targeting is Option<Box<RawValue>> instead of Option<serde_json::Value>; FeatureFlag::targeting_value() parses it and has_targeting() tells whether there is a non-empty rule.
+* **core:** one constructor and one error shape for rejected updates (T40) ([#292](https://github.com/open-feature/flagd-evaluator/issues/292))
+
+### Features
+
+* **core,go:** batch evaluation for bulk requests ([#293](https://github.com/open-feature/flagd-evaluator/issues/293)) ([994517b](https://github.com/open-feature/flagd-evaluator/commit/994517b062e8393566bc82c7adebc0fc7bdba9a7))
+
+
+### Bug Fixes
+
+* **core:** bound rule nesting before schema validation ([#303](https://github.com/open-feature/flagd-evaluator/issues/303)) ([#310](https://github.com/open-feature/flagd-evaluator/issues/310)) ([5d53fb4](https://github.com/open-feature/flagd-evaluator/commit/5d53fb40f4907ffaea091fbce48b68d36bdc7458))
+* **core:** bound the resolved depth of $ref chains ([#304](https://github.com/open-feature/flagd-evaluator/issues/304)) ([5793e5e](https://github.com/open-feature/flagd-evaluator/commit/5793e5eec338e50973ebf6f11972ec8277348f5d))
+* **core:** validate nested fractional and if in polynomial time ([#308](https://github.com/open-feature/flagd-evaluator/issues/308)) ([#315](https://github.com/open-feature/flagd-evaluator/issues/315)) ([873c5ba](https://github.com/open-feature/flagd-evaluator/commit/873c5bab8819039801fb0c7b4d469d9fb2b82a52))
+
+
+### Performance Improvements
+
+* **core:** 512 KiB WASM shadow stack, MAX_RULE_DEPTH 20 ([#309](https://github.com/open-feature/flagd-evaluator/issues/309) F) ([#319](https://github.com/open-feature/flagd-evaluator/issues/319)) ([0fac558](https://github.com/open-feature/flagd-evaluator/commit/0fac558c52051a1de4ebbfaca6f0e9af0f210425))
+* **core:** smaller load peak and shared compiled rules ([#309](https://github.com/open-feature/flagd-evaluator/issues/309), part 1) ([#311](https://github.com/open-feature/flagd-evaluator/issues/311)) ([af2f18b](https://github.com/open-feature/flagd-evaluator/commit/af2f18b553270beb562662207ed236a2f3cd4da3))
+* lean WASM load state and a fresh loader per update ([#309](https://github.com/open-feature/flagd-evaluator/issues/309) part 2) ([#317](https://github.com/open-feature/flagd-evaluator/issues/317)) ([d11e4bb](https://github.com/open-feature/flagd-evaluator/commit/d11e4bb1b10c64ef2099b5639ce0c6a109ae3e2a))
+* smaller per-instance memory footprint ([#277](https://github.com/open-feature/flagd-evaluator/issues/277)) ([#296](https://github.com/open-feature/flagd-evaluator/issues/296)) ([17cdb2f](https://github.com/open-feature/flagd-evaluator/commit/17cdb2f33ed007b61c5aea6247a2a814aa55d9b1))
+
+
+### Documentation
+
+* fix stale statements in core docs and contributor docs (T31, T33) ([#287](https://github.com/open-feature/flagd-evaluator/issues/287)) ([281dc23](https://github.com/open-feature/flagd-evaluator/commit/281dc2393ea128ad3f7001c5fc0119317f19d19d))
+
+
+### Miscellaneous
+
+* **deps:** move off yanked serde 1.0.229 ([#314](https://github.com/open-feature/flagd-evaluator/issues/314)) ([640907b](https://github.com/open-feature/flagd-evaluator/commit/640907b4a3754d423d76838437f6064707d762be)), closes [#312](https://github.com/open-feature/flagd-evaluator/issues/312)
+
+
+### Code Refactoring
+
+* **core:** one constructor and one error shape for rejected updates (T40) ([#292](https://github.com/open-feature/flagd-evaluator/issues/292)) ([3a86bc3](https://github.com/open-feature/flagd-evaluator/commit/3a86bc30fd1dde93cc074dc4d95a443a5d8420f0))
+
 ## [0.2.0](https://github.com/open-feature/flagd-evaluator/compare/go/v0.1.0...go/v0.2.0) (2026-12-12)
 
 
