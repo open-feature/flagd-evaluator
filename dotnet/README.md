@@ -151,7 +151,7 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   generation's snapshot and copies the snapshot in (`Memory.Grow`, `Memory.GetSpan`): no parse,
   no validation. **Retire** disposes the instance's store. A generation is one loaded and
   validated configuration plus its snapshot: the linear memory of an idle instance after setup
-  (compile-cache mode) or right after `update_state` (stateful mode). The module's only mutable global,
+  (compile-cache mode) or right after `load_flags` (stateful mode). The module's only mutable global,
   `__stack_pointer`, is back at its initial value between calls, so the memory is the whole state.
   - *initial*: `PoolMin` instances.
   - *grow*: a thread that finds no free instance spins briefly, then waits on a monitor; if it
@@ -209,10 +209,11 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
 
 `FlagEvaluator` is thread-safe:
 
-- `UpdateState()` is serialized by a lock and runs on one instance spawned for it, outside the
-  pool, so evaluations continue meanwhile. On failure `UpdateState` returns `Success = false`
+- `UpdateState()` is serialized by a lock and runs on one instance spawned from the validator image (an instance after setup that has loaded an empty configuration: the flag schema is compiled in it, no configuration is), outside the pool, so evaluations continue meanwhile. `ChangedFlags` is computed on the host from
+  the flags' definition hashes, relative to the generation that was serving. On failure `UpdateState` returns `Success = false`
   and the current generation keeps serving. In stateful mode that instance loads and validates
-  the configuration; on success its memory becomes the new generation's snapshot and the pool
+  the configuration (`load_flags`); on success its memory, which holds that load only, becomes the
+  new generation's snapshot and the pool
   switches to it at once: free instances of
   the old generation are replaced, checked-out ones are retired when returned. An evaluation uses
   the host state of its instance's generation, so it sees the old or the new configuration, never

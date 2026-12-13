@@ -21,7 +21,7 @@ The integration per language is chosen by benchmark (see [BENCHMARKS.md](BENCHMA
 ```
 src/
 ├── lib.rs              # WASM exports, the per-instance FlagEvaluator, context reading
-├── evaluator.rs        # FlagEvaluator: state, update_state, evaluation, BinaryPlan, context filtering
+├── evaluator.rs        # FlagEvaluator: state, update_state, lean load_flags, evaluation, BinaryPlan, context filtering
 ├── binary_result.rs    # Binary result code layout and variant table entries
 ├── compile_cache.rs    # Compile cache: prepare_flags, eval_cached_bin / eval_compile_bin, per-instance cache
 ├── memory.rs           # alloc/dealloc, pointer/length packing, reading strings from memory
@@ -41,23 +41,46 @@ src/
 ## Flag State
 
 Each WASM instance holds one `FlagEvaluator` (a `RefCell` singleton in `lib.rs`; WASM is
-single-threaded). `update_state` validates and parses the configuration (JSON, or YAML when it
-doesn't start with `{`), replaces the state and reports the changed flags. Concurrency is the
-host's job: the wrappers pool instances (see their READMEs). The compile cache, the default mode
-of the Go, Java and .NET wrappers, keeps no flag state in the instance, only compiled flags (see
+single-threaded). `load_flags` validates and parses the configuration (JSON, or YAML when it
+doesn't start with `{`) and replaces the state. Concurrency is the host's job: the wrappers pool
+instances (see their READMEs). The compile cache, the default mode of the Go, Java and .NET
+wrappers, keeps no flag state in the instance, only compiled flags (see
 [Compile-cache path](#compile-cache-path)); their stateful mode and the JS and Python wrappers
-use `update_state`.
+use `load_flags`.
 
-The `update_state` response:
+**Lean state.** The instance keeps only what evaluating by index reads: one `BinaryPlan` per flag
+(sorted variant names, the context-independent outcomes, the compiled rule) and whether a
+configuration is loaded. `load_flags` makes one pass over the flags in index order: per flag it
+builds the plan, writes the flag's entry of the response into one buffer and drops the parsed
+flag, so the configuration's variants, metadata and rule text are never kept in the instance
+(#309). Identical rules are compiled once per load and shared. The Rust API (`FlagEvaluator`,
+used by the Python native bindings, the tests and `prepare_flags`) keeps the full parsed state.
+
+The `load_flags` response:
+
+```json
+{"success": true,
+ "flags": [
+   {"key": "my-flag", "hash": "8c3f0a5d2e1b4c77", "variants": [["off", false], ["on", true]],
+    "flagMetadata": {"team": "a"}, "requiredContextKeys": ["email"]},
+   {"key": "static", "hash": "…", "variants": [["a", 1]], "preEvaluated": {"value": 1, "variant": "a", "reason": "STATIC"}}
+ ],
+ "flagSetMetadata": {"version": "1"}}
+```
 
 | Field | Content |
 |-------|---------|
-| `success`, `error` | Outcome |
-| `changedFlags` | Keys added, removed or changed since the last state |
-| `preEvaluated` | Results of static and disabled flags, for the host to answer without WASM |
-| `requiredContextKeys` | Per targeting flag, the context keys its rule reads (absent: send the full context) |
-| `flagIndices` | Flag key → index for `evaluate_by_index_bin` |
-| `flagSetMetadata` | The configuration's top-level `metadata` |
+| `success`, `error` | Outcome; a rejection is `{"success": false, "error": …}` and the loaded state keeps serving |
+| `flags` | One entry per flag, sorted by key: a flag's **index** for `evaluate_by_index_bin` is its position |
+| `flags[].hash` | The flag's definition hash (16 hex digits), the same as `prepare_flags`' `hashes` |
+| `flags[].variants`, `flags[].flagMetadata` | The flag's [variant table](#variant-table) entry |
+| `flags[].preEvaluated` | The result of a static or disabled flag, for the host to answer without WASM |
+| `flags[].requiredContextKeys` | The context keys the flag's rule reads (absent: send the full context) |
+| `flagSetMetadata` | The configuration's top-level `metadata` (absent when empty) |
+
+The response has no changed flags: hosts compute `changedFlags` themselves, in both modes, from
+the hashes: the flags added, removed, or whose hash differs from the configuration that was
+serving, sorted. A rejected update keeps the hashes of the configuration still serving.
 
 ## WASM Exports
 
@@ -70,10 +93,9 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 |--------|-----------|-------------|
 | `alloc` | `(len) -> ptr` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
-| `update_state` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
+| `load_flags` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
 | `set_validation_mode` | `(mode) -> u32` | Strict (0, default) or permissive (1) validation; returns status 0, or 1 for an invalid mode |
-| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by the index from `flagIndices` |
-| `variant_table` | `() -> u64` | Variant table of the current state |
+| `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
@@ -88,11 +110,11 @@ Wrappers evaluate only through these exports. The Rust API (`FlagEvaluator::eval
 the typed variants, used by the Python bindings) returns an `EvaluationResult` and is the oracle
 for the golden results below.
 
-**Unknown flags.** Every flag of the configuration has an index in `flagIndices`, so a key without
-one isn't in the configuration. Wrappers answer it on the host, without WASM, with the core's
+**Unknown flags.** Every flag of the configuration has an entry in `load_flags`' `flags`, so a key
+without one isn't in the configuration. Wrappers answer it on the host, without WASM, with the core's
 result: reason `ERROR`, error code `FLAG_NOT_FOUND`, message `Flag '<key>' not found in configuration`
 and the flag-set metadata without `$`-prefixed keys (absent when empty). Before the first
-successful `update_state`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
+successful `load_flags`, every flag gets reason `ERROR`, error code `FLAG_NOT_FOUND` and the
 message `Flag state not initialized. Call update_state first.`
 
 **Context.** The host sends the caller's context as JSON, filtered to the flag's
@@ -106,7 +128,7 @@ as in flagd and the other providers ([#280](https://github.com/open-feature/flag
 `requiredContextKeys` never lists `$flagd` (keys that merely start with `$flagd`, such as
 `$flagdUser`, are user keys and are sent).
 
-**Required context keys.** `update_state` derives each targeting flag's keys from its compiled
+**Required context keys.** `load_flags` derives each targeting flag's keys from its compiled
 rule (`extract_required_context_keys` in `src/evaluator.rs`). A flag gets no key list, and is
 evaluated against the full context, when its keys can't be determined statically: whole-context
 reads (`{"var": ""}`), paths computed at runtime (`{"var": {"var": "which"}}`), non-literal
@@ -127,7 +149,7 @@ crossing per evaluation. The host rebuilds the result from the code and a **vari
 fetches once per configuration. The code is implemented in `src/binary_result.rs`;
 `tests/binary_result_tests.rs` checks that it rebuilds the core's JSON result.
 
-The core computes only the code: at `update_state` (or when the compile cache compiles a flag)
+The core computes only the code: at `load_flags` (or when the compile cache compiles a flag)
 it prepares a plan per flag (`BinaryPlan` in `src/evaluator.rs`) with the sorted variant names
 and every outcome that doesn't depend on the context (disabled, static, the default variant,
 an empty variant name). An evaluation then parses the context, runs the rule and looks the
@@ -180,9 +202,8 @@ reason nor metadata has exactly the code of the plain result.
 
 ### Variant table
 
-After every successful `update_state`, call `variant_table()` once. It returns (packed
-pointer/length, free it with `dealloc`) a JSON array with one entry per flag index, in index
-order (the `flagIndices` of the `update_state` response):
+Each entry of `load_flags`' `flags` carries its flag's part of the table, so the table is the
+`flags` array in index order:
 
 ```json
 [
@@ -196,11 +217,9 @@ order (the `flagIndices` of the `update_state` response):
   .NET's string order is UTF-16, which differs for characters outside the BMP).
 - `flagMetadata`: the flag-set metadata (without `$`-prefixed keys) merged with the flag's
   metadata, flag keys winning. Absent when empty.
-- Before the first successful `update_state` the table is `[]`.
+- Before the first successful `load_flags` the table is `[]`.
 
-The table is a separate export rather than a field of the `update_state` response, so hosts
-that parse the response strictly (Java's default `ObjectMapper` fails on unknown properties)
-need no changes for it.
+The Rust API's `FlagEvaluator::variant_table()` gives the same table for its full state.
 
 ### Rebuilding the result
 
@@ -242,8 +261,8 @@ extra call, for the message. Static and disabled flags are normally answered fro
 
 In compile-cache mode (the default in the Go, Java and .NET wrappers) the host keeps the flag
 state and the instances only compile. The host
-calls `prepare_flags` once per configuration, JSON or YAML detected as in `update_state`: it returns the `update_state` response (without
-`changedFlags` and `flagIndices`) plus `cacheFlags`, `{flagKey: {hash, payload}}` for every
+calls `prepare_flags` once per configuration, JSON or YAML detected as in `load_flags`: it returns
+`success`/`error`, `preEvaluated` and `requiredContextKeys` (each by flag key), `flagSetMetadata`, plus `cacheFlags`, `{flagKey: {hash, payload}}` for every
 targeting flag, and `hashes`, a definition hash per flag the host compares to compute
 `changedFlags`. A payload is self-contained (variants, default variant, merged metadata, the
 targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a stale hit is
@@ -252,7 +271,7 @@ filled on first use; the wrappers clear it with `clear_cache` after a configurat
 bound its size.
 
 **Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
-selectors) uses the same exports without `update_state`: `PrepareFlags` runs `prepare_flags` and
+selectors) uses the same exports without `load_flags`: `PrepareFlags` runs `prepare_flags` and
 returns one opaque value per flag (hash, payload, variant table, pre-evaluated result, required
 context keys) that the host keeps with its flag record. The evaluator keeps no table of them.
 Static, disabled and context-independent flags are answered from the value without WASM; a
@@ -290,7 +309,7 @@ The batch output is a buffer the module owns, valid until the next batch call:
 Each code is decoded as a single result: a code with bit M set takes the next message, which is
 its error message or its `resolve` extras. `eval_cached_batch_bin` returns `CACHE_MISS` for a hash
 that isn't cached. The host decodes the output first, then calls `eval_compile_bin` for each miss.
-Before the first `update_state`, every item of `evaluate_by_index_batch_bin` gets the no-state
+Before the first `load_flags`, every item of `evaluate_by_index_batch_bin` gets the no-state
 error (status 0).
 
 Status 1 means the module could not read or parse the context. The items still hold what each
@@ -383,6 +402,16 @@ allocate the result; the host frees it with `dealloc`. The one exception is
 `binary_result_message`, which points into a module-owned buffer. WASM memory may grow between
 calls, so the host re-reads the memory view after every call that can allocate.
 
+**Generations and the validator image.** WASM memory never shrinks, so an instance's memory is
+the peak of everything it ran. The wrappers spawn instances from images (copies of an idle
+instance's memory) and load every configuration in a fresh **loader** spawned from a
+**validator image**: an instance after setup that has loaded an empty configuration, so the
+flag schema is compiled in it and no configuration is. It is made on the first update and kept
+for the evaluator's lifetime. In stateful mode the loader's memory after `load_flags` becomes
+the new generation's image, so it holds one load and nothing of the previous state or earlier
+loads; a reload costs what a first load costs (#309). In compile-cache mode the loader is
+retired after `prepare_flags`, and pool instances keep spawning from the setup image.
+
 Rules for exports:
 
 1. **Never panic**: return a JSON error response or a binary error code. The module is built with `panic = "abort"`, so a panic is a trap: nothing catches it, the call fails and the host retires the instance.
@@ -406,7 +435,7 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 
 ### Where limits are enforced
 
-- **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` in `FlagEvaluator::update_state` and `update_state_from_yaml` (on the YAML text before conversion, and again on the converted JSON, so YAML whose JSON form exceeds the limit is rejected too), so the Rust API and Python native enforce it: `success: false`, and the loaded state keeps serving. The WASM exports `update_state`, `prepare_flags` and, for the flag payload, `eval_compile_bin` also check it at the boundary, before reading memory, so a host passing an oversized length gets an error without any memory access.
+- **Config size** (`MAX_CONFIG_BYTES`): Checked by `limits::check_config_size` in `FlagEvaluator::update_state` and `update_state_from_yaml` (on the YAML text before conversion, and again on the converted JSON, so YAML whose JSON form exceeds the limit is rejected too), so the Rust API and Python native enforce it: `success: false`, and the loaded state keeps serving. The WASM exports `load_flags`, `prepare_flags` and, for the flag payload, `eval_compile_bin` also check it at the boundary, before reading memory, so a host passing an oversized length gets an error without any memory access.
 - **Context size** (`MAX_CONTEXT_BYTES`): `ERROR` / `INVALID_CONTEXT`, measured on what the rule is evaluated against:
   - a context given as JSON text (the evaluation exports, `evaluate_flag_str`, `evaluate_flag_by_index_str`) by its length as given, before parsing: the text stands for what a host sends, already filtered, so unlike a parsed context no keys are dropped first. The exports check it in `context_from_memory` before reading the bytes;
   - a parsed context (`evaluate_flag`, `evaluate_flag_ref`, the typed methods; Python native) on the same bytes as a WASM host sends: the context after filtering to the flag's required keys, **before** `$flagd` is added (a caller's `$flagd` is replaced, so it does not count). The size is summed by `limits::ContextSize` inside the filtering loop (`build_eval_context`, and Python native's `build_filtered_context`), so there is no second walk: each kept value adds a cheap upper bound (6 bytes per string byte, 24 per number, no formatting). Only when the bound passes 1 MB is the exact length counted. Both passes stop early and reject nesting deeper than `MAX_JSON_DEPTH` (`INVALID_CONTEXT`), so a deeply nested value cannot overflow the stack. A pre-enriched context (`evaluate_flag_by_index`, `evaluate_flag_pre_enriched` with `$flagd`) was measured by its host and is not measured again. Static and disabled flags never read the context, so it is not checked for them.
@@ -485,7 +514,7 @@ configurations to providers as they are). In both modes:
 A rejected configuration leaves the loaded state serving
 ([#278](https://github.com/open-feature/flagd-evaluator/issues/278)).
 
-Every rejection, in `update_state` and in `prepare_flags`, and for YAML that does not parse, is
+Every rejection, in `load_flags` and in `prepare_flags`, and for YAML that does not parse, is
 the same JSON: `{"success": false, "error": "..."}` with no other key (`UpdateStateResponse::rejected`).
 The Rust methods `update_state`, `update_state_from_yaml` and `update_state_json_or_yaml` return that response directly; they have no error return.
 
@@ -621,8 +650,13 @@ provider reports has no variant. They are adapters on top of this contract, not 
 The public type is `{ success: bool, error: string | null, changedFlags: list<string> }`; `error` is a message, never an exception object, and null on success.
 
 - `changedFlags` is always a list: empty on failure, and never null in either mode.
-- `flagIndices`, `requiredContextKeys` and `preEvaluated` are private: they are module plumbing,
-  null in compile-cache mode, and mutable aliases of the caches in some wrappers. They stay internal
+- `changedFlags` is computed by the wrapper from the flags' definition hashes, in both modes:
+  the flags added, removed, or with a different hash than the configuration that was serving,
+  sorted. A rejected update changes nothing, so the next one is compared with the configuration
+  still serving.
+- `flagIndices`, `requiredContextKeys` and `preEvaluated` are private: they are module plumbing
+  (from `load_flags`' per-flag entries or `prepare_flags`), null in compile-cache mode, and
+  mutable aliases of the caches in some wrappers. They stay internal
   and wrappers MUST keep consuming them: `preEvaluated` drives the host-side short-circuit for static,
   disabled and unknown flags, `requiredContextKeys` the context filtering, and `flagIndices` the
   index-based calls into the module. Only the public result type drops them.

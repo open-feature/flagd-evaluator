@@ -89,7 +89,7 @@ array values and metadata are copies), so callers may modify results.
 |-------|------|-------------|
 | `success` | `boolean` | Whether the configuration was loaded |
 | `error` | `string \| null` | The reason when `success` is `false`; `null` on success |
-| `changedFlags` | `string[]` | Flags added, removed or changed relative to the previous state; empty when `success` is `false` |
+| `changedFlags` | `string[]` | Flags added, removed or changed (by definition hash) relative to the configuration that was serving; empty when `success` is `false` |
 
 ## Edge runtimes (Cloudflare Workers)
 
@@ -156,7 +156,7 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
 
 ## How It Works
 
-- `updateState` spawns a fresh instance from a snapshot of the current instance's memory, loads and validates the configuration there, and swaps it in (with a new snapshot and host-side cache) only on success.
+- `updateState` spawns a fresh instance from the validator snapshot (an instance after setup that has loaded an empty configuration: the flag schema is compiled in it, no configuration is), loads and validates the configuration there (`load_flags`), and swaps it in (with a new snapshot and host-side cache) only on success. A generation's memory holds its own load only.
 - Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
 - The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`).
 - An evaluation is one WASM call (`evaluate_by_index_bin`) returning an `i32` code that the host rebuilds with the variant table.
