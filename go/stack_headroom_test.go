@@ -234,10 +234,10 @@ func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load
 		if err != nil {
 			return load, 0, err.Error()
 		}
-		if update.PreEvaluated[p.flag] != nil {
-			return load, 0, "" // a static flag, answered on the host
+		idx, ok := update.FlagIndices[p.flag]
+		if !ok || update.PreEvaluated[p.flag] != nil {
+			return load, 0, "" // no such flag, or a static one answered on the host
 		}
-		idx := update.FlagIndices[p.flag]
 		paint(t, inst, size)
 		err = evaluateByIndexBin(e.ctx, inst, idx, table[idx], ctxBytes, out)
 		eval = used(t, inst, size)
