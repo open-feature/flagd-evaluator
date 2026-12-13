@@ -25,6 +25,12 @@ var deepRuleShapes = []ruleShape{
 	{"if", `{"if":[`, `,true,false]}`, `{"var":"x"}`},
 	{"fractional-bucket", `{"fractional":[["a",`, `]]}`, `true`},
 	{"not-object-invalid-leaf", `{"!":`, `}`, `{"bogus":1}`},
+	// A rule as a fractional bucket's variant costs the most stack per
+	// operation; it validated in exponential time until #308.
+	{"fractional-variant", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"var":"x"}`},
+	{"not-fractional-variant", `{"!":{"fractional":[{"var":"k"},[`, `,1]]}}`, `{"var":"x"}`},
+	{"fractional-variant-resolve", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"resolve":["on"]}`},
+	{"if-else-resolve", `{"if":[{"var":"x"},"on",`, `]}`, `{"resolve":["on"]}`},
 }
 
 // rule nests the shape so that it holds `objects` objects (the leaf's
@@ -34,6 +40,8 @@ func (s ruleShape) rule(objects int) string {
 	if strings.HasPrefix(s.leaf, "{") {
 		n--
 	}
+	// Each step nests the objects `pre` leaves open: two for `{"!":{"fractional":...`.
+	n /= strings.Count(s.pre, "{") - strings.Count(s.pre, "}")
 	return strings.Repeat(s.pre, n) + s.leaf + strings.Repeat(s.post, n)
 }
 
@@ -137,8 +145,7 @@ func TestRuleDeeperThanValidationSupportsAtJSONDepthLimit(t *testing.T) {
 	}
 }
 
-// The worst shapes at exactly MAX_RULE_DEPTH validate with stack to spare
-// (the fractional variant position extrapolated, see below):
+// The worst shapes at exactly MAX_RULE_DEPTH validate with stack to spare:
 // the high-water mark of the loader's shadow stack stays under 85%. A boon,
 // schema or compiler change that makes validation frames larger fails here
 // before it brings back the trap.
@@ -168,7 +175,7 @@ func TestValidationStackHeadroom(t *testing.T) {
 				cfg := deepRuleConfig(shape.rule(objects), inEvaluators)
 				used, msg := validationStackUsed(t, cfg, permissive, int(stackSize))
 				pct := float64(used) * 100 / float64(stackSize)
-				t.Logf("%-24s objects=%d permissive=%-5v evaluators=%-5v %7d bytes (%.0f%%)", shape.name, objects, permissive, inEvaluators, used, pct)
+				t.Logf("%-26s objects=%d permissive=%-5v evaluators=%-5v %7d bytes (%.0f%%)", shape.name, objects, permissive, inEvaluators, used, pct)
 				if strings.Contains(msg, "out of bounds") || strings.Contains(msg, "deeper than") || strings.Contains(msg, "nesting depth") {
 					t.Fatalf("%s: %s", shape.name, msg)
 				}
@@ -177,31 +184,6 @@ func TestValidationStackHeadroom(t *testing.T) {
 						shape.name, permissive, inEvaluators, used, stackSize, pct)
 				}
 			}
-		}
-	}
-
-	// A rule as a fractional bucket's variant costs the most stack per
-	// operation (~19.5 KiB), and mixes with other operators cost the
-	// average. It cannot be measured at the bound: within MAX_JSON_DEPTH it
-	// reaches at most ~42 operations (3 JSON levels each), and validating it
-	// takes exponential time (#308). Stack use is linear in the nesting, so
-	// it is measured at 6 and 12 operations and extrapolated to
-	// MAX_RULE_DEPTH, as if #308 were fixed.
-	frac := ruleShape{"fractional-variant", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"var":"x"}`}
-	for _, permissive := range []bool{false, true} {
-		const lo, hi = 6, 12
-		uLo, msgLo := validationStackUsed(t, deepRuleConfig(frac.rule(lo), false), permissive, int(stackSize))
-		uHi, msgHi := validationStackUsed(t, deepRuleConfig(frac.rule(hi), false), permissive, int(stackSize))
-		if msgLo != "" || msgHi != "" {
-			t.Fatalf("%s: %s %s", frac.name, msgLo, msgHi)
-		}
-		perOp := float64(uHi-uLo) / (hi - lo)
-		at := float64(uHi) + perOp*float64(maxRuleDepth-hi)
-		pct := at * 100 / float64(stackSize)
-		t.Logf("%-24s permissive=%-5v %.0f bytes per operation, %.0f bytes at %d (%.0f%%, extrapolated)", frac.name, permissive, perOp, at, maxRuleDepth, pct)
-		if pct > 85 {
-			t.Errorf("%s permissive=%v: %.0f of %d bytes of stack at %d operations (%.0f%%, extrapolated), want at most 85%%",
-				frac.name, permissive, at, stackSize, maxRuleDepth, pct)
 		}
 	}
 }
