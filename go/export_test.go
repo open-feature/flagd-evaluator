@@ -157,11 +157,17 @@ func callJSON(e *FlagEvaluator, inst *wasmInstance, name string, out any, params
 }
 
 // LoaderStats repeats what a load does on a fresh loader spawned from the
-// current image (stateful: update_state and variant_table; compile-cache:
-// prepare_flags) and reports its allocation statistics and memory size in
-// pages. The evaluator's state is left alone.
+// validator image, as UpdateState does (stateful: load_flags;
+// compile-cache: prepare_flags), and reports its allocation statistics and
+// memory size in pages. The evaluator's state is left alone.
 func (e *FlagEvaluator) LoaderStats(config string) (*allocStats, uint32, error) {
-	inst, err := e.spawnFrom(e.cache.Load().image)
+	e.updateMu.Lock()
+	validator, err := e.validatorImage()
+	e.updateMu.Unlock()
+	if err != nil {
+		return nil, 0, err
+	}
+	inst, err := e.spawnFrom(validator)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -178,14 +184,8 @@ func (e *FlagEvaluator) LoaderStats(config string) (*allocStats, uint32, error) 
 			return nil, 0, err
 		}
 	} else {
-		res, err := updateInstance(e.ctx, inst, []byte(config))
-		if err != nil {
+		if _, err := loadInstance(e.ctx, inst, []byte(config)); err != nil {
 			return nil, 0, err
-		}
-		if res.Success {
-			if _, err := fetchVariantTable(e.ctx, inst, res.FlagIndices); err != nil {
-				return nil, 0, err
-			}
 		}
 	}
 	var st allocStats
@@ -211,4 +211,15 @@ func (e *FlagEvaluator) FootprintBreakdown(config string) (map[string]int, error
 	out := map[string]int{}
 	err = callJSON(e, inst, "footprint_breakdown", &out, uint64(ptr), uint64(n))
 	return out, err
+}
+
+// ValidatorPages is the size of the validator image in pages (0 before the
+// first update).
+func (e *FlagEvaluator) ValidatorPages() uint32 {
+	e.updateMu.Lock()
+	defer e.updateMu.Unlock()
+	if e.validator == nil {
+		return 0
+	}
+	return e.validator.pages
 }

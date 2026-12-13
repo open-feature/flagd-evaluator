@@ -15,7 +15,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -54,7 +53,11 @@ func WithCompileCacheLimit(n int) Option {
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	old := e.cache.Load()
-	loader, res, err := e.prepareOnLoader(old.image, configBytes)
+	validator, err := e.validatorImage()
+	if err != nil {
+		return nil, err
+	}
+	loader, res, err := e.prepareOnLoader(validator, configBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -98,20 +101,7 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	// large: the recycle reference is at least this size.
 	preparedPages := loader.module.Memory().Size() / wasmPageSize
 
-	// changedFlags: added + removed + definition hash differs.
-	changed := []string{}
-	for k, h := range res.Hashes {
-		if prev, ok := old.hashes[k]; !ok || prev != h {
-			changed = append(changed, k)
-		}
-	}
-	for k := range old.hashes {
-		if _, ok := res.Hashes[k]; !ok {
-			changed = append(changed, k)
-		}
-	}
-	sort.Strings(changed)
-	res.ChangedFlags = changed
+	res.ChangedFlags = changedFlags(old.hashes, res.Hashes)
 
 	snap := buildCacheSnapshot(&res.updateResponse)
 	snap.hashes = res.Hashes
@@ -133,8 +123,11 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	}
 	snap.generation = e.generation.Add(1)
 	e.cache.Store(snap)
-	// The loader is at the setup image: it joins the pool if there is room.
-	e.adoptLoader(loader)
+	// The loader holds the compiled schema and what prepare_flags needed,
+	// none of which evaluating uses: pool instances spawn from the setup
+	// image instead (#309).
+	evaluatorSource{e}.retire(loader)
+	_ = e.pool.fill() // a failed spawn is retried on demand
 	return res.public(), nil
 }
 

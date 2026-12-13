@@ -68,10 +68,8 @@ func TestSnapshotGlobals(t *testing.T) {
 		t.Fatalf("set_validation_mode: status %d", status)
 	}
 	cfg, cfgLen := write([]byte(flagConfig("A")))
-	packed := call("update_state", cfg, cfgLen)
+	packed := call("load_flags", cfg, cfgLen)
 	call("dealloc", cfg, cfgLen)
-	call("dealloc", packed>>32, packed&0xffffffff)
-	packed = call("variant_table")
 	call("dealloc", packed>>32, packed&0xffffffff)
 	c, cLen := write([]byte(`{"tier":"premium"}`))
 	call("evaluate_by_index_bin", 0, c, cLen, 0)

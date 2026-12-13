@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -15,14 +16,13 @@ import (
 // wasmInstance holds per-instance WASM state. Each instance has its own
 // linear memory and can evaluate independently.
 type wasmInstance struct {
-	module        api.Module
-	allocFn       api.Function
-	deallocFn     api.Function
-	updateStateFn api.Function
+	module      api.Module
+	allocFn     api.Function
+	deallocFn   api.Function
+	loadFlagsFn api.Function
 
 	// Binary result exports (see ARCHITECTURE.md, "Binary Evaluation Result").
 	evalByIndexBinFn api.Function
-	variantTableFn   api.Function
 	binMessageFn     api.Function
 	evalCachedBinFn  api.Function // compile cache (see prepareFn)
 	evalCompileBinFn api.Function // compile cache (see prepareFn)
@@ -69,7 +69,7 @@ type cacheSnapshot struct {
 	flagIndex      map[string]uint32
 	binTable       []*binaryFlag          // per flag index
 	cacheFlags     map[string]cacheEntry  // compile-cache mode only
-	hashes         map[string]string      // compile-cache mode only
+	hashes         map[string]string      // definition hash per flag: changedFlags of the next update
 	notFoundMeta   map[string]interface{} // flag-set metadata without $ keys: FlagSetMetadata and FLAG_NOT_FOUND
 	notFound       *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
 	loaded         bool                   // built from a successful configuration: unknown flags are answered on the host
@@ -130,6 +130,10 @@ type FlagEvaluator struct {
 
 	// Serializes UpdateState calls, and Close with them
 	updateMu sync.Mutex
+
+	// The image every UpdateState loader is spawned from (see
+	// validatorImage), made on the first update; under updateMu.
+	validator *image
 
 	// Set by Close: evaluations and updates fail as results from then on.
 	closed atomic.Bool
@@ -304,19 +308,25 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		return e.updateStateCached(configBytes)
 	}
 
-	// One instance loads and validates the configuration: a fresh copy of
-	// the current generation, outside the pool, so the pool keeps serving
-	// the current generation meanwhile.
+	// One instance loads and validates the configuration, outside the pool,
+	// so the pool keeps serving the current generation meanwhile. It is a
+	// copy of the validator image, not of the current generation: its
+	// memory, the next generation's image, then holds this configuration's
+	// load and no remains of the previous ones (#309).
 	cur := e.cache.Load()
-	loader, err := e.spawnFrom(cur.image)
+	validator, err := e.validatorImage()
+	if err != nil {
+		return nil, err
+	}
+	loader, err := e.spawnFrom(validator)
 	if err != nil {
 		return nil, err
 	}
 	discard := func() { evaluatorSource{e}.retire(loader) }
 
-	var result *updateResponse
+	var result *loadResponse
 	err = loaderStep(loader, func() (err error) {
-		result, err = updateInstance(e.ctx, loader, configBytes)
+		result, err = loadInstance(e.ctx, loader, configBytes)
 		return err
 	})
 	if err != nil {
@@ -328,15 +338,9 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		// its host-side caches (pre-evaluated results, indices, flag-set
 		// metadata) instead of the empty ones of a failed result.
 		discard()
-		return result.public(), nil
+		return failedUpdate(result.Error), nil
 	}
-
-	// Variant table for binary results, read from the loader.
-	var binTable []*binaryFlag
-	err = loaderStep(loader, func() (err error) {
-		binTable, err = fetchVariantTable(e.ctx, loader, result.FlagIndices)
-		return err
-	})
+	update, binTable, hashes, err := result.caches()
 	if err != nil {
 		discard()
 		return nil, err
@@ -354,9 +358,11 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	}
 	loader.image = img
 
-	snap := buildCacheSnapshot(result)
+	update.ChangedFlags = changedFlags(cur.hashes, hashes)
+	snap := buildCacheSnapshot(update)
 	snap.generation = e.generation.Add(1)
 	snap.binTable = binTable
+	snap.hashes = hashes
 	snap.image = img
 	snap.recyclePages = img.pages
 
@@ -370,33 +376,85 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	}
 	_ = e.pool.fill() // a failed spawn is retried on demand
 
-	return result.public(), nil
+	return update.public(), nil
 }
 
-// updateInstance calls update_state on a single WASM instance.
-func updateInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*updateResponse, error) {
+// validatorImage returns the image UpdateState loaders are spawned from (the
+// caller holds updateMu): a set-up instance that has loaded an empty
+// configuration, so the flag schema is compiled in it and no loader
+// compiles it again. Made on the first call from the setup image; until a
+// configuration is loaded that is the current generation's image.
+func (e *FlagEvaluator) validatorImage() (*image, error) {
+	if e.validator != nil {
+		return e.validator, nil
+	}
+	inst, err := e.spawnFrom(e.cache.Load().image)
+	if err != nil {
+		return nil, err
+	}
+	defer evaluatorSource{e}.retire(inst)
+	var img *image
+	err = loaderStep(inst, func() error {
+		res, err := loadInstance(e.ctx, inst, []byte(`{"flags":{}}`))
+		if err != nil {
+			return err
+		}
+		if !res.Success {
+			return fmt.Errorf("failed to prepare the validator image: %s", res.Error)
+		}
+		img, err = takeImage(inst, e.initialMem)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	e.validator = img
+	return img, nil
+}
+
+// changedFlags lists the flags added, removed or with a different definition
+// hash from old to hashes, sorted; every flag when old is nil (the first
+// configuration).
+func changedFlags(old, hashes map[string]string) []string {
+	changed := []string{}
+	for k, h := range hashes {
+		if prev, ok := old[k]; !ok || prev != h {
+			changed = append(changed, k)
+		}
+	}
+	for k := range old {
+		if _, ok := hashes[k]; !ok {
+			changed = append(changed, k)
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+// loadInstance calls load_flags on a single WASM instance.
+func loadInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*loadResponse, error) {
 	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
 
-	results, err := inst.updateStateFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	results, err := inst.loadFlagsFn.Call(ctx, uint64(configPtr), uint64(configLen))
 	if err != nil {
 		inst.trapped = true
-		return nil, fmt.Errorf("update_state call failed: %w", err)
+		return nil, fmt.Errorf("load_flags call failed: %w", err)
 	}
 
 	resultPtr, resultLen := unpackPtrLen(results[0])
 	resultBytes, err := readFromWasm(inst.module, resultPtr, resultLen)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read update_state result: %w", err)
+		return nil, fmt.Errorf("failed to read load_flags result: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(resultPtr), uint64(resultLen))
 
-	var result updateResponse
+	var result loadResponse
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal update_state result: %w", err)
+		return nil, fmt.Errorf("failed to unmarshal load_flags result: %w", err)
 	}
 	return &result, nil
 }

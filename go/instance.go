@@ -18,7 +18,7 @@ const recycleFactor = 2
 
 // validationAllowance is the memory an instance may grow by, on top of the
 // recycle reference, for the compiled flag schema: the first
-// prepare_flags or update_state on an instance compiles it (~1 MiB live,
+// prepare_flags or load_flags on an instance compiles it (~1 MiB live,
 // ~27 pages at its peak). Without it, an instance running a small
 // PrepareFlags (on a pool instance, see maxPooledPrepare) would be retired
 // each time and the next one would compile the schema again.
@@ -37,8 +37,9 @@ const compiledFlagAllowance = 4 << 10
 
 // image is the memory snapshot instances of a generation are spawned from:
 // the linear memory of an idle instance right after a successful
-// update_state (stateful mode) or after setup (compile-cache mode, and
-// stateful mode before the first configuration).
+// load_flags (stateful mode) or after setup (compile-cache mode, and
+// stateful mode before the first configuration). UpdateState's loaders are
+// spawned from a third kind, the validator image (validatorImage).
 //
 // It is all the state an instance has between calls. The module's only
 // mutable global is __stack_pointer, which is back at its initial value
@@ -92,9 +93,8 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		module:           mod,
 		allocFn:          mod.ExportedFunction("alloc"),
 		deallocFn:        mod.ExportedFunction("dealloc"),
-		updateStateFn:    mod.ExportedFunction("update_state"),
+		loadFlagsFn:      mod.ExportedFunction("load_flags"),
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
-		variantTableFn:   mod.ExportedFunction("variant_table"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
 		// The compile cache: UpdateState in compile-cache mode, and prepared
@@ -111,8 +111,8 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		// Its cache is empty: nothing of the forget log applies to it.
 		forgotEpoch: e.forgets.epoch.Load(),
 	}
-	required := []api.Function{inst.allocFn, inst.deallocFn, inst.updateStateFn,
-		inst.evalByIndexBinFn, inst.variantTableFn, inst.binMessageFn, inst.setValidationFn,
+	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn,
+		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn,
 		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn,
 		inst.evalCachedBatchFn, inst.evalIndexBatchFn}
 	for _, fn := range required {
