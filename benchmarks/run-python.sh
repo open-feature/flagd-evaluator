@@ -23,7 +23,7 @@ cp "$ROOT/target/wasm32-unknown-unknown/release/flagd_evaluator.wasm" "$PY_DIR/f
 
 echo "==> syncing venv and building release extension"
 cd "$PY_DIR"
-uv sync --group dev
+uv sync --group dev --group bench
 # `uv run` would re-sync and replace the release build with a debug one, so call the venv directly.
 .venv/bin/maturin develop  # profile release-py from pyproject.toml (do not pass --release: it overrides it)
 

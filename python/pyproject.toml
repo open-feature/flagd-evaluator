@@ -1,14 +1,16 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0"]
+requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "openfeature-flagd-evaluator"
-version = "0.1.0.dev0"
+dynamic = ["version"]  # from python/Cargo.toml, the one place the version lives
 description = "Feature flag evaluation with JSON Logic - Native Python bindings"
+readme = "README.md"
 authors = [{name = "OpenFeature Community"}]
-requires-python = ">=3.10,<3.15"
-license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE-APACHE"]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
@@ -17,22 +19,34 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "License :: OSI Approved :: Apache Software License",
 ]
 
+[project.urls]
+Repository = "https://github.com/open-feature/flagd-evaluator"
+Issues = "https://github.com/open-feature/flagd-evaluator/issues"
+Documentation = "https://github.com/open-feature/flagd-evaluator/tree/main/python#readme"
+
 [tool.maturin]
-features = ["pyo3/extension-module"]
+# The extension-module feature is set in Cargo.toml.
 profile = "release-py"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 
 [dependency-groups]
+# Build and test the native extension.
 dev = [
     "maturin>=1.16,<2.0",
     "pytest>=8.4",
-    "pytest-benchmark>=5.2",
-    "wasmtime>=51.0",
-    "openfeature-flagd-core>=2.0.0",
     "mypy>=2.4.1",
+]
+# The WASM evaluator (`flagd_evaluator_wasm`) and its tests.
+wasm = [
+    "wasmtime>=51.0",
+]
+# The comparison benchmarks (`benchmarks/`).
+bench = [
+    {include-group = "wasm"},
+    "pytest-benchmark>=5.2",
+    "openfeature-flagd-core>=2.0.0",
 ]
