@@ -30,6 +30,7 @@ var deepRuleShapes = []ruleShape{
 	{"fractional-variant", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"var":"x"}`},
 	{"not-fractional-variant", `{"!":{"fractional":[{"var":"k"},[`, `,1]]}}`, `{"var":"x"}`},
 	{"fractional-variant-resolve", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"resolve":["on"]}`},
+	{"fractional-variant-invalid-leaf", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"bogus":1}`},
 	{"if-else-resolve", `{"if":[{"var":"x"},"on",`, `]}`, `{"resolve":["on"]}`},
 }
 
@@ -175,7 +176,7 @@ func TestValidationStackHeadroom(t *testing.T) {
 				cfg := deepRuleConfig(shape.rule(objects), inEvaluators)
 				used, msg := validationStackUsed(t, cfg, permissive, int(stackSize))
 				pct := float64(used) * 100 / float64(stackSize)
-				t.Logf("%-26s objects=%d permissive=%-5v evaluators=%-5v %7d bytes (%.0f%%)", shape.name, objects, permissive, inEvaluators, used, pct)
+				t.Logf("%-31s objects=%d permissive=%-5v evaluators=%-5v %7d bytes (%.0f%%)", shape.name, objects, permissive, inEvaluators, used, pct)
 				if strings.Contains(msg, "out of bounds") || strings.Contains(msg, "deeper than") || strings.Contains(msg, "nesting depth") {
 					t.Fatalf("%s: %s", shape.name, msg)
 				}

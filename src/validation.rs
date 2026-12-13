@@ -618,8 +618,8 @@ mod tests {
         }
     }
 
-    /// The `if`/`then`/`else` forms (#308) accept exactly what the
-    /// `oneOf`/`anyOf` they replace accepted.
+    /// The `if`/`then`/`else` forms (#308) on a fixed table of cases, each
+    /// with the result the `oneOf`/`anyOf` they replace gave.
     #[test]
     fn fractional_and_if_forms() {
         let cases = [
@@ -654,6 +654,26 @@ mod tests {
         for (rule, valid) in cases {
             let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(rule));
             assert_eq!(validate_flags_config(&config).is_ok(), valid, "{rule}");
+        }
+    }
+
+    /// `fractional`'s forms are told apart by whether the first item is an
+    /// array (see the `$comment` on `fractionalRule.fractional`): equivalent
+    /// to the `oneOf` it replaced only while `fractionalOp`'s bucketing value,
+    /// an `anyRule`, can never be an array. A re-vendored schema that adds an
+    /// `anyRule` branch accepting arrays must revisit that `if`.
+    #[test]
+    fn every_any_rule_branch_is_an_object() {
+        let schema: Value = serde_json::from_str(TARGETING_SCHEMA).unwrap();
+        let defs = &schema["definitions"];
+        let branches = defs["anyRule"]["anyOf"].as_array().unwrap();
+        assert!(!branches.is_empty());
+        for branch in branches {
+            let name = branch["$ref"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("#/definitions/"))
+                .unwrap_or_else(|| panic!("anyRule branch is not a local $ref: {branch}"));
+            assert_eq!(defs[name]["type"], "object", "anyRule branch {name}");
         }
     }
 
