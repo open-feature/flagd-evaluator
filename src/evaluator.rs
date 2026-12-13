@@ -41,6 +41,23 @@ fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
     })
 }
 
+thread_local! {
+    /// The context arena of a batch evaluation: the context is parsed into
+    /// it once and outlives the per-flag evaluation arena ([`ARENA`]).
+    static CONTEXT_ARENA: RefCell<Bump> = RefCell::new(Bump::with_capacity(4 * 1024));
+}
+
+/// Runs `f` with this thread's batch context arena, freshly reset.
+fn with_context_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
+    CONTEXT_ARENA.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut bump) => {
+            bump.reset();
+            f(&bump)
+        }
+        Err(_) => f(&Bump::new()),
+    })
+}
+
 /// An evaluation context as handed to the evaluator.
 enum Ctx<'a> {
     /// A parsed `serde_json` context (Rust/Python API), owned or borrowed.
@@ -1500,45 +1517,176 @@ impl FlagEvaluator {
                 Ok((data, _)) => data,
                 Err(e) => return emit(&BinaryResult::from_variantless(e), message),
             };
-            let (logic, on_null, on_empty) = match &plan.rule {
-                PlanRule::Fixed(result) => return emit(result, message),
-                PlanRule::Targeting {
-                    logic,
-                    on_null,
-                    on_empty,
-                } => (logic, on_null, on_empty),
+            self.evaluate_parsed_plan_into(plan, data, timestamp, arena, message)
+        })
+    }
+
+    /// Evaluates a batch of `n` binary plans against one context given as
+    /// JSON text: the context is parsed once (into its own arena), and each
+    /// plan evaluated against it as [`Self::evaluate_plan_into`] would (the
+    /// evaluation arena reset per plan). `lookup(i, message)` gives item
+    /// `i`'s plan, or its code (with any message written to `message`) when
+    /// there is none.
+    ///
+    /// Writes the batch output to `out` (cleared first): a little-endian u32
+    /// status ([`binary_result::BATCH_OK`], or
+    /// [`binary_result::BATCH_CONTEXT_REJECTED`] when the context could not
+    /// be read or parsed), `n` little-endian u32 codes, then, for each code
+    /// with `HAS_MESSAGE` in item order, its message as a little-endian u32
+    /// byte length and the UTF-8 bytes.
+    ///
+    /// `context` is the context text, or the error reading it gave (size,
+    /// UTF-8). A rejected context gives each item what its single
+    /// evaluation gives, in the same order of checks: an error reading it
+    /// reaches every item (read before the lookup), an error parsing it
+    /// only the items that have a plan (an item without one gets its own
+    /// code: the lookup comes first). A host that filters contexts per flag
+    /// retries a rejected batch per flag instead (a key no rule reads may be
+    /// what the core rejected).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn evaluate_batch_into<'p>(
+        &self,
+        n: usize,
+        mut lookup: impl FnMut(usize, &mut String) -> Result<&'p BinaryPlan, u32>,
+        context: Result<&str, EvaluationResult>,
+        timestamp: i64,
+        out: &mut Vec<u8>,
+    ) {
+        out.clear();
+        out.resize(4 + 4 * n, 0);
+        let mut message = String::new();
+        with_context_arena(|ctx_arena| {
+            let unread = context.is_err();
+            let data = context
+                .and_then(|text| parse_context(text, true, ctx_arena))
+                .map(|(data, _)| data)
+                .map_err(BinaryResult::from_variantless);
+            let status = if data.is_ok() {
+                binary_result::BATCH_OK
+            } else {
+                binary_result::BATCH_CONTEXT_REJECTED
             };
-            let data = Self::enrich_data(&plan.key, data, timestamp, arena);
-            let selected = match self.logic.engine().evaluate(logic, data, arena) {
-                Ok(selected) => selected,
-                Err(e) => {
-                    return emit_error(
+            out[..4].copy_from_slice(&status.to_le_bytes());
+            for i in 0..n {
+                message.clear();
+                let item = match &data {
+                    Err(e) if unread => Err(emit(e, &mut message)),
+                    _ => lookup(i, &mut message),
+                };
+                let code = match item {
+                    Err(code) => code,
+                    Ok(plan) => match &data {
+                        Err(e) => emit(e, &mut message),
+                        Ok(data) => with_arena(|arena| {
+                            self.evaluate_parsed_plan_into(
+                                plan,
+                                data,
+                                timestamp,
+                                arena,
+                                &mut message,
+                            )
+                        }),
+                    },
+                };
+                out[4 + 4 * i..8 + 4 * i].copy_from_slice(&code.to_le_bytes());
+                if code & binary_result::HAS_MESSAGE != 0 {
+                    out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+                    out.extend_from_slice(message.as_bytes());
+                }
+            }
+        });
+    }
+
+    /// Batch form of [`Self::evaluate_flag_by_index_bin`]: the flags at
+    /// `indices`, against one context, with the results in order (an index
+    /// without a flag gives the same error as a single evaluation).
+    pub fn evaluate_by_index_batch_bin(
+        &self,
+        indices: &[u32],
+        context: &str,
+        timestamp: i64,
+    ) -> Vec<BinaryResult> {
+        let mut out = Vec::new();
+        self.evaluate_by_index_batch_into(indices, Ok(context), timestamp, &mut out);
+        binary_result::decode_batch(&out, indices.len())
+    }
+
+    /// [`Self::evaluate_by_index_batch_bin`] writing the batch output (see
+    /// [`Self::evaluate_batch_into`]) to `out`.
+    pub(crate) fn evaluate_by_index_batch_into(
+        &self,
+        indices: &[u32],
+        context: Result<&str, EvaluationResult>,
+        timestamp: i64,
+        out: &mut Vec<u8>,
+    ) {
+        self.evaluate_batch_into(
+            indices.len(),
+            |i, message| {
+                self.binary_plans.get(indices[i] as usize).ok_or_else(|| {
+                    emit_error(
                         &ResolutionReason::Error,
-                        &ErrorCode::ParseError,
-                        format_args!("Evaluation error: {}", e),
+                        &ErrorCode::FlagNotFound,
+                        format_args!("No flag at index {}", indices[i]),
                         message,
                     )
-                }
-            };
-            // The selected variant name, as `selected_of` reads it, without
-            // copying a string result.
-            let owned;
-            let name: &str = match selected {
-                DataValue::Null => return emit(on_null, message),
-                DataValue::String(s) => s,
-                other => match resolve_payload(other) {
-                    Some(payload) => return Self::emit_resolve(plan, on_null, payload, message),
-                    None => {
-                        owned = other.to_string();
-                        owned.trim_matches('"')
-                    }
-                },
-            };
-            if name.is_empty() {
-                return emit(on_empty, message);
+                })
+            },
+            context,
+            timestamp,
+            out,
+        );
+    }
+
+    /// Evaluates a binary plan against a parsed context (in `arena` or one
+    /// that outlives it), always enriched: the code, and the message, if
+    /// any, appended to `message`.
+    fn evaluate_parsed_plan_into<'a>(
+        &self,
+        plan: &BinaryPlan,
+        data: &'a DataValue<'a>,
+        timestamp: i64,
+        arena: &'a Bump,
+        message: &mut String,
+    ) -> u32 {
+        let (logic, on_null, on_empty) = match &plan.rule {
+            PlanRule::Fixed(result) => return emit(result, message),
+            PlanRule::Targeting {
+                logic,
+                on_null,
+                on_empty,
+            } => (logic, on_null, on_empty),
+        };
+        let data = Self::enrich_data(&plan.key, data, timestamp, arena);
+        let selected = match self.logic.engine().evaluate(logic, data, arena) {
+            Ok(selected) => selected,
+            Err(e) => {
+                return emit_error(
+                    &ResolutionReason::Error,
+                    &ErrorCode::ParseError,
+                    format_args!("Evaluation error: {}", e),
+                    message,
+                )
             }
-            Self::emit_variant(plan, name, message)
-        })
+        };
+        // The selected variant name, as `selected_of` reads it, without
+        // copying a string result.
+        let owned;
+        let name: &str = match selected {
+            DataValue::Null => return emit(on_null, message),
+            DataValue::String(s) => s,
+            other => match resolve_payload(other) {
+                Some(payload) => return Self::emit_resolve(plan, on_null, payload, message),
+                None => {
+                    owned = other.to_string();
+                    owned.trim_matches('"')
+                }
+            },
+        };
+        if name.is_empty() {
+            return emit(on_empty, message);
+        }
+        Self::emit_variant(plan, name, message)
     }
 
     /// The code of a targeting result naming the variant `name` (not empty).

@@ -49,6 +49,14 @@ type wasmInstance struct {
 	preparedLen    int    // of those, compiled for prepared flags (see compiledFlagAllowance)
 	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
 
+	// Batch evaluation (EvaluateAll, EvaluatePreparedFlags): the exports, and
+	// the buffer the flags' ids are written to (allocated on first use,
+	// grown on demand).
+	evalCachedBatchFn api.Function
+	evalIndexBatchFn  api.Function
+	batchPtr          uint32
+	batchCap          uint32
+
 	calls uint64 // WASM calls made through call (tests: no-WASM-call checks)
 }
 
@@ -69,6 +77,10 @@ type cacheSnapshot struct {
 	// (stateful), or the larger of the setup image's pages and the pages
 	// prepare_flags needed for this generation (compile cache).
 	recyclePages uint32
+
+	// The snapshot's flags laid out for EvaluateAll, built on first use.
+	batchOnce sync.Once
+	batch     *snapshotBatch
 }
 
 // contextPlan is the precomputed, per-configuration part of a flag's filtered

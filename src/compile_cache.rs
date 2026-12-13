@@ -11,6 +11,8 @@
 //!   results, required context keys, flag-set metadata).
 //! - [`eval_cached_bin`]: evaluates a cached flag, or reports a miss.
 //! - [`eval_compile_bin`]: compiles a payload, caches it, evaluates it.
+//! - [`eval_cached_batch_bin`]: evaluates many cached flags against one
+//!   context, parsed once (misses are reported, the host compiles them).
 //! - [`clear_cache`]: drops every cached flag (on configuration change).
 //! - [`forget`]: drops the cached flags of the given hashes (a host that keeps
 //!   prepared flags itself evicts the ones it no longer references).
@@ -231,6 +233,57 @@ pub(crate) fn eval_cached_into(
         Some(
             c.evaluator
                 .evaluate_plan_into(plan, context, timestamp, message),
+        )
+    })
+}
+
+/// Evaluates the cached flags `hashes` against one context (parsed once), in
+/// order: `None` for a hash that is not cached (the host compiles it with
+/// [`eval_compile_bin`]), else what [`eval_cached_bin`] gives for it.
+pub fn eval_cached_batch_bin(
+    hashes: &[u64],
+    context: &str,
+    timestamp: i64,
+) -> Vec<Option<BinaryResult>> {
+    let mut out = Vec::new();
+    eval_cached_batch_into(
+        hashes.iter().copied(),
+        hashes.len(),
+        Ok(context),
+        timestamp,
+        &mut out,
+    );
+    crate::binary_result::decode_batch(&out, hashes.len())
+        .into_iter()
+        .map(|r| (r.code != crate::binary_result::CACHE_MISS).then_some(r))
+        .collect()
+}
+
+/// [`eval_cached_batch_bin`] writing the batch output (see
+/// `FlagEvaluator::evaluate_batch_into`; a miss is the `CACHE_MISS` code) to
+/// `out`. `hashes` yields `n` hashes.
+pub(crate) fn eval_cached_batch_into(
+    hashes: impl Iterator<Item = u64>,
+    n: usize,
+    context: Result<&str, EvaluationResult>,
+    timestamp: i64,
+    out: &mut Vec<u8>,
+) {
+    CACHE.with(|c| {
+        let c = c.borrow();
+        let mut hashes = hashes;
+        c.evaluator.evaluate_batch_into(
+            n,
+            |_, _| {
+                hashes
+                    .next()
+                    .and_then(|h| c.flags.get(&h))
+                    .map(|plan| &**plan)
+                    .ok_or(crate::binary_result::CACHE_MISS)
+            },
+            context,
+            timestamp,
+            out,
         )
     })
 }

@@ -62,7 +62,8 @@ The `update_state` response:
 ## WASM Exports
 
 Exports returning `u64` return a packed pointer (upper 32 bits) and length (lower 32 bits) of a
-UTF-8 JSON string the caller frees with `dealloc`, except `binary_result_message`. The
+UTF-8 JSON string the caller frees with `dealloc`, except `binary_result_message` and the batch
+exports, which return module-owned buffers. The
 evaluation exports return a binary result code (see [Binary Evaluation Result](#binary-evaluation-result)).
 
 | Export | Signature | Description |
@@ -80,6 +81,8 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
 | `forget_cached` | `(hashes_ptr, hashes_len) -> u32` | Compile cache: drop the compiled flags of the given hashes (little-endian `u64`s), return how many were cached |
 | `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
+| `eval_cached_batch_bin` | `(hashes_ptr, hashes_len, ctx_ptr, ctx_len, timestamp: i64) -> u64` | Compile cache: evaluate the cached flags of the given hashes (little-endian `u64`s) against one context; batch output (module-owned buffer, no `dealloc`) |
+| `evaluate_by_index_batch_bin` | `(indices_ptr, indices_len, ctx_ptr, ctx_len, timestamp: i64) -> u64` | Evaluate the flags of the given indices (little-endian `u32`s) against one context; batch output (module-owned buffer, no `dealloc`) |
 
 Wrappers evaluate only through these exports. The Rust API (`FlagEvaluator::evaluate_flag` and
 the typed variants, used by the Python bindings) returns an `EvaluationResult` and is the oracle
@@ -267,6 +270,42 @@ the host already holds: `variants` in the order of the payload's `variants` obje
 writes it sorted byte-wise over UTF-8; Go can also sort with `sort.Strings`, which compares bytes),
 and `flagMetadata` = the payload's `metadata` (absent when `{}`). Parse the payload with an
 order-preserving parser (Jackson, `System.Text.Json`) or sort the names byte-wise.
+
+### Batch evaluation
+
+For bulk requests (OFREP bulk, flagd's `ResolveAll`) the host evaluates many flags against one
+context with one call: `eval_cached_batch_bin` (compile cache, by hash) or
+`evaluate_by_index_batch_bin` (stateful, by index). The module reads and parses the context once
+and evaluates each flag against it exactly as the single export would. Static, disabled and
+context-independent flags are still answered on the host and are not sent.
+
+The batch output is a buffer the module owns, valid until the next batch call:
+
+```
+[status: u32 LE]                                     0 = OK, 1 = context rejected
+[code 0: u32 LE] … [code n-1: u32 LE]                one code per id, in order
+[len: u32 LE][len bytes UTF-8] …                     the message of each code with bit M, in order
+```
+
+Each code is decoded as a single result: a code with bit M set takes the next message, which is
+its error message or its `resolve` extras. `eval_cached_batch_bin` returns `CACHE_MISS` for a hash
+that isn't cached. The host decodes the output first, then calls `eval_compile_bin` for each miss.
+Before the first `update_state`, every item of `evaluate_by_index_batch_bin` gets the no-state
+error (status 0).
+
+Status 1 means the module could not read or parse the context. The items still hold what each
+single evaluation gives, with the single exports' order of checks:
+- An error *reading* the context (too large, invalid UTF-8) reaches every item.
+- An error *parsing* it (invalid JSON, nesting past the parser's depth limit) reaches only items
+  that have a flag. An uncached hash stays `CACHE_MISS`, and an index without a flag keeps its
+  `FLAG_NOT_FOUND`.
+
+Since the context is parsed once, the host sends it **in full**, not filtered per flag. Filtering
+only saves per-call serialization and parsing, which a batch does once anyway. A full context can
+fail where every filtered one succeeds: a bad value under a key no rule reads. So the Go wrapper
+falls back to per-flag evaluation with filtered contexts, on the same instance, in three cases:
+the full context can't be serialized, it is over the limit, or the module returns status 1. Its
+batch results therefore always equal per-flag results.
 
 ### Golden results, per wrapper
 
