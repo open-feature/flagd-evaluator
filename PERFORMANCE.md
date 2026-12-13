@@ -1,6 +1,6 @@
 # Performance
 
-How the flagd-evaluator wrappers compare with the native JSON Logic implementation each flagd provider uses today: `flagd/core` (Go), `flagd-core` (Java, Python), `Flagd.Core` (.NET) and `@openfeature/flagd-core` (JS). Everything below comes from **one run on main at `0fac558`** (2026-12-13) unless a table says otherwise. The method, scenarios and how to run them are in [BENCHMARKS.md](BENCHMARKS.md) and [benchmarks/shared/SPEC.md](benchmarks/shared/SPEC.md); the raw run is posted on [issue #61](https://github.com/open-feature/flagd-evaluator/issues/61).
+How the flagd-evaluator wrappers compare with the native JSON Logic implementation each flagd provider uses today: `flagd/core` (Go), `flagd-core` (Java, Python), `Flagd.Core` (.NET) and `@openfeature/flagd-core` (JS). Everything below comes from **one run on main at `0fac558`** (2026-12-13) unless a table says otherwise. The method, scenarios and how to run them are in [BENCHMARKS.md](BENCHMARKS.md) and [benchmarks/shared/SPEC.md](benchmarks/shared/SPEC.md); the raw run is posted on [issue #61](https://github.com/open-feature/flagd-evaluator/issues/61#issuecomment-7681653875).
 
 `evaluator` is stateful mode, `evaluator-cache` is compile-cache mode (the default in Go, Java and .NET). U1–U5 are single-thread latency per evaluation, U6/U7 aggregate throughput with 4 and 16 threads, M1 the resident memory (RSS) after loading 10,000 flags with the managed or live heap in brackets, L1 the time to load 1,000 flags into a live instance. Memory is in MB (10^6 bytes).
 
@@ -16,7 +16,7 @@ How the flagd-evaluator wrappers compare with the native JSON Logic implementati
 | **Python, WASM** (wasmtime-py) | WASM vs flagd-core | 30.5 / 31.2 µs vs 4.1 / 4.4 µs: **7× slower** | 0.022 / 0.009 M/s vs 0.165 / 0.156 M/s | 5.3 kB vs 832 B | 57 MB vs 38 MB | 22.5 ms vs 3.1 ms | wasmtime-py pays a Python-level call and `dict`/JSON conversion per evaluation. This is why Python uses the native bindings. |
 | **Rust** (reference) | native core | 397 ns / 6.1 µs | 9.0 / 1.1 M/s | – | 11.6 MB heap | 13.2 ms | The cost of the core itself, without any host. |
 
-Where the evaluator wins: every language with a heavy native baseline (Go, .NET, Python) and every large-context or sem_ver/fractional rule in Java and JS. Where native wins: Java and JS on small contexts (U2), Java under concurrency (U6/U7), and load time in Java and Python. The evaluator is the same code, test suite and behavior in all languages; the per-language numbers decide the integration (see [README.md](README.md)).
+Where the evaluator wins: every language with a heavy native baseline (Go, .NET, Python native) and the large-context and fractional rules in Java and JS (sem_ver is close to a tie). Where native wins: Java and JS on small contexts (U2), Java under concurrency (U6/U7), and load time in Java and Python. The evaluator is the same code, test suite and behavior in all languages; the per-language numbers decide the integration (see [README.md](README.md)).
 
 ## Go (wazero)
 
@@ -78,22 +78,22 @@ Allocation per operation (JMH `-prof gc`, `gc.alloc.rate.norm`, mean of 2 rounds
 | U1 | flagd-core | 104 B |
 | U2 | evaluator | 352 B |
 | U2 | evaluator-cache | 352 B |
-| U2 | flagd-core | 2120 B |
+| U2 | flagd-core | 2,120 B |
 | U3 | evaluator | 352 B |
 | U3 | evaluator-cache | 352 B |
-| U3 | flagd-core | 13.4 kB |
+| U3 | flagd-core | 13,408 B |
 | U4 | evaluator | 340 B |
 | U4 | evaluator-cache | 360 B |
-| U4 | flagd-core | 3520 B |
+| U4 | flagd-core | 3,520 B |
 | U5 | evaluator | 336 B |
 | U5 | evaluator-cache | 336 B |
-| U5 | flagd-core | 5064 B |
+| U5 | flagd-core | 5,064 B |
 | U6 | evaluator | 363 B |
 | U6 | evaluator-cache | 384 B |
-| U6 | flagd-core | 2139 B |
+| U6 | flagd-core | 2,139 B |
 | U7 | evaluator | 398 B |
 | U7 | evaluator-cache | 358 B |
-| U7 | flagd-core | 13.5 kB |
+| U7 | flagd-core | 13,461 B |
 | L1 | evaluator | 8.7 MB |
 | L1 | evaluator-cache | 7.7 MB |
 | L1 | flagd-core | 55.0 MB |
@@ -107,7 +107,7 @@ Allocation per operation (JMH `-prof gc`, `gc.alloc.rate.norm`, mean of 2 rounds
 | U7 | evaluator-cache | 339 | 31 | 14 ms |
 | U7 | flagd-core | 28740 | 318 | 222 ms |
 
-For U6/U7 the table above shows the allocation rate and the GC count and time over the whole measurement (3 warmup × 2 s are excluded; 5 × 3 s measured). The evaluator allocates 352 B per call against flagd-core's 2.1–13.4 kB and spends about 15 ms in GC over the run against 124–222 ms.
+For U6/U7 the table above shows the allocation rate and the GC count and time over the whole measurement (3 warmup × 2 s are excluded; 5 × 3 s measured). The evaluator allocates 352 B per call against flagd-core's 2.1–13.5 kB and spends about 15 ms in GC over the run against 124–222 ms.
 
 Java uses a pool of up to the CPU count (#206); U6/U7 wait when all instances are busy, which is why flagd-core keeps the throughput scenarios. JDK 25 (Redline via Panama) was **not measured** in this run.
 
@@ -121,7 +121,7 @@ Java uses a pool of up to the CPU count (#206); U6/U7 wait when all instances ar
 | *evaluator (compile-cache), d398ed5 (history)* | *7 ns* | *440 ns* | *455 ns* | *414 ns* | *488 ns* | *4.41 M/s* | *3.67 M/s* | *85 MB (13)* | *27.7 ms* |
 | Flagd.Core | 54 ns | 5.82 µs | 61.1 µs | 6.6 µs | 5.49 µs | 0.427 M/s | 0.077 M/s | 85 MB (9) | 375.3 ms |
 
-Allocation (BenchmarkDotNet `MemoryDiagnoser`, 1 round, Gen counts per 1000 operations):
+Allocation (BenchmarkDotNet `MemoryDiagnoser`, from one extra BenchmarkDotNet run: B/op and Gen counts per 1000 operations both come from that run, so a few B/op differ slightly from the timing round's JSON):
 
 | Scenario | Approach | B/op | Gen0 / Gen1 / Gen2 per 1000 ops |
 |---|---|---:|---|
@@ -148,7 +148,7 @@ Allocation (BenchmarkDotNet `MemoryDiagnoser`, 1 round, Gen counts per 1000 oper
 | U7 | flagd-core | 56,619 | 6.25 / 1.88 / 0 |
 | L1 | evaluator | 5,265,394 | 375 / 344 / 219 |
 | L1 | evaluator-cache | 2,634,477 | 188 / 156 / 0 |
-| L1 | flagd-core | 1,281,835,912 | 1.36e+05 / 1e+03 / 0 |
+| L1 | flagd-core | 1,281,835,912 | 136,000 / 1,000 / 0 |
 
 ## JS (Node 26)
 
@@ -165,11 +165,13 @@ The JS evaluator is one WASM instance (no pool). The M1 heap is V8 `heapUsed`; t
 | Approach | U1 | U2 | U3 | U4 | U5 | U6 | U7 | M1 | L1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | evaluator (native PyO3) | **251 ns** | **707 ns** | **656 ns** | **595 ns** | **654 ns** | **1.23 M/s** | **1.17 M/s** | 23 MB | 12.5 ms |
-| *evaluator (stateful), d398ed5 (history)* | *167 ns* | *563 ns* | *573 ns* | *531 ns* | *544 ns* | *1.23 M/s* | *1.25 M/s* | *62 MB* | *14.3 ms* |
+| *evaluator (native PyO3), d398ed5 (history)* | *167 ns* | *563 ns* | *573 ns* | *531 ns* | *544 ns* | *1.23 M/s* | *1.25 M/s* | *62 MB* | *14.3 ms* |
 | evaluator (WASM) | 276 ns | 30.5 µs | 31.2 µs | 29.7 µs | 30.4 µs | 0.0219 M/s | 0.00873 M/s | 57 MB | 22.5 ms |
+| *evaluator (WASM), d398ed5 (history)* | *216 ns* | *21.4 µs* | *21.6 µs* | *21.7 µs* | *22.0 µs* | *0.04 M/s* | *0.03 M/s* | *123 MB* | *26.4 ms* |
 | flagd-core | 743 ns | 4.09 µs | 4.41 µs | 7.9 µs | 9.29 µs | 0.165 M/s | 0.156 M/s | 38 MB | **3.1 ms** |
+| *flagd-core, d398ed5 (history)* | *667 ns* | *3.39 µs* | *3.71 µs* | *6.66 µs* | *7.87 µs* | *0.20 M/s* | *0.15 M/s* | *39 MB* | *2.2 ms* |
 
-Python's native (PyO3) evaluator is the default; the WASM evaluator is an informative extra column. The native U2–U5 are 12–26 % slower than at `d398ed5` (707 vs 563 ns, confirmed by a second round: 726 / 688 ns); this is **not yet explained** (candidates: the typed details family in #270, the own `panic = unwind` release profile in #211).
+Python's native (PyO3) evaluator is the default; the WASM evaluator is an informative extra column. Since `d398ed5`, **every Python row got slower, the native baseline included**: flagd-core U2–U5 are 18–21 % slower (3.39 → 4.09 µs on U2) and its L1 is 2.2 → 3.1 ms, the native evaluator U2–U5 are 12–26 % slower (U2 563 → 707 ns; round 1 726 ns, round 2 688 ns), and the WASM evaluator U2–U5 are 35–43 % slower (21.4 → 30.5 µs on U2). A roughly uniform slowdown that includes the code this repository does not change points at the machine or the Python 3.14.10 runtime for this run, not at a change in the PyO3 binding (such as #270 or #211). It was not re-checked on a quiet machine, so the absolute Python numbers should be read against the same-run flagd-core column.
 
 ## Rust (reference)
 
@@ -202,9 +204,9 @@ RSS delta in MB with the heap delta in brackets, **median of 3 fresh processes**
 | Python | evaluator (WASM) | 123 | 88 | **57** |
 | Python | flagd-core | 39 | 38 | **38** |
 
-The stateful evaluator needs a copy of the flag state in each pooled instance, so its memory is the main cost against the native baselines; compile-cache mode keeps pool instances at about 28 pages and compiles lazily. After #311, #317 and #319 the stateful RSS dropped by 28 % (Java) to 63 % (Python native) since `d398ed5`.
+The stateful evaluator needs a copy of the flag state in each pooled instance, so its memory is the main cost against the native baselines; compile-cache mode keeps pool instances at 20 pages (a fresh instance) and compiles lazily. After #311, #317 and #319 the stateful RSS dropped by 28 % (Java) to 63 % (Python native) since `d398ed5`.
 
-Java worst case (every targeting flag compiled on every pool instance): 268 MB; .NET: 82 MB.
+Worst case (every targeting flag compiled on every pool instance, compile-cache mode; median of 3): Java 232 MB, .NET 87 MB.
 
 ## WASM instance footprint
 
@@ -218,6 +220,29 @@ Go `TestFootprint` on `0fac558` (release module, pages of 64 KiB, 10,000 flags):
 | compile-cache | distinct | 487 | 487 | 487 | 2.1 MiB | 51 |
 
 A fresh instance is 20 pages. The loader's memory is held once per update and not by the pool in compile-cache mode.
+
+<details><summary>Raw <code>TestFootprint</code> output on <code>0fac558</code></summary>
+
+`FLAGD_FOOTPRINT=1 go test -run TestFootprint -count=1 -v .` in `go/`, copied verbatim (the stateful and compile-cache table is `TestFootprint`, the reload table is `TestFootprintReloads`; "mixed" and "distinct" are the configurations described in #311):
+
+```
+mode           flags  base  load  pool  warm  rss_MiB
+stateful         100    20    51    51    51     3.77
+stateful        1000    20    51    51    51     3.76
+stateful       10000    20   132   132   132     8.84
+compile-cache    100    20    51    20    22     2.06
+compile-cache   1000    20    71    20    38     2.17
+compile-cache  10000    20   339    20   194     2.13
+
+| mode | config | load | reload 1 | reload 2 | reload 5 | rss_MiB | validator |
+|---|---|---:|---:|---:|---:|---:|---:|
+| stateful | mixed | 132 | 132 | 132 | 132 | 8.77 | 51 |
+| stateful | distinct | 298 | 298 | 298 | 298 | 19.19 | 51 |
+| compile-cache | mixed | 339 | 339 | 339 | 339 | 2.12 | 51 |
+| compile-cache | distinct | 487 | 487 | 487 | 487 | 2.14 | 51 |
+```
+
+</details>
 
 ## What changed over time
 
@@ -234,9 +259,9 @@ These numbers come from the descriptions of the pull requests, measured with the
 | #319 512 KiB stack | mixed (rules repeat) | 132 | 132 |
 | #319 512 KiB stack | distinct rules | 298 | 298 |
 
-- **#296** (memory footprint, 28-page fresh instance): stateful 10k flags 762 → 472 pages; evaluation speed unchanged within noise.
+- **#296** (memory footprint, fresh instance 44 → 28 pages at the time; 20 pages since #319): stateful 10k flags, first load, 762 → 472 pages as measured in #296 (the 767 after reloads for distinct rules in the table above is #311's description, a different measurement); evaluation speed unchanged within noise.
 - **#311** (load peak, shared compiled rules): 472 → 258 pages (mixed), 475 → 405 (distinct).
-- **#317** (`load_flags`, fresh loader per update, validator image): 258 → 140 (mixed), 405 → 306 (distinct); reloads no longer ratchet (365 / 665 → 140 / 306 pages). Go update benchmarks (S1–S5) from that PR, in ms per update:
+- **#317** (`load_flags`, fresh loader per update, validator image): 258 → 140 (mixed), 405 → 306 (distinct); reloads no longer ratchet (reload 1: 365 / 665 → 140 / 306 pages, reload 5: 378 / 667 → 140 / 306, mixed / distinct, from #317's description; #311's own description gives 664 for distinct before its rebase). Go update benchmarks (S1–S5) from that PR, in ms per update:
 
 | Benchmark | Scenario | #311 (ms) | #317 (ms) |
 |---|---|---|---|
@@ -247,7 +272,7 @@ These numbers come from the descriptions of the pull requests, measured with the
 | S5 | update 1 changed | 10.76 | 2.03 |
 
 - **#319** (512 KiB shadow stack, `MAX_RULE_DEPTH` 40 → 20): 140 → 132 and 306 → 298 pages.
-- **Since `d398ed5`** (2026-12-10), the same harness shows: memory after loading 10k flags dropped in every language (table above); single-thread latency is within about ±15 % except Go and .NET U1 (#204) and Python native U2–U5; L1 is faster for the stateful evaluator and slower for Java's compile-cache mode than at `d398ed5`.
+- **Since `d398ed5`** (2026-12-10), the same harness shows: memory after loading 10k flags dropped in every language (table above); single-thread latency is within about ±15 % except Go and .NET U1 (#204) and every Python row (flagd-core +18–21 %, native +12–26 %, WASM +35–43 %, see the Python section); L1 is faster for the stateful evaluator and slower for Java's compile-cache mode than at `d398ed5`.
 
 ### Java with Endive 999-SNAPSHOT (side note)
 
@@ -265,10 +290,10 @@ Measured on #317's head (2026-12-13, JDK 21), **not re-measured on `0fac558`**: 
 
 - **Commit and build:** main at `0fac558`. The WASM was built with `scripts/build-wasm.sh` and is byte-identical to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (sha256 `51a4f203…`). The Java jar was built once and run with `SKIP_BUILD=1`.
 - **Hardware:** Intel Core Ultra X9 388H laptop, 16 cores, 62 GiB RAM, Arch Linux (Omarchy), kernel 7.3.6, AC power, power profile `performance`. The package reaches 100 °C within about 20 s under load in every round; that is the machine's steady state.
-- **Runtimes:** Go 1.27.4 (wazero 1.12.0, flagd/core v0.19.3), Temurin 21.0.13.1 (Endive 1.3.0, flagd-core 3.0.0), Node 26.14.0 (@openfeature/flagd-core 5.0.0), .NET 8.0.34 (SDK 8.0.428, Flagd.Core 2.0.3), Python 3.14.10 (wasmtime-py 51.0.0, flagd-core 2.0.0), rustc stable.
-- **Rounds:** Go 2, Java 2, Python 2, JS 1, .NET 1, Rust 1; each value is the mean of the per-round harness means. Java and Python ran a second round because their first round was more than 15 % off the earlier numbers; Java's second round confirmed it within 10 %. M1 is the median of 3 fresh processes; allocation and Gen counts are deterministic and come from the same rounds (.NET Gen counts from one extra BenchmarkDotNet run). JDK 25 and the Endive snapshot were not run.
+- **Runtimes:** Go 1.27.4 (wazero 1.12.0, flagd/core v0.19.3), Temurin 21.0.13.1 (Endive 1.3.0, flagd-core 3.0.0), Node 26.14.0 (@openfeature/flagd-core 5.0.0), .NET 8.0.34 (SDK 8.0.428, Flagd.Core 2.0.3), Python 3.14.10 (wasmtime-py 51.0.0, flagd-core 2.0.0), rustc 1.100.1.
+- **Rounds:** Go 2, Java 2, Python 2, JS 1, .NET 1, Rust 1; each value is the mean of the per-round harness means. Java and Python ran a second round because their first round was more than 15 % off the earlier numbers; Java's trigger was U2 +14 % and U5 +18 % against `d398ed5` and U7 0.57 → 1.04 M/s (the pool maximum, #206); its second round agreed within about 11 % (see the spread table). M1 is the median of 3 fresh processes; allocation and Gen counts are deterministic and come from the same rounds (the .NET table, B/op and Gen counts, is from one extra BenchmarkDotNet run). JDK 25 and the Endive snapshot were not run.
 - **Gate:** one language at a time; each round started after cool-down (package below 60 °C or 3 minutes) with the 1-minute load below 3 on 16 cores (the earlier runs used below 1) and no other build or benchmark running, in its own systemd scope. The CPU used outside the benchmark averaged 0.55–0.8 cores; thermals were logged for every round.
-- **Harness settings:** Go `-benchtime 2s -count 5`, M1 in 5 fresh processes; JMH 3×2 s warmup, 5×3 s measurement, 1 fork; BenchmarkDotNet default job; JS `--time 2000`; Python pytest-benchmark; Rust Criterion with a 10 s measurement.
+- **Harness settings:** Go `-benchtime 2s -count 5`, M1 in 3 fresh processes; JMH 3×2 s warmup, 5×3 s measurement, 1 fork; BenchmarkDotNet default job; JS `--time 2000`; Python pytest-benchmark; Rust Criterion with a 10 s measurement.
 - **Spread** across rounds, (max − min) / mean:
 
 | | U2 | U3 | U4 | U5 | U6 | U7 | U2 per round (ns) |
