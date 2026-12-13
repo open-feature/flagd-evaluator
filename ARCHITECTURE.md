@@ -437,7 +437,8 @@ evaluation and validation mode:
 
 | Path | Bound | High-water |
 |------|-------|-----------:|
-| Schema validation | `MAX_RULE_DEPTH` (20 operations, `fractional` variant shape) | ~411 KB (78%) |
+| Schema validation, JSON or YAML, warm or on the instance's first load | `MAX_RULE_DEPTH` (20 operations, `fractional` variant shape) | ~411 KB (78%) |
+| Compiling the schema (an instance's first load) | none (fixed schema) | ~67 KB (13%) |
 | Loading a `$ref` chain (resolve, serialize, compile) | `MAX_RESOLVED_DEPTH` (256 levels) | ~250 KB (49%) |
 | Loading a rule past the rule depth (permissive) | `MAX_JSON_DEPTH` (128 levels) | ~128 KB (25%) |
 | Compiling and evaluating from the compile-cache payload | `MAX_RESOLVED_DEPTH` | ~110 KB (21%) |

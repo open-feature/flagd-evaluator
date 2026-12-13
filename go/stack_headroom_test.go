@@ -17,6 +17,7 @@ type stackPath struct {
 	flag       string
 	ctx        map[string]interface{}
 	permissive bool // only permissive mode loads it (deeper than MAX_RULE_DEPTH)
+	cold       bool // the instance's first load, which compiles the schema
 }
 
 // refChain nests wraps copies of open...close around leaf, spread over
@@ -107,7 +108,45 @@ func stackPaths() []stackPath {
 		stackPath{name: "variant/static", config: `{"flags":{"f":{"state":"ENABLED","defaultVariant":"on","variants":{"on":` + string(deep) + `,"off":{}}}}}`, flag: "f", ctx: x},
 		stackPath{name: "variant/targeted", config: `{"flags":{"f":{"state":"ENABLED","defaultVariant":"off","variants":{"on":` + string(deep) + `,"off":{}},"targeting":{"if":[{"var":"x"},"on","off"]}}}}`, flag: "f", ctx: x},
 	)
+	// The first load of an instance compiles the schema, then validates: a
+	// separate call, so its peak is the larger of the two, not their sum.
+	var worst ruleShape // the deepest for validation
+	for _, shape := range deepRuleShapes {
+		if shape.name == "fractional-variant" {
+			worst = shape
+		}
+	}
+	paths = append(paths,
+		stackPath{name: "cold/empty", config: `{"flags":{}}`, flag: "f", ctx: x, cold: true},
+		stackPath{name: "cold/" + worst.name, config: deepRuleConfig(worst.rule(maxRuleDepth), false), flag: "f", ctx: x, cold: true},
+	)
+	// YAML (update_state and prepare_flags take it when the text does not
+	// start with `{`): the worst validation shape, and MAX_RULE_DEPTH
+	// operations padded with arrays to MAX_JSON_DEPTH, in a flow-style rule.
+	padded := func(arrays int) string {
+		ops := maxRuleDepth - 1
+		return strings.Repeat(`{"!!":[`, ops) + strings.Repeat("[", arrays) + `{"var":"x"}` +
+			strings.Repeat("]", arrays) + strings.Repeat("]}", ops)
+	}
+	arrays := 200
+	for depthOf(deepRuleConfig(padded(arrays), false)) > 127 {
+		arrays--
+	}
+	for name, rule := range map[string]string{
+		worst.name:                       worst.rule(maxRuleDepth),
+		fmt.Sprintf("arrays-%d", arrays): padded(arrays),
+	} {
+		paths = append(paths, stackPath{name: "yaml/" + name, config: yamlConfig(rule), flag: "f", ctx: x})
+	}
 	return paths
+}
+
+// yamlConfig is deepRuleConfig's flag as a YAML document, with the rule in
+// flow style (JSON is valid flow-style YAML).
+func yamlConfig(rule string) string {
+	return "flags:\n  f:\n    state: ENABLED\n    defaultVariant: \"off\"\n" +
+		"    variants: {\"on\": true, \"off\": false, \"true\": true, \"false\": false}\n" +
+		"    targeting: " + rule + "\n"
 }
 
 // stackSize is the module's shadow stack size; it checks the stack lies
@@ -153,7 +192,7 @@ func used(t *testing.T, inst *wasmInstance, size int) int {
 }
 
 // stackUse loads p on a fresh instance (after a warm-up load that compiles
-// the schema) and evaluates its flag there, and returns the stack
+// the schema, unless p.cold) and evaluates its flag there, and returns the stack
 // high-water mark of the load and of the evaluation, with what went wrong.
 func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load, eval int, problem string) {
 	t.Helper()
@@ -177,8 +216,10 @@ func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load
 	}
 	out := new(EvaluationResult)
 	if !cache {
-		if _, err := loadInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
-			t.Fatal(err)
+		if !p.cold {
+			if _, err := loadInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		paint(t, inst, size)
 		res, err := loadInstance(e.ctx, inst, []byte(p.config))
@@ -204,8 +245,10 @@ func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load
 			return load, eval, err.Error()
 		}
 	} else {
-		if _, err := prepareInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
-			t.Fatal(err)
+		if !p.cold {
+			if _, err := prepareInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		paint(t, inst, size)
 		res, err := prepareInstance(e.ctx, inst, []byte(p.config))
