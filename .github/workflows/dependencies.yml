@@ -1,0 +1,36 @@
+name: Dependencies
+
+# Advisories change without a commit, so they are checked on a schedule as well
+# as on pull requests, and they are not part of the required `CI` check: a new
+# RUSTSEC entry must not block unrelated pull requests. Licenses, bans and
+# sources run in ci.yml (job `deny`).
+
+on:
+  push:
+    branches: [main]
+  # On a pull request only when a dependency or the policy changes, so a new
+  # advisory does not turn unrelated pull requests red; push and the schedule
+  # keep covering everything else.
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - python/Cargo.toml
+      - deny.toml
+      - .github/workflows/dependencies.yml
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Security advisories (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories

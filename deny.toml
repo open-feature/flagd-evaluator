@@ -1,0 +1,40 @@
+# cargo-deny configuration: `cargo deny check` (CI runs bans, licenses and
+# sources in ci.yml and advisories in dependencies.yml).
+
+[graph]
+# The WASM module and every platform the Python wheels build for.
+targets = [
+    "wasm32-unknown-unknown",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+# Yanked crates warn (serde 1.0.229 is yanked at the time of writing; see the PR).
+yanked = "warn"
+
+[licenses]
+# Dual-licensed crates are accepted through their permissive option (for
+# example self_cell is "Apache-2.0 OR GPL-2.0-only"; GPL-2.0-only is not allowed).
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The Python crate depends on the core by path.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
