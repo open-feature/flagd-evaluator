@@ -270,6 +270,74 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// stack overflows from malicious inputs.
 pub const MAX_JSON_DEPTH: usize = 128;
 
+/// Maximum nesting depth of a targeting rule after its `$ref`s are resolved:
+/// at most 256 nested objects and arrays, counting a `{"$ref": ...}` object
+/// at the level it is found (it is refused at the limit even when it would
+/// resolve to a scalar).
+///
+/// [`MAX_JSON_DEPTH`] bounds the configuration text and [`MAX_REF_DEPTH`] the
+/// number of `$ref` hops, but each hop can add up to [`MAX_JSON_DEPTH`]
+/// levels, so a resolved rule could otherwise nest thousands of levels deep.
+/// Resolving, serializing, compiling and evaluating a rule each recurse once
+/// per level: on the 1 MiB WASM shadow stack, loading such a rule trapped at
+/// about 4,500 levels (`{"!": ...}` nesting, ~230 bytes of stack per level;
+/// #297).
+///
+/// 256 is the depth the rest of the pipeline accepts anyway: datalogic
+/// compiles at most 256 rule levels (`MAX_COMPILE_DEPTH`), and the
+/// compile-cache path, and the stateful fallback that compiles a rule from
+/// its text, parse it with datavalue's 256-level cap (`MAX_SUPPORTED_DEPTH`).
+/// With the same limit, both evaluation modes accept the same rules. A flag
+/// whose rule resolves deeper is left uncompiled and is a `PARSE_ERROR` at
+/// evaluation, with this limit in its message; the rest of the configuration
+/// loads.
+pub const MAX_RESOLVED_DEPTH: usize = 2 * MAX_JSON_DEPTH;
+
+/// How much resolving `$ref`s may build for one configuration, as a multiple
+/// of the configuration text's size; see [`resolve_budget`].
+pub const MAX_REF_EXPANSION: usize = 16;
+
+/// Upper bound of [`resolve_budget`], in bytes of resolved JSON (estimated):
+/// resolving never builds more than the largest configuration accepted as
+/// text ([`MAX_CONFIG_BYTES`]) would hold.
+pub const MAX_RESOLVED_BYTES: usize = MAX_CONFIG_BYTES;
+
+/// What resolving one flag's `$ref`s may build, in the units of
+/// [`resolve_budget`] (1 MiB), taken from the configuration's budget.
+///
+/// A flag's resolved rule is one tree in memory, and a JSON value tree takes
+/// far more memory than its text: measured in the WASM module on the worst
+/// shape (fan-out of `{"and": [..]}` objects, ~10 B of text each), about 40 B
+/// of linear memory per byte charged. Without this cap, one flag of a 1 MB
+/// configuration could spend the whole budget and grow the module's memory to
+/// 656 MB; a 6 MB configuration reached 3.9 GB, near the 4 GiB a 32-bit
+/// module can address. At 1 MiB a flag peaks around 40 MB and fails in about
+/// 0.1 s; realistic rules resolve to a few KB.
+pub const MAX_FLAG_RESOLVED_BYTES: usize = 1 << 20;
+
+/// The budget for resolving every flag's `$ref`s in a configuration of
+/// `config_len` bytes, in bytes of JSON copied out of evaluators (estimated
+/// from the values built: string and key lengths plus a few bytes per value).
+///
+/// [`MAX_RESOLVED_DEPTH`] bounds depth, not size: an evaluator that refers
+/// to the next one twice doubles the resolved rule at every hop, so a ~1 KB
+/// configuration resolved to gigabytes (#297 review). The budget counts what
+/// `$ref`s copy out of `$evaluators` (a flag's own rule is not charged) and is
+/// shared by all flags of the configuration, so many flags cannot each spend
+/// it; flags are resolved in key order (array order for a `flags` array).
+/// One flag spends at most [`MAX_FLAG_RESOLVED_BYTES`] of it. Over budget,
+/// the flag being resolved fails like one over [`MAX_RESOLVED_DEPTH`], and
+/// so does every later flag that has `$ref`s; flags without `$ref`s are not
+/// affected. The budget bounds the total work: resolving the worst shape
+/// costs about 0.12 s per MB charged in the WASM module. For scale, the
+/// testbed configurations charge at most 0.11x their size (51 B per flag at
+/// most): 16x leaves room for many flags sharing large evaluators.
+pub fn resolve_budget(config_len: usize) -> usize {
+    config_len
+        .saturating_mul(MAX_REF_EXPANSION)
+        .min(MAX_RESOLVED_BYTES)
+}
+
 /// Validates that a JSON string does not exceed `MAX_JSON_DEPTH` nesting levels.
 ///
 /// Scans raw bytes before serde_json parsing to prevent stack overflows from

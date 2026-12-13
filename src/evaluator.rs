@@ -205,6 +205,16 @@ impl BinaryPlan {
             |resolution| FlagEvaluator::encode_resolution(resolution, flag_key, &variant_names);
         let rule = if flag.state == "DISABLED" {
             PlanRule::Fixed(encode(Resolution::Disabled))
+        } else if let Some(message) = flag
+            .resolve_error
+            .as_deref()
+            .filter(|_| flag.has_targeting())
+        {
+            // Its `$ref`s were over a resource limit: the rule is not evaluated.
+            PlanRule::Fixed(encode(Resolution::Error(
+                ErrorCode::ParseError,
+                message.to_string(),
+            )))
         } else {
             match &flag.targeting {
                 Some(targeting) if flag.has_targeting() => {
@@ -889,6 +899,10 @@ impl FlagEvaluator {
         // No targeting rule, or an empty object "{}"
         if !flag.has_targeting() {
             return Self::resolve_default(flag, ResolutionReason::Static);
+        }
+        // Its `$ref`s were over a resource limit: the rule is not evaluated.
+        if let Some(message) = &flag.resolve_error {
+            return Resolution::Error(ErrorCode::ParseError, message.to_string());
         }
 
         let selected = match self.run_targeting(flag, flag_key, context, needs_enrichment) {

@@ -3,7 +3,10 @@
 //! This module provides data structures for parsing and working with flagd feature flag
 //! configurations as defined in the [flagd specification](https://flagd.dev/reference/flag-definitions/).
 
-use crate::limits::MAX_REF_DEPTH;
+use crate::limits::{
+    resolve_budget, MAX_FLAG_RESOLVED_BYTES, MAX_REF_DEPTH, MAX_REF_EXPANSION, MAX_RESOLVED_BYTES,
+    MAX_RESOLVED_DEPTH,
+};
 use crate::operators::engine;
 use datalogic_rs::Logic;
 use serde::{Deserialize, Serialize};
@@ -66,6 +69,14 @@ pub struct FeatureFlag {
     #[serde(skip)]
     pub compiled_targeting: Option<Arc<Logic>>,
 
+    /// Why the targeting rule's `$ref`s were not resolved, when a resource
+    /// limit stopped them ([`MAX_RESOLVED_DEPTH`], the resolution budget):
+    /// evaluation reports it as the PARSE_ERROR message. Set only by
+    /// [`ParsingResult`] (a configuration's own value is ignored); carried in
+    /// the compile-cache payload, so both evaluation modes report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_error: Option<Box<str>>,
+
     /// Optional metadata associated with the flag
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
@@ -81,6 +92,7 @@ impl PartialEq for FeatureFlag {
             && self.targeting.as_deref().map(RawValue::get)
                 == other.targeting.as_deref().map(RawValue::get)
             && self.metadata == other.metadata
+            && self.resolve_error == other.resolve_error
     }
 }
 
@@ -103,6 +115,7 @@ impl FeatureFlag {
     ///     variants: HashMap::new(),
     ///     targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
     ///     compiled_targeting: None,
+    ///     resolve_error: None,
     ///     metadata: HashMap::new(),
     /// };
     ///
@@ -155,6 +168,7 @@ impl FeatureFlag {
     ///     variants: HashMap::new(),
     ///     targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
     ///     compiled_targeting: None,
+    ///     resolve_error: None,
     ///     metadata: HashMap::new(),
     /// };
     ///
@@ -245,7 +259,7 @@ impl ParsingResult {
                 // the document-based parser.
                 let config: serde_json::Value = serde_json::from_str(json_str)
                     .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-                Self::from_value(config)
+                Self::from_value_with_budget(config, resolve_budget(json_str.len()))
             }
         }
     }
@@ -278,10 +292,11 @@ impl ParsingResult {
             _ => HashMap::new(),
         };
 
+        let mut budget = resolve_budget(json_str.len());
         let mut flags = HashMap::with_capacity(raw_flags.len());
         for (flag_name, flag_raw) in raw_flags {
             let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
-            let flag = Self::prepare_flag(&flag_name, flag, &evaluators).ok()?;
+            let flag = Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget).ok()?;
             flags.insert(flag_name, flag);
         }
 
@@ -301,6 +316,7 @@ impl ParsingResult {
         flag_name: &str,
         mut flag: FeatureFlag,
         evaluators: &HashMap<String, serde_json::Value>,
+        budget: &mut usize,
     ) -> Result<FeatureFlag, String> {
         // flag-definitions: a string `defaultVariant` "must match the name of
         // one of the variants". Like flagd/core and the JS provider, an invalid
@@ -316,13 +332,18 @@ impl ParsingResult {
             }
         }
         flag.key = Some(flag_name.to_string());
+        // Only resolution sets it, never the configuration.
+        flag.resolve_error = None;
 
         // Resolve $ref references in targeting rules if evaluators exist.
-        // A $ref that cannot be resolved (unknown evaluator, circular or too
-        // deep) fails only this flag, at evaluation time: its targeting stays
-        // unresolved and uncompiled, and the `$ref` operator it still
+        // A $ref that cannot be resolved (unknown evaluator, circular, too
+        // many hops) fails only this flag, at evaluation time: its targeting
+        // stays unresolved and uncompiled, and the `$ref` operator it still
         // contains is a PARSE_ERROR when the flag is evaluated (as in flagd,
-        // whose `$ref` substitution leaves unknown references in place).
+        // whose `$ref` substitution leaves unknown references in place). A
+        // resolved rule over a resource limit (MAX_RESOLVED_DEPTH, the
+        // resolution budget) fails the same way, with the limit as the
+        // PARSE_ERROR message (`resolve_error`).
         let Some(raw) = flag.targeting.take() else {
             return Ok(flag);
         };
@@ -334,9 +355,46 @@ impl ParsingResult {
         let mut compile = true;
         if !evaluators.is_empty() {
             let mut visited = std::collections::HashSet::new();
-            match Self::resolve_refs(&targeting, evaluators, &mut visited, 0) {
-                Ok(resolved) => targeting = resolved,
-                Err(_) => compile = false,
+            // One flag builds at most MAX_FLAG_RESOLVED_BYTES (its tree is
+            // in memory at once), and what it builds is taken from the
+            // configuration's shared budget (which bounds the total work).
+            let flag_cap = (*budget).min(MAX_FLAG_RESOLVED_BYTES);
+            let mut flag_budget = flag_cap;
+            let result =
+                Self::resolve_refs(&targeting, evaluators, &mut visited, 0, 0, &mut flag_budget);
+            *budget -= flag_cap - flag_budget;
+            let message = match result {
+                Ok(resolved) => {
+                    targeting = resolved;
+                    None
+                }
+                Err(ResolveError::Unresolved(_)) => {
+                    compile = false;
+                    None
+                }
+                Err(ResolveError::TooDeep) => Some(format!(
+                    "resolved targeting nests deeper than the maximum of {} levels",
+                    MAX_RESOLVED_DEPTH
+                )),
+                Err(ResolveError::OverBudget) if flag_cap == MAX_FLAG_RESOLVED_BYTES => {
+                    Some(format!(
+                        "resolving $refs builds more than {} KB for this flag; \
+                         check for evaluators referenced many times over",
+                        MAX_FLAG_RESOLVED_BYTES / 1024
+                    ))
+                }
+                Err(ResolveError::OverBudget) => Some(format!(
+                    "resolving $refs builds more than {}x the configuration's size \
+                     (at most {} MB) across its flags; check for evaluators referenced \
+                     many times over",
+                    MAX_REF_EXPANSION,
+                    MAX_RESOLVED_BYTES / (1024 * 1024)
+                )),
+            };
+            if let Some(message) = message {
+                compile = false;
+                flag.resolve_error =
+                    Some(format!("Failed to resolve targeting: {}", message).into());
             }
         }
 
@@ -363,7 +421,18 @@ impl ParsingResult {
 
     /// Parse an already-parsed flagd configuration document. Each flag is moved
     /// out of the document instead of cloned.
-    pub fn from_value(mut config: serde_json::Value) -> Result<Self, String> {
+    pub fn from_value(config: serde_json::Value) -> Result<Self, String> {
+        // The `$ref` budget is relative to the size of the configuration text.
+        let len = serde_json::to_string(&config).map_or(0, |text| text.len());
+        Self::from_value_with_budget(config, resolve_budget(len))
+    }
+
+    /// [`Self::from_value`] with a `$ref` resolution budget (see
+    /// [`resolve_budget`]) shared by all flags.
+    fn from_value_with_budget(
+        mut config: serde_json::Value,
+        mut budget: usize,
+    ) -> Result<Self, String> {
         let evaluators =
             if let Some(eval_obj) = config.get("$evaluators").and_then(|v| v.as_object()) {
                 eval_obj
@@ -403,7 +472,7 @@ impl ParsingResult {
         for (flag_name, flag_value) in flag_entries {
             let flag: FeatureFlag = serde_json::from_value(flag_value)
                 .map_err(|e| format!("Failed to parse flag '{}': {}", flag_name, e))?;
-            let flag = Self::prepare_flag(&flag_name, flag, &evaluators)?;
+            let flag = Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget)?;
             flags.insert(flag_name, flag);
         }
 
@@ -439,47 +508,85 @@ impl ParsingResult {
     /// * `value` - The JSON value to process (typically a targeting rule)
     /// * `evaluators` - Map of evaluator names to their definitions
     /// * `visited` - Set of evaluator names already being resolved (for circular reference detection)
+    /// * `depth` - Number of `$ref` hops taken, bounded by [`MAX_REF_DEPTH`]
+    /// * `level` - Structural nesting of `value` in the resolved rule (objects
+    ///   and arrays entered), bounded by [`MAX_RESOLVED_DEPTH`]: checked here,
+    ///   before the deep tree is built, compiled or evaluated (#297)
+    /// * `budget` - What this flag may still build, in bytes of resolved
+    ///   JSON (estimated; see [`resolve_budget`] and
+    ///   [`MAX_FLAG_RESOLVED_BYTES`])
     ///
     /// # Returns
     /// * `Ok(Value)` - The JSON value with all $refs resolved
-    /// * `Err(String)` - Error if a $ref points to a non-existent evaluator or circular reference detected
+    /// * `Err(ResolveError)` - A $ref is unknown, circular or too many hops
+    ///   away, or the resolved rule would pass a resource limit
     fn resolve_refs(
         value: &serde_json::Value,
         evaluators: &HashMap<String, serde_json::Value>,
         visited: &mut std::collections::HashSet<String>,
         depth: usize,
-    ) -> Result<serde_json::Value, String> {
+        level: usize,
+        budget: &mut usize,
+    ) -> Result<serde_json::Value, ResolveError> {
         use serde_json::{Map, Value};
 
+        if matches!(value, Value::Object(_) | Value::Array(_)) && level >= MAX_RESOLVED_DEPTH {
+            return Err(ResolveError::TooDeep);
+        }
+
         if depth > MAX_REF_DEPTH {
-            return Err(format!(
+            return Err(ResolveError::Unresolved(format!(
                 "$ref resolution depth limit of {} exceeded; check for excessively deep evaluator chains",
                 MAX_REF_DEPTH
-            ));
+            )));
+        }
+
+        // What `$ref`s copy out of evaluators (depth > 0) is charged its
+        // estimated size; the flag's own rule is not, so a flag without `$ref`s
+        // never fails on the budget. A `{"$ref"}` costs nothing itself: the
+        // evaluator it resolves to is charged instead.
+        let is_ref = matches!(value, Value::Object(obj)
+            if obj.len() == 1 && matches!(obj.get("$ref"), Some(Value::String(_))));
+        if depth > 0 && !is_ref {
+            let cost = match value {
+                Value::String(text) => text.len() + 2,
+                Value::Object(obj) => 2 + obj.keys().map(|k| k.len() + 4).sum::<usize>(),
+                _ => 2,
+            };
+            *budget = budget.checked_sub(cost).ok_or(ResolveError::OverBudget)?;
         }
 
         match value {
             Value::Object(obj) => {
                 // Check if this is a $ref object
-                if obj.len() == 1 && obj.contains_key("$ref") {
+                if is_ref {
                     if let Some(Value::String(ref_name)) = obj.get("$ref") {
                         // Check for circular references
                         if visited.contains(ref_name) {
-                            return Err(format!(
+                            return Err(ResolveError::Unresolved(format!(
                                 "Circular reference detected in evaluator: {}",
                                 ref_name
-                            ));
+                            )));
                         }
 
                         // Look up the evaluator
                         let evaluator = evaluators.get(ref_name).ok_or_else(|| {
-                            format!("Evaluator '{}' not found in $evaluators", ref_name)
+                            ResolveError::Unresolved(format!(
+                                "Evaluator '{}' not found in $evaluators",
+                                ref_name
+                            ))
                         })?;
 
                         // Add to visited set and recurse
                         visited.insert(ref_name.clone());
-                        let resolved =
-                            Self::resolve_refs(evaluator, evaluators, visited, depth + 1)?;
+                        let resolved = Self::resolve_refs(
+                            evaluator,
+                            evaluators,
+                            visited,
+                            depth + 1,
+                            level,
+                            budget,
+                        )?;
                         visited.remove(ref_name);
 
                         return Ok(resolved);
@@ -487,21 +594,28 @@ impl ParsingResult {
                 }
 
                 // Not a $ref, recursively resolve any nested $refs without incrementing depth.
-                // depth only counts $ref hops, not structural JSON traversal.
+                // depth only counts $ref hops; level counts the structural nesting.
                 let mut resolved_obj = Map::new();
                 for (key, val) in obj {
                     resolved_obj.insert(
                         key.clone(),
-                        Self::resolve_refs(val, evaluators, visited, depth)?,
+                        Self::resolve_refs(val, evaluators, visited, depth, level + 1, budget)?,
                     );
                 }
                 Ok(Value::Object(resolved_obj))
             }
             Value::Array(arr) => {
                 // Recursively resolve $refs in array elements without incrementing depth.
-                let mut resolved_arr = Vec::new();
+                let mut resolved_arr = Vec::with_capacity(arr.len());
                 for item in arr {
-                    resolved_arr.push(Self::resolve_refs(item, evaluators, visited, depth)?);
+                    resolved_arr.push(Self::resolve_refs(
+                        item,
+                        evaluators,
+                        visited,
+                        depth,
+                        level + 1,
+                        budget,
+                    )?);
                 }
                 Ok(Value::Array(resolved_arr))
             }
@@ -509,6 +623,18 @@ impl ParsingResult {
             _ => Ok(value.clone()),
         }
     }
+}
+
+/// Why [`ParsingResult::resolve_refs`] did not resolve a rule.
+enum ResolveError {
+    /// A `$ref` is unknown, circular or too many hops away: the rule keeps
+    /// it, and evaluating it is a PARSE_ERROR (as in flagd).
+    Unresolved(#[allow(dead_code)] String),
+    /// The resolved rule nests deeper than [`MAX_RESOLVED_DEPTH`].
+    TooDeep,
+    /// Resolving spent the budget it was given (the flag's own cap or what
+    /// is left of the configuration's): the caller says which.
+    OverBudget,
 }
 
 #[cfg(test)]
@@ -559,6 +685,156 @@ mod streaming_parse_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A config whose flag `f` resolves, through `$ref` hops of at most 20
+    /// levels each (within every per-text limit), to a rule of exactly
+    /// `levels` nested objects (`{"!": ...}`; #297).
+    fn resolved_depth_config(levels: usize) -> String {
+        // Root `{"!": {"$ref": "e0"}}` (1 level) + evaluators + leaf `{"var": "x"}`.
+        let nest =
+            |n: usize, leaf: String| format!("{}{}{}", r#"{"!":"#.repeat(n), leaf, "}".repeat(n));
+        let mut rest = levels - 2;
+        let mut evaluators = Vec::new();
+        while rest > 0 {
+            let n = rest.min(20);
+            rest -= n;
+            let h = evaluators.len();
+            let leaf = if rest > 0 {
+                format!(r#"{{"$ref":"e{}"}}"#, h + 1)
+            } else {
+                r#"{"var":"x"}"#.to_string()
+            };
+            evaluators.push(format!(r#""e{}":{}"#, h, nest(n, leaf)));
+        }
+        format!(
+            r#"{{"$evaluators":{{{}}},"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"!":{{"$ref":"e0"}}}}}}}}}}"#,
+            evaluators.join(",")
+        )
+    }
+
+    #[test]
+    fn test_resolved_depth_limit() {
+        // Resolving and compiling recurse per level: debug frames need more
+        // than a test thread's default stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                // At the limit the rule resolves.
+                let at = ParsingResult::parse(&resolved_depth_config(MAX_RESOLVED_DEPTH)).unwrap();
+                let f = &at.flags["f"];
+                assert!(!f.targeting.as_ref().unwrap().get().contains("$ref"));
+                assert!(f.resolve_error.is_none());
+                // A shallower rule through the same chain resolves and compiles.
+                let ok = ParsingResult::parse(&resolved_depth_config(200)).unwrap();
+                assert!(ok.flags["f"].compiled_targeting.is_some());
+
+                // Over it, resolution stops: the source rule is kept unresolved
+                // and uncompiled, with the limit as the reason.
+                let over =
+                    ParsingResult::parse(&resolved_depth_config(MAX_RESOLVED_DEPTH + 1)).unwrap();
+                let f = &over.flags["f"];
+                assert!(f.compiled_targeting.is_none());
+                assert!(f.targeting.as_ref().unwrap().get().contains("$ref"));
+                let reason = f.resolve_error.as_deref().unwrap();
+                assert!(
+                    reason.contains("deeper than the maximum of 256 levels"),
+                    "{reason}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A configuration whose flag `f` refers to an evaluator chain that
+    /// refers to the next evaluator twice per hop (2^63 leaves), with flags
+    /// `a` and `g` (3 hops, before and after `f`), `z` (no `$ref`, after `f`),
+    /// and `pad` bytes of padding in `z`'s variant.
+    fn fan_out_config(pad: usize) -> String {
+        let hops = 64;
+        let evaluators: Vec<String> = (0..hops)
+            .map(|h| {
+                if h + 1 < hops {
+                    format!(
+                        r#""e{h}":{{"and":[{{"$ref":"e{n}"}},{{"$ref":"e{n}"}}]}}"#,
+                        n = h + 1
+                    )
+                } else {
+                    format!(r#""e{h}":{{"var":"x"}}"#)
+                }
+            })
+            .collect();
+        let flag = |name: &str, targeting: &str| {
+            format!(
+                r#""{name}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{targeting}}}"#
+            )
+        };
+        let short = format!(r#"{{"$ref":"e{}"}}"#, hops - 3);
+        format!(
+            r#"{{"$evaluators":{{{}}},"flags":{{{},{},{},{},"z":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":"{}"}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}}}}}"#,
+            evaluators.join(","),
+            flag("a", &short),
+            flag("f", r#"{"$ref":"e0"}"#),
+            flag("g", &short),
+            flag("y", r#"{"if":[true,"on","off"]}"#),
+            "p".repeat(pad)
+        )
+    }
+
+    /// Fan-out in a small configuration: the shared budget (16x its size)
+    /// stops it in milliseconds and `f` keeps the reason. `a` (resolved
+    /// first) is fine; `g` (resolved after `f` spent the budget) fails
+    /// because it has `$ref`s; `y` and `z` have none and are not charged.
+    #[test]
+    fn test_resolve_budget_stops_fan_out() {
+        let config = fan_out_config(0);
+        let start = std::time::Instant::now();
+        let parsed = ParsingResult::parse(&config).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let reason = parsed.flags["f"].resolve_error.as_deref().unwrap();
+        assert!(reason.contains("16x the configuration's size"), "{reason}");
+        assert!(parsed.flags["f"].compiled_targeting.is_none());
+        let g = parsed.flags["g"].resolve_error.as_deref().unwrap();
+        assert!(g.contains("16x the configuration's size"), "{g}");
+        for name in ["a", "y", "z"] {
+            assert!(parsed.flags[name].resolve_error.is_none(), "{name}");
+            assert!(parsed.flags[name].compiled_targeting.is_some(), "{name}");
+        }
+        // The budget is relative to the configuration's size.
+        assert_eq!(
+            resolve_budget(config.len()),
+            config.len() * crate::limits::MAX_REF_EXPANSION
+        );
+    }
+
+    /// Fan-out in a configuration whose budget is over 1 MiB: `f` stops at
+    /// its own cap (`MAX_FLAG_RESOLVED_BYTES`), and `g`, resolved after it,
+    /// still resolves from what is left of the shared budget.
+    #[test]
+    fn test_flag_resolve_cap_stops_fan_out() {
+        let config = fan_out_config(128 * 1024);
+        assert!(resolve_budget(config.len()) > 2 * MAX_FLAG_RESOLVED_BYTES);
+        let start = std::time::Instant::now();
+        let parsed = ParsingResult::parse(&config).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let reason = parsed.flags["f"].resolve_error.as_deref().unwrap();
+        assert!(reason.contains("1024 KB for this flag"), "{reason}");
+        for name in ["a", "g", "y", "z"] {
+            assert!(parsed.flags[name].resolve_error.is_none(), "{name}");
+            assert!(parsed.flags[name].compiled_targeting.is_some(), "{name}");
+        }
+    }
+
+    /// `resolveError` in a configuration does not set the flag's reason.
+    #[test]
+    fn test_resolve_error_not_read_from_config() {
+        let parsed = ParsingResult::parse(
+            r#"{"flags":{"f":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true},"resolveError":"x","targeting":{"if":[true,"on",null]}}}}"#,
+        )
+        .unwrap();
+        assert!(parsed.flags["f"].resolve_error.is_none());
+        assert!(parsed.flags["f"].compiled_targeting.is_some());
+    }
 
     #[test]
     fn test_basic_flag_parsing() {
@@ -822,6 +1098,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
             compiled_targeting: None,
+            resolve_error: None,
             metadata: HashMap::new(),
         };
 
@@ -839,6 +1116,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            resolve_error: None,
             metadata: HashMap::new(),
         };
 
@@ -890,6 +1168,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            resolve_error: None,
             metadata: HashMap::new(),
         };
 
@@ -900,6 +1179,7 @@ mod tests {
             variants: HashMap::new(),
             targeting: None,
             compiled_targeting: None,
+            resolve_error: None,
             metadata: HashMap::new(),
         };
 
@@ -919,6 +1199,7 @@ mod tests {
             variants,
             targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
             compiled_targeting: None,
+            resolve_error: None,
             metadata: HashMap::new(),
         };
 

@@ -110,3 +110,16 @@ func (e *FlagEvaluator) SpawnFromImage(n int) (func(), error) {
 	}
 	return closeAll, nil
 }
+
+// MaxInstanceMemoryBytes is the largest linear memory of the idle pool
+// instances (test helper: bounded memory after a load).
+func (e *FlagEvaluator) MaxInstanceMemoryBytes() uint32 {
+	var max uint32
+	for _, inst := range e.pool.takeIdle() {
+		if size := inst.module.Memory().Size(); size > max {
+			max = size
+		}
+		e.pool.put(inst)
+	}
+	return max
+}
