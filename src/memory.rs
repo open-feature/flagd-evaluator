@@ -119,7 +119,11 @@ pub fn unpack_ptr_len(packed: u64) -> (*const u8, u32) {
 /// For empty strings, this allocates 1 byte to ensure a non-null pointer,
 /// allowing callers to distinguish empty strings from allocation failures.
 pub fn string_to_memory(s: &str) -> u64 {
-    let bytes = s.as_bytes();
+    bytes_to_memory(s.as_bytes())
+}
+
+/// [`string_to_memory`] for bytes.
+fn bytes_to_memory(bytes: &[u8]) -> u64 {
     let len = bytes.len() as u32;
 
     // For empty strings, allocate 1 byte to ensure non-null pointer
@@ -140,6 +144,47 @@ pub fn string_to_memory(s: &str) -> u64 {
     }
 
     pack_ptr_len(ptr, len)
+}
+
+/// Serializes `value` as JSON into memory the host takes over, and returns
+/// it packed as [`string_to_memory`] does (the host frees it with `dealloc`
+/// and the length).
+///
+/// The text is written once, into a buffer of its exact size: a first pass
+/// counts the bytes. Serializing into a growing `String` and then copying it
+/// out (as [`string_to_memory`] does) holds up to three times the text at
+/// once, and for a large configuration's response that was the load's
+/// high-water mark (#309).
+pub fn json_to_memory<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64, serde_json::Error> {
+    /// Counts the bytes written to it.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(count.0).is_err() {
+        // Out of memory: 0, as `string_to_memory` returns when `alloc` fails.
+        return Ok(0);
+    }
+    serde_json::to_writer(&mut buf, value)?;
+    if buf.is_empty() || buf.len() != buf.capacity() {
+        // Not the buffer `dealloc(ptr, len)` frees: hand over a copy.
+        return Ok(bytes_to_memory(&buf));
+    }
+    let len = buf.len() as u32;
+    // The host owns the buffer from here: `dealloc(ptr, len)` frees it with
+    // the layout it was allocated with (`len` bytes, alignment 1, as `alloc`).
+    let mut buf = std::mem::ManuallyDrop::new(buf);
+    Ok(pack_ptr_len(buf.as_mut_ptr(), len))
 }
 
 /// Borrows a UTF-8 string from WASM memory without copying it.
@@ -194,6 +239,17 @@ mod tests {
     fn test_dealloc_null() {
         // Should not panic
         wasm_dealloc(std::ptr::null_mut(), 100);
+    }
+
+    #[test]
+    fn json_to_memory_hands_over_the_exact_text_length() {
+        // Native pointers don't fit the packed u32 (see below): the length is
+        // what can be checked here; the WASM wrappers' tests read the text.
+        let value = serde_json::json!({"a": [1, "two"], "b": null});
+        let packed = json_to_memory(&value).unwrap();
+        assert_ne!(packed, 0);
+        let len = (packed & 0xFFFF_FFFF) as usize;
+        assert_eq!(len, serde_json::to_string(&value).unwrap().len());
     }
 
     #[test]

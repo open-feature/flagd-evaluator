@@ -103,6 +103,7 @@ mod wasm_evaluator {
     }
 }
 
+pub mod alloc_stats;
 pub mod binary_result;
 pub mod compile_cache;
 pub mod evaluator;
@@ -136,7 +137,7 @@ pub fn get_current_time() -> u64 {
 pub mod limits;
 
 pub use evaluator::{FlagEvaluator, ValidationMode};
-use memory::{pack_ptr_len, string_to_memory, wasm_alloc, wasm_dealloc};
+use memory::{json_to_memory, pack_ptr_len, string_to_memory, wasm_alloc, wasm_dealloc};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
@@ -231,15 +232,66 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// - The caller will free the returned memory using `dealloc`
 #[no_mangle]
 pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
-    let response = update_state_internal(config_ptr, config_len);
-    string_to_memory(&response)
+    alloc_stats::phase("entry");
+    let packed = update_state_to(ToMemory, config_ptr, config_len);
+    alloc_stats::phase("export");
+    packed
 }
 
-/// Internal implementation of update_state.
+/// Where an export's JSON goes: into memory the host takes over
+/// ([`ToMemory`], the exports) or a `String` (`ToText`, the tests).
+trait JsonSink {
+    type Out;
+    /// `value` as JSON.
+    fn json<T: serde::Serialize + ?Sized>(&self, value: &T)
+        -> Result<Self::Out, serde_json::Error>;
+    /// JSON text as is.
+    fn text(&self, text: &str) -> Self::Out;
+}
+
+/// Into host memory: the packed pointer and length.
+struct ToMemory;
+
+impl JsonSink for ToMemory {
+    type Out = u64;
+    fn json<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<u64, serde_json::Error> {
+        json_to_memory(value)
+    }
+    fn text(&self, text: &str) -> u64 {
+        string_to_memory(text)
+    }
+}
+
+/// Into a `String` (tests).
+#[cfg(test)]
+struct ToText;
+
+#[cfg(test)]
+impl JsonSink for ToText {
+    type Out = String;
+    fn json<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<String, serde_json::Error> {
+        serde_json::to_string(value)
+    }
+    fn text(&self, text: &str) -> String {
+        text.to_string()
+    }
+}
+
+/// [`update_state`] as text (tests).
+#[cfg(test)]
 fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
+    update_state_to(ToText, config_ptr, config_len)
+}
+
+/// Internal implementation of update_state, writing its JSON to `sink`.
+///
+/// The new state is stored before the response is written. Should writing
+/// it fail, the result is a rejection while the new state serves: as before
+/// #309, and not reachable with these types (string keys, finite numbers).
+fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32) -> S::Out {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return rejected_json(error);
+        return sink.text(&rejected_json(error));
     }
 
     // Borrowed, not copied: a copy would add the configuration's size to the
@@ -251,13 +303,26 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
     // owned `Box<RawValue>`), and the response is built before returning.
     let config_str = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
-        Err(e) => return rejected_json(format!("Failed to read configuration: {}", e)),
+        Err(e) => {
+            return sink.text(&rejected_json(format!(
+                "Failed to read configuration: {}",
+                e
+            )))
+        }
     };
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        serde_json::to_string(&eval.update_state_json_or_yaml(config_str))
-            .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e)))
+        let written = match eval.load_json_or_yaml(config_str) {
+            Ok(response) => sink.json(&response),
+            Err(rejected) => sink.json(&rejected),
+        };
+        written.unwrap_or_else(|e| {
+            sink.text(&rejected_json(format!(
+                "Failed to serialize response: {}",
+                e
+            )))
+        })
     })
 }
 
@@ -386,10 +451,12 @@ pub extern "C" fn binary_result_message() -> u64 {
 /// the JSON text. The caller must free it with `dealloc`.
 #[no_mangle]
 pub extern "C" fn variant_table() -> u64 {
-    let json = wasm_evaluator::with_evaluator(|eval| {
-        serde_json::to_string(&eval.variant_table()).unwrap_or_else(|_| "[]".to_string())
+    alloc_stats::phase("vt_entry");
+    let packed = wasm_evaluator::with_evaluator(|eval| {
+        json_to_memory(&eval.variant_table_json()).unwrap_or_else(|_| string_to_memory("[]"))
     });
-    string_to_memory(&json)
+    alloc_stats::phase("vt_export");
+    packed
 }
 
 // ============================================================================
@@ -406,23 +473,34 @@ pub extern "C" fn variant_table() -> u64 {
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
-    string_to_memory(&prepare_flags_internal(config_ptr, config_len))
+    alloc_stats::phase("entry");
+    let packed = prepare_flags_to(ToMemory, config_ptr, config_len);
+    alloc_stats::phase("export");
+    packed
 }
 
-/// Internal implementation of prepare_flags.
+/// [`prepare_flags`] as text (tests).
+#[cfg(test)]
 fn prepare_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
+    prepare_flags_to(ToText, config_ptr, config_len)
+}
+
+/// Internal implementation of prepare_flags, writing its JSON to `sink`.
+fn prepare_flags_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32) -> S::Out {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return rejected_json(error);
+        return sink.text(&rejected_json(error));
     }
     // SAFETY: The caller guarantees valid memory regions
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-            serde_json::to_string(&compile_cache::prepare_flags(config, mode))
-                .unwrap_or_else(|e| rejected_json(e.to_string()))
+            let response = compile_cache::prepare_flags(config, mode);
+            alloc_stats::phase("prep_payloads");
+            sink.json(&response)
+                .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string())))
         }
-        Err(e) => rejected_json(e),
+        Err(e) => sink.text(&rejected_json(e)),
     }
 }
 
@@ -682,6 +760,46 @@ pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn cache_len() -> u32 {
     compile_cache::cache_len() as u32
+}
+
+/// The allocation statistics since the last [`alloc_stats_reset`] as JSON
+/// (see [`alloc_stats::snapshot_json`]). Only in a build with the
+/// `alloc-stats` feature (footprint harness, #309); the caller frees the
+/// result with `dealloc`.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+pub extern "C" fn alloc_stats() -> u64 {
+    string_to_memory(&alloc_stats::snapshot_json())
+}
+
+/// Clears the recorded phases; the peak restarts at the live bytes.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+pub extern "C" fn alloc_stats_reset() {
+    alloc_stats::reset()
+}
+
+/// The retained bytes of `config` by component as a JSON object (see
+/// [`evaluator::footprint_breakdown`]). Leaves this instance's state alone.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes.
+#[cfg(feature = "alloc-stats")]
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn footprint_breakdown(config_ptr: *const u8, config_len: u32) -> u64 {
+    // SAFETY: the caller guarantees `config_len` readable bytes at `config_ptr`.
+    let json = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => {
+            let parts: Vec<String> = evaluator::footprint_breakdown(config)
+                .iter()
+                .map(|(name, bytes)| format!(r#""{name}":{bytes}"#))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Err(e) => serde_json::json!({ "error": e }).to_string(),
+    };
+    string_to_memory(&json)
 }
 
 /// Reads an evaluation context (JSON text) from a WASM memory pointer,

@@ -590,6 +590,35 @@ func BenchmarkS5_UpdateState_1Changed(b *testing.B) {
 	}
 }
 
+// S6: Update state with 10k flags (the #309 footprint configs), per mode:
+// "mixed" repeats rules, "distinct" has no two rules alike.
+func BenchmarkS6_UpdateState_10kFlags(b *testing.B) {
+	configs := []struct{ name, config string }{
+		{"mixed", footprintConfig(10000)},
+		{"distinct", footprintConfigDistinct(10000, 0)},
+	}
+	for _, mode := range []struct {
+		name  string
+		cache bool
+	}{{"stateful", false}, {"cache", true}} {
+		for _, c := range configs {
+			b.Run(mode.name+"/"+c.name, func(b *testing.B) {
+				e, err := NewFlagEvaluator(WithPermissiveValidation(), WithCompileCache(mode.cache))
+				if err != nil {
+					b.Fatalf("failed to create evaluator: %v", err)
+				}
+				b.Cleanup(func() { e.Close() })
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if res := e.UpdateState(c.config); !res.Success {
+						b.Fatalf("update failed: %s", res.Error)
+					}
+				}
+			})
+		}
+	}
+}
+
 // ====================================================================
 // C1-C6: Concurrency Benchmarks
 // ====================================================================

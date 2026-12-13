@@ -340,6 +340,7 @@ fn validate_flag_by_flag(json_str: &str) -> Result<(), Option<Vec<ValidationErro
     use std::collections::BTreeMap;
 
     get_compiled_schema().map_err(|_| None)?;
+    crate::alloc_stats::phase("schema");
     if !json_str.trim_start().starts_with('{') {
         return Err(None);
     }
