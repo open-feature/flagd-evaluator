@@ -216,3 +216,60 @@ func TestCompileCacheLimitBoundsEachInstance(t *testing.T) {
 		}
 	}
 }
+
+// TestCompileCacheOversizedLoaderIsRetired: a prepare_flags loader leaves
+// nothing in its memory, so one grown past a fresh instance's recycle limit
+// is retired instead of joining the pool (#277), after UpdateState and after
+// a large PrepareFlags; a small one still joins it.
+func TestCompileCacheOversizedLoaderIsRetired(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(4), WithCompileCache(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	setup := e.ImageFootprint().Pages
+	limit := recycleFactor*setup + validationAllowance/wasmPageSize
+	checkPool := func(step string) {
+		t.Helper()
+		for _, fp := range e.IdleFootprints() {
+			if fp.Pages > limit {
+				t.Errorf("%s: a pool instance has %d pages, above a fresh instance's limit of %d", step, fp.Pages, limit)
+			}
+		}
+	}
+
+	// Small: the loader stays within the limit and joins the pool.
+	retired := e.retired.Load()
+	if r := e.UpdateState(footprintConfig(20)); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if got := e.retired.Load(); got != retired {
+		t.Errorf("small configuration: %d instances retired, want 0", got-retired)
+	}
+	if n := len(e.IdleFootprints()); n != 2 {
+		t.Errorf("small configuration: %d idle instances, want 2 (the loader joined)", n)
+	}
+
+	// Large: the loader outgrows the limit and is retired.
+	retired = e.retired.Load()
+	if r := e.UpdateState(footprintConfig(3000)); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if ref := e.RecyclePages(); ref <= limit {
+		t.Fatalf("the loader needed %d pages, not more than the limit of %d: the test proves nothing", ref, limit)
+	}
+	if got := e.retired.Load(); got != retired+1 {
+		t.Errorf("UpdateState: %d instances retired, want 1 (the loader)", got-retired)
+	}
+	checkPool("UpdateState")
+
+	// A large PrepareFlags runs on a loader of its own as well.
+	retired = e.retired.Load()
+	if _, err := e.PrepareFlags(footprintConfig(3000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.retired.Load(); got != retired+1 {
+		t.Errorf("PrepareFlags: %d instances retired, want 1 (the loader)", got-retired)
+	}
+	checkPool("PrepareFlags")
+}
