@@ -166,7 +166,8 @@ fn test_circular_ref_still_rejected() {
 /// The configuration from #297: 64 evaluators `e0..e63`, each wrapping the
 /// next in `depth` nested `!`, the last wrapping `{"var": "x"}`. Every text
 /// is within the limits, but `f` resolves to a rule `64 * depth * 2` levels
-/// deep. `plain` is a sibling flag that must keep working.
+/// deep. `plain` is a sibling flag that must keep working. (`depth` stays
+/// small per evaluator: the schema bounds rule nesting per text, #303.)
 fn ref_chain_config(hops: usize, depth: usize) -> String {
     let mut evaluators = Vec::with_capacity(hops);
     for h in 0..hops {
@@ -181,64 +182,106 @@ fn ref_chain_config(hops: usize, depth: usize) -> String {
             "]}".repeat(depth)
         ));
     }
-    format!(
-        r#"{{"$evaluators":{{{}}},"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"$ref":"e0"}},"on","off"]}}}},"plain":{{"state":"ENABLED","defaultVariant":"off","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}}}}}"#,
-        evaluators.join(",")
+    with_plain_flag(
+        &evaluators.join(","),
+        r#"{"if":[{"$ref":"e0"},"on","off"]}"#,
     )
 }
 
-/// Runs `f` on a thread with a large stack: unoptimized frames of the
-/// rules within the limit need more than a test thread's default.
-fn with_big_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap();
+/// A configuration with `evaluators` (the inside of `$evaluators`), flag `f`
+/// with `targeting` and a sibling flag `plain` that uses no `$ref`.
+fn with_plain_flag(evaluators: &str, targeting: &str) -> String {
+    format!(
+        r#"{{"$evaluators":{{{evaluators}}},"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{targeting}}},"plain":{{"state":"ENABLED","defaultVariant":"off","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}}}}}"#
+    )
+}
+
+/// Asserts that `config` loads in both validation modes, that `f` is a
+/// PARSE_ERROR whose message contains `reason`, and that `plain` evaluates.
+fn assert_only_f_fails(config: &str, reason: &str) {
+    for mode in [ValidationMode::Strict, ValidationMode::Permissive] {
+        let mut evaluator = FlagEvaluator::new(mode);
+        let response = evaluator.update_state(config);
+        assert!(response.success, "{mode:?}: {:?}", response.error);
+
+        let ctx = serde_json::json!({"x": true});
+        let f = evaluator.evaluate_bool("f", ctx.clone());
+        assert_eq!(f.error_code, Some(ErrorCode::ParseError), "{mode:?}");
+        let message = f.error_message.unwrap_or_default();
+        assert!(message.contains(reason), "{mode:?}: {message}");
+        let plain = evaluator.evaluate_bool("plain", ctx);
+        assert_eq!(plain.error_code, None, "{mode:?}");
+        assert_eq!(plain.value, serde_json::json!(true));
+    }
 }
 
 /// A `$ref` chain within every per-text limit that resolves deeper than
-/// `MAX_RESOLVED_DEPTH` fails only its flag (PARSE_ERROR), in both validation
-/// modes; the rest of the configuration loads and evaluates.
+/// `MAX_RESOLVED_DEPTH` fails only its flag, with the limit as its
+/// PARSE_ERROR message, in both validation modes. On the default test stack:
+/// resolution stops at the limit (without it, the 1,280- and 1,408-level
+/// rules are resolved, printed and compiled, which overflows it).
 #[test]
 fn test_ref_chain_resolving_too_deep_fails_only_its_flag() {
-    with_big_stack(|| {
-        for depth in [50, 60] {
-            let config = ref_chain_config(64, depth);
-            assert!(limits::check_json_depth(&config).is_ok());
-            for mode in [ValidationMode::Strict, ValidationMode::Permissive] {
-                let mut evaluator = FlagEvaluator::new(mode);
-                let response = evaluator.update_state(&config);
-                assert!(response.success, "{depth} {mode:?}: {:?}", response.error);
+    for depth in [10, 11] {
+        let config = ref_chain_config(64, depth);
+        assert!(limits::check_json_depth(&config).is_ok());
+        assert_only_f_fails(
+            &config,
+            &format!(
+                "deeper than the maximum of {} levels",
+                limits::MAX_RESOLVED_DEPTH
+            ),
+        );
+    }
+}
 
-                let ctx = serde_json::json!({"x": true});
-                let f = evaluator.evaluate_bool("f", ctx.clone());
-                assert_eq!(
-                    f.error_code,
-                    Some(ErrorCode::ParseError),
-                    "{depth} {mode:?}"
-                );
-                let plain = evaluator.evaluate_bool("plain", ctx);
-                assert_eq!(plain.error_code, None, "{depth} {mode:?}");
-                assert_eq!(plain.value, serde_json::json!(true));
+/// An evaluator that refers to the next one twice doubles the resolved rule
+/// at every hop, at a depth well within `MAX_RESOLVED_DEPTH`: the resolution
+/// budget stops it quickly, and only its flag fails.
+#[test]
+fn test_ref_fan_out_fails_only_its_flag() {
+    let hops = 64;
+    let evaluators: Vec<String> = (0..hops)
+        .map(|h| {
+            if h + 1 < hops {
+                format!(
+                    r#""e{h}":{{"and":[{{"$ref":"e{n}"}},{{"$ref":"e{n}"}}]}}"#,
+                    n = h + 1
+                )
+            } else {
+                format!(r#""e{h}":{{"var":"x"}}"#)
             }
-        }
-    });
+        })
+        .collect();
+    let config = with_plain_flag(
+        &evaluators.join(","),
+        r#"{"if":[{"$ref":"e0"},"on","off"]}"#,
+    );
+    let start = std::time::Instant::now();
+    assert_only_f_fails(&config, "resolving $refs builds more than");
+    // 2^63 nodes unbounded; the budget is 16x a ~2.6 KB configuration.
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
 
 /// The same chain resolving within `MAX_RESOLVED_DEPTH` still evaluates.
 #[test]
 fn test_ref_chain_within_resolved_depth_evaluates() {
-    with_big_stack(|| {
-        // 64 hops x 1 `{"!": [...]}` = 128 levels + the flag's `if`.
-        let config = ref_chain_config(64, 1);
-        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        let response = evaluator.update_state(&config);
-        assert!(response.success, "{:?}", response.error);
-        // 64 negations: `!!x` an even number of times is `x`.
-        let f = evaluator.evaluate_bool("f", serde_json::json!({"x": true}));
-        assert_eq!(f.error_code, None, "{:?}", f.error_message);
-        assert_eq!(f.value, serde_json::json!(true));
-    });
+    // Unoptimized frames of a rule this deep need more than a test
+    // thread's default stack.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            // 64 hops x 1 `{"!": [...]}` = 128 levels + the flag's `if`.
+            let config = ref_chain_config(64, 1);
+            let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+            let response = evaluator.update_state(&config);
+            assert!(response.success, "{:?}", response.error);
+            // 64 negations: `!!x` an even number of times is `x`.
+            let f = evaluator.evaluate_bool("f", serde_json::json!({"x": true}));
+            assert_eq!(f.error_code, None, "{:?}", f.error_message);
+            assert_eq!(f.value, serde_json::json!(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Core
 
-- A targeting rule whose `$ref`s resolve deeper than `MAX_RESOLVED_DEPTH` (512 levels) fails only its flag (`PARSE_ERROR` at evaluation, in both validation modes). Such a `$ref` chain was within every other limit but overflowed the WASM stack in `update_state` / `prepare_flags`, failing the whole load (#297). Behaviour change: rules resolving past 512 levels used to load when they fit on the stack; they now fail per flag (datalogic already refused to compile rules past 256 rule levels).
+- `$ref` resolution is bounded by depth and size, so a configuration within every other limit can no longer trap the WASM stack or exhaust memory (#297). A rule that resolves deeper than `MAX_RESOLVED_DEPTH` (256 levels), or whose `$ref`s copy more than 1 MiB out of `$evaluators` (fan-out: an evaluator referring to the next one twice), fails only its flag; all flags together may copy at most 16× the configuration's size (at most 100 MB). Such a flag is a `PARSE_ERROR` at evaluation, with the limit as the message, in both validation and both evaluation modes. Before, a deep chain overflowed the stack in `update_state` / `prepare_flags`, failing the whole load, and fan-out ran out of memory.
+- Behaviour change: rules resolving to 257–512 levels used to work in stateful mode when they compiled, but already failed in compile-cache mode (datavalue's 256-level parse cap); both modes now refuse them. Flags resolved after the budget is spent fail too if they have `$ref`s (flags are resolved in key order).
+- `FeatureFlag` has a new field, `resolve_error`, and compile-cache payloads carry it as `resolveError` (only for such flags; other payloads and hashes are unchanged).
 
 ### .NET (breaking)
 

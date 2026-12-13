@@ -80,7 +80,11 @@ pub fn flag_hash(flag: &FeatureFlag) -> u64 {
         serde_json::to_value(&flag.metadata).unwrap_or(Value::Null),
     ))
     .unwrap_or_default();
-    fnv1a64(canonical.as_bytes())
+    match &flag.resolve_error {
+        // Appended only when set, so the hashes of other flags do not change.
+        Some(message) => fnv1a64(format!("{}{}", canonical, message).as_bytes()),
+        None => fnv1a64(canonical.as_bytes()),
+    }
 }
 
 /// A flag's payload for [`eval_compile_bin`]: a JSON object with its keys in
@@ -92,6 +96,8 @@ struct Payload<'a> {
     default_variant: Option<&'a str>,
     key: &'a str,
     metadata: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolve_error: Option<&'a str>,
     state: &'a str,
     targeting: Option<Box<RawValue>>,
     variants: Value,
@@ -199,6 +205,7 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
             default_variant: flag.default_variant.as_deref(),
             key,
             metadata: sorted_object(&metadata),
+            resolve_error: flag.resolve_error.as_deref(),
             state: &flag.state,
             targeting,
             variants: sorted_object(&flag.variants),
@@ -368,7 +375,9 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
             ))
         }
     };
-    if flag.has_targeting() {
+    // A rule whose `$ref`s were over a resource limit is not compiled: the
+    // plan reports `resolve_error`, as the stateful evaluator does.
+    if flag.has_targeting() && flag.resolve_error.is_none() {
         if let Some(t) = flag.targeting.as_deref() {
             match engine().compile_arc(t.get()) {
                 Ok(logic) => {

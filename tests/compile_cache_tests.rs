@@ -314,21 +314,13 @@ fn deep_ref_chain() {
 }
 
 /// #297: a `$ref` chain within every per-text limit that resolves deeper than
-/// `MAX_RESOLVED_DEPTH` prepares (no stack overflow), and its flag is a
-/// PARSE_ERROR when compiled from its payload, as in the stateful evaluator.
+/// `MAX_RESOLVED_DEPTH` prepares (no stack overflow, on the default test
+/// stack), and its flag is a PARSE_ERROR naming the limit when compiled from
+/// its payload, as in the stateful evaluator.
 #[test]
 fn ref_chain_resolving_too_deep_prepares() {
-    std::thread::Builder::new()
-        .stack_size(64 << 20)
-        .spawn(ref_chain_too_deep)
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-fn ref_chain_too_deep() {
     let hops = 64;
-    let depth = 50;
+    let depth = 10;
     let mut evaluators = Map::new();
     for h in 0..hops {
         let mut rule = if h + 1 < hops {
@@ -365,5 +357,15 @@ fn ref_chain_too_deep() {
         got.error_code,
         Some(flagd_evaluator::types::ErrorCode::ParseError)
     );
+    let message = got.error_message.unwrap_or_default();
+    assert!(
+        message.contains("deeper than the maximum of 256 levels"),
+        "{message}"
+    );
+    // The stateful evaluator reports the same.
+    let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+    assert!(stateful.update_state(&config).success);
+    let expected = stateful.evaluate_bool("f", json!({"x": true}));
+    assert_eq!(expected.error_message.as_deref(), Some(message.as_str()));
     clear_cache();
 }
