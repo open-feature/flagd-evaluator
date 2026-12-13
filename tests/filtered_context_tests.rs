@@ -334,11 +334,11 @@ fn targeting_flags() -> BTreeSet<String> {
 /// first and unknown for the second.
 fn evaluators() -> (FlagEvaluator, FlagEvaluator) {
     let mut filtered = FlagEvaluator::new(ValidationMode::Permissive);
-    let filtered_resp = filtered.update_state(&config(|rule| rule)).unwrap();
+    let filtered_resp = filtered.update_state(&config(|rule| rule));
     assert!(filtered_resp.success, "{:?}", filtered_resp.error);
 
     let mut full = FlagEvaluator::new(ValidationMode::Permissive);
-    let full_resp = full.update_state(&config(force_full_context)).unwrap();
+    let full_resp = full.update_state(&config(force_full_context));
     assert!(full_resp.success, "{:?}", full_resp.error);
 
     // Sanity: the filtered evaluator knows the required keys of every targeting
@@ -664,7 +664,7 @@ fn expected_values_on_filtered_path() {
 #[test]
 fn ref_evaluator_keys_are_required() {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    let resp = evaluator.update_state(&config(|rule| rule)).unwrap();
+    let resp = evaluator.update_state(&config(|rule| rule));
     let keys = resp.required_context_keys.unwrap();
     assert_eq!(
         keys["ref_evaluator"],
@@ -693,17 +693,13 @@ fn update_state_switches_paths() {
     let ctx = json!({"tier": "premium", "other": {"a": 1}});
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
 
-    evaluator
-        .update_state(&json!({"flags": {"f": flag("static")}}).to_string())
-        .unwrap();
+    evaluator.update_state(&json!({"flags": {"f": flag("static")}}).to_string());
     assert_eq!(
         serde_json::to_value(evaluator.evaluate_flag_ref("f", &ctx).reason).unwrap(),
         json!("STATIC")
     );
 
-    evaluator
-        .update_state(&json!({"flags": {"f": flag("equals")}}).to_string())
-        .unwrap();
+    evaluator.update_state(&json!({"flags": {"f": flag("equals")}}).to_string());
     let result = evaluator.evaluate_flag_ref("f", &ctx);
     assert_eq!(
         serde_json::to_value(&result.reason).unwrap(),
@@ -714,17 +710,13 @@ fn update_state_switches_paths() {
     // Same flag key, now reading a key the previous rule did not.
     let mut other_rule = flag("equals");
     other_rule["targeting"] = json!({"if": [{"==": [{"var": "other.a"}, 1]}, "on", "off"]});
-    evaluator
-        .update_state(&json!({"flags": {"f": other_rule}}).to_string())
-        .unwrap();
+    evaluator.update_state(&json!({"flags": {"f": other_rule}}).to_string());
     assert_eq!(evaluator.evaluate_flag_ref("f", &ctx).value, json!(true));
     assert_eq!(evaluator.evaluate_flag("f", ctx.clone()).value, json!(true));
 
     let mut full = flag("equals");
     full["targeting"] = force_full_context(full["targeting"].clone());
-    evaluator
-        .update_state(&json!({"flags": {"f": full}}).to_string())
-        .unwrap();
+    evaluator.update_state(&json!({"flags": {"f": full}}).to_string());
     assert_eq!(evaluator.evaluate_flag_ref("f", &ctx).value, json!(true));
 
     evaluator.clear_state();

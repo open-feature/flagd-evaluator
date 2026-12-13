@@ -77,7 +77,7 @@ fn bench_update_state_sizes(c: &mut Criterion) {
             b.iter_batched(
                 || FlagEvaluator::new(ValidationMode::Permissive),
                 |mut evaluator| {
-                    evaluator.update_state(black_box(config)).unwrap();
+                    evaluator.update_state(black_box(config));
                 },
                 criterion::BatchSize::SmallInput,
             )
@@ -94,11 +94,11 @@ fn bench_update_state_no_change(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-                evaluator.update_state(&config).unwrap();
+                evaluator.update_state(&config);
                 evaluator
             },
             |mut evaluator| {
-                evaluator.update_state(black_box(&config)).unwrap();
+                evaluator.update_state(black_box(&config));
             },
             criterion::BatchSize::SmallInput,
         )
@@ -113,11 +113,11 @@ fn bench_update_state_incremental(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-                evaluator.update_state(&config_base).unwrap();
+                evaluator.update_state(&config_base);
                 evaluator
             },
             |mut evaluator| {
-                evaluator.update_state(black_box(&config_changed)).unwrap();
+                evaluator.update_state(black_box(&config_changed));
             },
             criterion::BatchSize::SmallInput,
         )

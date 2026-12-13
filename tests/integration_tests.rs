@@ -56,11 +56,9 @@ fn test_update_state_success() {
         }
     }"#;
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    evaluator
-        .update_state(config)
-        .expect("expect to be updating");
+    evaluator.update_state(config);
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
 
     // Verify the state was actually stored
@@ -75,7 +73,7 @@ fn test_update_state_success() {
 fn test_update_state_invalid_json() {
     let config = "not valid json";
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(!response.success);
     let err = response.error.unwrap();
     // Error should be JSON format with validation errors
@@ -86,7 +84,7 @@ fn test_update_state_invalid_json() {
 fn test_update_state_missing_flags_field() {
     let config = r#"{"other": "data"}"#;
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(!response.success);
     let err = response.error.unwrap();
     // Error should indicate missing required field or invalid schema
@@ -106,7 +104,7 @@ fn test_update_state_replaces_existing_state() {
         }
     }"#;
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config1).unwrap();
+    let response = evaluator.update_state(config1);
     assert!(response.success);
 
     // Verify first state
@@ -123,7 +121,7 @@ fn test_update_state_replaces_existing_state() {
             }
         }
     }"#;
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     assert!(response.success);
 
     // Verify state was replaced
@@ -156,7 +154,7 @@ fn test_update_state_with_targeting() {
     }"#;
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
 
     let state = evaluator.get_state().unwrap();
@@ -187,7 +185,7 @@ fn test_update_state_with_metadata() {
     }"#;
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
 
     let state = evaluator.get_state().unwrap();
@@ -210,7 +208,7 @@ fn test_update_state_empty_flags() {
     let config = r#"{"flags": {}}"#;
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
     let result = evaluator.update_state(config);
-    assert!(result.is_ok());
+    assert!(result.success, "{:?}", result.error);
 
     let state = evaluator.get_state().unwrap();
     assert_eq!(state.flags.len(), 0);
@@ -240,7 +238,7 @@ fn test_update_state_multiple_flags() {
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
     let result = evaluator.update_state(config);
-    assert!(result.is_ok());
+    assert!(result.success, "{:?}", result.error);
 
     let state = evaluator.get_state().unwrap();
     assert_eq!(state.flags.len(), 3);
@@ -259,7 +257,7 @@ fn test_update_state_invalid_flag_structure() {
         }
     }"#;
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(!response.success);
     let err = response.error.unwrap();
     // Error should indicate validation failure due to missing required fields
@@ -304,7 +302,7 @@ fn test_evaluators_simple_ref_evaluation() {
 
     // Update state
     let result = evaluator.update_state(config);
-    assert!(result.is_ok(), "Failed to update state: {:?}", result);
+    assert!(result.success, "Failed to update state: {:?}", result);
 
     // Test with admin email - should return true
     let context = json!({"email": "admin@example.com"});
@@ -360,9 +358,7 @@ fn test_evaluators_nested_ref_evaluation() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Test with active admin - should return premium
     let context = json!({"email": "admin@company.com", "status": "active"});
@@ -416,9 +412,7 @@ fn test_evaluators_with_fractional_operator() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Test with specific user ID - should consistently return same variant
     let context = json!({"userId": "user-123"});
@@ -478,9 +472,7 @@ fn test_evaluators_complex_targeting() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Premium + active - should get VIP
     let context = json!({"tier": "premium", "lifetime_value": 500, "active": true});
@@ -527,8 +519,7 @@ fn test_evaluators_missing_ref_in_storage() {
         }
     }"#;
 
-    let result = evaluator.update_state(config);
-    let response = result.unwrap();
+    let response = evaluator.update_state(config);
     assert!(!response.success);
     let err = response.error.unwrap();
     // The error is now a validation error from boon, not a parsing error
@@ -579,9 +570,7 @@ fn test_evaluators_multiple_refs_in_single_flag() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Admin gets full access
     let context = json!({"email": "admin@company.com"});
@@ -624,7 +613,7 @@ fn test_update_state_changed_flags_on_first_update() {
         }
     }"#;
 
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 2);
@@ -653,9 +642,7 @@ fn test_update_state_changed_flags_partial_update() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config1)
-        .expect("state should be updated");
+    evaluator.update_state(config1);
 
     // Update - modify flag1, keep flag2 same
     let config2 = r#"{
@@ -673,7 +660,7 @@ fn test_update_state_changed_flags_partial_update() {
         }
     }"#;
 
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 1);
@@ -703,9 +690,7 @@ fn test_update_state_changed_flags_targeting_change() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config1)
-        .expect("state should be updated");
+    evaluator.update_state(config1);
 
     // Update with different targeting rule
     let config2 = r#"{
@@ -725,7 +710,7 @@ fn test_update_state_changed_flags_targeting_change() {
         }
     }"#;
 
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 1);
@@ -751,9 +736,7 @@ fn test_update_state_changed_flags_metadata_change() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config1)
-        .expect("state should be updated");
+    evaluator.update_state(config1);
 
     // Update with different metadata
     let config2 = r#"{
@@ -769,7 +752,7 @@ fn test_update_state_changed_flags_metadata_change() {
         }
     }"#;
 
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 1);
@@ -793,12 +776,10 @@ fn test_update_state_changed_flags_no_changes() {
     }"#;
 
     // First update
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Second update with same config
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 0);
@@ -825,9 +806,7 @@ fn test_update_state_changed_flags_add_and_remove() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config1)
-        .expect("state should be updated");
+    evaluator.update_state(config1);
 
     // Remove flag2, add flag3
     let config2 = r#"{
@@ -845,7 +824,7 @@ fn test_update_state_changed_flags_add_and_remove() {
         }
     }"#;
 
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     assert!(response.success);
     let changed = response.changed_flags.unwrap();
     assert_eq!(changed.len(), 2);
@@ -883,7 +862,7 @@ fn test_fractional_single_bucket() {
 
     let result = evaluator.update_state(config);
     assert!(
-        result.is_ok(),
+        result.success,
         "Should be able to update state: {:?}",
         result
     );
@@ -924,9 +903,7 @@ fn test_fractional_unequal_weights() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     let mut a_count = 0;
     let mut b_count = 0;
@@ -968,9 +945,7 @@ fn test_unicode_flag_key() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
     let result = evaluator.evaluate_bool("日本語フラグ", json!({}));
     assert_eq!(result.value, json!(true));
     assert_eq!(result.variant, Some("オン".to_string()));
@@ -1003,9 +978,7 @@ fn test_unicode_in_context() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     let context = json!({"language": "中文"});
     let result = evaluator.evaluate_flag("greetingFlag", context);
@@ -1032,9 +1005,7 @@ fn test_emoji_in_variant_values() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
     let result = evaluator.evaluate_string("emojiFlag", json!({}));
     assert_eq!(result.value, json!("😀"));
 }
@@ -1074,7 +1045,7 @@ fn test_empty_variants_map() {
         }
     }"#;
 
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(!response.success);
     assert!(response
         .error
@@ -1129,7 +1100,7 @@ fn test_deeply_nested_targeting() {
         }
     }"#;
 
-    evaluator.update_state(config).expect("should be working");
+    evaluator.update_state(config);
 
     for level in 0..=5 {
         let context = json!({"level": level});
@@ -1158,13 +1129,11 @@ fn test_flag_removal_and_readd() {
             }
         }
     }"#;
-    evaluator
-        .update_state(config1)
-        .expect("state should be updated");
+    evaluator.update_state(config1);
 
     // Remove flag
     let config2 = r#"{"flags": {}}"#;
-    let response = evaluator.update_state(config2).unwrap();
+    let response = evaluator.update_state(config2);
     let changed = response.changed_flags.unwrap();
     assert!(
         changed.contains(&"tempFlag".to_string()),
@@ -1172,7 +1141,7 @@ fn test_flag_removal_and_readd() {
     );
 
     // Re-add flag with same config
-    let response = evaluator.update_state(config1).unwrap();
+    let response = evaluator.update_state(config1);
     let changed = response.changed_flags.unwrap();
     assert!(
         changed.contains(&"tempFlag".to_string()),
@@ -1203,9 +1172,7 @@ fn test_sem_ver_edge_cases() {
         }
     }"#;
 
-    evaluator
-        .update_state(config)
-        .expect("state should be updated");
+    evaluator.update_state(config);
 
     // Test various version formats
     let test_cases = vec![
@@ -1281,9 +1248,18 @@ flags:
     }
 
     #[test]
+    fn test_update_state_from_yaml_invalid_yaml_is_a_rejected_update() {
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
+        let response = evaluator.update_state_from_yaml("flags:\n  bad: [unclosed");
+        assert!(!response.success);
+        assert!(response.error.unwrap().contains("Failed to parse YAML"));
+        assert!(response.changed_flags.is_none());
+    }
+
+    #[test]
     fn test_update_state_from_yaml_loads_flags() {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        evaluator.update_state_from_yaml(SIMPLE_YAML).unwrap();
+        evaluator.update_state_from_yaml(SIMPLE_YAML);
 
         let ctx = serde_json::json!({"targetingKey": "user-1"});
         let result = evaluator.evaluate_flag("bool-flag", ctx);
@@ -1297,7 +1273,7 @@ flags:
     #[test]
     fn test_update_state_from_yaml_evaluates_string_flag() {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        evaluator.update_state_from_yaml(SIMPLE_YAML).unwrap();
+        evaluator.update_state_from_yaml(SIMPLE_YAML);
 
         let ctx = serde_json::json!({"targetingKey": "user-1"});
         let result = evaluator.evaluate_flag("string-flag", ctx);
@@ -1307,9 +1283,7 @@ flags:
     #[test]
     fn test_update_state_from_yaml_with_targeting() {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        evaluator
-            .update_state_from_yaml(YAML_WITH_TARGETING)
-            .unwrap();
+        evaluator.update_state_from_yaml(YAML_WITH_TARGETING);
 
         let ctx = serde_json::json!({"targetingKey": "admin"});
         let result = evaluator.evaluate_flag("targeted-flag", ctx);
@@ -1325,9 +1299,7 @@ flags:
         // Valid YAML but not a valid flagd config (missing 'flags' key in strict mode)
         // update_state returns Ok(response) with success=false for schema validation failures
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        let result = evaluator
-            .update_state_from_yaml("foo: bar\nbaz: 42\n")
-            .unwrap();
+        let result = evaluator.update_state_from_yaml("foo: bar\nbaz: 42\n");
         assert!(!result.success);
         assert!(result.error.is_some());
     }
@@ -1384,7 +1356,7 @@ fn test_update_state_flag_set_metadata_present() {
         }
     }"#;
 
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
 
     let metadata = response
@@ -1409,7 +1381,7 @@ fn test_update_state_flag_set_metadata_absent() {
         }
     }"#;
 
-    let response = evaluator.update_state(config).unwrap();
+    let response = evaluator.update_state(config);
     assert!(response.success);
     assert!(
         response.flag_set_metadata.is_none(),
@@ -1437,13 +1409,13 @@ fn test_update_state_flag_set_metadata_replaces_on_second_call() {
         }
     }"#;
 
-    let r1 = evaluator.update_state(config1).unwrap();
+    let r1 = evaluator.update_state(config1);
     assert_eq!(
         r1.flag_set_metadata.as_ref().unwrap().get("env"),
         Some(&json!("staging"))
     );
 
-    let r2 = evaluator.update_state(config2).unwrap();
+    let r2 = evaluator.update_state(config2);
     let m2 = r2.flag_set_metadata.unwrap();
     assert_eq!(m2.get("env"), Some(&json!("production")));
     assert_eq!(m2.get("owner"), Some(&json!("team-a")));
@@ -1456,7 +1428,7 @@ fn test_update_state_flag_set_metadata_replaces_on_second_call() {
 /// Helper: create a strict evaluator and load config, panicking on failure.
 fn strict_eval_with(config: &str) -> FlagEvaluator {
     let mut eval = FlagEvaluator::new(ValidationMode::Strict);
-    let resp = eval.update_state(config).unwrap();
+    let resp = eval.update_state(config);
     assert!(resp.success, "update_state failed: {:?}", resp.error);
     eval
 }
@@ -1674,7 +1646,7 @@ fn test_no_default_variant_resolves_fallback_without_value() {
             }
         }
     });
-    assert!(evaluator.update_state(&config.to_string()).unwrap().success);
+    assert!(evaluator.update_state(&config.to_string()).success);
 
     for (key, context) in [("static", json!({})), ("targeted", json!({"x": 2}))] {
         let result = evaluator.evaluate_bool(key, context);
@@ -1715,14 +1687,12 @@ fn test_strict_mode_accepts_spec_fractional_forms() {
     ];
     for targeting in valid {
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        let response = evaluator.update_state(&flag(targeting.clone())).unwrap();
+        let response = evaluator.update_state(&flag(targeting.clone()));
         assert!(response.success, "{targeting}: {:?}", response.error);
     }
 
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    let response = evaluator
-        .update_state(&flag(json!({"fractional": [["a", -50], ["b", 100]]})))
-        .unwrap();
+    let response = evaluator.update_state(&flag(json!({"fractional": [["a", -50], ["b", 100]]})));
     assert!(!response.success, "a negative literal weight is invalid");
 }
 
@@ -1738,7 +1708,7 @@ mod resolve_operator {
 
     fn load(mode: ValidationMode, config: &Value) -> FlagEvaluator {
         let mut ev = FlagEvaluator::new(mode);
-        let response = ev.update_state(&config.to_string()).unwrap();
+        let response = ev.update_state(&config.to_string());
         assert!(response.success, "{:?}", response.error);
         ev
     }
@@ -1772,7 +1742,7 @@ mod resolve_operator {
             flags.retain(|key, _| key.starts_with("resolve-"));
             assert!(!flags.is_empty(), "{path}");
             let mut ev = FlagEvaluator::new(ValidationMode::Strict);
-            let response = ev.update_state(&config.to_string()).unwrap();
+            let response = ev.update_state(&config.to_string());
             assert!(response.success, "{path}: {:?}", response.error);
         }
     }
@@ -1791,11 +1761,7 @@ mod resolve_operator {
         ] {
             let mut ev = FlagEvaluator::new(ValidationMode::Strict);
             let response = ev.update_state(&flag(targeting.clone()).to_string());
-            let rejected = match response {
-                Ok(r) => !r.success,
-                Err(_) => true,
-            };
-            assert!(rejected, "{targeting} was accepted");
+            assert!(!response.success, "{targeting} was accepted");
         }
     }
 
@@ -1987,7 +1953,7 @@ mod config_acceptance {
         ]}"#;
         for mode in MODES {
             let mut ev = FlagEvaluator::new(mode);
-            let response = ev.update_state(config).unwrap();
+            let response = ev.update_state(config);
             assert!(response.success, "{mode:?}: {:?}", response.error);
             assert_eq!(
                 ev.evaluate_flag("a", json!({"tier": "gold"})).value,
@@ -2003,7 +1969,7 @@ mod config_acceptance {
         let yaml = "flags:\n  - key: a\n    state: ENABLED\n    variants:\n      on: true\n    defaultVariant: \"on\"\n";
         for mode in MODES {
             let mut ev = FlagEvaluator::new(mode);
-            let response = ev.update_state_from_yaml(yaml).unwrap();
+            let response = ev.update_state_from_yaml(yaml);
             assert!(response.success, "{mode:?}: {:?}", response.error);
             assert_eq!(ev.evaluate_flag("a", json!({})).value, json!(true));
         }
@@ -2019,8 +1985,8 @@ mod config_acceptance {
         for mode in MODES {
             let message = message(mode);
             let mut ev = FlagEvaluator::new(mode);
-            assert!(ev.update_state(VALID).unwrap().success);
-            let response = ev.update_state(config).unwrap();
+            assert!(ev.update_state(VALID).success);
+            let response = ev.update_state(config);
             assert!(!response.success, "{mode:?} accepted {config}");
             let error = response.error.unwrap_or_default();
             assert!(error.contains(message), "{mode:?}: {error}");
@@ -2061,7 +2027,7 @@ mod config_acceptance {
         }}"#;
         for mode in MODES {
             let mut ev = FlagEvaluator::new(mode);
-            let response = ev.update_state(config).unwrap();
+            let response = ev.update_state(config);
             assert!(response.success, "{mode:?}: {:?}", response.error);
             let result = ev.evaluate_flag("f", json!({}));
             assert!(result.error_code.is_none(), "{mode:?}: {result:?}");

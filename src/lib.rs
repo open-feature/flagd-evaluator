@@ -239,49 +239,31 @@ pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
 fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return serde_json::json!({
-            "success": false,
-            "error": error,
-            "changedFlags": null
-        })
-        .to_string();
+        return rejected_json(error);
     }
 
     // SAFETY: The caller guarantees valid memory regions
     let config_str = match unsafe { string_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
-        Err(e) => {
-            return serde_json::json!({
-                "success": false,
-                "error": format!("Failed to read configuration: {}", e),
-                "changedFlags": null
-            })
-            .to_string()
-        }
+        Err(e) => return rejected_json(format!("Failed to read configuration: {}", e)),
     };
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        match eval.update_state_json_or_yaml(&config_str) {
-            Ok(response) => {
-                // Convert UpdateStateResponse to JSON
-                serde_json::to_string(&response).unwrap_or_else(|e| {
-                    serde_json::json!({
-                        "success": false,
-                        "error": format!("Failed to serialize response: {}", e),
-                        "changedFlags": null
-                    })
-                    .to_string()
-                })
-            }
-            Err(e) => serde_json::json!({
-                "success": false,
-                "error": e,
-                "changedFlags": null
-            })
-            .to_string(),
-        }
+        serde_json::to_string(&eval.update_state_json_or_yaml(&config_str))
+            .unwrap_or_else(|e| rejected_json(format!("Failed to serialize response: {}", e)))
     })
+}
+
+/// The JSON of a rejected update, the one error shape of `update_state` and
+/// `prepare_flags`: [`UpdateStateResponse::rejected`] serialized, so
+/// `{"success": false, "error": "..."}` with no other key.
+fn rejected_json(error: impl Into<String>) -> String {
+    let response = UpdateStateResponse::rejected(error);
+    // A struct of a bool and a string cannot fail to serialize; the fallback
+    // keeps this function free of a panic path.
+    serde_json::to_string(&response)
+        .unwrap_or_else(|_| r#"{"success":false,"error":"Failed to serialize error"}"#.to_string())
 }
 
 thread_local! {
@@ -425,17 +407,16 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 fn prepare_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
-        return serde_json::json!({"success": false, "error": error}).to_string();
+        return rejected_json(error);
     }
     // SAFETY: The caller guarantees valid memory regions
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-            serde_json::to_string(&compile_cache::prepare_flags(config, mode)).unwrap_or_else(|e| {
-                serde_json::json!({"success": false, "error": e.to_string()}).to_string()
-            })
+            serde_json::to_string(&compile_cache::prepare_flags(config, mode))
+                .unwrap_or_else(|e| rejected_json(e.to_string()))
         }
-        Err(e) => serde_json::json!({"success": false, "error": e}).to_string(),
+        Err(e) => rejected_json(e),
     }
 }
 
@@ -618,7 +599,7 @@ mod tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         assert!(response.success);
 
         let result = evaluator.evaluate_bool("boolFlag", json!({}));
@@ -644,7 +625,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_int("intFlag", json!({}));
         assert_eq!(result.value, json!(10));
@@ -668,7 +649,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_float("floatFlag", json!({}));
         assert_eq!(result.value, json!(2.5));
@@ -692,7 +673,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_string("stringFlag", json!({}));
         assert_eq!(result.value, json!("Hello, World!"));
@@ -716,7 +697,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_flag("objectFlag", json!({}));
         assert_eq!(result.value, json!({"key": "value1"}));
@@ -747,7 +728,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Test admin role
         let result_admin = evaluator.evaluate_flag("targetedFlag", json!({"role": "admin"}));
@@ -776,7 +757,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_bool("disabledFlag", json!({}));
         assert_eq!(result.value, Value::Null);
@@ -814,7 +795,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_flag("nonexistentFlag", json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -827,8 +808,7 @@ mod tests {
 
         let invalid_config = r#"{"flags": invalid}"#;
         let result = evaluator.update_state(invalid_config);
-        assert!(result.is_ok()); // Returns Ok with error in response
-        let response = result.unwrap();
+        let response = result; // a rejected update, not an error value
         assert!(!response.success);
         assert!(response.error.is_some());
     }
@@ -856,7 +836,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_flag("abTestFlag", json!({"targetingKey": "user-123"}));
         assert!(
@@ -889,7 +869,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Missing (or empty) targetingKey: the fractional shorthand has no
         // bucketing input, returns null, and the default variant is used
@@ -929,7 +909,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_flag("brokenFlag", json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -967,7 +947,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Admin email
         let result_admin = evaluator.evaluate_flag(
@@ -1020,7 +1000,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_flag("enrichedFlag", json!({}));
         assert_eq!(result.value, json!("properties-present"));
@@ -1041,7 +1021,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_bool("stringFlag", json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -1062,7 +1042,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_string("stringFlag", json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -1084,7 +1064,7 @@ mod tests {
         let config = format!(r#"{{"flags": {{{}}}}}"#, flags.join(","));
         // Permissive: the schema does not allow every value tested here (arrays).
         let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-        let response = evaluator.update_state(&config).unwrap();
+        let response = evaluator.update_state(&config);
         assert!(response.success, "{:?}", response.error);
         evaluator
     }
@@ -1205,15 +1185,15 @@ mod tests {
         let padding = " ".repeat(limits::MAX_CONFIG_BYTES);
 
         let json = format!(r#"{{"flags": {{}}}}{padding}"#);
-        let response = evaluator.update_state(&json).unwrap();
+        let response = evaluator.update_state(&json);
         assert!(!response.success);
         assert!(response.error.unwrap().contains("exceeds the maximum"));
 
         let yaml = format!("flags: {{}}\n{padding}");
-        let response = evaluator.update_state_from_yaml(&yaml).unwrap();
+        let response = evaluator.update_state_from_yaml(&yaml);
         assert!(!response.success);
 
-        let response = evaluator.update_state_json_or_yaml(&yaml).unwrap();
+        let response = evaluator.update_state_json_or_yaml(&yaml);
         assert!(!response.success);
 
         // The loaded state is unchanged.
@@ -1232,7 +1212,7 @@ mod tests {
                 "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]}},
             "static": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}
         }}"#;
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let big = "x".repeat(limits::MAX_CONTEXT_BYTES);
 
@@ -1288,7 +1268,7 @@ mod tests {
             "variants": {"on": true, "off": false}, "defaultVariant": "off",
             "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", "off"]}}}}"#;
         let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
         // {"role":"…"} is 11 bytes plus the string.
         for (len, expected) in [
             (limits::MAX_CONTEXT_BYTES - 11, None),
@@ -1320,7 +1300,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Float evaluation should accept integers via coercion
         let result = evaluator.evaluate_float("intFlag", json!({}));
@@ -1341,7 +1321,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let result = evaluator.evaluate_object("stringFlag", json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -1362,7 +1342,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let bool_result = evaluator.evaluate_bool("missingFlag", json!({}));
         assert_eq!(bool_result.reason, ResolutionReason::Error);
@@ -1399,7 +1379,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         let bool_result = evaluator.evaluate_bool("disabledBool", json!({}));
         assert_eq!(bool_result.value, Value::Null);
@@ -1442,7 +1422,7 @@ mod tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
         assert!(evaluator.get_state().is_some());
 
         evaluator.clear_state();
@@ -1463,7 +1443,7 @@ mod tests {
             }
         }"#;
 
-        let response1 = evaluator.update_state(config1).unwrap();
+        let response1 = evaluator.update_state(config1);
         assert!(response1.changed_flags.is_some());
         assert_eq!(response1.changed_flags.unwrap(), vec!["flag1"]);
 
@@ -1482,7 +1462,7 @@ mod tests {
             }
         }"#;
 
-        let response2 = evaluator.update_state(config2).unwrap();
+        let response2 = evaluator.update_state(config2);
         assert!(response2.changed_flags.is_some());
         assert_eq!(response2.changed_flags.unwrap(), vec!["flag2"]);
     }
@@ -1870,7 +1850,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let keys = response.required_context_keys.unwrap();
         let flag_keys = keys.get("testFlag").unwrap();
         assert!(flag_keys.contains(&"email".to_string()));
@@ -1904,7 +1884,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let keys = response.required_context_keys.unwrap();
         let flag_keys = keys.get("complexFlag").unwrap();
         assert!(flag_keys.contains(&"email".to_string()));
@@ -1933,7 +1913,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let keys = response.required_context_keys.unwrap();
         let flag_keys = keys.get("enrichedFlag").unwrap();
         // Should only have targetingKey, not $flagd
@@ -1984,7 +1964,7 @@ mod optimization_tests {
             "ab": {"state": "ENABLED", "defaultVariant": "a",
                   "variants": {"a": "a", "b": "b"},
                   "targeting": {"fractional": [["a", 50], ["b", 50]]}}}}"#;
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let indices = response.flag_indices.unwrap();
         for ctx in [
             json!({"role": "admin", "v": "1.3.0", "email": "a@x", "targetingKey": "u1"}),
@@ -2026,7 +2006,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let indices = response.flag_indices.unwrap();
 
         // Indices should be assigned in sorted order
@@ -2055,7 +2035,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let indices = response.flag_indices.unwrap();
         let index = *indices.get("targetedFlag").unwrap();
 
@@ -2098,7 +2078,7 @@ mod optimization_tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Pre-enriched context (has $flagd)
         let context = json!({
@@ -2135,7 +2115,7 @@ mod optimization_tests {
             }
         }"#;
 
-        evaluator.update_state(config).unwrap();
+        evaluator.update_state(config);
 
         // Context without $flagd — should fall back to normal enrichment
         let context = json!({"targetingKey": "user-456"});
@@ -2166,7 +2146,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let keys = response.required_context_keys.unwrap();
 
         // Static flags should not appear in required_context_keys
@@ -2197,7 +2177,7 @@ mod optimization_tests {
             }
         }"#;
 
-        let response = evaluator.update_state(config).unwrap();
+        let response = evaluator.update_state(config);
         let keys = response.required_context_keys.unwrap();
         let flag_keys = keys.get("abTestFlag").unwrap();
         // targetingKey is always included
@@ -2299,6 +2279,34 @@ mod adversarial_wasm_tests {
         );
         let error = response["error"].as_str().expect("Expected error message");
         assert!(error.contains("Config size"), "{error}");
+    }
+
+    /// `update_state` and `prepare_flags` report a rejected configuration with
+    /// the same JSON: `success: false` and `error`, no `changedFlags`.
+    #[test]
+    fn test_rejected_update_has_one_json_shape() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tiny_config = b"{";
+        let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
+        let update = update_state_internal(tiny_config.as_ptr(), over_limit);
+        let prepare = prepare_flags_internal(tiny_config.as_ptr(), over_limit);
+        assert_eq!(update, prepare);
+        let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 2, "{update}");
+        assert_eq!(parsed["success"], false);
+        assert!(parsed["error"].as_str().unwrap().contains("Config size"));
+
+        // YAML that does not parse: the same shape from both exports.
+        let bad_yaml = b"flags:\n  bad: [unclosed";
+        let update = update_state_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        assert_eq!(update, prepare);
+        let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 2, "{update}");
+        assert!(parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to parse YAML"));
     }
 
     /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding

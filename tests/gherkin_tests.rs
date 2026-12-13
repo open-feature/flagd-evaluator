@@ -130,10 +130,7 @@ impl FlagdWorld {
     /// Replaces the evaluator state with `config`; the update must succeed.
     fn load(&mut self, config: &Value) {
         self.evaluator.clear_state();
-        let response = self
-            .evaluator
-            .update_state(&config.to_string())
-            .unwrap_or_else(|e| panic!("update_state failed: {}", e));
+        let response = self.evaluator.update_state(&config.to_string());
         assert!(
             response.success,
             "update_state rejected the flag configuration: {:?}",

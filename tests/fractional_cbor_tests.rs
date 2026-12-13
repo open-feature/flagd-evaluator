@@ -49,9 +49,7 @@ fn bucket_assignments_match_go_reference() {
     let fixture = fixture();
     let config = serde_json::json!({ "flags": fixture["flags"] });
     let mut evaluator = FlagEvaluator::new(ValidationMode::Strict);
-    evaluator
-        .update_state(&config.to_string())
-        .expect("fixture flags must load");
+    evaluator.update_state(&config.to_string());
 
     let cases = fixture["cases"].as_array().unwrap();
     assert!(cases.len() >= 3000);

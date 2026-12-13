@@ -68,7 +68,7 @@ fn comparison_simple_datalogic(c: &mut Criterion) {
 /// Measures DataLogic + state lookup + context enrichment overhead.
 fn comparison_simple_flag_evaluator(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({});
 
     c.bench_function("comparison_simple_flag_evaluator", |b| {
@@ -113,7 +113,7 @@ fn comparison_complex_datalogic(c: &mut Criterion) {
 /// Includes state lookup, context enrichment, and variant resolution overhead.
 fn comparison_complex_flag_evaluator(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({"tier": "standard", "score": 75});
 
     c.bench_function("comparison_complex_flag_evaluator", |b| {

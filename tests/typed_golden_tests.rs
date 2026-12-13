@@ -77,9 +77,7 @@ fn generate() -> Vec<Value> {
         "defaults": defaults,
     })];
     let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-    let response = ev
-        .update_state(&fs::read_to_string(FLAGS).unwrap())
-        .unwrap();
+    let response = ev.update_state(&fs::read_to_string(FLAGS).unwrap());
     assert!(response.success, "{:?}", response.error);
     let mut keys: Vec<String> = response
         .flag_indices

@@ -322,7 +322,7 @@ pub enum ValidationMode {
 ///     }
 /// }"#;
 ///
-/// evaluator.update_state(config).unwrap();
+/// evaluator.update_state(config);
 /// ```
 pub struct FlagEvaluator {
     state: Option<ParsingResult>,
@@ -385,15 +385,16 @@ impl FlagEvaluator {
     ///
     /// # Returns
     ///
-    /// * `Ok(UpdateStateResponse)` - If successful, with changed flag keys
-    /// * `Err(String)` - If there was an error
-    pub fn update_state(&mut self, json_config: &str) -> Result<UpdateStateResponse, String> {
+    /// The [`UpdateStateResponse`]: `success` with the changed flag keys, or
+    /// `success: false` and `error` when the configuration is rejected (the
+    /// loaded state keeps serving). There is no `Err`.
+    pub fn update_state(&mut self, json_config: &str) -> UpdateStateResponse {
         // Reject oversized and too deeply nested configurations before parsing;
         // the state that is loaded keeps serving.
         if let Err(e) = check_config_size("Config", json_config.len())
             .and_then(|()| check_json_depth(json_config))
         {
-            return Ok(UpdateStateResponse::rejected(e));
+            return UpdateStateResponse::rejected(e);
         }
 
         // Validate the configuration
@@ -402,9 +403,7 @@ impl FlagEvaluator {
         match self.validation_mode {
             ValidationMode::Strict => {
                 if let Err(validation_error) = validation_result {
-                    return Ok(UpdateStateResponse::rejected(
-                        validation_error.to_json_string(),
-                    ));
+                    return UpdateStateResponse::rejected(validation_error.to_json_string());
                 }
             }
             ValidationMode::Permissive => {
@@ -421,7 +420,7 @@ impl FlagEvaluator {
         let new_parsing_result = match ParsingResult::parse(json_config) {
             Ok(result) => result,
             Err(e) => {
-                return Ok(UpdateStateResponse::rejected(e));
+                return UpdateStateResponse::rejected(e);
             }
         };
 
@@ -461,7 +460,7 @@ impl FlagEvaluator {
         // Store the new state
         self.state = Some(new_parsing_result);
 
-        Ok(UpdateStateResponse {
+        UpdateStateResponse {
             success: true,
             error: None,
             changed_flags: Some(changed_flags),
@@ -481,7 +480,7 @@ impl FlagEvaluator {
                 Some(flag_indices)
             },
             flag_set_metadata,
-        })
+        }
     }
 
     /// Load flag configuration from a YAML string.
@@ -491,17 +490,17 @@ impl FlagEvaluator {
     ///
     /// # Errors
     ///
-    /// Returns an error string if YAML parsing fails or if `update_state` returns an error.
-    pub fn update_state_from_yaml(
-        &mut self,
-        yaml_config: &str,
-    ) -> Result<UpdateStateResponse, String> {
+    /// YAML that does not parse is a rejected update (`success: false`), as in
+    /// [`update_state`](Self::update_state); the loaded state keeps serving.
+    pub fn update_state_from_yaml(&mut self, yaml_config: &str) -> UpdateStateResponse {
         // Checked before conversion: the limit applies to the payload given.
         if let Err(e) = check_config_size("Config", yaml_config.len()) {
-            return Ok(UpdateStateResponse::rejected(e));
+            return UpdateStateResponse::rejected(e);
         }
-        let json = crate::yaml::yaml_to_json(yaml_config)?;
-        self.update_state(&json)
+        match crate::yaml::yaml_to_json(yaml_config) {
+            Ok(json) => self.update_state(&json),
+            Err(e) => UpdateStateResponse::rejected(e),
+        }
     }
 
     /// Load flag configuration from a JSON or YAML string.
@@ -512,11 +511,9 @@ impl FlagEvaluator {
     ///
     /// # Errors
     ///
-    /// Returns an error string if parsing fails or if `update_state` returns an error.
-    pub fn update_state_json_or_yaml(
-        &mut self,
-        config: &str,
-    ) -> Result<UpdateStateResponse, String> {
+    /// A configuration that does not parse is a rejected update
+    /// (`success: false`), as in [`update_state`](Self::update_state).
+    pub fn update_state_json_or_yaml(&mut self, config: &str) -> UpdateStateResponse {
         if crate::yaml::is_json(config) {
             self.update_state(config)
         } else {
@@ -647,7 +644,7 @@ impl FlagEvaluator {
     ///     "state": "ENABLED", "defaultVariant": "off",
     ///     "variants": {"on": true, "off": false},
     ///     "targeting": {"if": [{"==": [{"var": "tier"}, "gold"]}, "on", "off"]}
-    /// }}}"#).unwrap();
+    /// }}}"#);
     ///
     /// let context = json!({"tier": "gold", "attributes": {"many": "values"}});
     /// let result = evaluator.evaluate_flag_ref("premium", &context);

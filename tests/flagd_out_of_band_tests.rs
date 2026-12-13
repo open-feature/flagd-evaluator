@@ -94,7 +94,7 @@ fn indexed_results_match_the_host_enriched_json_path() {
     let mut checked = 0;
     for (name, config) in configs() {
         let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-        let response = ev.update_state(&config).unwrap();
+        let response = ev.update_state(&config);
         assert!(response.success, "{name}");
         let table = ev.variant_table();
         for (key, index) in response.flag_indices.unwrap_or_default() {
@@ -117,11 +117,7 @@ fn compile_cache_results_match_the_host_enriched_json_path() {
         assert!(prepared.update.success, "{name}");
         // The host-enriched JSON path of the stateful evaluator, same flags.
         let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
-        let indices = stateful
-            .update_state(&config)
-            .unwrap()
-            .flag_indices
-            .unwrap();
+        let indices = stateful.update_state(&config).flag_indices.unwrap();
         for (key, flag) in prepared.cache_flags.unwrap_or_default() {
             let payload: Value = serde_json::from_str(&flag.payload).unwrap();
             let variants: Vec<(String, Value)> = payload["variants"]
@@ -176,7 +172,7 @@ fn golden_results_through_the_binary_path() {
         }
         if current.as_ref().map(|c| c.0.as_str()) != Some(path) {
             let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-            let r = ev.update_state(&fs::read_to_string(path).unwrap()).unwrap();
+            let r = ev.update_state(&fs::read_to_string(path).unwrap());
             let indices: Map<String, Value> = r
                 .flag_indices
                 .unwrap()

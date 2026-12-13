@@ -88,7 +88,7 @@ const BENCH_CONFIG_ALT: &str = r#"{
 
 fn make_evaluator() -> Arc<Mutex<FlagEvaluator>> {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     Arc::new(Mutex::new(evaluator))
 }
 
@@ -99,7 +99,7 @@ fn make_evaluator() -> Arc<Mutex<FlagEvaluator>> {
 /// C1: Single-threaded evaluation baseline for comparison with concurrent benchmarks.
 fn concurrent_simple_1t(c: &mut Criterion) {
     let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
-    evaluator.update_state(BENCH_CONFIG).unwrap();
+    evaluator.update_state(BENCH_CONFIG);
     let context = json!({});
 
     c.bench_function("concurrent_simple_1t", |b| {
@@ -243,7 +243,7 @@ fn concurrent_read_write_4t(c: &mut Criterion) {
             let eval_writer = Arc::clone(&evaluator);
             let writer = thread::spawn(move || {
                 let mut guard = eval_writer.lock().unwrap();
-                guard.update_state(black_box(BENCH_CONFIG_ALT)).unwrap();
+                guard.update_state(black_box(BENCH_CONFIG_ALT));
             });
 
             let readers: Vec<_> = (0..3)
@@ -383,7 +383,7 @@ fn concurrent_read_write_16t(c: &mut Criterion) {
             let eval_writer = Arc::clone(&evaluator);
             let writer = thread::spawn(move || {
                 let mut guard = eval_writer.lock().unwrap();
-                guard.update_state(black_box(BENCH_CONFIG_ALT)).unwrap();
+                guard.update_state(black_box(BENCH_CONFIG_ALT));
             });
 
             let readers: Vec<_> = (0..15)

@@ -80,9 +80,7 @@ fn generate() -> Vec<Value> {
     })];
     for path in config_paths() {
         let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-        let response = ev
-            .update_state(&fs::read_to_string(&path).unwrap())
-            .unwrap();
+        let response = ev.update_state(&fs::read_to_string(&path).unwrap());
         assert!(response.success, "{path}: {:?}", response.error);
         let mut keys: Vec<String> = response
             .flag_indices
@@ -242,7 +240,7 @@ fn pre_evaluated_disabled_flag_is_the_golden_result() {
     assert!(want.get("flagMetadata").is_some(), "{want}");
 
     let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-    let update = ev.update_state(&config).unwrap();
+    let update = ev.update_state(&config);
     assert!(update.success, "{:?}", update.error);
     let pre = update.pre_evaluated.unwrap();
     assert_eq!(
