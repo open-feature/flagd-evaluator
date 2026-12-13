@@ -3,7 +3,8 @@ export interface WasmExports {
   memory: WebAssembly.Memory;
   alloc: (len: number) => number;
   dealloc: (ptr: number, len: number) => void;
-  update_state: (configPtr: number, configLen: number) => bigint;
+  /** Loads a configuration: a packed ptr/len to the per-flag entries (see LoadFlagsResponse). */
+  load_flags: (configPtr: number, configLen: number) => bigint;
   /** Status: 0 when the mode is set, 1 when the mode is invalid. */
   set_validation_mode: (mode: number) => number;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */
@@ -25,7 +26,6 @@ export interface WasmExports {
     contextLen: number,
     timestamp: bigint,
   ) => bigint;
-  variant_table: () => bigint;
   binary_result_message: () => bigint;
 }
 
