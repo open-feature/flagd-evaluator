@@ -13,7 +13,7 @@ targets = [
 ]
 
 [advisories]
-# Yanked crates warn (serde 1.0.229 is yanked at the time of writing; see the PR).
+# Yanked crates warn.
 yanked = "warn"
 
 [licenses]
