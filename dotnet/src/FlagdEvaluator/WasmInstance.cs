@@ -28,11 +28,10 @@ internal sealed class WasmInstance : IDisposable
     // WASM function exports
     private readonly Func<int, int> _alloc;
     private readonly Action<int, int> _dealloc;
-    private readonly Func<int, int, long> _updateState;
+    private readonly Func<int, int, long> _loadFlags;
 
     // Binary result exports (see "Binary Evaluation Result" in ARCHITECTURE.md)
     private readonly Func<int, int, int, long, int> _evaluateByIndexBin;
-    private readonly Func<long> _variantTable;
     private readonly Func<long> _binaryResultMessage;
     // Batch export (stateful mode): (indices_ptr, indices_len, ctx_ptr, ctx_len, timestamp) -> packed output
     private readonly Func<int, int, int, int, long, long> _evaluateByIndexBatchBin;
@@ -180,14 +179,12 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'alloc' export");
         _dealloc = instance.GetAction<int, int>("dealloc")
             ?? throw new EvaluatorException("WASM module missing 'dealloc' export");
-        _updateState = instance.GetFunction<int, int, long>("update_state")
-            ?? throw new EvaluatorException("WASM module missing 'update_state' export");
+        _loadFlags = instance.GetFunction<int, int, long>("load_flags")
+            ?? throw new EvaluatorException("WASM module missing 'load_flags' export");
         _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_bin' export");
         _evaluateByIndexBatchBin = instance.GetFunction<int, int, int, int, long, long>("evaluate_by_index_batch_bin")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_batch_bin' export");
-        _variantTable = instance.GetFunction<long>("variant_table")
-            ?? throw new EvaluatorException("WASM module missing 'variant_table' export");
         _binaryResultMessage = instance.GetFunction<long>("binary_result_message")
             ?? throw new EvaluatorException("WASM module missing 'binary_result_message' export");
 
@@ -228,25 +225,6 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// The variant table of this instance's current state (variant_table), parsed straight from
-    /// WASM memory, then freed. Call after a successful update_state.
-    /// </summary>
-    internal FlagTableEntry[] CallVariantTable()
-    {
-        long packed = _variantTable();
-        int ptr = (int)((ulong)packed >> 32);
-        int len = (int)((ulong)packed & 0xFFFFFFFFL);
-        try
-        {
-            return BinaryResult.ParseVariantTable(_memory.GetSpan(ptr, len));
-        }
-        finally
-        {
-            _dealloc(ptr, len);
-        }
-    }
-
-    /// <summary>
     /// Evaluates a flag by index with a binary result (evaluate_by_index_bin): one export call, no
     /// result memory to read or free. An error message, if any, costs one more call.
     /// </summary>
@@ -275,9 +253,10 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Calls update_state on this WASM instance.
+    /// Calls load_flags on this WASM instance: validates and loads the configuration, and returns
+    /// the per-flag entries the host builds its caches from (or the rejection).
     /// </summary>
-    internal string CallUpdateState(string configJson) => CallConfigExport(_updateState, configJson);
+    internal LoadedConfig CallLoadFlags(string configJson) => LoadedConfig.Parse(CallConfigExport(_loadFlags, configJson));
 
     /// <summary>
     /// Calls prepare_flags (compile-cache mode): validates, parses and compiles the configuration

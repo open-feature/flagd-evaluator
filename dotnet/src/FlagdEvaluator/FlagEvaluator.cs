@@ -22,6 +22,8 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly int _compileCacheLimit;
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
+    // The memory update loaders are spawned from (see Validator); under _updateLock.
+    private Snapshot? _validator;
     private int _disposed;
     // In-flight calls plus one reference held by the owner until Dispose. The last one out frees the pool and runtime.
     private int _active = 1;
@@ -138,10 +140,12 @@ public sealed partial class FlagEvaluator : IDisposable
     };
 
     /// <summary>
-    /// Loads a new flag configuration. One instance, spawned from the current generation, loads
-    /// and validates it; on success its memory becomes the snapshot of a new generation, which
-    /// the pool serves from then on, and instances of the old one are retired. On failure the
-    /// current generation keeps serving. Returns information about changed flags.
+    /// Loads a new flag configuration. One instance, spawned from the validator memory (set up,
+    /// with the flag schema compiled, and no configuration), loads and validates it; on success
+    /// its memory becomes the snapshot of a new generation, which the pool serves from then on,
+    /// and instances of the old one are retired. On failure the current generation keeps serving.
+    /// The changed flags are those added, removed, or with a different definition hash than in
+    /// the configuration that was serving.
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
@@ -164,31 +168,29 @@ public sealed partial class FlagEvaluator : IDisposable
 
         lock (_updateLock)
         {
-            var loader = Spawn(_pool.Current);
+            WasmInstance? loader = null;
             try
             {
-                UpdateStateResponse result;
-                FlagTableEntry[] table;
+                LoadedConfig loaded;
                 try
                 {
-                    var resultJson = loader.CallUpdateState(configJson);
-                    result = JsonSerializer.Deserialize<UpdateStateResponse>(resultJson)
-                        ?? throw new EvaluatorException("Failed to deserialize update_state result");
-                    if (!result.Success)
-                        return result.ToResult();
-                    table = loader.CallVariantTable();
+                    loader = Spawn(Validator());
+                    loaded = loader.CallLoadFlags(configJson);
+                    if (!loaded.Response.Success)
+                        return new UpdateStateResult { Success = false, Error = loaded.Response.Error };
                 }
                 catch (Wasmtime.WasmtimeException e)
                 {
                     return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
                 }
-                catch (Exception e) when (e is EvaluatorException or JsonException)
+                catch (Exception e) when (e is EvaluatorException or JsonException or KeyNotFoundException or InvalidOperationException)
                 {
-                    return new UpdateStateResult { Success = false, Error = $"update_state failed: {e.Message}" };
+                    return new UpdateStateResult { Success = false, Error = $"load_flags failed: {e.Message}" };
                 }
 
+                var changed = LoadedConfig.ChangedFlags(_cache.Hashes, loaded.Hashes);
                 var gen = ++_generation;
-                var cache = CacheSnapshot.Build(result, gen, table);
+                var cache = CacheSnapshot.Build(loaded.Response, gen, loaded.Table, loaded.Hashes);
                 var snapshot = loader.CaptureSnapshot(gen, cache);
                 var joining = _spawnedOnly ? null : loader;
                 loader = null;
@@ -200,12 +202,37 @@ public sealed partial class FlagEvaluator : IDisposable
                 {
                     _cache = cache;
                 }
-                return result.ToResult();
+                return new UpdateStateResult { Success = true, ChangedFlags = changed };
             }
             finally
             {
                 loader?.Dispose();
             }
+        }
+    }
+
+    /// <summary>
+    /// The memory every update's loader is spawned from: a set-up instance that has loaded an
+    /// empty configuration, so the flag schema is compiled in it and no loader compiles it again,
+    /// while no configuration is in it (a generation's memory holds its own load only). Made on
+    /// the first update, under the update lock, from the pool's snapshot, which is the setup
+    /// memory until then.
+    /// </summary>
+    private Snapshot Validator()
+    {
+        if (_validator != null)
+            return _validator;
+        var inst = Spawn(_pool.Current);
+        try
+        {
+            var warmUp = inst.CallLoadFlags("{\"flags\":{}}");
+            if (!warmUp.Response.Success)
+                throw new EvaluatorException($"Loading an empty configuration failed: {warmUp.Response.Error}");
+            return _validator = inst.CaptureSnapshot(0, new CacheSnapshot());
+        }
+        finally
+        {
+            inst.Dispose();
         }
     }
 

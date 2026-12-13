@@ -2,7 +2,7 @@ namespace FlagdEvaluator;
 
 /// <summary>
 /// A generation's snapshot: the linear-memory bytes of an idle instance, taken right after a
-/// successful <c>update_state</c> (stateful mode) or after setup (compile-cache mode), plus the
+/// successful <c>load_flags</c> (stateful mode) or after setup (compile-cache mode), plus the
 /// memory size in pages. Spawning an instance copies it (<see cref="WasmInstance.Spawn"/>).
 /// </summary>
 /// <param name="Generation">The generation this snapshot belongs to.</param>
