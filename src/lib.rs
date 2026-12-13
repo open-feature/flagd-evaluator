@@ -242,9 +242,13 @@ fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
         return rejected_json(error);
     }
 
-    // Borrowed, not copied: the host's buffer outlives the call, and a copy
-    // would add the configuration's size to the load's high-water mark.
-    // SAFETY: The caller guarantees valid memory regions
+    // Borrowed, not copied: a copy would add the configuration's size to the
+    // load's high-water mark.
+    // SAFETY: the caller guarantees `config_len` readable bytes at
+    // `config_ptr`, and the host neither frees nor writes that buffer until
+    // `update_state` returns. Nothing borrowed from it outlives the call:
+    // the evaluator's state owns its data (flags hold their targeting as an
+    // owned `Box<RawValue>`), and the response is built before returning.
     let config_str = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
         Err(e) => return rejected_json(format!("Failed to read configuration: {}", e)),
