@@ -144,9 +144,7 @@ func (e *FlagEvaluator) prepare(configBytes []byte) (*prepareResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		if e.pool.adopt(loader) {
-			e.pool.put(loader)
-		}
+		e.adoptLoader(loader)
 		return res, nil
 	}
 	inst, err := e.pool.get()
@@ -228,7 +226,7 @@ func (e *FlagEvaluator) evaluatePreparedOn(ctx context.Context, inst *wasmInstan
 		if err := e.tidyCache(ctx, inst, false); err != nil {
 			return err
 		}
-		contextPtr, contextLen, err := inst.writeContext(contextBytes)
+		contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
 		if err != nil {
 			return err
 		}

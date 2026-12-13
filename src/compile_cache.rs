@@ -26,7 +26,8 @@ use crate::model::{FeatureFlag, UpdateStateResponse};
 use crate::operators::engine;
 use crate::types::{ErrorCode, EvaluationResult};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -67,15 +68,33 @@ pub struct PrepareResponse {
 /// Hash of the fields `FeatureFlag::eq` compares, over canonical (sorted-key)
 /// JSON.
 pub fn flag_hash(flag: &FeatureFlag) -> u64 {
-    let canonical = serde_json::json!([
-        flag.key,
-        flag.state,
-        flag.default_variant,
+    // A tuple serializes as a JSON array. The targeting text is written as
+    // is: parsing it again would fail on rules nested deeper than serde_json's
+    // recursion limit, which resolved `$ref` chains can be.
+    let canonical = serde_json::to_string(&(
+        &flag.key,
+        &flag.state,
+        &flag.default_variant,
         serde_json::to_value(&flag.variants).unwrap_or(Value::Null),
-        flag.targeting,
+        &flag.targeting,
         serde_json::to_value(&flag.metadata).unwrap_or(Value::Null),
-    ]);
-    fnv1a64(canonical.to_string().as_bytes())
+    ))
+    .unwrap_or_default();
+    fnv1a64(canonical.as_bytes())
+}
+
+/// A flag's payload for [`eval_compile_bin`]: a JSON object with its keys in
+/// sorted order, as a `serde_json::Value` object prints them.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Payload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_variant: Option<&'a str>,
+    key: &'a str,
+    metadata: Value,
+    state: &'a str,
+    targeting: Option<Box<RawValue>>,
+    variants: Value,
 }
 
 /// True when a compiled rule's result cannot depend on the context: it reads
@@ -160,24 +179,31 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
                 continue;
             }
         }
+        // The compiled rule, with sorted keys; as datalogic prints it when it
+        // is nested deeper than serde_json parses; the source text when it
+        // did not compile. Never parsed into a tree that is then dropped.
         let targeting = match &flag.compiled_targeting {
-            Some(logic) => serde_json::from_str::<Value>(&logic.to_json())
-                .unwrap_or_else(|_| flag.targeting.clone().unwrap_or(Value::Null)),
-            None => flag.targeting.clone().unwrap_or(Value::Null),
+            Some(logic) => {
+                let json = logic.to_json();
+                match serde_json::from_str::<Value>(&json) {
+                    Ok(v) => serde_json::value::to_raw_value(&v).ok(),
+                    Err(_) => RawValue::from_string(json).ok(),
+                }
+            }
+            None => flag.targeting.clone(),
         };
         let metadata = FlagEvaluator::merge_metadata(&state.flag_set_metadata, &flag.metadata)
             .unwrap_or_default();
-        let mut obj = Map::new();
-        obj.insert("key".into(), Value::String(key.clone()));
-        obj.insert("state".into(), Value::String(flag.state.clone()));
-        if let Some(d) = &flag.default_variant {
-            obj.insert("defaultVariant".into(), Value::String(d.clone()));
-        }
         // Sorted for a stable hash (HashMap iteration order is not).
-        obj.insert("variants".into(), sorted_object(&flag.variants));
-        obj.insert("metadata".into(), sorted_object(&metadata));
-        obj.insert("targeting".into(), targeting);
-        let payload = Value::Object(obj).to_string();
+        let payload = serde_json::to_string(&Payload {
+            default_variant: flag.default_variant.as_deref(),
+            key,
+            metadata: sorted_object(&metadata),
+            state: &flag.state,
+            targeting,
+            variants: sorted_object(&flag.variants),
+        })
+        .unwrap_or_default();
         out.insert(
             key.clone(),
             PreparedFlag {
@@ -342,14 +368,14 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
             ))
         }
     };
-    if let Some(t) = &flag.targeting {
-        if !t.as_object().is_some_and(|o| o.is_empty()) {
-            match engine().compile_arc(t) {
+    if flag.has_targeting() {
+        if let Some(t) = flag.targeting.as_deref() {
+            match engine().compile_arc(t.get()) {
                 Ok(logic) => {
                     flag.compiled_targeting = Some(logic);
                     // The compiled rule is all evaluation needs; drop the JSON
-                    // tree (a non-empty placeholder keeps "has targeting").
-                    flag.targeting = Some(Value::Bool(true));
+                    // text (a non-empty placeholder keeps "has targeting").
+                    flag.targeting = RawValue::from_string("true".into()).ok();
                 }
                 Err(e) => {
                     return Err(EvaluationResult::error(

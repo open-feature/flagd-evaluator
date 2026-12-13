@@ -69,6 +69,29 @@ func TestBoundaryOversizedContext(t *testing.T) {
 	}
 }
 
+// Contexts larger than an instance's initial context buffer (16 KiB) grow
+// it, up to the 1 MiB limit; small contexts after a large one still
+// evaluate correctly (#277).
+func TestBoundaryContextBufferGrows(t *testing.T) {
+	for _, m := range apiModes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newBoundaryEvaluator(t, m.opts)
+			// The serialized context is the value twice plus a few bytes of JSON.
+			for _, size := range []int{100, 16 << 10, 40 << 10, 300 << 10, 1024*1024 - 64} {
+				big := strings.Repeat("y", size/2)
+				v, variant, _, _, err := e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": big, "want": big})
+				if err != nil || v != "ON" || variant != "on" {
+					t.Fatalf("context of %d bytes: got %q/%q/%v", size, v, variant, err)
+				}
+				v, _, _, _, err = e.ResolveStringValue(context.Background(), "eq", map[string]any{"attr": "a", "want": "b"})
+				if err != nil || v != "OFF" {
+					t.Fatalf("small context after %d bytes: got %q/%v", size, v, err)
+				}
+			}
+		})
+	}
+}
+
 // A context value JSON cannot represent is an INVALID_CONTEXT result, never a
 // silent null (wrapper API contract, Error signalling); the instance stays
 // usable.

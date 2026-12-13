@@ -199,6 +199,37 @@ class WasmBoundaryTest {
         }
     }
 
+    // Contexts larger than an instance's initial context buffer (16 KiB) grow it, up to the 1 MiB
+    // limit; small contexts after a large one still evaluate correctly (#277).
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void contextBufferGrows(boolean compileCache) throws Exception {
+        String config = "{\"flags\": {\"eq\": {\"state\": \"ENABLED\", \"defaultVariant\": \"off\","
+                + "  \"variants\": {\"on\": \"ON\", \"off\": \"OFF\"},"
+                + "  \"targeting\": {\"if\": [{\"==\": [{\"var\": \"attr\"}, {\"var\": \"want\"}]}, \"on\", \"off\"]}}}}";
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().poolMin(1).poolMax(1).compileCache(compileCache).build()) {
+            assertThat(evaluator.updateState(config).isSuccess()).isTrue();
+            // The serialized context is the value twice plus a few bytes of JSON.
+            for (int size : new int[] {100, 16 << 10, 40 << 10, 300 << 10, 1024 * 1024 - 64}) {
+                String big = "y".repeat(size / 2);
+                MutableContext large = new MutableContext();
+                large.add("attr", big);
+                large.add("want", big);
+                EvaluationResult<String> r = evaluator.evaluateFlag(String.class, "eq", large);
+                assertThat(r.getErrorCode()).as("context of %d bytes: %s", size, r.getErrorMessage()).isNull();
+                assertThat(r.getValue()).as("context of %d bytes", size).isEqualTo("ON");
+                assertThat(r.getVariant()).isEqualTo("on");
+
+                MutableContext small = new MutableContext();
+                small.add("attr", "a");
+                small.add("want", "b");
+                r = evaluator.evaluateFlag(String.class, "eq", small);
+                assertThat(r.getErrorCode()).as("small context after %d bytes: %s", size, r.getErrorMessage()).isNull();
+                assertThat(r.getValue()).as("small context after %d bytes", size).isEqualTo("OFF");
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void largeContextThenSmallContextDoesNotLeakOldBytes(boolean compileCache) throws Exception {

@@ -28,6 +28,12 @@ interface CacheSnapshot {
 
 const MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
 const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
+/**
+ * The context buffer an instance starts with. It grows on demand up to
+ * MAX_CONTEXT_SIZE, and only on the instance that needs it: a buffer of
+ * MAX_CONTEXT_SIZE took 16 of an idle instance's ~44 memory pages (#277).
+ */
+const CONTEXT_BUF_SIZE = 16 * 1024;
 
 export interface FlagEvaluatorOptions {
   permissiveValidation?: boolean;
@@ -73,8 +79,7 @@ export class FlagEvaluator {
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
   private disposed = false;
-  /** The context buffer, allocated before the first snapshot: at the same address in every instance. */
-  private readonly contextPtr: number;
+  /** The instance's context buffer: its snapshot's, or a larger one it grew to. */
   private contextBuf: WasmBuffer;
   /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
   private second = -1;
@@ -97,22 +102,23 @@ export class FlagEvaluator {
       notFoundMetadata: undefined,
     };
     // Pre-allocate the reusable context buffer
-    this.contextPtr = wasm.alloc(MAX_CONTEXT_SIZE);
+    const contextPtr = wasm.alloc(CONTEXT_BUF_SIZE);
     // The setup is done: the first generation, without a configuration.
     this.wasm = wasm;
-    this.snapshot = takeSnapshot(wasm.memory);
+    this.snapshot = takeSnapshot(wasm.memory, contextPtr, CONTEXT_BUF_SIZE);
     this.recycleAbove = 2 * this.snapshot.bytes.byteLength;
-    this.contextBuf = this.contextBufferOf(wasm);
+    this.contextBuf = FlagEvaluator.contextBufferOf(wasm, this.snapshot);
   }
 
-  private contextBufferOf(wasm: WasmExports): WasmBuffer {
-    return new WasmBuffer(wasm.memory, this.contextPtr, MAX_CONTEXT_SIZE, "Context");
+  /** The context buffer of `wasm`, an instance spawned from `snapshot`. */
+  private static contextBufferOf(wasm: WasmExports, snapshot: MemorySnapshot): WasmBuffer {
+    return new WasmBuffer(wasm.memory, snapshot.contextPtr, snapshot.contextSize);
   }
 
   /** Serve with `wasm`, an instance at `snapshot`; the previous instance is dropped. */
   private attach(wasm: WasmExports, snapshot: MemorySnapshot): void {
     this.wasm = wasm;
-    this.contextBuf = this.contextBufferOf(wasm);
+    this.contextBuf = FlagEvaluator.contextBufferOf(wasm, snapshot);
     this.snapshot = snapshot;
     this.recycleAbove = 2 * snapshot.bytes.byteLength;
   }
@@ -208,7 +214,9 @@ export class FlagEvaluator {
     // instance and host-side cache keep serving.
     if (result.success && binaryTable) {
       const cache = buildCacheSnapshot(result);
-      const snapshot = takeSnapshot(wasm.memory);
+      // The loader never evaluated: its context buffer is the one of the
+      // snapshot it was spawned from.
+      const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
       // Swap the generation: instance, snapshot and cache together.
       this.attach(wasm, snapshot);
       this.cache = cache;
@@ -355,17 +363,15 @@ export class FlagEvaluator {
     flagIndex: number,
     contextJson: string,
   ): EvaluationResult {
-    // A context that doesn't fit is an INVALID_CONTEXT result, before any WASM call.
-    let contextLen: number;
-    try {
-      contextLen = contextJson ? this.contextBuf.write(contextJson) : 0;
-    } catch (e) {
-      return invalidContext(errorMessage(e));
-    }
-    const contextPtr = contextLen ? this.contextBuf.ptr : 0;
     const wasm = this.wasm;
     let result: EvaluationResult;
     try {
+      // A context that doesn't fit is an INVALID_CONTEXT result, before the evaluation.
+      const contextLen = contextJson ? this.writeContext(contextJson) : 0;
+      if (contextLen < 0) {
+        return invalidContext(`Context exceeds maximum size of ${MAX_CONTEXT_SIZE} bytes`);
+      }
+      const contextPtr = contextLen ? this.contextBuf.ptr : 0;
       const code = wasm.evaluate_by_index_bin(
         flagIndex,
         contextPtr,
@@ -384,6 +390,29 @@ export class FlagEvaluator {
     }
     if (wasm.memory.buffer.byteLength > this.recycleAbove) this.respawn();
     return result;
+  }
+
+  /**
+   * Encode `json` into the context buffer and return its byte length, or -1
+   * if it exceeds MAX_CONTEXT_SIZE. A context larger than the buffer grows it
+   * (doubling, at most MAX_CONTEXT_SIZE); the instance keeps the larger
+   * buffer, as its memory would not shrink after a temporary one either.
+   */
+  private writeContext(json: string): number {
+    // UTF-8 takes at least one byte per UTF-16 unit: a longer string never fits.
+    if (json.length > MAX_CONTEXT_SIZE) return -1;
+    let written = this.contextBuf.tryWrite(json);
+    while (written < 0 && this.contextBuf.capacity < MAX_CONTEXT_SIZE) {
+      const old = this.contextBuf;
+      const size = Math.min(Math.max(json.length, 2 * old.capacity), MAX_CONTEXT_SIZE);
+      // alloc may grow the memory: the new WasmBuffer views it afresh.
+      const ptr = this.wasm.alloc(size);
+      if (ptr === 0) throw new Error(`failed to grow the context buffer to ${size} bytes`);
+      this.wasm.dealloc(old.ptr, old.capacity);
+      this.contextBuf = new WasmBuffer(this.wasm.memory, ptr, size);
+      written = this.contextBuf.tryWrite(json);
+    }
+    return written;
   }
 
   /** The current Unix time in seconds, as the export's i64 argument. */
@@ -422,7 +451,7 @@ export class FlagEvaluator {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.wasm.dealloc(this.contextBuf.ptr, MAX_CONTEXT_SIZE);
+    this.wasm.dealloc(this.contextBuf.ptr, this.contextBuf.capacity);
   }
 }
 

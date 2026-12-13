@@ -207,19 +207,14 @@ impl BinaryPlan {
             PlanRule::Fixed(encode(Resolution::Disabled))
         } else {
             match &flag.targeting {
-                None => PlanRule::Fixed(encode(FlagEvaluator::resolve_default(
-                    flag,
-                    ResolutionReason::Static,
-                ))),
-                Some(JsonValue::Object(map)) if map.is_empty() => PlanRule::Fixed(encode(
-                    FlagEvaluator::resolve_default(flag, ResolutionReason::Static),
-                )),
-                Some(targeting) => {
+                Some(targeting) if flag.has_targeting() => {
                     let logic = match &flag.compiled_targeting {
                         Some(logic) => Ok(logic.clone()),
                         // Not compiled at load: compiling fails the same way
                         // on every evaluation, so it is done once here.
-                        None => engine.compile_arc(targeting).map_err(|e| e.to_string()),
+                        None => engine
+                            .compile_arc(targeting.get())
+                            .map_err(|e| e.to_string()),
                     };
                     match logic {
                         Ok(logic) => PlanRule::Targeting {
@@ -242,6 +237,10 @@ impl BinaryPlan {
                         ))),
                     }
                 }
+                _ => PlanRule::Fixed(encode(FlagEvaluator::resolve_default(
+                    flag,
+                    ResolutionReason::Static,
+                ))),
             }
         };
         Self {
@@ -887,14 +886,8 @@ impl FlagEvaluator {
             return Resolution::Disabled;
         }
 
-        // Check if there's no targeting rule or if it's an empty object "{}"
-        let is_empty_targeting = match &flag.targeting {
-            None => true,
-            Some(JsonValue::Object(map)) if map.is_empty() => true,
-            _ => false,
-        };
-
-        if is_empty_targeting {
+        // No targeting rule, or an empty object "{}"
+        if !flag.has_targeting() {
             return Self::resolve_default(flag, ResolutionReason::Static);
         }
 
@@ -1007,7 +1000,7 @@ impl FlagEvaluator {
         let compiled: &Logic = match flag.compiled_targeting {
             Some(ref compiled) => compiled,
             None => {
-                let targeting = flag.targeting.as_ref().unwrap();
+                let targeting = flag.targeting.as_deref().map_or("{}", |t| t.get());
                 compiled_now = engine.compile(targeting).map_err(|e| e.to_string())?;
                 &compiled_now
             }
@@ -1154,11 +1147,7 @@ impl FlagEvaluator {
             }
 
             // Pre-evaluate static flags (no targeting rules)
-            let is_static = match &flag.targeting {
-                None => true,
-                Some(JsonValue::Object(map)) if map.is_empty() => true,
-                _ => false,
-            };
+            let is_static = !flag.has_targeting();
 
             if is_static {
                 let result = self.evaluate_flag_core(

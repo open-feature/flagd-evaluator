@@ -195,7 +195,7 @@ func evaluateByIndexBin(ctx context.Context, inst *wasmInstance, flagIndex uint3
 		}
 	}()
 
-	contextPtr, contextLen, err := inst.writeContext(contextBytes)
+	contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
 	if err != nil {
 		return err
 	}

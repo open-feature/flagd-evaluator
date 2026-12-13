@@ -134,10 +134,25 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	snap.generation = e.generation.Add(1)
 	e.cache.Store(snap)
 	// The loader is at the setup image: it joins the pool if there is room.
+	e.adoptLoader(loader)
+	return res.public(), nil
+}
+
+// adoptLoader adds a prepare_flags loader to the pool if there is room and
+// it is not much larger than a fresh instance; otherwise it retires it.
+// prepare_flags leaves nothing in the instance (its compile cache is
+// empty), so a loader grown by a large configuration would only hold that
+// memory: ~30 MiB at 10,000 flags, against ~2 MiB for a fresh one (#277).
+func (e *FlagEvaluator) adoptLoader(loader *wasmInstance) {
+	limit := recycleFactor*wasmPageSize*uint64(loader.image.pages) + validationAllowance
+	if uint64(loader.module.Memory().Size()) > limit {
+		evaluatorSource{e}.retire(loader)
+		_ = e.pool.fill() // a failed spawn is retried on demand
+		return
+	}
 	if e.pool.adopt(loader) {
 		e.pool.put(loader)
 	}
-	return res.public(), nil
 }
 
 func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*prepareResult, error) {
@@ -177,7 +192,7 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 	}
 	inst.cacheGen = snap.generation
 
-	contextPtr, contextLen, err := inst.writeContext(contextBytes)
+	contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
 	if err != nil {
 		return err
 	}
@@ -255,7 +270,7 @@ func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance, clear
 	if inst.cacheLen > 0 {
 		// Through the context buffer, in chunks: no allocation in the
 		// instance, so catching up never grows its memory.
-		const chunk = maxContextSize / 8
+		const chunk = contextBufSize / 8
 		buf := make([]byte, 8*min(len(hashes), chunk))
 		for len(hashes) > 0 {
 			n := min(len(hashes), chunk)
@@ -263,7 +278,7 @@ func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance, clear
 				binary.LittleEndian.PutUint64(buf[8*i:], h)
 			}
 			hashes = hashes[n:]
-			ptr, length, err := inst.writeContext(buf[:8*n])
+			ptr, length, err := inst.writeContext(ctx, buf[:8*n])
 			if err != nil {
 				return err
 			}

@@ -142,33 +142,6 @@ pub fn string_to_memory(s: &str) -> u64 {
     pack_ptr_len(ptr, len)
 }
 
-/// Reads a string from WASM memory.
-///
-/// # Safety
-/// - `ptr` must point to valid memory
-/// - The memory from `ptr` to `ptr + len` must be valid UTF-8
-///
-/// # Arguments
-/// * `ptr` - Pointer to the start of the string
-/// * `len` - Length of the string in bytes
-///
-/// # Returns
-/// The string, or an error if the memory is invalid
-pub unsafe fn string_from_memory(ptr: *const u8, len: u32) -> Result<String, &'static str> {
-    if ptr.is_null() {
-        return Err("Null pointer provided");
-    }
-
-    if len == 0 {
-        return Ok(String::new());
-    }
-
-    let slice = std::slice::from_raw_parts(ptr, len as usize);
-    std::str::from_utf8(slice)
-        .map(|s| s.to_string())
-        .map_err(|_| "Invalid UTF-8 in memory")
-}
-
 /// Borrows a UTF-8 string from WASM memory without copying it.
 ///
 /// # Safety
@@ -243,7 +216,7 @@ mod tests {
 
         unsafe {
             std::ptr::copy_nonoverlapping(test_str.as_bytes().as_ptr(), ptr, test_str.len());
-            let result = string_from_memory(ptr, test_str.len() as u32).unwrap();
+            let result = str_from_memory(ptr, test_str.len() as u32).unwrap();
             assert_eq!(result, test_str);
             wasm_dealloc(ptr, test_str.len() as u32);
         }

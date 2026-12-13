@@ -11,10 +11,14 @@ import (
 //go:embed flagd_evaluator.wasm
 var wasmBytes []byte
 
-// Pre-allocated buffer sizes matching Java implementation
 const (
 	maxContextSize = 1024 * 1024       // 1MB
 	maxConfigSize  = 100 * 1024 * 1024 // 100MB
+	// contextBufSize is the context buffer an instance starts with. It
+	// grows on demand up to maxContextSize, and only on the instance that
+	// needs it: a buffer of maxContextSize took 16 of an idle instance's
+	// ~44 memory pages (#277).
+	contextBufSize = 16 << 10
 )
 
 // unpackPtrLen unpacks a u64 return value into pointer (upper 32) and length (lower 32).
@@ -86,14 +90,38 @@ func (inst *wasmInstance) call(ctx context.Context, fn api.Function, params ...u
 // writeContext copies the serialized context into the instance's
 // pre-allocated context buffer. It returns (0, 0) for an empty context and an
 // error, without writing anything, when the context exceeds the buffer.
-func (inst *wasmInstance) writeContext(contextBytes []byte) (ptr, length uint32, err error) {
+func (inst *wasmInstance) writeContext(ctx context.Context, contextBytes []byte) (ptr, length uint32, err error) {
 	if len(contextBytes) == 0 {
 		return 0, 0, nil
 	}
-	if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, maxContextSize, contextBytes); err != nil {
+	if len(contextBytes) > int(inst.contextBufSize) && len(contextBytes) <= maxContextSize {
+		if err := inst.growContextBuffer(ctx, len(contextBytes)); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := writeToPreallocBuffer(inst.module, inst.contextBufPtr, inst.contextBufSize, contextBytes); err != nil {
 		return 0, 0, fmt.Errorf("evaluation context too large: %w", err)
 	}
 	return inst.contextBufPtr, uint32(len(contextBytes)), nil
+}
+
+// growContextBuffer replaces the instance's context buffer with one of at
+// least n bytes (doubling, at most maxContextSize). The instance keeps it:
+// its memory would not shrink after a temporary buffer either.
+func (inst *wasmInstance) growContextBuffer(ctx context.Context, n int) error {
+	size := uint32(min(max(n, 2*int(inst.contextBufSize)), maxContextSize))
+	ptr, err := inst.call(ctx, inst.allocFn, uint64(size))
+	if err != nil {
+		return fmt.Errorf("failed to grow the context buffer: %w", err)
+	}
+	if ptr == 0 {
+		return fmt.Errorf("failed to grow the context buffer to %d bytes", size)
+	}
+	if _, err := inst.call(ctx, inst.deallocFn, uint64(inst.contextBufPtr), uint64(inst.contextBufSize)); err != nil {
+		return fmt.Errorf("failed to free the context buffer: %w", err)
+	}
+	inst.contextBufPtr, inst.contextBufSize = uint32(ptr), size
+	return nil
 }
 
 // maxRetainedScratch caps the context scratch buffer an instance keeps between

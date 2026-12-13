@@ -7,6 +7,7 @@ use crate::limits::MAX_REF_DEPTH;
 use crate::operators::engine;
 use datalogic_rs::Logic;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -52,9 +53,14 @@ pub struct FeatureFlag {
     /// Map of variant names to their values (can be any JSON value)
     pub variants: HashMap<String, serde_json::Value>,
 
-    /// Optional targeting rules (JSON Logic expression)
+    /// Optional targeting rules (JSON Logic expression), as JSON text.
+    ///
+    /// Kept as text rather than a `serde_json::Value` tree, which takes ~20x
+    /// the memory (#277): evaluation uses [`Self::compiled_targeting`]. Flags
+    /// parsed by [`ParsingResult`] hold it compact, with sorted keys, and
+    /// `$ref`s resolved, so equal rules have equal text.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub targeting: Option<serde_json::Value>,
+    pub targeting: Option<Box<RawValue>>,
 
     /// Pre-compiled targeting logic for fast evaluation (skipped during serialization)
     #[serde(skip)]
@@ -72,7 +78,8 @@ impl PartialEq for FeatureFlag {
             && self.state == other.state
             && self.default_variant == other.default_variant
             && self.variants == other.variants
-            && self.targeting == other.targeting
+            && self.targeting.as_deref().map(RawValue::get)
+                == other.targeting.as_deref().map(RawValue::get)
             && self.metadata == other.metadata
     }
 }
@@ -94,7 +101,7 @@ impl FeatureFlag {
     ///     state: "ENABLED".to_string(),
     ///     default_variant: Option::from("on".to_string()),
     ///     variants: HashMap::new(),
-    ///     targeting: Some(json!({"==": [1, 1]})),
+    ///     targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
     ///     compiled_targeting: None,
     ///     metadata: HashMap::new(),
     /// };
@@ -104,9 +111,25 @@ impl FeatureFlag {
     /// ```
     pub fn get_targeting(&self) -> String {
         self.targeting
-            .as_ref()
-            .map(|t| t.to_string())
+            .as_deref()
+            .map(|t| t.get().to_string())
             .unwrap_or_else(|| "{}".to_string())
+    }
+
+    /// True when the flag has a targeting rule: present and not an empty
+    /// object (`{}` means no rule).
+    pub fn has_targeting(&self) -> bool {
+        self.targeting.as_deref().is_some_and(|t| {
+            let t = t.get().trim();
+            !(t.starts_with('{') && t[1..].trim_start().starts_with('}'))
+        })
+    }
+
+    /// The targeting rule parsed as a JSON value (`None` without one).
+    pub fn targeting_value(&self) -> Option<serde_json::Value> {
+        self.targeting
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t.get()).ok())
     }
 
     /// Checks if this flag is different from another flag.
@@ -130,7 +153,7 @@ impl FeatureFlag {
     ///     state: "ENABLED".to_string(),
     ///     default_variant: Option::from("on".to_string()),
     ///     variants: HashMap::new(),
-    ///     targeting: Some(json!({"==": [1, 1]})),
+    ///     targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
     ///     compiled_targeting: None,
     ///     metadata: HashMap::new(),
     /// };
@@ -300,33 +323,41 @@ impl ParsingResult {
         // unresolved and uncompiled, and the `$ref` operator it still
         // contains is a PARSE_ERROR when the flag is evaluated (as in flagd,
         // whose `$ref` substitution leaves unknown references in place).
-        if !evaluators.is_empty() && flag.targeting.is_some() {
-            let targeting = flag.targeting.take().unwrap();
+        let Some(raw) = flag.targeting.take() else {
+            return Ok(flag);
+        };
+        // The rule as a tree only while it is resolved and compiled; the flag
+        // keeps it as compact text (see `FeatureFlag::targeting`).
+        let mut targeting: serde_json::Value = serde_json::from_str(raw.get())
+            .map_err(|e| format!("flag '{}': invalid targeting: {}", flag_name, e))?;
+        drop(raw);
+        let mut compile = true;
+        if !evaluators.is_empty() {
             let mut visited = std::collections::HashSet::new();
             match Self::resolve_refs(&targeting, evaluators, &mut visited, 0) {
-                Ok(resolved) => flag.targeting = Some(resolved),
-                Err(_) => {
-                    flag.targeting = Some(targeting);
-                    return Ok(flag);
-                }
+                Ok(resolved) => targeting = resolved,
+                Err(_) => compile = false,
             }
         }
 
         // Pre-compile targeting rules for fast evaluation (non-empty rules only)
-        if let Some(ref targeting) = flag.targeting {
-            if !targeting.as_object().map(|o| o.is_empty()).unwrap_or(false) {
-                match engine().compile_arc(targeting) {
-                    Ok(compiled) => flag.compiled_targeting = Some(compiled),
-                    Err(e) => {
-                        // Log warning but don't fail - fall back to runtime compilation
-                        eprintln!(
-                            "Warning: Failed to pre-compile targeting for flag '{}': {}",
-                            flag_name, e
-                        );
-                    }
+        if compile && !targeting.as_object().is_some_and(|o| o.is_empty()) {
+            match engine().compile_arc(&targeting) {
+                Ok(compiled) => flag.compiled_targeting = Some(compiled),
+                Err(e) => {
+                    // Log warning but don't fail - fall back to runtime compilation
+                    eprintln!(
+                        "Warning: Failed to pre-compile targeting for flag '{}': {}",
+                        flag_name, e
+                    );
                 }
             }
         }
+        // serde_json's map is sorted: the text is canonical.
+        flag.targeting = Some(
+            serde_json::value::to_raw_value(&targeting)
+                .map_err(|e| format!("flag '{}': invalid targeting: {}", flag_name, e))?,
+        );
         Ok(flag)
     }
 
@@ -789,7 +820,7 @@ mod tests {
             state: "ENABLED".to_string(),
             default_variant: Option::from("on".to_string()),
             variants: HashMap::new(),
-            targeting: Some(json!({"==": [1, 1]})),
+            targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
             compiled_targeting: None,
             metadata: HashMap::new(),
         };
@@ -886,7 +917,7 @@ mod tests {
             state: "ENABLED".to_string(),
             default_variant: Option::from("on".to_string()),
             variants,
-            targeting: Some(json!({"==": [1, 1]})),
+            targeting: serde_json::value::to_raw_value(&json!({"==": [1, 1]})).ok(),
             compiled_targeting: None,
             metadata: HashMap::new(),
         };
@@ -976,7 +1007,7 @@ mod tests {
 
         // Verify the $ref was resolved in the targeting rule
         let flag = result.flags.get("adminFlag").unwrap();
-        let targeting = flag.targeting.as_ref().unwrap();
+        let targeting = flag.targeting_value().unwrap();
 
         // The $ref should be replaced with the actual evaluator rule
         let targeting_obj = targeting.as_object().unwrap();
@@ -1026,7 +1057,7 @@ mod tests {
 
         let result = ParsingResult::parse(config).unwrap();
         let flag = result.flags.get("featureFlag").unwrap();
-        let targeting = flag.targeting.as_ref().unwrap();
+        let targeting = flag.targeting_value().unwrap();
 
         // Verify nested $ref is resolved
         let targeting_str = targeting.to_string();
@@ -1065,7 +1096,7 @@ mod tests {
         let flag = &result.flags["testFlag"];
         assert!(flag.compiled_targeting.is_none());
         assert_eq!(
-            flag.targeting.as_ref().unwrap()["if"][0],
+            flag.targeting_value().unwrap()["if"][0],
             serde_json::json!({"$ref": "nonExistentRule"})
         );
     }
@@ -1133,12 +1164,12 @@ mod tests {
 
         // Both flags should have resolved $refs
         let admin_flag = result.flags.get("adminFlag").unwrap();
-        let admin_targeting = admin_flag.targeting.as_ref().unwrap().to_string();
+        let admin_targeting = admin_flag.targeting_value().unwrap().to_string();
         assert!(!admin_targeting.contains("$ref"));
         assert!(admin_targeting.contains("in"));
 
         let premium_flag = result.flags.get("premiumFlag").unwrap();
-        let premium_targeting = premium_flag.targeting.as_ref().unwrap().to_string();
+        let premium_targeting = premium_flag.targeting_value().unwrap().to_string();
         assert!(!premium_targeting.contains("$ref"));
         assert!(premium_targeting.contains("=="));
     }
@@ -1206,7 +1237,7 @@ mod tests {
 
         let result = ParsingResult::parse(config).unwrap();
         let flag = result.flags.get("complexFlag").unwrap();
-        let targeting = flag.targeting.as_ref().unwrap();
+        let targeting = flag.targeting_value().unwrap();
 
         // Verify all $refs are resolved deeply
         let targeting_str = targeting.to_string();

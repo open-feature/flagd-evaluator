@@ -126,6 +126,32 @@ public class BoundaryTests
         ev.EvaluateFlag("targeted", ctx).Variant.Should().Be("denied");
     }
 
+    // Contexts larger than an instance's initial context buffer (16 KiB) grow it, up to the 1 MiB
+    // limit; small contexts after a large one still evaluate correctly (#277).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ContextBufferGrows_AndSmallContextsStillEvaluate(bool cache)
+    {
+        using var ev = new FlagEvaluator(new FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, UseCompileCache = cache });
+        ev.UpdateState("""
+        {"flags": {"eq": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": "ON", "off": "OFF"},
+          "targeting": {"if": [{"==": [{"var": "attr"}, {"var": "want"}]}, "on", "off"]}}}}
+        """).Success.Should().BeTrue();
+
+        // The serialized context is the value twice plus a few bytes of JSON.
+        foreach (var size in new[] { 100, 16 << 10, 40 << 10, 300 << 10, MaxContextSize - 64 })
+        {
+            var big = new string('y', size / 2);
+            var r = ev.EvaluateFlag("eq", new() { ["attr"] = big, ["want"] = big });
+            r.IsError.Should().BeFalse($"a context of {size} bytes evaluates: {r.ErrorMessage}");
+            r.Variant.Should().Be("on", $"a context of {size} bytes");
+
+            ev.EvaluateFlag("eq", new() { ["attr"] = "a", ["want"] = "b" }).Variant
+                .Should().Be("off", $"a small context after {size} bytes");
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

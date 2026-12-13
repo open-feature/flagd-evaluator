@@ -188,6 +188,49 @@ describe("recovery", () => {
   });
 });
 
+describe("context buffer", () => {
+  // Contexts larger than an instance's initial context buffer (16 KiB) grow
+  // it, up to the 1 MiB limit; small contexts after a large one still
+  // evaluate correctly (#277).
+  it("grows for larger contexts up to the limit", () => {
+    evaluator.updateState(
+      JSON.stringify({
+        flags: {
+          eq: {
+            state: "ENABLED",
+            variants: { on: "ON", off: "OFF" },
+            defaultVariant: "off",
+            targeting: { if: [{ "==": [{ var: "attr" }, { var: "want" }] }, "on", "off"] },
+          },
+        },
+      }),
+    );
+    // The serialized context is the value twice plus a few bytes of JSON.
+    for (const size of [100, 16 << 10, 40 << 10, 300 << 10, 1024 * 1024 - 64]) {
+      const big = "y".repeat(size / 2);
+      expect(evaluator.evaluateFlag("eq", { attr: big, want: big }), `context of ${size} bytes`)
+        .toMatchObject({ value: "ON", variant: "on" });
+      expect(evaluator.evaluateFlag("eq", { attr: "a", want: "b" }), `small context after ${size} bytes`)
+        .toMatchObject({ value: "OFF", variant: "off" });
+    }
+  });
+
+  it("starts at 16 KiB and frees the current buffer with its size on dispose", () => {
+    const ev = evaluator as unknown as { contextBuf: { ptr: number; capacity: number } };
+    expect(ev.contextBuf.capacity).toBe(16 * 1024);
+    evaluator.updateState(config("v1"));
+    expect(evaluator.evaluateFlag("t", { x: "x".repeat(40 * 1024) }).value).toBe("v1");
+    const grown = ev.contextBuf;
+    expect(grown.capacity).toBeGreaterThan(40 * 1024);
+    const inner = internals(evaluator);
+    const real = inner.wasm;
+    const freed: [number, number][] = [];
+    inner.wasm = { ...real, dealloc: (ptr: number, len: number) => { freed.push([ptr, len]); real.dealloc(ptr, len); } };
+    evaluator.dispose();
+    expect(freed).toEqual([[grown.ptr, grown.capacity]]);
+  });
+});
+
 describe("recycle", () => {
   it("replaces an instance whose memory grew past twice the snapshot", () => {
     evaluator.updateState(config("v1"));
