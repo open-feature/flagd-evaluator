@@ -309,9 +309,11 @@ fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32)
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
     wasm_evaluator::with_evaluator(|eval| {
-        let response = eval.update_state_json_or_yaml(config_str);
-        alloc_stats::phase("response_struct");
-        sink.json(&response).unwrap_or_else(|e| {
+        let written = match eval.load_json_or_yaml(config_str) {
+            Ok(response) => sink.json(&response),
+            Err(rejected) => sink.json(&rejected),
+        };
+        written.unwrap_or_else(|e| {
             sink.text(&rejected_json(format!(
                 "Failed to serialize response: {}",
                 e
