@@ -115,10 +115,11 @@ jobs:
           path: python/dist
 
   # Installs the built Linux wheel into a clean environment (no Rust, no source
-  # tree on the import path) and runs the native tests against it.
+  # tree on the import path) and runs the native tests against it; checks that
+  # the wheel and the sdist carry the license.
   smoke:
     name: Install and test the built wheel
-    needs: linux
+    needs: [linux, sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +137,22 @@ jobs:
         with:
           name: wheels-linux-x86_64
           path: wheelhouse
+
+      - name: Download the sdist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wheels-sdist
+          path: sdist
+
+      - name: Check the license files in the wheel and the sdist
+        run: |
+          python - <<'PY'
+          import glob, tarfile, zipfile
+          wheel = zipfile.ZipFile(glob.glob("wheelhouse/*.whl")[0])
+          assert any(n.endswith("licenses/LICENSE-APACHE") for n in wheel.namelist()), "no license in the wheel"
+          sdist = tarfile.open(glob.glob("sdist/*.tar.gz")[0])
+          assert any(n.endswith("/LICENSE-APACHE") for n in sdist.getnames()), "no license in the sdist"
+          PY
 
       - name: Install the wheel and pytest
         run: python -m pip install wheelhouse/*.whl "pytest>=8.4"
