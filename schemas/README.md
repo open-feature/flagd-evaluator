@@ -30,6 +30,15 @@ merges. After it merges, re-vendor `targeting.json` from `main` and drop the loc
   They are not on upstream `main`.
 - Because of the missing #239, strict mode accepts some targeting arguments that upstream HEAD
   rejects.
+- `fractionalRule.fractional`, `terminalFractionalRule.fractional` and `terminalIfRule.if` choose
+  between their two forms with `if`/`then`/`else` instead of `oneOf`/`anyOf` (flagd-evaluator
+  #308). The forms are disjoint on a cheap test (whether the first item is an array; whether there
+  is more than one argument), so the schemas accept the same documents. With `oneOf`/`anyOf`, boon
+  validated the nested rule once per form at every level (it keeps validating array items after a
+  form has failed), which made nested `fractional`, and nested `if`s ending in `resolve`, take
+  exponential time and memory to validate. Keep this change when re-vendoring until upstream
+  adopts it; `validation::tests::nested_branching_rules_validate_in_polynomial_time` fails without
+  it.
 
 ## Updating
 

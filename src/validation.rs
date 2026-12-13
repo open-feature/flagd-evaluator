@@ -536,6 +536,127 @@ mod tests {
         });
     }
 
+    /// Nested `fractional` and `if` validated in exponential time and memory
+    /// (#308): the schema's `oneOf`/`anyOf` between their two forms made boon
+    /// validate the nested rule once per form at every level, and boon does
+    /// not stop validating array items when a form already failed. The forms
+    /// are now told apart with `if`/`then`/`else`. Every shape is validated
+    /// at MAX_RULE_DEPTH objects, valid and with an invalid leaf. Even 2^20
+    /// steps take longer than the bound, so a regression fails here (on a
+    /// thread the test gives up on) instead of passing slowly.
+    #[test]
+    fn nested_branching_rules_validate_in_polynomial_time() {
+        use crate::limits::{check_json_depth, MAX_RULE_DEPTH};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const FRAC: (&str, &str) = (r#"{"fractional":[{"var":"k"},["#, ",1]]}");
+        // (name, pre, post, objects per step)
+        let shapes = [
+            ("fractional-variant", FRAC.0, FRAC.1, 1),
+            (
+                "not-fractional-variant",
+                r#"{"!":{"fractional":[{"var":"k"},["#,
+                ",1]]}}",
+                2,
+            ),
+            (
+                "fractional-bucketing",
+                r#"{"fractional":["#,
+                r#",["a",1]]}"#,
+                1,
+            ),
+            ("fractional-weight", r#"{"fractional":[["a","#, "]]}", 1),
+            (
+                "fractional-shorthand",
+                r#"{"fractional":[["#,
+                r#",1],["b",1]]}"#,
+                1,
+            ),
+            ("if-else-chain", r#"{"if":[{"var":"x"},"on","#, "]}", 1),
+            ("if-then", r#"{"if":[{"var":"x"},"#, r#","off"]}"#, 1),
+            (
+                "if-fractional",
+                r#"{"if":[{"var":"x"},{"fractional":[{"var":"k"},["#,
+                r#",1]]},"off"]}"#,
+                2,
+            ),
+        ];
+        // (leaf, valid in a variant/branch position)
+        let leaves = [
+            (r#"{"var":"x"}"#, true),
+            (r#"{"resolve":["on"]}"#, true),
+            (r#"{"bogus":1}"#, false),
+        ];
+        for (name, pre, post, per_step) in shapes {
+            for (leaf, valid) in leaves {
+                let steps = (MAX_RULE_DEPTH - 1) / per_step;
+                let rule = format!("{}{leaf}{}", pre.repeat(steps), post.repeat(steps));
+                let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&rule));
+                assert!(check_json_depth(&config).is_ok(), "{name}: too deep");
+                // resolve is only valid in terminal positions: not as the
+                // bucketing value, a weight or under `!`.
+                let consumed = matches!(
+                    name,
+                    "fractional-bucketing" | "fractional-weight" | "not-fractional-variant"
+                );
+                let want_ok = valid && !(consumed && leaf.contains("resolve"));
+                let (tx, rx) = mpsc::channel();
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn(move || {
+                        let start = Instant::now();
+                        let ok = validate_flags_config(&config).is_ok();
+                        let _ = tx.send((ok, start.elapsed()));
+                    })
+                    .unwrap();
+                let (ok, took) = rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| panic!("{name} {leaf}: validation did not finish in 60 s"));
+                assert_eq!(ok, want_ok, "{name} {leaf}: took {took:?}");
+            }
+        }
+    }
+
+    /// The `if`/`then`/`else` forms (#308) accept exactly what the
+    /// `oneOf`/`anyOf` they replace accepted.
+    #[test]
+    fn fractional_and_if_forms() {
+        let cases = [
+            // fractional: full form, shorthand, both mixed up
+            (r#"{"fractional":[{"var":"k"},["on",1],["off",1]]}"#, true),
+            (r#"{"fractional":[["on",1],["off",1]]}"#, true),
+            (r#"{"fractional":[["on"]]}"#, true),
+            (r#"{"fractional":[{"var":"k"}]}"#, true),
+            (r#"{"fractional":["k",["on",1]]}"#, false),
+            (r#"{"fractional":[]}"#, false),
+            (r#"{"fractional":"on"}"#, false),
+            (r#"{"fractional":[["on",1],{"var":"k"}]}"#, false),
+            (r#"{"fractional":[{"var":"k"},["on",1,2]]}"#, false),
+            (r#"{"fractional":[["on",-1]]}"#, false),
+            (r#"{"fractional":[[{"resolve":["on"]},1]]}"#, true),
+            (
+                r#"{"==":[{"fractional":[[{"resolve":["on"]},1]]},"on"]}"#,
+                false,
+            ),
+            // if: one argument (returned as the result), condition and branches
+            (r#"{"if":[{"resolve":["on"]}]}"#, true),
+            (r#"{"if":[{"var":"x"},{"resolve":["on"]},"off"]}"#, true),
+            (r#"{"if":[{"resolve":["on"]},"on","off"]}"#, false),
+            (
+                r#"{"if":[{"var":"x"},"on",{"var":"y"},"on",{"resolve":["off"]}]}"#,
+                true,
+            ),
+            (r#"{"if":[{"var":"x"},{"bogus":1}]}"#, false),
+            (r#"{"if":[]}"#, false),
+            (r#"{"if":{"var":"x"}}"#, false),
+        ];
+        for (rule, valid) in cases {
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(rule));
+            assert_eq!(validate_flags_config(&config).is_ok(), valid, "{rule}");
+        }
+    }
+
     #[test]
     fn flag_by_flag_matches_whole_document() {
         // Deep rules need more than a test thread's default stack unoptimized.

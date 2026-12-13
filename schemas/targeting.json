@@ -634,14 +634,20 @@
         "fractional": {
           "title": "Fractional Operation",
           "description": "Deterministic, pseudorandom fractional distribution.",
-          "oneOf": [
-            {
-              "$ref": "#/definitions/fractionalOp"
-            },
-            {
-              "$ref": "#/definitions/fractionalShorthandOp"
-            }
-          ]
+          "$comment": "if/then/else, not oneOf: the forms differ in the first item (an array only in the shorthand; fractionalOp's bucketing value is an anyRule object), so exactly one is checked. a oneOf checks both, and each validates the bucket variants, which made nested fractional take exponential time to validate.",
+          "if": {
+            "items": [
+              {
+                "type": "array"
+              }
+            ]
+          },
+          "then": {
+            "$ref": "#/definitions/fractionalShorthandOp"
+          },
+          "else": {
+            "$ref": "#/definitions/fractionalOp"
+          }
         }
       }
     },
@@ -684,26 +690,26 @@
           "description": "The if statement takes 1 or more arguments: a condition (\"if\"), what to do if its true (\"then\", optional, defaults to returning true), and what to do if its false (\"else\", optional, defaults to returning false). Note that the else condition can be used as an else-if statement by adding additional arguments. The \"then\" and \"else\" results may also be a \"resolve\". The first condition can't be a \"resolve\", unless it's the only argument (which is returned as the result).",
           "type": "array",
           "minItems": 1,
-          "anyOf": [
-            {
-              "maxItems": 1,
-              "items": {
-                "$ref": "#/definitions/terminalResultArg"
-              }
-            },
-            {
-              "$comment": "ajv strict mode (strictTuples) warns about tuple-form items unless minItems and maxItems both equal the tuple length (or additionalItems is false); the length is intentionally variable here, so the warning is expected and harmless.",
-              "minItems": 2,
-              "items": [
-                {
-                  "$ref": "#/definitions/args"
-                }
-              ],
-              "additionalItems": {
-                "$ref": "#/definitions/terminalResultArg"
-              }
+          "$comment": "if/then/else, not anyOf: the forms differ in length, so exactly one is checked. an anyOf checks the second form after the first fails, and the first validates every argument before it fails on maxItems, which made nested ifs ending in resolve take exponential time to validate.",
+          "if": {
+            "maxItems": 1
+          },
+          "then": {
+            "items": {
+              "$ref": "#/definitions/terminalResultArg"
             }
-          ]
+          },
+          "else": {
+            "$comment": "ajv strict mode (strictTuples) warns about tuple-form items unless minItems and maxItems both equal the tuple length (or additionalItems is false); the length is intentionally variable here, so the warning is expected and harmless.",
+            "items": [
+              {
+                "$ref": "#/definitions/args"
+              }
+            ],
+            "additionalItems": {
+              "$ref": "#/definitions/terminalResultArg"
+            }
+          }
         }
       }
     },
@@ -767,14 +773,20 @@
         "fractional": {
           "title": "Fractional Operation",
           "description": "Deterministic, pseudorandom fractional distribution. Bucket variants may also be a \"resolve\".",
-          "oneOf": [
-            {
-              "$ref": "#/definitions/terminalFractionalOp"
-            },
-            {
-              "$ref": "#/definitions/terminalFractionalShorthandOp"
-            }
-          ]
+          "$comment": "if/then/else, not oneOf: the forms differ in the first item (an array only in the shorthand; fractionalOp's bucketing value is an anyRule object), so exactly one is checked. a oneOf checks both, and each validates the bucket variants, which made nested fractional take exponential time to validate.",
+          "if": {
+            "items": [
+              {
+                "type": "array"
+              }
+            ]
+          },
+          "then": {
+            "$ref": "#/definitions/terminalFractionalShorthandOp"
+          },
+          "else": {
+            "$ref": "#/definitions/terminalFractionalOp"
+          }
         }
       }
     },
