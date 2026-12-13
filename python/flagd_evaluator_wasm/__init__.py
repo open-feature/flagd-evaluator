@@ -555,7 +555,8 @@ class WasmFlagEvaluator:
             inst = self._spawn(self._snapshot)
             warm_up = inst.load(b'{"flags":{}}')
             if not isinstance(warm_up, dict) or not warm_up.get("success"):
-                raise RuntimeError(f"loading an empty configuration failed: {warm_up}")
+                # A ValueError: update_state reports it as a failed update.
+                raise ValueError(f"loading an empty configuration failed: {warm_up}")
             self._validator = inst.snapshot()
         return self._validator
 
@@ -660,9 +661,9 @@ class WasmFlagEvaluator:
                     if "requiredContextKeys" in flag:
                         required_context_keys[key] = set(flag["requiredContextKeys"])
                 old = self._hashes
-                changed = sorted(
                 # Sorted by code point: the byte order of the UTF-8 keys, as
                 # every wrapper sorts them.
+                changed = sorted(
                     [k for k, h in hashes.items() if old.get(k) != h]
                     + [k for k in old if k not in hashes]
                 )

@@ -44,8 +44,9 @@ public sealed partial class FlagEvaluator
             {
                 return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
             }
-            catch (EvaluatorException e)
+            catch (Exception e) when (e is EvaluatorException or JsonException or KeyNotFoundException or InvalidOperationException)
             {
+                // Also a validator warm-up whose output does not decode: a failed update, not an exception.
                 return new UpdateStateResult { Success = false, Error = $"prepare_flags failed: {e.Message}" };
             }
             finally

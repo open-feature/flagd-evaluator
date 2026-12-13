@@ -580,6 +580,9 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        // A disposed evaluator that is still referenced holds no validator memory.
+        lock (_updateLock)
+            _validator = null;
         // In-flight calls finish first; the last one out frees the pool and runtime.
         Exit();
     }

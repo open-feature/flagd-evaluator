@@ -2076,6 +2076,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     public void close() {
         closed = true;
         pool.close();
+        updateLock.lock();
+        try {
+            validator = null; // a closed evaluator that is still referenced holds no validator memory
+        } finally {
+            updateLock.unlock();
+        }
     }
 
     // ─────────────────────────────────────────────────────────
