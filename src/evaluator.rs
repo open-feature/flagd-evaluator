@@ -2265,6 +2265,41 @@ mod tests {
             None
         );
         // datalogic-rs 5 folds the `cat` into a literal but keeps the `var`
+    /// Flags with the same rule share one compiled rule (#309), and the rule
+    /// still reads each flag's own `$flagd.flagKey` when it is evaluated: the
+    /// same targeting key lands in different buckets for the two flags.
+    #[test]
+    fn a_shared_rule_buckets_per_flag_key() {
+        let rule = serde_json::json!({"fractional": [
+            {"cat": [{"var": "$flagd.flagKey"}, {"var": "targetingKey"}]},
+            ["on", 50], ["off", 50]
+        ]});
+        let flag = |rule: &serde_json::Value| {
+            serde_json::json!({
+                "state": "ENABLED",
+                "variants": {"on": true, "off": false},
+                "defaultVariant": "off",
+                "targeting": rule
+            })
+        };
+        let config = serde_json::json!({"flags": {"a": flag(&rule), "b": flag(&rule)}});
+        let mut ev = FlagEvaluator::new(ValidationMode::Strict);
+        assert!(ev.update_state(&config.to_string()).success);
+
+        let flags = &ev.get_state().unwrap().flags;
+        let (a, b) = (&flags["a"], &flags["b"]);
+        assert!(Arc::ptr_eq(
+            a.compiled_targeting.as_ref().unwrap(),
+            b.compiled_targeting.as_ref().unwrap()
+        ));
+
+        let differs = (0..64).any(|i| {
+            let context = serde_json::json!({"targetingKey": format!("user-{i}")});
+            ev.evaluate_flag("a", context.clone()).variant != ev.evaluate_flag("b", context).variant
+        });
+        assert!(differs, "both flags bucketed every key alike");
+    }
+
         // lookup dynamic (datalogic-rs 4 folded it into a static path), so a
         // path built from literals only also falls back to the full context.
         assert_eq!(
