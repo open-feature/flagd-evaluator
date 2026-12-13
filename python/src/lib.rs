@@ -336,6 +336,18 @@ fn dict_to_json(
     Ok(map)
 }
 
+/// Pairs each flag key of a batch with its result.
+fn batched_pairs(
+    batch: &[(&String, u32)],
+    evaluated: Vec<EvaluationResult>,
+) -> Vec<(String, EvaluationResult)> {
+    batch
+        .iter()
+        .zip(evaluated)
+        .map(|((key, _), result)| ((*key).clone(), result))
+        .collect()
+}
+
 impl FlagEvaluator {
     /// Builds a filtered context Value containing only the required keys,
     /// plus $flagd enrichment and targetingKey.
@@ -461,6 +473,89 @@ impl FlagEvaluator {
     ) -> PyResult<EvaluationResult> {
         let prepared = self.prepare(flag_key, context)?;
         Ok(report_fallback_as_default(self.run(flag_key, prepared)))
+    }
+
+    /// Evaluates every flag of the current configuration against one
+    /// context (see `evaluate_all`), results sorted by flag key.
+    ///
+    /// Static and disabled flags come from the host cache. The others are
+    /// evaluated with the core's batch export: the context is converted
+    /// and parsed once, in full. A full context can fail where every
+    /// filtered one succeeds (a bad value under a key no rule reads), and
+    /// the public batch API reports no status word, so a context error in
+    /// any item (or a context that cannot be converted) sends the whole
+    /// batch through the per-flag path instead, as `evaluate` does.
+    fn evaluate_all_results(
+        &self,
+        context: &Bound<'_, PyDict>,
+    ) -> PyResult<Vec<(String, EvaluationResult)>> {
+        if self.closed {
+            return Err(closed_error());
+        }
+        let mut batch: Vec<(&String, u32)> = self
+            .flag_indices
+            .iter()
+            .filter(|(key, _)| !self.pre_evaluated_cache.contains_key(*key))
+            .map(|(key, index)| (key, *index))
+            .collect();
+        batch.sort_by_key(|(_, index)| *index);
+
+        let mut results: Vec<(String, EvaluationResult)> = self
+            .pre_evaluated_cache
+            .iter()
+            .map(|(key, result)| (key.clone(), result.clone()))
+            .collect();
+
+        let batched = if batch.is_empty() {
+            Some(Vec::new())
+        } else {
+            self.run_batch(&batch, context)
+        };
+        match batched {
+            Some(evaluated) => results.extend(batched_pairs(&batch, evaluated)),
+            None => {
+                for (key, _) in &batch {
+                    results.push(((*key).clone(), self.evaluate_optimized(key, context)?));
+                }
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(results)
+    }
+
+    /// The batch export for `batch` against the full context; `None` when
+    /// the batch must be evaluated per flag instead.
+    fn run_batch(
+        &self,
+        batch: &[(&String, u32)],
+        context: &Bound<'_, PyDict>,
+    ) -> Option<Vec<EvaluationResult>> {
+        let context = dict_to_json(context, 2, Some("$flagd")).ok()?;
+        let text = serde_json::to_string(&Value::Object(context)).ok()?;
+        let indices: Vec<u32> = batch.iter().map(|(_, index)| *index).collect();
+        let timestamp = ::flagd_evaluator::get_current_time() as i64;
+        let outputs = self
+            .inner
+            .evaluate_by_index_batch_bin(&indices, &text, timestamp);
+        let table = self.inner.variant_table();
+        let mut evaluated = Vec::with_capacity(outputs.len());
+        for (output, (_, index)) in outputs.iter().zip(batch) {
+            let result = table.get(*index as usize).and_then(|entry| {
+                ::flagd_evaluator::binary_result::decode(
+                    output.code,
+                    output.message.as_deref(),
+                    entry,
+                )
+            })?;
+            if matches!(
+                result.error_code,
+                Some(ErrorCode::InvalidContext) | Some(ErrorCode::ParseError)
+            ) {
+                return None;
+            }
+            evaluated.push(report_fallback_as_default(result));
+        }
+        Some(evaluated)
     }
 
     /// Updates the host-side caches from an `UpdateStateResponse`.
@@ -621,6 +716,40 @@ impl FlagEvaluator {
                     e
                 ))
             })
+    }
+
+    /// Evaluate every flag of the current configuration against one context
+    /// (OFREP bulk, ResolveAll).
+    ///
+    /// Each result is the one `evaluate` gives for that flag and context,
+    /// disabled flags included (reason DISABLED). Static and disabled flags
+    /// are answered from the host cache; the others are evaluated with one
+    /// call into the core, the context converted and parsed once. Falls back
+    /// to per-flag evaluation (filtered contexts) when the full context
+    /// cannot be used as a whole.
+    ///
+    /// Args:
+    ///     context (dict): Evaluation context
+    ///
+    /// Returns:
+    ///     dict: The result dict of every flag, by flag key; empty before the
+    ///           first successful update_state(). The dicts are the caller's.
+    ///
+    /// Raises:
+    ///     RuntimeError: After close()
+    fn evaluate_all(&self, py: Python, context: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+        let results = self.evaluate_all_results(context)?;
+        let out = PyDict::new(py);
+        for (key, result) in &results {
+            let item = pythonize::pythonize(py, result).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "Failed to convert result: {}",
+                    e
+                ))
+            })?;
+            out.set_item(key, item)?;
+        }
+        Ok(out.into_any().unbind())
     }
 
     /// Evaluate a boolean flag.

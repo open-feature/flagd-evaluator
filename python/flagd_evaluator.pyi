@@ -129,6 +129,25 @@ class FlagEvaluator:
         """
         ...
 
+    def evaluate_all(self, context: dict[str, Any]) -> dict[str, EvaluationResult]:
+        """
+        Evaluate every flag of the current configuration against one context
+        (OFREP bulk, ResolveAll).
+
+        Each result is the one `evaluate` gives for that flag and context,
+        disabled flags included (reason DISABLED). Static and disabled flags
+        are answered on the host; the others are evaluated with one call into
+        the core, the context converted and parsed once. When the full context
+        cannot be used as a whole (for example a bad value under a key no rule
+        reads), each flag is evaluated on its own with its filtered context.
+
+        Returns:
+            The result of every flag by flag key (the dicts are the caller's);
+            empty before the first successful update_state(). Raises
+            RuntimeError after close().
+        """
+        ...
+
     def evaluate_boolean(
         self, flag_key: str, context: dict[str, Any], default_value: bool
     ) -> EvaluationDetails:
