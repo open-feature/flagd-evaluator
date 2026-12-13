@@ -226,4 +226,38 @@ public class BatchTests
         stop.Cancel();
         await updater;
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATrapInTheBatch_FailsTheWasmFlagsWithGeneral_RetiresTheInstance_AndTheNextBatchWorks(bool cache)
+    {
+        const string cfg = """
+        {"flags": {
+          "s": {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": "A"}},
+          "t": {"state": "ENABLED", "defaultVariant": "v", "variants": {"v": "A"},
+                "targeting": {"if": [{"==": [{"var": "k"}, 1]}, "v", null]}}}}
+        """;
+        using var ev = New(cache, poolSize: 1);
+        ev.UpdateState(cfg).Success.Should().BeTrue();
+        var ctx = new Dictionary<string, object?> { ["k"] = 1 };
+        var trapped = new List<WasmInstance>();
+        ev.BeforeEvaluate = inst =>
+        {
+            trapped.Add(inst);
+            throw new Wasmtime.WasmtimeException("unreachable");
+        };
+
+        var all = ev.EvaluateAll(ctx);
+        all["t"].IsError.Should().BeTrue();
+        all["t"].ErrorCode.Should().Be("GENERAL");
+        all["s"].Reason.Should().Be("STATIC");
+
+        ev.BeforeEvaluate = inst => trapped.Add(inst);
+        var again = ev.EvaluateAll(ctx);
+        again["t"].IsError.Should().BeFalse();
+        again["t"].Variant.Should().Be("v");
+        trapped.Should().HaveCount(2);
+        trapped[1].Should().NotBeSameAs(trapped[0], "the trapped instance is retired, never pooled again");
+    }
 }

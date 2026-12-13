@@ -231,8 +231,9 @@ public class GoldenResultsTests(ITestOutputHelper output)
         if (Environment.GetEnvironmentVariable("CI") == "true")
             skipped.Should().Be(0, "the testbed submodule must be checked out in CI");
         compared.Should().BeGreaterThan(skipped == 0 ? 1000 : 50);
-        batches.Should().BeGreaterThan(0).And.BeLessThanOrEqualTo(configs.Count * contexts.Count * 2,
-            "one call into the module per EvaluateAll at most");
+        // The hook fires once per batch that reaches the module, so this only proves the batch path
+        // ran; the single-call claim is UsesOneCallIntoTheModule in BatchTests.
+        batches.Should().BeGreaterThan(0);
     }
 
     /// A disabled flag is answered on the host from preEvaluated, without WASM, in both modes:
