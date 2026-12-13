@@ -17,9 +17,12 @@ import dev.openfeature.sdk.ImmutableMetadata;
 import dev.openfeature.sdk.ProviderEvaluation;
 import dev.openfeature.sdk.Value;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -122,6 +125,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ExportFunction evaluateByIndexBinFunction;
         final ExportFunction variantTableFunction;
         final ExportFunction binaryMessageFunction;
+        final ExportFunction evaluateByIndexBatchFunction;
 
         // Compile-cache exports (null when compile-cache mode is off)
         final ExportFunction prepareFlagsFunction;
@@ -129,10 +133,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ExportFunction evalCompileBinFunction;
         final ExportFunction clearCacheFunction;
         final ExportFunction cacheLenFunction;
+        final ExportFunction evalCachedBatchFunction;
         // Compile-cache bookkeeping, touched only by the thread that has this instance checked
         // out: how many flags it has compiled since the last clear. The cache always belongs to
         // the instance's generation (older generations are retired, not reused).
         int cacheCount;
+        // The ids of a batch evaluation in WASM memory (allocated on first use, grown
+        // geometrically, kept by the instance).
+        long batchPtr;
+        int batchCap;
 
         // Host-side buffers, used only by the thread that has this instance checked out: the
         // context document before its copy into WASM memory, and the error message of a result.
@@ -151,12 +160,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.evaluateByIndexBinFunction = instance.export("evaluate_by_index_bin");
             this.variantTableFunction = instance.export("variant_table");
             this.binaryMessageFunction = instance.export("binary_result_message");
+            this.evaluateByIndexBatchFunction = instance.export("evaluate_by_index_batch_bin");
 
             this.prepareFlagsFunction = compileCache ? instance.export("prepare_flags") : null;
             this.evalCachedBinFunction = compileCache ? instance.export("eval_cached_bin") : null;
             this.evalCompileBinFunction = compileCache ? instance.export("eval_compile_bin") : null;
             this.clearCacheFunction = compileCache ? instance.export("clear_cache") : null;
             this.cacheLenFunction = compileCache ? instance.export("cache_len") : null;
+            this.evalCachedBatchFunction = compileCache ? instance.export("eval_cached_batch_bin") : null;
 
             this.contextBufferPtr = contextBufferPtr;
             this.contextBufferSize = contextBufferSize;
@@ -281,8 +292,76 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return plans;
         }
 
+        /** The flags laid out for {@code evaluateAll}, built on first use (a benign race may build it twice). */
+        private volatile BatchList batch;
+
+        BatchList batchList() {
+            BatchList b = batch;
+            if (b == null) {
+                b = BatchList.build(this);
+                batch = b;
+            }
+            return b;
+        }
+
         static final CacheSnapshot EMPTY = new CacheSnapshot(
             0, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
+    }
+
+    /**
+     * A snapshot's flags laid out for {@code evaluateAll}: the host-answered ones, and the ones
+     * that need WASM in batch order with their ids (little-endian u64 hashes in compile-cache
+     * mode, u32 indices in stateful mode), compile-cache entries and plans.
+     */
+    private static final class BatchList {
+        final String[] staticKeys;
+        final String[] keys;
+        final byte[] ids;
+        /** Compile-cache mode: each item's entry (null in stateful mode). */
+        final CompiledFlagEntry[] entries;
+        /** Each item's plan (context filter, index, variant table); may be null in compile-cache mode. */
+        final FlagPlan[] plans;
+
+        private BatchList(String[] staticKeys, String[] keys, byte[] ids, CompiledFlagEntry[] entries,
+                          FlagPlan[] plans) {
+            this.staticKeys = staticKeys;
+            this.keys = keys;
+            this.ids = ids;
+            this.entries = entries;
+            this.plans = plans;
+        }
+
+        static BatchList build(CacheSnapshot snap) {
+            String[] staticKeys = snap.preEvaluated.keySet().toArray(new String[0]);
+            Arrays.sort(staticKeys);
+            List<String> keyList = new ArrayList<>();
+            if (snap.cacheFlags != null) {
+                keyList.addAll(snap.cacheFlags.keySet());
+                Collections.sort(keyList);
+            } else {
+                for (String k : snap.flagIndices.keySet()) {
+                    if (!snap.preEvaluated.containsKey(k)) {
+                        keyList.add(k);
+                    }
+                }
+                keyList.sort((a, b) -> Integer.compare(snap.flagIndices.get(a), snap.flagIndices.get(b)));
+            }
+            String[] keys = keyList.toArray(new String[0]);
+            boolean cached = snap.cacheFlags != null;
+            ByteBuffer ids = ByteBuffer.allocate(keys.length * (cached ? 8 : 4)).order(ByteOrder.LITTLE_ENDIAN);
+            CompiledFlagEntry[] entries = cached ? new CompiledFlagEntry[keys.length] : null;
+            FlagPlan[] plans = new FlagPlan[keys.length];
+            for (int i = 0; i < keys.length; i++) {
+                plans[i] = snap.plans.get(keys[i]);
+                if (cached) {
+                    entries[i] = snap.cacheFlags.get(keys[i]);
+                    ids.putLong(entries[i].hash);
+                } else {
+                    ids.putInt(snap.flagIndices.get(keys[i]));
+                }
+            }
+            return new BatchList(staticKeys, keys, ids.array(), entries, plans);
+        }
     }
 
     /**
@@ -918,6 +997,263 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
+    /**
+     * Evaluates every flag of the current configuration against one context and returns the
+     * results by flag key: disabled flags included (reason {@code DISABLED}). Each result equals
+     * the one {@code evaluateFlag(Object.class, key, context)} gives. All results come from one
+     * configuration, even while an update runs, and the map is empty before the first one.
+     *
+     * <p>Flags answered on the host (static, disabled) need no WASM. The others are evaluated
+     * with one pool checkout and, in the steady state, one call into the module: the context is
+     * serialized, written and parsed once, in full rather than filtered per flag. When the full
+     * context cannot be serialized, is over the size limit or is rejected by the module (for
+     * example a value nested too deep under a key no rule reads), each flag is evaluated on its
+     * own with its filtered context instead, so the results stay the same. The results are the
+     * caller's to modify.
+     *
+     * @param context the evaluation context (may be null)
+     * @return the results by flag key
+     * @throws IllegalStateException if the evaluator is closed
+     */
+    public Map<String, EvaluationResult<Object>> evaluateAll(EvaluationContext context) {
+        return evaluateAllImpl(context, null);
+    }
+
+    /**
+     * {@link #evaluateAll(EvaluationContext)} with the context as JSON ({@code null} or empty for
+     * an empty context), sent to the module as given, like {@code evaluateFlag(Class, String, String)}.
+     *
+     * @param contextJson the evaluation context as JSON
+     * @return the results by flag key
+     * @throws IllegalStateException if the evaluator is closed
+     */
+    public Map<String, EvaluationResult<Object>> evaluateAll(String contextJson) {
+        return evaluateAllImpl(null, rawContext(contextJson));
+    }
+
+    private Map<String, EvaluationResult<Object>> evaluateAllImpl(EvaluationContext context, byte[] raw) {
+        ensureOpen();
+        CacheSnapshot snap = current.cache;
+        if (snap.generation == 0) {
+            return new HashMap<>();
+        }
+        BatchList batch = snap.batchList();
+        EvaluationResult<Object>[] out = newResults(batch.keys.length);
+        if (batch.keys.length > 0) {
+            WasmInstance inst = null;
+            try {
+                inst = takeInstance();
+            } catch (EvaluatorException | RuntimeException e) {
+                failRest(out, failure(e));
+            }
+            if (inst != null) {
+                try {
+                    // The instance and the snapshot must be of the same generation (stateful
+                    // mode: the indices are its): answer from the instance's own.
+                    if (snap != inst.generation.cache) {
+                        snap = inst.generation.cache;
+                        batch = snap.batchList();
+                        out = newResults(batch.keys.length);
+                    }
+                    evaluateBatchOn(inst, snap, batch, context, raw, out);
+                } finally {
+                    release(inst);
+                }
+            }
+        }
+        Map<String, EvaluationResult<Object>> results = new HashMap<>((batch.staticKeys.length + out.length) * 2);
+        for (String k : batch.staticKeys) {
+            results.put(k, coerceResult(Object.class, snap.preEvaluated.get(k)));
+        }
+        for (int i = 0; i < out.length; i++) {
+            results.put(batch.keys[i], coerceResult(Object.class, out[i]));
+        }
+        return results;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static EvaluationResult<Object>[] newResults(int n) {
+        return (EvaluationResult<Object>[]) new EvaluationResult[n];
+    }
+
+    /** Gives every item without a result yet the error result {@code error} describes. */
+    private static void failRest(EvaluationResult<Object>[] out, EvaluationResult<Object> error) {
+        for (int i = 0; i < out.length; i++) {
+            if (out[i] == null) {
+                EvaluationResult<Object> r = new EvaluationResult<>();
+                r.setReason(error.getReason());
+                r.setErrorCode(error.getErrorCode());
+                r.setErrorMessage(error.getErrorMessage());
+                out[i] = r;
+            }
+        }
+    }
+
+    /**
+     * Evaluates the batch's items on a checked-out instance and writes item i's result to
+     * {@code out[i]}. A trap fails the items not evaluated yet. Exactly one of {@code context}
+     * and {@code raw} is the caller's context.
+     */
+    private void evaluateBatchOn(WasmInstance inst, CacheSnapshot snap, BatchList batch,
+                                 EvaluationContext context, byte[] raw,
+                                 EvaluationResult<Object>[] out) {
+        try {
+            doEvaluateBatch(inst, snap, batch, context, raw, out);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            if (!(e instanceof EvaluatorException)) {
+                inst.trapped = true;
+            }
+            failRest(out, engineError(e));
+        }
+    }
+
+    private void doEvaluateBatch(WasmInstance inst, CacheSnapshot snap, BatchList batch,
+                                 EvaluationContext context, byte[] raw, EvaluationResult<Object>[] out)
+            throws EvaluatorException {
+        final int n = batch.keys.length;
+        final boolean cached = snap.cacheFlags != null;
+        EvaluationContext ctx = context != null ? context : EMPTY_CONTEXT;
+
+        // The context, once, in full. A raw context is sent as given (never filtered).
+        int contextLen;
+        try {
+            if (raw != null) {
+                if (raw.length > MAX_CONTEXT_SIZE) {
+                    throw new InvalidContextException(
+                            "Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
+                }
+                contextLen = copyContextIn(inst, inst.context.copyOf(raw));
+            } else {
+                contextLen = writeContext(inst, null, ctx);
+            }
+        } catch (InvalidContextException e) {
+            if (raw != null) {
+                failRest(out, engineError(e));
+            } else {
+                // The filtered contexts of the flags may still be fine.
+                evaluateEachOn(inst, snap, batch, ctx, out);
+            }
+            return;
+        }
+        long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
+
+        if (cached && compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
+            inst.clearCacheFunction.apply();
+            inst.cacheCount = 0;
+        }
+        long idsPtr = writeBatchIds(inst, batch.ids);
+        long now = nowSeconds();
+        ExportFunction fn = cached ? inst.evalCachedBatchFunction : inst.evaluateByIndexBatchFunction;
+        long packed = fn.apply(idsPtr, batch.ids.length, contextPtr, contextLen, now)[0];
+        int outLen = len(packed);
+        if (outLen < 4 + 4 * n) {
+            throw new EvaluatorException("Batch output of " + outLen + " bytes is unreadable");
+        }
+        // A copy of the module's buffer: decode it before the next call (a compile may grow the
+        // memory and reads of single messages reuse the host buffer).
+        byte[] view = readInto(inst, ptr(packed), outLen);
+        ByteBuffer buf = ByteBuffer.wrap(view, 0, outLen).order(ByteOrder.LITTLE_ENDIAN);
+        if (buf.getInt(0) != 0 && raw == null) {
+            // The module could not parse the full context; the flags' filtered contexts may be fine.
+            evaluateEachOn(inst, snap, batch, ctx, out);
+            return;
+        }
+        int[] codes = new int[n];
+        String[] messages = new String[n];
+        int pos = 4 + 4 * n;
+        for (int i = 0; i < n; i++) {
+            codes[i] = buf.getInt(4 + 4 * i);
+            if (BinaryResult.hasMessage(codes[i])) {
+                if (outLen - pos < 4) {
+                    throw new EvaluatorException("Batch output is truncated");
+                }
+                int m = buf.getInt(pos);
+                if (m < 0 || m > outLen - pos - 4) {
+                    throw new EvaluatorException("Batch output is truncated");
+                }
+                messages[i] = new String(view, pos + 4, m, StandardCharsets.UTF_8);
+                pos += 4 + m;
+            }
+        }
+        List<Integer> misses = null;
+        for (int i = 0; i < n; i++) {
+            if (cached && codes[i] == BinaryResult.CACHE_MISS) {
+                if (misses == null) {
+                    misses = new ArrayList<>();
+                }
+                misses.add(i);
+                continue;
+            }
+            BinaryResult.Flag flag = cached ? batch.entries[i].binary : batch.plans[i].binary;
+            out[i] = binaryResult(inst, codes[i], flag, messages[i]);
+        }
+        if (misses != null) {
+            for (int i : misses) {
+                // As before a single evaluation: the limit is checked per compile.
+                if (compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
+                    inst.clearCacheFunction.apply();
+                    inst.cacheCount = 0;
+                }
+                CompiledFlagEntry entry = batch.entries[i];
+                int code = compileOn(inst, entry, contextPtr, contextLen, now);
+                out[i] = binaryResult(inst, code, entry.binary);
+            }
+        }
+    }
+
+    /**
+     * Evaluates the items one by one on a checked-out instance, each with its filtered context, as
+     * single evaluations do (the batch's context cannot be sent in full).
+     */
+    private void evaluateEachOn(WasmInstance inst, CacheSnapshot snap, BatchList batch, EvaluationContext ctx,
+                                EvaluationResult<Object>[] out) {
+        for (int i = 0; i < out.length; i++) {
+            try {
+                FlagPlan plan = batch.plans[i];
+                int len = writeContext(inst, plan, ctx);
+                long ptr = len > 0 ? inst.contextBufferPtr : 0;
+                out[i] = snap.cacheFlags != null
+                        ? evaluateCachedOn(inst, batch.entries[i], ptr, len)
+                        : evaluateByIndex(plan, ptr, len, inst);
+            } catch (InvalidContextException e) {
+                out[i] = engineError(e);
+            } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+                // A trap: the instance is retired, the rest cannot run on it.
+                inst.trapped = true;
+                failRest(out, engineError(e));
+                return;
+            }
+        }
+    }
+
+    /** Writes a batch's ids into the instance's batch buffer, growing it first when too small. */
+    private static long writeBatchIds(WasmInstance inst, byte[] ids) throws EvaluatorException {
+        if (ids.length > inst.batchCap) {
+            // Geometric growth: a host whose batches grow reallocates rarely.
+            int size = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.max(ids.length, 2L * inst.batchCap), 1024));
+            long ptr;
+            try {
+                if (inst.batchCap > 0) {
+                    inst.deallocFunction.apply(inst.batchPtr, inst.batchCap);
+                    inst.batchPtr = 0;
+                    inst.batchCap = 0;
+                }
+                ptr = inst.allocFunction.apply(size)[0];
+            } catch (RuntimeException | StackOverflowError e) {
+                inst.trapped = true;
+                throw new EvaluatorException("Failed to grow the batch buffer (the WASM instance is retired)", e);
+            }
+            if (ptr == 0) {
+                inst.trapped = true;
+                throw new EvaluatorException("Failed to allocate " + size + " bytes for a batch");
+            }
+            inst.batchPtr = ptr;
+            inst.batchCap = size;
+        }
+        inst.memory.write((int) inst.batchPtr, ids);
+        return inst.batchPtr;
+    }
+
     private static void checkKey(String flagKey) {
         if (flagKey == null) {
             throw new IllegalArgumentException("flagKey must not be null");
@@ -1041,6 +1377,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * same state, so not expected) is a GENERAL error.
      */
     private static <T> EvaluationResult<T> binaryResult(WasmInstance inst, int code, BinaryResult.Flag flag) {
+        return binaryResult(inst, code, flag, null);
+    }
+
+    /**
+     * {@link #binaryResult(WasmInstance, int, BinaryResult.Flag)} with the code's message given
+     * (batch output); null reads it from the module.
+     */
+    private static <T> EvaluationResult<T> binaryResult(WasmInstance inst, int code, BinaryResult.Flag flag,
+                                                        String message) {
         EvaluationResult<T> result = flag != null ? BinaryResult.decode(code, flag) : null;
         if (result == null) {
             result = new EvaluationResult<>();
@@ -1052,7 +1397,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // The core's own FALLBACK is reported as DEFAULT; a rule's reason (extras) is not mapped.
         result.setReason(normalizeReason(result.getReason()));
         if (BinaryResult.hasExtras(code)) {
-            String extras = readBinaryMessage(inst);
+            String extras = message != null ? message : readBinaryMessage(inst);
             if (!BinaryResult.applyExtras(result, extras, flag, OBJECT_MAPPER)) {
                 EvaluationResult<T> error = new EvaluationResult<>();
                 error.setReason("ERROR");
@@ -1061,7 +1406,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 return error;
             }
         } else if (BinaryResult.hasMessage(code)) {
-            result.setErrorMessage(readBinaryMessage(inst));
+            result.setErrorMessage(message != null ? message : readBinaryMessage(inst));
         }
         return result;
     }
@@ -1444,18 +1789,25 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             long now = nowSeconds();
             int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen, now)[0];
             if (code == BinaryResult.CACHE_MISS) {
-                long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
-                inst.memory.write((int) flagPtr, entry.payload);
-                code = (int) inst.evalCompileBinFunction.apply(
-                        entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen, now)[0];
-                inst.cacheCount++;
-                inst.deallocFunction.apply(flagPtr, entry.payload.length);
+                code = compileOn(inst, entry, contextPtr, contextLen, now);
             }
             return binaryResult(inst, code, entry.binary);
         } catch (RuntimeException | StackOverflowError e) {
             inst.trapped = true;
             throw new EvaluatorException("Failed to evaluate flag (the WASM instance is retired)", e);
         }
+    }
+
+    /** Compiles a flag into the instance's cache ({@code eval_compile_bin}) and evaluates it; returns the code. */
+    private static int compileOn(WasmInstance inst, CompiledFlagEntry entry, long contextPtr, int contextLen,
+                                 long now) {
+        long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
+        inst.memory.write((int) flagPtr, entry.payload);
+        int code = (int) inst.evalCompileBinFunction.apply(
+                entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen, now)[0];
+        inst.cacheCount++;
+        inst.deallocFunction.apply(flagPtr, entry.payload.length);
+        return code;
     }
 
     /**
