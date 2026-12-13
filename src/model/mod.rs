@@ -5,6 +5,7 @@
 
 mod feature_flag;
 
+pub(crate) use feature_flag::FlagSink;
 pub use feature_flag::{FeatureFlag, ParsingResult};
 
 use crate::types::EvaluationResult;

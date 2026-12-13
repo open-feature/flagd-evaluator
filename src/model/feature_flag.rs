@@ -209,17 +209,85 @@ struct RuleEntry {
     next: Option<u32>,
 }
 
-impl Rules {
-    fn hash(text: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
-        text.hash(&mut hasher);
-        hasher.finish()
-    }
+/// The hash [`Rules`] and [`TextRules`] chain rule texts by.
+fn rule_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
 
+/// Where [`ParsingResult::prepare_flag`] finds the compiled rule of an equal
+/// canonical rule text, and records the rules it compiles.
+trait RuleCache {
+    fn get(&self, text: &str) -> Option<Arc<Logic>>;
+    fn insert(&mut self, text: &str, name: &str, logic: &Arc<Logic>);
+}
+
+/// [`Rules`] over the flags parsed so far (the parse keeps every flag).
+struct ByName<'a> {
+    rules: &'a mut Rules,
+    flags: &'a HashMap<String, FeatureFlag>,
+}
+
+impl RuleCache for ByName<'_> {
+    fn get(&self, text: &str) -> Option<Arc<Logic>> {
+        self.rules.get(text, self.flags)
+    }
+    fn insert(&mut self, text: &str, name: &str, _logic: &Arc<Logic>) {
+        self.rules.insert(text, name);
+    }
+}
+
+/// The compiled rules of a parse that keeps no flags
+/// ([`ParsingResult::visit_flags`]): each distinct rule's text and compiled
+/// rule, for the duration of the parse.
+#[derive(Default)]
+struct TextRules {
+    texts: String,
+    entries: Vec<TextRule>,
+    first: HashMap<u64, u32>,
+}
+
+/// A compiled rule: its text's range in [`TextRules::texts`], and the next
+/// entry with the same text hash.
+struct TextRule {
+    text: std::ops::Range<usize>,
+    logic: Arc<Logic>,
+    next: Option<u32>,
+}
+
+impl RuleCache for TextRules {
+    fn get(&self, text: &str) -> Option<Arc<Logic>> {
+        let mut next = self.first.get(&rule_hash(text)).copied();
+        while let Some(index) = next {
+            let entry = self.entries.get(index as usize)?;
+            if self.texts.get(entry.text.clone()) == Some(text) {
+                return Some(Arc::clone(&entry.logic));
+            }
+            next = entry.next;
+        }
+        None
+    }
+    fn insert(&mut self, text: &str, _name: &str, logic: &Arc<Logic>) {
+        let Ok(index) = u32::try_from(self.entries.len()) else {
+            return; // not shared: compiling it again is still correct
+        };
+        let next = self.first.insert(rule_hash(text), index);
+        let start = self.texts.len();
+        self.texts.push_str(text);
+        self.entries.push(TextRule {
+            text: start..self.texts.len(),
+            logic: Arc::clone(logic),
+            next,
+        });
+    }
+}
+
+impl Rules {
     /// The compiled rule of a flag in `flags` whose rule text is `text`.
     fn get(&self, text: &str, flags: &HashMap<String, FeatureFlag>) -> Option<Arc<Logic>> {
-        let mut next = self.first.get(&Self::hash(text)).copied();
+        let mut next = self.first.get(&rule_hash(text)).copied();
         while let Some(index) = next {
             let entry = self.entries.get(index as usize)?;
             let flag = self
@@ -244,7 +312,7 @@ impl Rules {
         let Ok(index) = u32::try_from(self.entries.len()) else {
             return; // not shared: compiling it again is still correct
         };
-        let next = self.first.insert(Self::hash(text), index);
+        let next = self.first.insert(rule_hash(text), index);
         let start = self.names.len();
         self.names.push_str(name);
         self.entries.push(RuleEntry {
@@ -289,6 +357,20 @@ pub struct ParsingResult {
 
     /// Optional metadata about the flag set
     pub flag_set_metadata: HashMap<String, serde_json::Value>,
+}
+
+/// Receives the flags of [`ParsingResult::visit_flags`].
+pub(crate) trait FlagSink {
+    /// A parse of `flags` flags starts (again: drop what came before).
+    fn start(&mut self, flags: usize);
+    /// The next flag, prepared as [`ParsingResult::parse`] prepares it, with
+    /// the configuration's flag-set metadata.
+    fn flag(
+        &mut self,
+        key: &str,
+        flag: FeatureFlag,
+        flag_set_metadata: &HashMap<String, serde_json::Value>,
+    );
 }
 
 impl ParsingResult {
@@ -369,15 +451,12 @@ impl ParsingResult {
         let mut rules = Rules::default();
         for (flag_name, flag_raw) in raw_flags {
             let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
-            let flag = Self::prepare_flag(
-                &flag_name,
-                flag,
-                &evaluators,
-                &mut budget,
-                &mut rules,
-                &flags,
-            )
-            .ok()?;
+            let mut cache = ByName {
+                rules: &mut rules,
+                flags: &flags,
+            };
+            let flag =
+                Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget, &mut cache).ok()?;
             flags.insert(flag_name, flag);
         }
 
@@ -392,6 +471,78 @@ impl ParsingResult {
         })
     }
 
+    /// Parses `json_str` as [`parse`](Self::parse) does, but hands each
+    /// prepared flag to `sink` in key order (the flag index order) and keeps
+    /// none of them: the WASM load, whose state is the binary plans (#309).
+    /// Returns the flag-set metadata.
+    ///
+    /// `sink.start` comes first with the number of flags. If parsing flag by
+    /// flag fails, the document-based parser takes over and `start` is called
+    /// again: the sink starts over. An error rejects the configuration with
+    /// [`parse`](Self::parse)'s message.
+    pub(crate) fn visit_flags(
+        json_str: &str,
+        sink: &mut impl FlagSink,
+    ) -> Result<HashMap<String, serde_json::Value>, String> {
+        if let Some(metadata) = Self::visit_streaming(json_str, sink) {
+            return Ok(metadata);
+        }
+        let config: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|e| format!("Failed to parse JSON: {}", e))?;
+        let mut parsed = Self::from_value_with_budget(config, resolve_budget(json_str.len()))?;
+        let mut keys: Vec<String> = parsed.flags.keys().cloned().collect();
+        keys.sort();
+        sink.start(keys.len());
+        for key in keys {
+            if let Some(flag) = parsed.flags.remove(&key) {
+                sink.flag(&key, flag, &parsed.flag_set_metadata);
+            }
+        }
+        Ok(parsed.flag_set_metadata)
+    }
+
+    /// [`visit_flags`](Self::visit_flags) flag by flag from the source text,
+    /// as [`parse_streaming`](Self::parse_streaming); `None` on any error.
+    fn visit_streaming(
+        json_str: &str,
+        sink: &mut impl FlagSink,
+    ) -> Option<HashMap<String, serde_json::Value>> {
+        #[derive(Deserialize)]
+        struct RawConfig<'a> {
+            #[serde(borrow)]
+            flags: Option<&'a serde_json::value::RawValue>,
+            #[serde(rename = "$evaluators")]
+            evaluators: Option<serde_json::Value>,
+            metadata: Option<serde_json::Value>,
+        }
+
+        if !json_str.trim_start().starts_with('{') {
+            return None;
+        }
+        let raw: RawConfig = serde_json::from_str(json_str).ok()?;
+        let raw_flags: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_str(raw.flags?.get()).ok()?;
+        let evaluators: HashMap<String, serde_json::Value> = match raw.evaluators {
+            Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+            _ => HashMap::new(),
+        };
+        let flag_set_metadata: HashMap<String, serde_json::Value> = match raw.metadata {
+            Some(serde_json::Value::Object(map)) => map.into_iter().collect(),
+            _ => HashMap::new(),
+        };
+
+        sink.start(raw_flags.len());
+        let mut budget = resolve_budget(json_str.len());
+        let mut rules = TextRules::default();
+        for (flag_name, flag_raw) in raw_flags {
+            let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
+            let flag =
+                Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget, &mut rules).ok()?;
+            sink.flag(&flag_name, flag, &flag_set_metadata);
+        }
+        Some(flag_set_metadata)
+    }
+
     /// Sets the flag key, resolves `$ref`s and pre-compiles the targeting
     /// rule, or takes the compiled rule of a flag in `flags` (the parse's
     /// flags so far, see `rules`) whose rule has the same canonical text.
@@ -400,8 +551,7 @@ impl ParsingResult {
         mut flag: FeatureFlag,
         evaluators: &HashMap<String, serde_json::Value>,
         budget: &mut usize,
-        rules: &mut Rules,
-        flags: &HashMap<String, FeatureFlag>,
+        rules: &mut impl RuleCache,
     ) -> Result<FeatureFlag, String> {
         // flag-definitions: a string `defaultVariant` "must match the name of
         // one of the variants". Like flagd/core and the JS provider, an invalid
@@ -490,12 +640,12 @@ impl ParsingResult {
         // Pre-compile targeting rules for fast evaluation (non-empty rules only)
         if !compile || targeting.as_object().is_some_and(|o| o.is_empty()) {
             // Not compiled: see above.
-        } else if let Some(compiled) = rules.get(text.get(), flags) {
+        } else if let Some(compiled) = rules.get(text.get()) {
             flag.compiled_targeting = Some(compiled);
         } else {
             match engine().compile_arc(&targeting) {
                 Ok(compiled) => {
-                    rules.insert(text.get(), flag_name);
+                    rules.insert(text.get(), flag_name, &compiled);
                     flag.compiled_targeting = Some(compiled);
                 }
                 Err(e) => {
@@ -565,14 +715,11 @@ impl ParsingResult {
         for (flag_name, flag_value) in flag_entries {
             let flag: FeatureFlag = serde_json::from_value(flag_value)
                 .map_err(|e| format!("Failed to parse flag '{}': {}", flag_name, e))?;
-            let flag = Self::prepare_flag(
-                &flag_name,
-                flag,
-                &evaluators,
-                &mut budget,
-                &mut rules,
-                &flags,
-            )?;
+            let mut cache = ByName {
+                rules: &mut rules,
+                flags: &flags,
+            };
+            let flag = Self::prepare_flag(&flag_name, flag, &evaluators, &mut budget, &mut cache)?;
             flags.insert(flag_name, flag);
         }
 
