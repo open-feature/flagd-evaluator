@@ -3,6 +3,7 @@
 //! This module provides validation of flag configurations against the official
 //! flagd JSON schema from https://github.com/open-feature/flagd-schemas.
 
+use crate::limits::{rule_depth_exceeds, MAX_RULE_DEPTH};
 use boon::{Compiler, SchemaIndex, Schemas};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -143,7 +144,68 @@ fn get_compiled_schema() -> Result<(), String> {
 }
 
 /// Validates using the cached schema.
-fn validate_with_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
+///
+/// Rules nested deeper than [`MAX_RULE_DEPTH`] are not given to the
+/// validator, whose recursion would overflow the WASM stack on them (#303):
+/// each is replaced, in place, by an empty rule (`{}`) and reported as an
+/// error of its own, next to the errors of the rest of the configuration.
+fn validate_with_schema(mut config: Value) -> Result<(), Vec<ValidationError>> {
+    let mut errors = Vec::new();
+    for_each_rule(&mut config, &mut |path, rule| {
+        if rule_depth_exceeds(rule, MAX_RULE_DEPTH) {
+            *rule = Value::Object(serde_json::Map::new());
+            errors.push(ValidationError::new(
+                path,
+                format!(
+                    "rule nests deeper than the maximum of {} objects that schema validation supports",
+                    MAX_RULE_DEPTH
+                ),
+            ));
+        }
+    });
+    if let Err(more) = run_schema(&config) {
+        errors.extend(more);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Calls `f` with the JSON pointer and value of every targeting rule the
+/// schema validates: each flag's `targeting` (`flags` as an object or an
+/// array) and each `$evaluators` entry.
+fn for_each_rule(config: &mut Value, f: &mut impl FnMut(String, &mut Value)) {
+    fn escape(token: &str) -> String {
+        token.replace('~', "~0").replace('/', "~1")
+    }
+    match config.get_mut("flags") {
+        Some(Value::Object(flags)) => {
+            for (key, flag) in flags {
+                if let Some(rule) = flag.get_mut("targeting") {
+                    f(format!("/flags/{}/targeting", escape(key)), rule);
+                }
+            }
+        }
+        Some(Value::Array(flags)) => {
+            for (i, flag) in flags.iter_mut().enumerate() {
+                if let Some(rule) = flag.get_mut("targeting") {
+                    f(format!("/flags/{}/targeting", i), rule);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Object(evaluators)) = config.get_mut("$evaluators") {
+        for (key, rule) in evaluators {
+            f(format!("/$evaluators/{}", escape(key)), rule);
+        }
+    }
+}
+
+/// Runs the cached schema on `config`.
+fn run_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
     COMPILED_SCHEMA.with(|schema| {
         let schema_ref = schema.borrow();
         let compiled = schema_ref
@@ -211,31 +273,47 @@ fn validate_with_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     // Valid configurations are checked flag by flag; anything else is
     // validated as one document below, which also reports the errors.
-    if validate_flag_by_flag(json_str).is_some() {
-        return Ok(());
-    }
-    validate_document(json_str)
+    let flag_errors = match validate_flag_by_flag(json_str) {
+        Ok(()) => return Ok(()),
+        Err(errors) => errors,
+    };
+    let config = match parse_document(json_str) {
+        Ok(config) => config,
+        // The document parsed flag by flag, so it is valid JSON nested
+        // exactly MAX_JSON_DEPTH levels, too deep for serde_json as one
+        // document: report the errors found flag by flag.
+        Err(_) if flag_errors.is_some() => {
+            return Err(ValidationResult::failure(flag_errors.unwrap_or_default()))
+        }
+        Err(e) => return Err(e),
+    };
+    validate_parsed(config)
 }
 
 /// Validates the configuration as one document.
+#[cfg(test)]
 fn validate_document(json_str: &str) -> Result<(), ValidationResult> {
-    // First, try to parse the JSON
-    let config: Value = match serde_json::from_str(json_str) {
-        Ok(v) => v,
-        Err(e) => {
-            let error = ValidationError::new("", format!("Invalid JSON: {}", e));
-            return Err(ValidationResult::failure(vec![error]));
-        }
-    };
+    validate_parsed(parse_document(json_str)?)
+}
 
+/// Parses the configuration as one document.
+fn parse_document(json_str: &str) -> Result<Value, ValidationResult> {
+    serde_json::from_str(json_str).map_err(|e| {
+        ValidationResult::failure(vec![ValidationError::new(
+            "",
+            format!("Invalid JSON: {}", e),
+        )])
+    })
+}
+
+/// Validates a parsed configuration as one document.
+fn validate_parsed(config: Value) -> Result<(), ValidationResult> {
     // Ensure the schema is compiled (cached after first use)
     if let Err(e) = get_compiled_schema() {
         let error = ValidationError::new("", e);
         return Err(ValidationResult::failure(vec![error]));
     }
-
-    // Validate the configuration using the cached schema
-    validate_with_schema(&config).map_err(ValidationResult::failure)
+    validate_with_schema(config).map_err(ValidationResult::failure)
 }
 
 /// Validates a configuration with `flags` as an object flag by flag, so the
@@ -245,46 +323,48 @@ fn validate_document(json_str: &str) -> Result<(), ValidationResult> {
 /// The `flagsMap` schema constrains each property on its own (pattern and
 /// `additionalProperties`), so the document is valid when the document
 /// without its flags (`"flags": {}`) is valid and every
-/// `{"flags": {key: flag}}` is. `Some(())` when valid; `None` when the
-/// configuration is invalid or not of this shape (e.g. `flags` as an array):
-/// the caller then validates the whole document, for the same errors.
+/// `{"flags": {key: flag}}` is. `Ok(())` when valid; otherwise the caller
+/// validates the whole document, for the same errors: `Err(Some(errors))`
+/// carries the errors of the first invalid document of this pass (reported when the whole document is too deep
+/// for serde_json to parse), `Err(None)` means the configuration does not
+/// parse or is not of this shape (e.g. `flags` as an array).
 ///
 /// One difference from validating the whole document: a configuration
 /// nested exactly 128 levels deep (the `MAX_JSON_DEPTH` limit, checked
 /// before) is accepted, where parsing it as one `Value` hit serde_json's
 /// recursion limit. Each flag's document is shallower, so it parses; the
 /// documented limit and permissive mode accepted it already.
-fn validate_flag_by_flag(json_str: &str) -> Option<()> {
+fn validate_flag_by_flag(json_str: &str) -> Result<(), Option<Vec<ValidationError>>> {
     use serde_json::value::RawValue;
     use serde_json::Map;
     use std::collections::BTreeMap;
 
-    get_compiled_schema().ok()?;
+    get_compiled_schema().map_err(|_| None)?;
     if !json_str.trim_start().starts_with('{') {
-        return None;
+        return Err(None);
     }
     // Duplicate keys: the last one wins, as in a `serde_json::Value`.
-    let mut top: BTreeMap<String, &RawValue> = serde_json::from_str(json_str).ok()?;
-    let flags = top.remove("flags")?;
+    let mut top: BTreeMap<String, &RawValue> = serde_json::from_str(json_str).map_err(|_| None)?;
+    let flags = top.remove("flags").ok_or(None)?;
     if !flags.get().trim_start().starts_with('{') {
-        return None;
+        return Err(None);
     }
     let mut skeleton = Map::new();
     for (key, raw) in top {
-        skeleton.insert(key, serde_json::from_str(raw.get()).ok()?);
+        skeleton.insert(key, serde_json::from_str(raw.get()).map_err(|_| None)?);
     }
     skeleton.insert("flags".into(), Value::Object(Map::new()));
-    validate_with_schema(&Value::Object(skeleton)).ok()?;
+    validate_with_schema(Value::Object(skeleton)).map_err(Some)?;
 
-    let flags: BTreeMap<String, &RawValue> = serde_json::from_str(flags.get()).ok()?;
+    let flags: BTreeMap<String, &RawValue> = serde_json::from_str(flags.get()).map_err(|_| None)?;
     for (key, raw) in flags {
         let mut one = Map::new();
-        one.insert(key, serde_json::from_str(raw.get()).ok()?);
+        one.insert(key, serde_json::from_str(raw.get()).map_err(|_| None)?);
         let mut doc = Map::new();
         doc.insert("flags".into(), Value::Object(one));
-        validate_with_schema(&Value::Object(doc)).ok()?;
+        validate_with_schema(Value::Object(doc)).map_err(Some)?;
     }
-    Some(())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -302,17 +382,21 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
+                // 40 objects (MAX_RULE_DEPTH: 39 operations and the var),
+                // then plain arrays.
                 let rule = format!(
-                    "{}{{\"var\":\"x\"}}{}",
-                    r#"{"!!":["#.repeat(62),
-                    "]}".repeat(62)
+                    "{}{}{{\"var\":\"x\"}}{}{}",
+                    r#"{"!!":["#.repeat(39),
+                    "[".repeat(46),
+                    "]".repeat(46),
+                    "]}".repeat(39)
                 );
                 let at_limit = format!(
                     r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}}}}}"#
                 );
                 assert!(crate::limits::check_json_depth(&at_limit).is_ok());
                 assert!(validate_document(&at_limit).is_err(), "whole document");
-                assert!(validate_flag_by_flag(&at_limit).is_some(), "flag by flag");
+                assert!(validate_flag_by_flag(&at_limit).is_ok(), "flag by flag");
                 assert!(validate_flags_config(&at_limit).is_ok());
                 // One level deeper is rejected by the depth limit, as before.
                 let over = at_limit.replacen(r#"{"!!":["#, r#"{"!!":[{"!!":["#, 1).replacen("]}", "]}]}", 1);
@@ -323,62 +407,207 @@ mod tests {
             .unwrap();
     }
 
+    /// `{"!": ... {"var":"x"}}` with `objects` objects in all.
+    fn not_chain(objects: usize) -> String {
+        format!(
+            "{}{{\"var\":\"x\"}}{}",
+            r#"{"!":"#.repeat(objects - 1),
+            "}".repeat(objects - 1)
+        )
+    }
+
+    fn flag_with(rule: &str) -> String {
+        format!(
+            r#"{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}"#
+        )
+    }
+
+    /// Runs `f` on a thread with room for unoptimized validator frames.
+    fn big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Rules nested deeper than MAX_RULE_DEPTH objects are not validated
+    /// (their validation overflowed the WASM stack, #303): each is an error
+    /// at its path, wherever the rule is.
+    #[test]
+    fn rule_depth_limit() {
+        use crate::limits::MAX_RULE_DEPTH;
+        big_stack(|| {
+            let at = not_chain(MAX_RULE_DEPTH);
+            let over = not_chain(MAX_RULE_DEPTH + 1);
+            let cases = [
+                (
+                    format!(r#"{{"flags":{{"f/~":{}}}}}"#, flag_with("{}")),
+                    "",
+                    "",
+                ),
+                (
+                    format!(r#"{{"flags":{{"f/~":{}}}}}"#, flag_with("RULE")),
+                    "RULE",
+                    "/flags/f~1~0/targeting",
+                ),
+                (
+                    format!(r#"{{"flags":[{{"key":"f",{}]}}"#, &flag_with("RULE")[1..]),
+                    "RULE",
+                    "/flags/0/targeting",
+                ),
+                (
+                    format!(
+                        r#"{{"$evaluators":{{"e":RULE}},"flags":{{"f":{}}}}}"#,
+                        flag_with(r#"{"if":[{"$ref":"e"},"on","off"]}"#)
+                    ),
+                    "RULE",
+                    "/$evaluators/e",
+                ),
+            ];
+            for (config, placeholder, path) in cases {
+                if placeholder.is_empty() {
+                    assert!(validate_flags_config(&config).is_ok(), "{config}");
+                    continue;
+                }
+                let ok = config.replace(placeholder, &at);
+                assert!(validate_flags_config(&ok).is_ok(), "at the limit: {path}");
+                let deep = config.replace(placeholder, &over);
+                let err = validate_flags_config(&deep).unwrap_err();
+                assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
+                assert_eq!(err.errors[0].path, path);
+                assert!(err.errors[0]
+                    .message
+                    .contains("deeper than the maximum of 40 objects"));
+            }
+            // Arrays do not count: MAX_RULE_DEPTH - 1 levels of {"!": [...]} plus the var.
+            let arrays = format!(
+                "{}{{\"var\":\"x\"}}{}",
+                r#"{"!":["#.repeat(MAX_RULE_DEPTH - 1),
+                "]}".repeat(MAX_RULE_DEPTH - 1)
+            );
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&arrays));
+            assert!(validate_flags_config(&config).is_ok());
+        });
+    }
+
+    /// At exactly MAX_JSON_DEPTH the whole document is too deep for
+    /// serde_json; the errors found flag by flag are reported instead of
+    /// "Invalid JSON" (the depth error names the rule's path).
+    #[test]
+    fn rule_depth_error_at_the_json_depth_limit() {
+        big_stack(|| {
+            // {"flags":{"f":{... "targeting": 125 objects}}}: 128 levels.
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&not_chain(125)));
+            assert!(crate::limits::check_json_depth(&config).is_ok());
+            assert!(validate_document(&config).unwrap_err().errors[0]
+                .message
+                .starts_with("Invalid JSON"));
+            let err = validate_flags_config(&config).unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
+            assert_eq!(err.errors[0].path, "/flags/f/targeting");
+            assert!(err.errors[0].message.contains("deeper than the maximum"));
+        });
+    }
+
+    /// The rest of the configuration is still validated next to a rule that
+    /// is too deep: its errors are reported too.
+    #[test]
+    fn rule_depth_keeps_other_errors() {
+        big_stack(|| {
+            let config = format!(
+                r#"{{"flags":{{"deep":{},"bad":{{"state":"ON","defaultVariant":"on","variants":{{"on":true}}}}}}}}"#,
+                flag_with(&not_chain(70))
+            );
+            let err = validate_flags_config(&config).unwrap_err();
+            assert!(err
+                .errors
+                .iter()
+                .any(|e| e.path == "/flags/deep/targeting" && e.message.contains("deeper")));
+            // The schema's errors for flag `bad` follow.
+            assert!(err.errors.len() > 1, "{:?}", err.errors);
+            let without_deep = format!(
+                r#"{{"flags":{{"deep":{},"bad":{{"state":"ON","defaultVariant":"on","variants":{{"on":true}}}}}}}}"#,
+                flag_with("{}")
+            );
+            let schema_errors = validate_flags_config(&without_deep).unwrap_err().errors;
+            assert_eq!(err.errors[1..], schema_errors[..]);
+        });
+    }
+
     #[test]
     fn flag_by_flag_matches_whole_document() {
-        let flag =
-            r#"{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}"#;
-        let mut configs: Vec<String> = vec![
-            format!(r#"{{"flags":{{"a":{flag}}}}}"#),
-            format!(
-                r#"{{"flags":{{"a":{flag},"b":{flag}}},"metadata":{{"flagSetId":"x","n":1}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"bad":{{"nested":1}}}}}}"#),
-            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"flagSetId":1}}}}"#),
-            format!(r#"{{"flags":{{"":{flag}}}}}"#),
-            format!(
-                r#"{{"flags":{{"
-":{flag}}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag},"b":{{"state":"ON","variants":{{}}}}}}}}"#),
-            format!(
-                r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{{"in":["@x",{{"var":"email"}}]}}}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"":true}}}}"#),
-            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":[]}}"#),
-            format!(
-                r#"{{"flags":{{"a":{{"state":"ENABLED","variants":{{"on":1}},"defaultVariant":"on"}},"a":{flag}}}}}"#
-            ),
-            format!(
-                r#"{{"flags":[{{"key":"a",{}}}]}}"#,
-                &flag[1..flag.len() - 1]
-            ),
-            format!(r#"{{"flags":[{flag}]}}"#),
-            r#"{"flags":{}}"#.to_string(),
-            r#"{"flags":null}"#.to_string(),
-            r#"{"flags":{"a":1}}"#.to_string(),
-            r#"{}"#.to_string(),
-            r#"[]"#.to_string(),
-            r#"{"flags":{"a":"#.to_string(),
-        ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testbed/flags");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "json") {
-                    configs.push(std::fs::read_to_string(entry.path()).unwrap());
+        // Deep rules need more than a test thread's default stack unoptimized.
+        big_stack(|| {
+            let flag =
+                r#"{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}"#;
+            let mut configs: Vec<String> = vec![
+                format!(r#"{{"flags":{{"a":{flag}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{flag},"b":{flag}}},"metadata":{{"flagSetId":"x","n":1}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"bad":{{"nested":1}}}}}}"#),
+                format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"flagSetId":1}}}}"#),
+                format!(r#"{{"flags":{{"":{flag}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"
+    ":{flag}}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag},"b":{{"state":"ON","variants":{{}}}}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{{"in":["@x",{{"var":"email"}}]}}}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"":true}}}}"#),
+                format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":[]}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{{"state":"ENABLED","variants":{{"on":1}},"defaultVariant":"on"}},"a":{flag}}}}}"#
+                ),
+                format!(
+                    r#"{{"flags":[{{"key":"a",{}}}]}}"#,
+                    &flag[1..flag.len() - 1]
+                ),
+                format!(r#"{{"flags":[{flag}]}}"#),
+                // Rules at and over MAX_RULE_DEPTH (#303).
+                format!(
+                    r#"{{"flags":{{"a":{}}}}}"#,
+                    flag_with(&not_chain(crate::limits::MAX_RULE_DEPTH))
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{}}}}}"#,
+                    flag_with(&not_chain(crate::limits::MAX_RULE_DEPTH + 1))
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{}}}}}"#,
+                    not_chain(crate::limits::MAX_RULE_DEPTH + 1)
+                ),
+                r#"{"flags":{}}"#.to_string(),
+                r#"{"flags":null}"#.to_string(),
+                r#"{"flags":{"a":1}}"#.to_string(),
+                r#"{}"#.to_string(),
+                r#"[]"#.to_string(),
+                r#"{"flags":{"a":"#.to_string(),
+            ];
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testbed/flags");
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().is_some_and(|e| e == "json") {
+                        configs.push(std::fs::read_to_string(entry.path()).unwrap());
+                    }
                 }
             }
-        }
-        for config in &configs {
-            let whole = validate_document(config).is_ok();
-            let by_flag = validate_flag_by_flag(config).is_some();
-            if config.contains("\"flags\":{") || config.contains("\"flags\": {") {
-                assert_eq!(by_flag, whole, "{config}");
-            } else {
-                assert!(!by_flag || whole, "{config}");
+            for config in &configs {
+                let whole = validate_document(config).is_ok();
+                let by_flag = validate_flag_by_flag(config).is_ok();
+                if config.contains("\"flags\":{") || config.contains("\"flags\": {") {
+                    assert_eq!(by_flag, whole, "{config}");
+                } else {
+                    assert!(!by_flag || whole, "{config}");
+                }
+                assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
             }
-            assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
-        }
-        // The one difference: a configuration at the depth limit.
+            // The one difference: a configuration at the depth limit.
+        });
         flag_by_flag_accepts_the_depth_limit();
     }
 
