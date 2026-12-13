@@ -8,7 +8,16 @@ name: Dependencies
 on:
   push:
     branches: [main]
+  # On a pull request only when a dependency or the policy changes, so a new
+  # advisory does not turn unrelated pull requests red; push and the schedule
+  # keep covering everything else.
   pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - python/Cargo.toml
+      - deny.toml
+      - .github/workflows/dependencies.yml
   schedule:
     - cron: '17 5 * * 1'
 

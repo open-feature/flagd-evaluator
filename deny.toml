@@ -2,9 +2,14 @@
 # sources in ci.yml and advisories in dependencies.yml).
 
 [graph]
+# The WASM module and every platform the Python wheels build for.
 targets = [
-    "x86_64-unknown-linux-gnu",
     "wasm32-unknown-unknown",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
 ]
 
 [advisories]
