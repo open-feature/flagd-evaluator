@@ -107,6 +107,23 @@ FLAGD_FOOTPRINT_STATS=1 \
 10k-flag load (live bytes, peak, live allocations and pages after each), the retained bytes per
 flag by component, the pages after reloads, and a permissive load with an invalid flag. Its
 `distinct` configuration has no two equal targeting rules, the `mixed` one repeats them.
+`FLAGD_FOOTPRINT=1 go test -run '^TestFootprintReloads$' -v` prints the pages after a load and
+reloads (each changing flags), the resident memory per spawned instance and the validator
+image's pages.
+
+Stateful mode, 10,000 flags, release module (Go, wazero; #309). Before: #311 (full state in the
+instance, loaders spawned from the current generation). After: the lean `load_flags` state and
+loaders spawned from the validator image.
+
+| config | | load (pages) | reload 1 | reload 5 | RSS per instance |
+|---|---|---:|---:|---:|---:|
+| mixed | before | 260 | 365 | 378 | 24.4 MiB |
+| mixed | after | 140 | 140 | 140 | 9.4 MiB |
+| distinct | before | 407 | 665 | 667 | 42.2 MiB |
+| distinct | after | 306 | 306 | 306 | 19.6 MiB |
+
+The validator image is 59 pages, kept once per evaluator. Compile-cache pool instances stay at
+the setup image's 28 pages (the loader is retired after each update).
 
 ### Concurrency Benchmarks
 
