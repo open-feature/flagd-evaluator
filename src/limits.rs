@@ -271,15 +271,16 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// The validator (boon) recurses through the targeting schema's
 /// `anyOf`/`oneOf` layers (`args` → `ruleArg` → `anyRule` → the operator's
 /// rule and operands), about 28 frames per operation. On the 1 MiB WASM
-/// shadow stack that is 14–16.5 KiB per operation for every operator, and
-/// about nothing per plain object or array. Within [`MAX_JSON_DEPTH`],
-/// `{"!": {...}}` (one JSON level per operation) trapped from about 68 levels,
-/// in both validation modes (#303). 48 operations use at most ~800 KiB,
-/// about 80% of the stack (Go's `TestValidationStackHeadroom` pins the
-/// worst shapes below 85%). A deeper rule is not run through the validator:
-/// it is a validation error (rejected in strict mode, a warning in permissive
-/// mode, where it loads as before).
-pub const MAX_RULE_DEPTH: usize = 48;
+/// shadow stack that is 14–16.5 KiB per operation for most operators, up to
+/// 19.5 KiB for `fractional` with a rule as a bucket's variant, and about
+/// nothing per plain object or array; mixed shapes cost the average. Within
+/// [`MAX_JSON_DEPTH`], `{"!": {...}}` (one JSON level per operation) trapped
+/// from about 68 levels, in both validation modes (#303). 40 operations use
+/// at most ~810 KiB, about 77% of the stack (Go's
+/// `TestValidationStackHeadroom` keeps the worst shapes below 85%). A deeper
+/// rule is not run through the validator: it is a validation error (strict
+/// mode rejects the configuration; permissive mode loads it as before).
+pub const MAX_RULE_DEPTH: usize = 40;
 
 /// Whether `value` nests objects deeper than `max` (the value's own object is
 /// level 1). Stops as soon as it knows; recursion is bounded by `max`.

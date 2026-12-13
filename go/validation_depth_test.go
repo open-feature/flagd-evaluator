@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,7 +9,7 @@ import (
 
 // maxRuleDepth mirrors the core's MAX_RULE_DEPTH: the deepest nesting of
 // objects in a targeting rule that schema validation accepts.
-const maxRuleDepth = 48
+const maxRuleDepth = 40
 
 // ruleShape nests an operation `n` times around a leaf: pre*n leaf post*n.
 type ruleShape struct{ name, pre, post, leaf string }
@@ -55,12 +56,9 @@ func TestRuleDeeperThanValidationSupports(t *testing.T) {
 	const valid = `{"flags":{"g":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}}}`
 	for _, shape := range deepRuleShapes[:5] {
 		for _, objects := range []int{maxRuleDepth + 1, 70} {
-			// At most the given objects, and below MAX_JSON_DEPTH (128): at
-			// exactly 128 levels strict mode's whole-document fallback stops
-			// at serde_json's recursion limit instead (still a clean
-			// rejection, checked below).
+			// At most the given objects, within MAX_JSON_DEPTH (128).
 			rule := shape.rule(objects)
-			for depthOf(deepRuleConfig(rule, false)) > 127 {
+			for depthOf(deepRuleConfig(rule, false)) > 128 {
 				objects--
 				rule = shape.rule(objects)
 			}
@@ -94,7 +92,7 @@ func TestRuleDeeperThanValidationSupports(t *testing.T) {
 								if r.Success {
 									t.Fatal("strict mode accepted a rule deeper than MAX_RULE_DEPTH")
 								}
-								if !strings.Contains(r.Error, "deeper than the maximum of 48 objects") {
+								if !strings.Contains(r.Error, "deeper than the maximum of 40 objects") {
 									t.Fatalf("want the rule depth error, got: %s", r.Error)
 								}
 							}
@@ -110,9 +108,9 @@ func TestRuleDeeperThanValidationSupports(t *testing.T) {
 	}
 }
 
-// At exactly MAX_JSON_DEPTH, a too-deep rule is still rejected cleanly in
-// strict mode (by serde_json's recursion limit in the whole-document
-// fallback) and loads in permissive mode.
+// At exactly MAX_JSON_DEPTH, where the whole document is too deep for
+// serde_json, strict mode still reports the rule depth error (with the
+// rule's path, not "Invalid JSON"), and permissive mode loads.
 func TestRuleDeeperThanValidationSupportsAtJSONDepthLimit(t *testing.T) {
 	rule := deepRuleShapes[0].rule(125)
 	cfg := deepRuleConfig(rule, false)
@@ -129,14 +127,18 @@ func TestRuleDeeperThanValidationSupportsAtJSONDepthLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := e.UpdateState(cfg)
-		if strings.Contains(r.Error, "out of bounds") || strings.Contains(r.Error, "panic") || r.Success != permissive {
+		if r.Success != permissive {
 			t.Errorf("permissive=%v: %+v", permissive, r)
+		}
+		if !permissive && !(strings.Contains(r.Error, "/flags/f/targeting") && strings.Contains(r.Error, "deeper than the maximum")) {
+			t.Errorf("want the rule depth error with its path, got: %s", r.Error)
 		}
 		e.Close()
 	}
 }
 
-// The worst shapes at exactly MAX_RULE_DEPTH validate with stack to spare:
+// The worst shapes at exactly MAX_RULE_DEPTH validate with stack to spare
+// (the fractional variant position extrapolated, see below):
 // the high-water mark of the loader's shadow stack stays under 85%. A boon,
 // schema or compiler change that makes validation frames larger fails here
 // before it brings back the trap.
@@ -149,6 +151,12 @@ func TestValidationStackHeadroom(t *testing.T) {
 	}
 	if stackSize <= 0 {
 		t.Fatal("no stack pointer global")
+	}
+	// The stack must come first in memory (the stack pointer starts at its
+	// top, the data above it), or zeroing [0, stackSize) below would wipe
+	// static data and the measurement would be wrong.
+	if lowest := lowestDataOffset(t, wasmBytes); lowest < stackSize {
+		t.Fatalf("data segment at %d, below the stack top %d: the stack is not first", lowest, stackSize)
 	}
 	for _, shape := range deepRuleShapes {
 		for _, permissive := range []bool{false, true} {
@@ -169,6 +177,31 @@ func TestValidationStackHeadroom(t *testing.T) {
 						shape.name, permissive, inEvaluators, used, stackSize, pct)
 				}
 			}
+		}
+	}
+
+	// A rule as a fractional bucket's variant costs the most stack per
+	// operation (~19.5 KiB), and mixes with other operators cost the
+	// average. It cannot be measured at the bound: within MAX_JSON_DEPTH it
+	// reaches at most ~42 operations (3 JSON levels each), and validating it
+	// takes exponential time (#308). Stack use is linear in the nesting, so
+	// it is measured at 6 and 12 operations and extrapolated to
+	// MAX_RULE_DEPTH, as if #308 were fixed.
+	frac := ruleShape{"fractional-variant", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"var":"x"}`}
+	for _, permissive := range []bool{false, true} {
+		const lo, hi = 6, 12
+		uLo, msgLo := validationStackUsed(t, deepRuleConfig(frac.rule(lo), false), permissive, int(stackSize))
+		uHi, msgHi := validationStackUsed(t, deepRuleConfig(frac.rule(hi), false), permissive, int(stackSize))
+		if msgLo != "" || msgHi != "" {
+			t.Fatalf("%s: %s %s", frac.name, msgLo, msgHi)
+		}
+		perOp := float64(uHi-uLo) / (hi - lo)
+		at := float64(uHi) + perOp*float64(maxRuleDepth-hi)
+		pct := at * 100 / float64(stackSize)
+		t.Logf("%-24s permissive=%-5v %.0f bytes per operation, %.0f bytes at %d (%.0f%%, extrapolated)", frac.name, permissive, perOp, at, maxRuleDepth, pct)
+		if pct > 85 {
+			t.Errorf("%s permissive=%v: %.0f of %d bytes of stack at %d operations (%.0f%%, extrapolated), want at most 85%%",
+				frac.name, permissive, at, stackSize, maxRuleDepth, pct)
 		}
 	}
 }
@@ -216,6 +249,67 @@ func validationStackUsed(t *testing.T, cfg string, permissive bool, stackSize in
 		}
 	}
 	return 0, msg
+}
+
+// lowestDataOffset is the lowest offset of the module's active data
+// segments (all `i32.const` offsets in memory 0).
+func lowestDataOffset(t *testing.T, b []byte) int64 {
+	t.Helper()
+	ids, payloads := wasmSections(t, b)
+	lowest := int64(-1)
+	for s, id := range ids {
+		if id != 11 { // data section
+			continue
+		}
+		p := payloads[s]
+		n, k := binary.Uvarint(p)
+		p = p[k:]
+		for ; n > 0; n-- {
+			mode, k := binary.Uvarint(p)
+			p = p[k:]
+			switch mode {
+			case 1: // passive: no offset
+			case 0, 2:
+				if mode == 2 {
+					_, k = binary.Uvarint(p) // memory index
+					p = p[k:]
+				}
+				if p[0] != 0x41 { // i32.const
+					t.Fatalf("data segment offset is not an i32.const (opcode %#x)", p[0])
+				}
+				off, k := readSLEB128(p[1:])
+				if lowest < 0 || off < lowest {
+					lowest = off
+				}
+				p = p[1+k+1:] // the opcode, the constant and `end`
+			default:
+				t.Fatalf("unknown data segment mode %d", mode)
+			}
+			size, k := binary.Uvarint(p)
+			p = p[k+int(size):]
+		}
+	}
+	if lowest < 0 {
+		t.Fatal("no active data segment")
+	}
+	return lowest
+}
+
+// readSLEB128 decodes a signed LEB128 number and returns it with its length.
+func readSLEB128(p []byte) (int64, int) {
+	var v int64
+	var shift uint
+	for i, b := range p {
+		v |= int64(b&0x7f) << shift
+		shift += 7
+		if b&0x80 == 0 {
+			if shift < 64 && b&0x40 != 0 {
+				v |= -1 << shift
+			}
+			return v, i + 1
+		}
+	}
+	return 0, len(p)
 }
 
 // depthOf is the JSON nesting depth of s (no brackets in strings).
