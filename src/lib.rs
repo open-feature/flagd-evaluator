@@ -793,7 +793,7 @@ pub extern "C" fn footprint_breakdown(config_ptr: *const u8, config_len: u32) ->
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
-        Err(e) => format!(r#"{{"error":"{e}"}}"#),
+        Err(e) => serde_json::json!({ "error": e }).to_string(),
     };
     string_to_memory(&json)
 }

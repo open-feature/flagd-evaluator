@@ -1959,7 +1959,9 @@ pub fn footprint_breakdown(config: &str) -> Vec<(&'static str, usize)> {
     fn measure<T>(f: impl FnOnce() -> Vec<T>) -> (usize, Vec<T>) {
         let before = live();
         let v = f();
-        let bytes = live().saturating_sub(before) - v.capacity() * size_of::<T>();
+        let bytes = live()
+            .saturating_sub(before)
+            .saturating_sub(v.capacity() * size_of::<T>());
         (bytes, v)
     }
 

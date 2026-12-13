@@ -28,8 +28,10 @@ mod imp {
 
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
+    /// Calls to `alloc`, `alloc_zeroed` and `realloc` (a realloc counts as
+    /// an allocation).
     static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-    /// Allocations not freed yet.
+    /// Allocations not freed yet (a realloc leaves the count unchanged).
     static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 
     /// [`System`] with counters.
