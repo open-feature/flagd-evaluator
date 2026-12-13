@@ -264,6 +264,33 @@ fn exact_len(value: &Value, size: &mut usize, depth: usize) -> Result<(), String
 /// 64 levels is more than any realistic evaluator chain will need.
 pub const MAX_REF_DEPTH: usize = 64;
 
+/// Maximum nesting of objects in a targeting rule or a `$evaluators` entry
+/// that JSON Schema validation accepts (the rule's own object is level 1;
+/// arrays do not count).
+///
+/// The validator (boon) recurses through the targeting schema's
+/// `anyOf`/`oneOf` layers (`args` → `ruleArg` → `anyRule` → the operator's
+/// rule and operands), about 28 frames per operation. On the 1 MiB WASM
+/// shadow stack that is 14–16.5 KiB per operation for every operator, and
+/// about nothing per plain object or array. Within [`MAX_JSON_DEPTH`],
+/// `{"!": {...}}` (one JSON level per operation) trapped from about 68 levels,
+/// in both validation modes (#303). 48 operations use at most ~800 KiB,
+/// about 80% of the stack (Go's `TestValidationStackHeadroom` pins the
+/// worst shapes below 85%). A deeper rule is not run through the validator:
+/// it is a validation error (rejected in strict mode, a warning in permissive
+/// mode, where it loads as before).
+pub const MAX_RULE_DEPTH: usize = 48;
+
+/// Whether `value` nests objects deeper than `max` (the value's own object is
+/// level 1). Stops as soon as it knows; recursion is bounded by `max`.
+pub fn rule_depth_exceeds(value: &Value, max: usize) -> bool {
+    match value {
+        Value::Object(map) => max == 0 || map.values().any(|v| rule_depth_exceeds(v, max - 1)),
+        Value::Array(items) => items.iter().any(|v| rule_depth_exceeds(v, max)),
+        _ => false,
+    }
+}
+
 /// Maximum JSON nesting depth accepted by the parser.
 ///
 /// 128 levels covers the deepest realistic targeting rules while preventing

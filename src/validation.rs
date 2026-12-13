@@ -3,6 +3,7 @@
 //! This module provides validation of flag configurations against the official
 //! flagd JSON schema from https://github.com/open-feature/flagd-schemas.
 
+use crate::limits::{rule_depth_exceeds, MAX_RULE_DEPTH};
 use boon::{Compiler, SchemaIndex, Schemas};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -143,7 +144,78 @@ fn get_compiled_schema() -> Result<(), String> {
 }
 
 /// Validates using the cached schema.
+///
+/// Rules nested deeper than [`MAX_RULE_DEPTH`] are not given to the
+/// validator, whose recursion would overflow the WASM stack on them (#303):
+/// each is replaced by an empty rule (`{}`) and reported as an error of its
+/// own, next to the errors of the rest of the configuration.
 fn validate_with_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
+    let mut too_deep = Vec::new();
+    visit_rules(config, &mut |path, rule| {
+        if rule_depth_exceeds(rule, MAX_RULE_DEPTH) {
+            too_deep.push(path);
+        }
+    });
+    if too_deep.is_empty() {
+        return run_schema(config);
+    }
+    let mut pruned = config.clone();
+    for path in &too_deep {
+        if let Some(rule) = pruned.pointer_mut(path) {
+            *rule = Value::Object(serde_json::Map::new());
+        }
+    }
+    let mut errors: Vec<ValidationError> = too_deep
+        .into_iter()
+        .map(|path| {
+            ValidationError::new(
+                path,
+                format!(
+                    "rule nests deeper than the maximum of {} objects that schema validation supports",
+                    MAX_RULE_DEPTH
+                ),
+            )
+        })
+        .collect();
+    if let Err(more) = run_schema(&pruned) {
+        errors.extend(more);
+    }
+    Err(errors)
+}
+
+/// Calls `f` with the JSON pointer and value of every targeting rule the
+/// schema validates: each flag's `targeting` (`flags` as an object or an
+/// array) and each `$evaluators` entry.
+fn visit_rules(config: &Value, f: &mut impl FnMut(String, &Value)) {
+    fn escape(token: &str) -> String {
+        token.replace('~', "~0").replace('/', "~1")
+    }
+    match config.get("flags") {
+        Some(Value::Object(flags)) => {
+            for (key, flag) in flags {
+                if let Some(rule) = flag.get("targeting") {
+                    f(format!("/flags/{}/targeting", escape(key)), rule);
+                }
+            }
+        }
+        Some(Value::Array(flags)) => {
+            for (i, flag) in flags.iter().enumerate() {
+                if let Some(rule) = flag.get("targeting") {
+                    f(format!("/flags/{}/targeting", i), rule);
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Object(evaluators)) = config.get("$evaluators") {
+        for (key, rule) in evaluators {
+            f(format!("/$evaluators/{}", escape(key)), rule);
+        }
+    }
+}
+
+/// Runs the cached schema on `config`.
+fn run_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
     COMPILED_SCHEMA.with(|schema| {
         let schema_ref = schema.borrow();
         let compiled = schema_ref
@@ -302,10 +374,13 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
+                // 40 operations (within MAX_RULE_DEPTH), then plain arrays.
                 let rule = format!(
-                    "{}{{\"var\":\"x\"}}{}",
-                    r#"{"!!":["#.repeat(62),
-                    "]}".repeat(62)
+                    "{}{}{{\"var\":\"x\"}}{}{}",
+                    r#"{"!!":["#.repeat(40),
+                    "[".repeat(44),
+                    "]".repeat(44),
+                    "]}".repeat(40)
                 );
                 let at_limit = format!(
                     r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}}}}}"#
@@ -323,62 +398,182 @@ mod tests {
             .unwrap();
     }
 
+    /// `{"!": ... {"var":"x"}}` with `objects` objects in all.
+    fn not_chain(objects: usize) -> String {
+        format!(
+            "{}{{\"var\":\"x\"}}{}",
+            r#"{"!":"#.repeat(objects - 1),
+            "}".repeat(objects - 1)
+        )
+    }
+
+    fn flag_with(rule: &str) -> String {
+        format!(
+            r#"{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}"#
+        )
+    }
+
+    /// Runs `f` on a thread with room for unoptimized validator frames.
+    fn big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Rules nested deeper than MAX_RULE_DEPTH objects are not validated
+    /// (their validation overflowed the WASM stack, #303): each is an error
+    /// at its path, wherever the rule is.
+    #[test]
+    fn rule_depth_limit() {
+        use crate::limits::MAX_RULE_DEPTH;
+        big_stack(|| {
+            let at = not_chain(MAX_RULE_DEPTH);
+            let over = not_chain(MAX_RULE_DEPTH + 1);
+            let cases = [
+                (
+                    format!(r#"{{"flags":{{"f/~":{}}}}}"#, flag_with("{}")),
+                    "",
+                    "",
+                ),
+                (
+                    format!(r#"{{"flags":{{"f/~":{}}}}}"#, flag_with("RULE")),
+                    "RULE",
+                    "/flags/f~1~0/targeting",
+                ),
+                (
+                    format!(r#"{{"flags":[{{"key":"f",{}]}}"#, &flag_with("RULE")[1..]),
+                    "RULE",
+                    "/flags/0/targeting",
+                ),
+                (
+                    format!(
+                        r#"{{"$evaluators":{{"e":RULE}},"flags":{{"f":{}}}}}"#,
+                        flag_with(r#"{"if":[{"$ref":"e"},"on","off"]}"#)
+                    ),
+                    "RULE",
+                    "/$evaluators/e",
+                ),
+            ];
+            for (config, placeholder, path) in cases {
+                if placeholder.is_empty() {
+                    assert!(validate_flags_config(&config).is_ok(), "{config}");
+                    continue;
+                }
+                let ok = config.replace(placeholder, &at);
+                assert!(validate_flags_config(&ok).is_ok(), "at the limit: {path}");
+                let deep = config.replace(placeholder, &over);
+                let err = validate_flags_config(&deep).unwrap_err();
+                assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
+                assert_eq!(err.errors[0].path, path);
+                assert!(err.errors[0]
+                    .message
+                    .contains("deeper than the maximum of 48 objects"));
+            }
+            // Arrays do not count: 47 levels of {"!": [...]} plus the var.
+            let arrays = format!(
+                "{}{{\"var\":\"x\"}}{}",
+                r#"{"!":["#.repeat(MAX_RULE_DEPTH - 1),
+                "]}".repeat(MAX_RULE_DEPTH - 1)
+            );
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&arrays));
+            assert!(validate_flags_config(&config).is_ok());
+        });
+    }
+
+    /// The rest of the configuration is still validated next to a rule that
+    /// is too deep: its errors are reported too.
+    #[test]
+    fn rule_depth_keeps_other_errors() {
+        big_stack(|| {
+            let config = format!(
+                r#"{{"flags":{{"deep":{},"bad":{{"state":"ON","defaultVariant":"on","variants":{{"on":true}}}}}}}}"#,
+                flag_with(&not_chain(70))
+            );
+            let err = validate_flags_config(&config).unwrap_err();
+            assert!(err
+                .errors
+                .iter()
+                .any(|e| e.path == "/flags/deep/targeting" && e.message.contains("deeper")));
+            // The schema's errors for flag `bad` follow.
+            assert!(err.errors.len() > 1, "{:?}", err.errors);
+            let without_deep = format!(
+                r#"{{"flags":{{"deep":{},"bad":{{"state":"ON","defaultVariant":"on","variants":{{"on":true}}}}}}}}"#,
+                flag_with("{}")
+            );
+            let schema_errors = validate_flags_config(&without_deep).unwrap_err().errors;
+            assert_eq!(err.errors[1..], schema_errors[..]);
+        });
+    }
+
     #[test]
     fn flag_by_flag_matches_whole_document() {
-        let flag =
-            r#"{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}"#;
-        let mut configs: Vec<String> = vec![
-            format!(r#"{{"flags":{{"a":{flag}}}}}"#),
-            format!(
-                r#"{{"flags":{{"a":{flag},"b":{flag}}},"metadata":{{"flagSetId":"x","n":1}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"bad":{{"nested":1}}}}}}"#),
-            format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"flagSetId":1}}}}"#),
-            format!(r#"{{"flags":{{"":{flag}}}}}"#),
-            format!(
-                r#"{{"flags":{{"
-":{flag}}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag},"b":{{"state":"ON","variants":{{}}}}}}}}"#),
-            format!(
-                r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{{"in":["@x",{{"var":"email"}}]}}}}}}"#
-            ),
-            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"":true}}}}"#),
-            format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":[]}}"#),
-            format!(
-                r#"{{"flags":{{"a":{{"state":"ENABLED","variants":{{"on":1}},"defaultVariant":"on"}},"a":{flag}}}}}"#
-            ),
-            format!(
-                r#"{{"flags":[{{"key":"a",{}}}]}}"#,
-                &flag[1..flag.len() - 1]
-            ),
-            format!(r#"{{"flags":[{flag}]}}"#),
-            r#"{"flags":{}}"#.to_string(),
-            r#"{"flags":null}"#.to_string(),
-            r#"{"flags":{"a":1}}"#.to_string(),
-            r#"{}"#.to_string(),
-            r#"[]"#.to_string(),
-            r#"{"flags":{"a":"#.to_string(),
-        ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testbed/flags");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "json") {
-                    configs.push(std::fs::read_to_string(entry.path()).unwrap());
+        // Deep rules need more than a test thread's default stack unoptimized.
+        big_stack(|| {
+            let flag =
+                r#"{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}}"#;
+            let mut configs: Vec<String> = vec![
+                format!(r#"{{"flags":{{"a":{flag}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{flag},"b":{flag}}},"metadata":{{"flagSetId":"x","n":1}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"bad":{{"nested":1}}}}}}"#),
+                format!(r#"{{"flags":{{"a":{flag}}},"metadata":{{"flagSetId":1}}}}"#),
+                format!(r#"{{"flags":{{"":{flag}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"
+    ":{flag}}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag},"b":{{"state":"ON","variants":{{}}}}}}}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{{"in":["@x",{{"var":"email"}}]}}}}}}"#
+                ),
+                format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"":true}}}}"#),
+                format!(r#"{{"flags":{{"a":{flag}}},"$evaluators":[]}}"#),
+                format!(
+                    r#"{{"flags":{{"a":{{"state":"ENABLED","variants":{{"on":1}},"defaultVariant":"on"}},"a":{flag}}}}}"#
+                ),
+                format!(
+                    r#"{{"flags":[{{"key":"a",{}}}]}}"#,
+                    &flag[1..flag.len() - 1]
+                ),
+                format!(r#"{{"flags":[{flag}]}}"#),
+                // Rules at and over MAX_RULE_DEPTH (#303).
+                format!(r#"{{"flags":{{"a":{}}}}}"#, flag_with(&not_chain(48))),
+                format!(r#"{{"flags":{{"a":{}}}}}"#, flag_with(&not_chain(49))),
+                format!(
+                    r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{}}}}}"#,
+                    not_chain(49)
+                ),
+                r#"{"flags":{}}"#.to_string(),
+                r#"{"flags":null}"#.to_string(),
+                r#"{"flags":{"a":1}}"#.to_string(),
+                r#"{}"#.to_string(),
+                r#"[]"#.to_string(),
+                r#"{"flags":{"a":"#.to_string(),
+            ];
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testbed/flags");
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().is_some_and(|e| e == "json") {
+                        configs.push(std::fs::read_to_string(entry.path()).unwrap());
+                    }
                 }
             }
-        }
-        for config in &configs {
-            let whole = validate_document(config).is_ok();
-            let by_flag = validate_flag_by_flag(config).is_some();
-            if config.contains("\"flags\":{") || config.contains("\"flags\": {") {
-                assert_eq!(by_flag, whole, "{config}");
-            } else {
-                assert!(!by_flag || whole, "{config}");
+            for config in &configs {
+                let whole = validate_document(config).is_ok();
+                let by_flag = validate_flag_by_flag(config).is_some();
+                if config.contains("\"flags\":{") || config.contains("\"flags\": {") {
+                    assert_eq!(by_flag, whole, "{config}");
+                } else {
+                    assert!(!by_flag || whole, "{config}");
+                }
+                assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
             }
-            assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
-        }
-        // The one difference: a configuration at the depth limit.
+            // The one difference: a configuration at the depth limit.
+        });
         flag_by_flag_accepts_the_depth_limit();
     }
 

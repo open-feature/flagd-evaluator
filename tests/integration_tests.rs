@@ -2046,3 +2046,39 @@ mod config_acceptance {
         );
     }
 }
+
+/// #303: schema validation overflowed the WASM stack on ~70 levels of
+/// `{"!": {...}}`, within MAX_JSON_DEPTH, in both validation modes. A rule
+/// nested deeper than MAX_RULE_DEPTH objects is not validated: strict mode
+/// rejects the configuration, permissive mode loads it with a warning.
+#[test]
+fn rule_deeper_than_validation_supports() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let rule = format!(
+                "{}{{\"var\":\"x\"}}{}",
+                r#"{"!":"#.repeat(70),
+                "}".repeat(70)
+            );
+            let config = format!(
+                r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"off","variants":{{"on":true,"off":false}},"targeting":{{"if":[{rule},"on","off"]}}}}}}}}"#
+            );
+
+            let mut strict = FlagEvaluator::new(ValidationMode::Strict);
+            let r = strict.update_state(&config);
+            assert!(!r.success);
+            let error = r.error.unwrap();
+            assert!(error.contains("/flags/f/targeting"), "{error}");
+            assert!(error.contains("deeper than the maximum of 48 objects"), "{error}");
+
+            let mut permissive = FlagEvaluator::new(ValidationMode::Permissive);
+            assert!(permissive.update_state(&config).success);
+            // An even number of negations of x is x.
+            let r = permissive.evaluate_bool("f", serde_json::json!({"x": true}));
+            assert_eq!(r.value, serde_json::json!(true), "{r:?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
