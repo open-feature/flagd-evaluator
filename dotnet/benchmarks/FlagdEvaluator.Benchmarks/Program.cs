@@ -41,6 +41,7 @@ public class Program
                 typeof(ComparisonBenchmarks),
                 typeof(ComparisonLoadBenchmarks),
                 typeof(BoundaryBreakdownBenchmarks),
+                typeof(BatchBenchmarks),
             ])
             .Run(args);
         return 0;

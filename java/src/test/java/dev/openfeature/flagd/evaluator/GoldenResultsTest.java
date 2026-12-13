@@ -50,11 +50,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class GoldenResultsTest {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    static final ObjectMapper MAPPER = new ObjectMapper();
     /** The reasons the core itself reports (as this wrapper reports them). */
     private static final Set<Object> CORE_REASONS = Set.of(
             "STATIC", "DEFAULT", "TARGETING_MATCH", "DISABLED", "ERROR", "FALLBACK");
-    private static final Path ROOT = Paths.get("..").toAbsolutePath().normalize();
+    static final Path ROOT = Paths.get("..").toAbsolutePath().normalize();
 
     @ParameterizedTest(name = "compileCache={0}, bytecode={1}, spawned={2}")
     @CsvSource({"false, false, false", "true, false, false", "false, true, false", "true, true, false",
@@ -141,7 +141,7 @@ class GoldenResultsTest {
      * configuration order) into {@code {"contexts": [...], "configs": [{"path", "results": {flag:
      * [result per context]}}]}}.
      */
-    private static JsonNode loadGolden() throws IOException {
+    static JsonNode loadGolden() throws IOException {
         List<String> lines = Files.readAllLines(ROOT.resolve("tests/fixtures/evaluation-golden.jsonl"),
                 StandardCharsets.UTF_8);
         ObjectNode golden = MAPPER.createObjectNode();
@@ -473,7 +473,7 @@ class GoldenResultsTest {
         assertThat(flag.flagMetadata).isNull();
     }
 
-    private static FlagEvaluator evaluator(boolean compileCache, boolean bytecode) {
+    static FlagEvaluator evaluator(boolean compileCache, boolean bytecode) {
         return FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
                 .poolMin(1).poolMax(1)
@@ -483,7 +483,7 @@ class GoldenResultsTest {
     }
 
     /** The result's fields, metadata as a plain map, numbers as JSON reads them. */
-    private static Map<String, Object> canonical(EvaluationResult<?> r) {
+    static Map<String, Object> canonical(EvaluationResult<?> r) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("value", r.getValue());
         m.put("variant", r.getVariant());
@@ -496,7 +496,7 @@ class GoldenResultsTest {
     }
 
     /** All fields present (absent: null), and every number as JSON text reads back. */
-    private static Map<String, Object> normalized(Map<String, Object> result) {
+    static Map<String, Object> normalized(Map<String, Object> result) {
         Map<String, Object> m = new LinkedHashMap<>();
         for (String field : List.of("value", "variant", "reason", "errorCode", "errorMessage", "flagMetadata")) {
             m.put(field, result.get(field));
@@ -514,7 +514,7 @@ class GoldenResultsTest {
         }
     }
 
-    private static EvaluationContext toContext(Map<String, Object> json) {
+    static EvaluationContext toContext(Map<String, Object> json) {
         Map<String, Value> attributes = new HashMap<>();
         String targetingKey = null;
         for (Map.Entry<String, Object> e : json.entrySet()) {

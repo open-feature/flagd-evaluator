@@ -58,6 +58,11 @@ internal static class BinaryResult
     /// (the base reason in the code is already mapped), and the metadata is merged over a copy of
     /// the table's.
     /// </summary>
+    internal static EvaluationResult Decode(int code, FlagTableEntry entry, string? message) =>
+        Decode(code, entry, (code & HasMessage) == 0 ? NoMessage : () => message ?? "");
+
+    private static readonly Func<string> NoMessage = () => throw new EvaluatorException("binary result has no message");
+
     internal static EvaluationResult Decode(int code, FlagTableEntry entry, Func<string> message)
     {
         if (code < 0)

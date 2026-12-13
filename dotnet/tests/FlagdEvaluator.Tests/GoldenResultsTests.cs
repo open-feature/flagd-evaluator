@@ -181,6 +181,61 @@ public class GoldenResultsTests(ITestOutputHelper output)
         }
     }
 
+    /// EvaluateAll returns, for every flag of a configuration and every context, the golden result
+    /// (the one EvaluateFlag gives), in both modes, on a miss and then a hit, with spawned
+    /// instances only or not.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void EvaluateAllMatchesTheGoldenResultForEveryFlagAndContext(bool cache, bool spawnedOnly)
+    {
+        var root = RepoRoot();
+        var (goldenContexts, configs) = LoadGolden(root);
+        var contexts = goldenContexts.Select(Context).ToList();
+
+        using var ev = New(cache, spawnedOnly);
+        int batches = 0, compared = 0, skipped = 0;
+        ev.BeforeEvaluate = _ => batches++;
+        foreach (var (file, results) in configs)
+        {
+            var path = Path.Combine(root, file);
+            if (!File.Exists(path))
+            {
+                skipped++;
+                continue;
+            }
+            ev.UpdateState(File.ReadAllText(path)).Success.Should().BeTrue(file);
+            for (int c = 0; c < contexts.Count; c++)
+            {
+                for (int i = 0; i < 2; i++) // compile-cache miss, then hit
+                {
+                    var all = ev.EvaluateAll(contexts[c]);
+                    foreach (var key in all.Keys)
+                        results.Select(r => r.Flag).Should().Contain(key, file);
+                    foreach (var (flagName, expectedJson) in results)
+                    {
+                        if (!all.TryGetValue(flagName, out var actual))
+                            continue; // the flag key the configuration doesn't have
+                        var expected = JsonSerializer.Deserialize<EvaluationResult>(expectedJson[c].GetRawText())!;
+                        if (string.IsNullOrEmpty(expected.Variant))
+                            expected.Reason = BinaryResult.ReportedReason(expected.Reason);
+                        Canonical(actual).Should().Be(Canonical(expected),
+                            $"{file}, flag {flagName}, context {JsonSerializer.Serialize(contexts[c])}");
+                        compared++;
+                    }
+                }
+            }
+        }
+        if (Environment.GetEnvironmentVariable("CI") == "true")
+            skipped.Should().Be(0, "the testbed submodule must be checked out in CI");
+        compared.Should().BeGreaterThan(skipped == 0 ? 1000 : 50);
+        // The hook fires once per batch that reaches the module, so this only proves the batch path
+        // ran; the single-call claim is UsesOneCallIntoTheModule in BatchTests.
+        batches.Should().BeGreaterThan(0);
+    }
+
     /// A disabled flag is answered on the host from preEvaluated, without WASM, in both modes:
     /// the cached entry and every evaluation of it equal the golden result (DISABLED, no error
     /// code, no variant, the flag's metadata).

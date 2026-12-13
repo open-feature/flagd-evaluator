@@ -307,6 +307,22 @@ falls back to per-flag evaluation with filtered contexts, on the same instance, 
 the full context can't be serialized, it is over the limit, or the module returns status 1. Its
 batch results therefore always equal per-flag results.
 
+Every wrapper exposes it as an evaluate-all call returning one result per flag of the current
+configuration, disabled flags included (reason `DISABLED`):
+
+| Wrapper | API | Exports used |
+|---------|-----|--------------|
+| Go | `EvaluateAll`, `EvaluatePreparedFlags` | both |
+| Java | `evaluateAll(EvaluationContext)` | both |
+| .NET | `EvaluateAll(context)` | both |
+| JS | `evaluateAll(context)` | `evaluate_by_index_batch_bin` (no compile cache) |
+| Python (WASM) | `evaluate_all(context)` | `evaluate_by_index_batch_bin` |
+| Python (native) | `evaluate_all(context)` | `FlagEvaluator::evaluate_by_index_batch_bin` |
+
+The native binding cannot see the status word through the core's public API. It falls back to
+per-flag evaluation when any item is an `INVALID_CONTEXT` or `PARSE_ERROR` result, which gives the
+same results.
+
 ### Golden results, per wrapper
 
 `tests/fixtures/evaluation-golden.jsonl` holds the core's results (`FlagEvaluator::evaluate_flag`)

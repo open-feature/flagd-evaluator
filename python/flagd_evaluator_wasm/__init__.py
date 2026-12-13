@@ -6,6 +6,7 @@ flagd-evaluator WASM binary.
 """
 
 import json
+import struct
 import time
 import threading
 from pathlib import Path
@@ -297,6 +298,10 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
+class _BatchAllocError(wasmtime.WasmtimeError):
+    """The module could not allocate the batch ids buffer (handled like a trap)."""
+
+
 def _set_validation_mode(inst: "_Instance", mode: int) -> None:
     """Call the set_validation_mode export, which returns a status: 0 when the
     mode is set, 1 when the mode is invalid."""
@@ -318,6 +323,9 @@ class _Instance:
         "update_state",
         "set_validation_mode",
         "evaluate_by_index_bin",
+        "evaluate_by_index_batch_bin",
+        "batch_ptr",
+        "batch_cap",
         "variant_table",
         "binary_result_message",
         "view",
@@ -336,6 +344,7 @@ class _Instance:
             self.set_validation_mode = exports["set_validation_mode"]
             # Binary evaluation result (see ARCHITECTURE.md)
             self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
+            self.evaluate_by_index_batch_bin = exports["evaluate_by_index_batch_bin"]
             self.variant_table = exports["variant_table"]
             self.binary_result_message = exports["binary_result_message"]
         except KeyError as e:
@@ -343,11 +352,31 @@ class _Instance:
                 f"WASM module {_WASM_PATH} lacks the export {e}: "
                 "use the flagd_evaluator.wasm of this package version"
             ) from None
+        # The batch ids buffer, allocated on first use and grown on demand.
+        self.batch_ptr = 0
+        self.batch_cap = 0
         # Cached view over linear memory; refreshed after export calls that
         # may grow memory (see refresh_view).
         self._mem_len = -1
         self.view = memoryview(b"")
         self.refresh_view()
+
+    def write_batch_ids(self, ids: bytes) -> int:
+        """Write a batch's ids into the batch buffer, allocating or growing it
+        (geometrically) first when it is too small; returns its pointer."""
+        if len(ids) > self.batch_cap:
+            size = max(len(ids), 2 * self.batch_cap, 1024)
+            if self.batch_cap:
+                self.dealloc(self.store, self.batch_ptr, self.batch_cap)
+                self.batch_ptr = self.batch_cap = 0
+            ptr = self.alloc(self.store, size)
+            if ptr == 0:
+                raise _BatchAllocError(f"alloc of {size} bytes failed")
+            self.batch_ptr = ptr
+            self.batch_cap = size
+            self.refresh_view()
+        self.view[self.batch_ptr : self.batch_ptr + len(ids)] = ids
+        return self.batch_ptr
 
     def refresh_view(self) -> int:
         """Re-create the memory view if linear memory has grown; returns the
@@ -476,6 +505,7 @@ class WasmFlagEvaluator:
         self._pre_evaluated: dict = {}
         self._required_context_keys: dict = {}
         self._flag_indices: dict = {}
+        self._batch_layout = None  # (pending, ids) of evaluate_all, per configuration
         # Metadata of an ERROR/FLAG_NOT_FOUND result: flag-set metadata without $ keys.
         self._not_found_metadata = None
         # Variant table per flag index, for binary results.
@@ -618,6 +648,7 @@ class WasmFlagEvaluator:
                 self._pre_evaluated = pre_evaluated
                 self._required_context_keys = required_context_keys
                 self._flag_indices = result.get("flagIndices") or {}
+                self._batch_layout = None
                 self._not_found_metadata = visible or None
                 self._binary_table = binary_table
                 self._loaded = True
@@ -636,6 +667,116 @@ class WasmFlagEvaluator:
         """Evaluate a flag and return the full result dict, the core's raw result."""
         with self._lock:
             return self._evaluate_locked(flag_key, context)
+
+    def evaluate_all(self, context: dict) -> dict:
+        """Evaluate every flag of the current configuration against one
+        context (OFREP bulk, ResolveAll); returns the result dicts by flag key.
+
+        Each result is the one :meth:`evaluate` gives for that flag and
+        context, disabled flags included (reason ``DISABLED``). All results
+        come from one configuration. Static and disabled flags are answered on
+        the host; the others are evaluated with one call into the module, the
+        context serialized, written and parsed once, in full. When the full
+        context cannot be serialized, is over the size limit or is rejected by
+        the module (a bad value under a key no rule reads), each flag is
+        evaluated on its own with its filtered context instead. Empty before
+        the first configuration. The results are the caller's to modify.
+        """
+        with self._lock:
+            return self._evaluate_all_locked(context)
+
+    def _evaluate_all_locked(self, context: dict) -> dict:
+        self._check_open()
+        if not isinstance(context, dict):
+            raise TypeError(f"context must be a dict, not {type(context).__name__}")
+        results = {key: _fresh_cached_result(cached) for key, cached in self._pre_evaluated.items()}
+        if self._batch_layout is None:
+            pending = sorted(
+                (index, key) for key, index in self._flag_indices.items() if key not in self._pre_evaluated
+            )
+            self._batch_layout = (pending, struct.pack(f"<{len(pending)}I", *(i for i, _ in pending)))
+        pending, ids = self._batch_layout
+        if pending:
+            batch = self._evaluate_batch(pending, ids, context)
+            if batch is None:
+                batch = [self._evaluate_locked(key, context) for _, key in pending]
+            results.update(zip((key for _, key in pending), batch))
+        return dict(sorted(results.items()))
+
+    def _evaluate_batch(self, pending: list, ids: bytes, context: dict):
+        """The results of ``pending`` ((index, key) pairs) from one batch call,
+        or None when each flag must be evaluated on its own. Caller holds
+        self._lock."""
+        context_bytes = b""
+        try:
+            if context:
+                context_bytes = self._serialize_context(context, None)
+        except (TypeError, ValueError):
+            return None
+        if len(context_bytes) > _MAX_CONTEXT_SIZE:
+            return None
+        inst = self._inst
+        n = len(pending)
+        context_ptr = 0
+        if context_bytes:
+            context_ptr = self._context_buf_ptr
+            inst.view[context_ptr : context_ptr + len(context_bytes)] = context_bytes
+        failure = None
+        try:
+            ids_ptr = inst.write_batch_ids(ids)
+            packed = inst.evaluate_by_index_batch_bin(
+                inst.store, ids_ptr, len(ids), context_ptr, len(context_bytes), int(time.time())
+            )
+            size = inst.refresh_view()
+            ptr, length = _unpack_ptr_len(packed)
+            # A copy: the buffer is the module's, valid until the next batch call.
+            out = bytes(inst.view[ptr : ptr + length])
+        except _TRAPS as e:
+            self._respawn()
+            failure = f"Evaluation trapped: {_trap_message(e)}"
+        if failure is not None:
+            return [
+                {"value": None, "reason": "ERROR", "errorCode": "GENERAL", "errorMessage": failure}
+                for _ in pending
+            ]
+        if size > self._recycle_above:
+            self._respawn()
+        general = {"value": None, "reason": "ERROR", "errorCode": "GENERAL"}
+        if len(out) < 4 + 4 * n:
+            return [{**general, "errorMessage": "batch output is unreadable"} for _ in pending]
+        if struct.unpack_from("<I", out)[0] != 0:
+            # The module could not parse the full context; the flags' filtered
+            # contexts may be fine.
+            return None
+        codes = struct.unpack_from(f"<{n}I", out, 4)
+        offset = 4 + 4 * n
+        table = self._binary_table
+        results = []
+        for code, (index, _) in zip(codes, pending):
+            message = ""
+            if code & _HAS_MESSAGE:
+                if len(out) < offset + 4:
+                    results.append({**general, "errorMessage": "batch output is truncated"})
+                    continue
+                (m,) = struct.unpack_from("<I", out, offset)
+                if len(out) < offset + 4 + m:
+                    results.append({**general, "errorMessage": "batch output is truncated"})
+                    continue
+                message = str(out[offset + 4 : offset + 4 + m], "utf-8")
+                offset += 4 + m
+            # The decoder takes a code as the signed i32 the single export returns.
+            signed = code - (1 << 32) if code >> 31 else code
+            result = None
+            if index < len(table):
+                result = _decode_binary_result(signed, table[index], lambda message=message: message)
+            results.append(
+                result
+                or {
+                    **general,
+                    "errorMessage": f"Binary result {code:#x} does not fit the variant table",
+                }
+            )
+        return results
 
     def _evaluate_typed(self, flag_key: str, context: dict, expected: str, default_value) -> dict:
         with self._lock:
@@ -693,6 +834,7 @@ class WasmFlagEvaluator:
             self._pre_evaluated = {}
             self._required_context_keys = {}
             self._flag_indices = {}
+            self._batch_layout = None
             self._not_found_metadata = None
             self._binary_table = []
 

@@ -24,6 +24,20 @@ interface CacheSnapshot {
   flagSetMetadata: Record<string, unknown>;
   /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata, absent when empty. */
   notFoundMetadata: Record<string, unknown> | undefined;
+  /** The flags laid out for evaluateAll, built on first use. */
+  batch?: SnapshotBatch;
+}
+
+/** A snapshot's flags laid out for evaluateAll. */
+interface SnapshotBatch {
+  /** Answered on the host (pre-evaluated), sorted. */
+  static: string[];
+  /** Evaluated in WASM, in flag index order. */
+  keys: string[];
+  /** The index of each of `keys`. */
+  indices: number[];
+  /** The indices as little-endian u32, the batch export's input. */
+  ids: Uint8Array;
 }
 
 const MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
@@ -46,6 +60,7 @@ const REQUIRED_EXPORTS = [
   "update_state",
   "set_validation_mode",
   "evaluate_by_index_bin",
+  "evaluate_by_index_batch_bin",
   "variant_table",
   "binary_result_message",
 ] as const;
@@ -84,6 +99,9 @@ export class FlagEvaluator {
   /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
   private second = -1;
   private secondBig = 0n;
+  /** The instance's batch id buffer (allocated on first use, grown geometrically); 0 when none. */
+  private batchPtr = 0;
+  private batchCap = 0;
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
   private readonly readBinaryMessage = (): string => {
@@ -121,6 +139,9 @@ export class FlagEvaluator {
     this.contextBuf = FlagEvaluator.contextBufferOf(wasm, snapshot);
     this.snapshot = snapshot;
     this.recycleAbove = 2 * snapshot.bytes.byteLength;
+    // A snapshot never holds a batch buffer: the new instance has none.
+    this.batchPtr = 0;
+    this.batchCap = 0;
   }
 
   /** Replace the instance with one spawned from the current generation's snapshot. */
@@ -277,6 +298,35 @@ export class FlagEvaluator {
     return this.evaluateBinary(flagIndex, contextJson);
   }
 
+  /**
+   * Evaluate every flag of the current configuration against one context and
+   * return the results by flag key. Each result is the one `evaluateFlag`
+   * gives for that flag and context: disabled flags included (reason
+   * DISABLED), errors as ERROR results. The object is empty before the first
+   * configuration. All results come from the same configuration.
+   *
+   * Static and disabled flags are answered on the host. The others are
+   * evaluated in one call into the module: the context is serialized, written
+   * and parsed once, in full rather than filtered per flag. When the full
+   * context cannot be serialized, is over the size limit, or the module
+   * rejects it (for example a value nested too deep under a key no rule
+   * reads), each flag is evaluated on its own with its filtered context, so
+   * the results always equal `evaluateFlag`'s. The results are the caller's
+   * to modify.
+   */
+  evaluateAll(context?: Record<string, unknown>): Record<string, EvaluationResult> {
+    this.assertNotDisposed();
+    const results: Record<string, EvaluationResult> = {};
+    if (!this.loaded) return results;
+    const cache = this.cache;
+    const list = (cache.batch ??= buildSnapshotBatch(cache));
+    for (const key of list.static) setResult(results, key, copyResult(cache.preEvaluated.get(key)!));
+    if (list.keys.length === 0) return results;
+    const evaluated = this.evaluateBatch(list, context);
+    for (let i = 0; i < list.keys.length; i++) setResult(results, list.keys[i], evaluated[i]);
+    return results;
+  }
+
   /** Evaluate a boolean flag: the flag's value, or `defaultValue` with the reason and error code. */
   evaluateBoolean(flagKey: string, context: Record<string, unknown> | undefined, defaultValue: boolean): EvaluationResult<boolean> {
     return this.typed(flagKey, context, defaultValue, "boolean", (v): v is boolean => typeof v === "boolean");
@@ -349,6 +399,90 @@ export class FlagEvaluator {
     const md = this.cache.notFoundMetadata;
     if (md !== undefined) result.flagMetadata = copyMetadata(md);
     return result;
+  }
+
+  /** The batch's flags one by one, each with its filtered context, as evaluateFlag does. */
+  private evaluateEach(list: SnapshotBatch, context: Record<string, unknown> | undefined): EvaluationResult[] {
+    return list.keys.map((key) => this.evaluateFlag(key, context));
+  }
+
+  /**
+   * Evaluate the batch's flags with one call into the module, the context
+   * sent once in full. Falls back to evaluateEach when the full context can't
+   * be sent or the module rejects it. A trap fails every flag with a GENERAL
+   * error and replaces the instance, as for a single evaluation.
+   */
+  private evaluateBatch(list: SnapshotBatch, context: Record<string, unknown> | undefined): EvaluationResult[] {
+    const n = list.keys.length;
+    let contextJson: string;
+    try {
+      contextJson = serializeContext(context);
+    } catch {
+      return this.evaluateEach(list, context);
+    }
+    // JSON.stringify returns undefined for a context whose toJSON() does.
+    if (typeof contextJson !== "string") return this.evaluateEach(list, context);
+
+    const wasm = this.wasm;
+    let results: EvaluationResult[];
+    try {
+      const contextLen = contextJson ? this.writeContext(contextJson) : 0;
+      if (contextLen < 0) return this.evaluateEach(list, context);
+      const contextPtr = contextLen ? this.contextBuf.ptr : 0;
+      const idsPtr = this.writeBatchIds(list.ids);
+      const [ptr, len] = unpackPtrLen(
+        wasm.evaluate_by_index_batch_bin(idsPtr, list.ids.byteLength, contextPtr, contextLen, this.timestamp()),
+      );
+      // A view of the module's buffer: decode it before the next call.
+      if (len < 4 + 4 * n) throw new Error(`batch output of ${len} bytes is unreadable`);
+      const view = new DataView(wasm.memory.buffer, ptr, len);
+      if (view.getUint32(0, true) !== 0) {
+        // The module could not parse the full context; the flags' filtered
+        // contexts may be fine.
+        return this.evaluateEach(list, context);
+      }
+      let pos = 4 + 4 * n;
+      const bytes = new Uint8Array(wasm.memory.buffer, ptr, len);
+      const readMessage = (): string => {
+        if (len - pos < 4) throw new Error("batch output is truncated");
+        const size = view.getUint32(pos, true);
+        if (len - pos - 4 < size) throw new Error("batch output is truncated");
+        const text = readUtf8(bytes.subarray(pos + 4, pos + 4 + size));
+        pos += 4 + size;
+        return text;
+      };
+      results = new Array<EvaluationResult>(n);
+      for (let i = 0; i < n; i++) {
+        results[i] = this.decodeWith(list.indices[i], view.getInt32(4 + 4 * i, true), readMessage);
+      }
+    } catch (e) {
+      this.respawn();
+      const message = `Evaluation trapped: ${errorMessage(e)}`;
+      return list.keys.map(() => ({ value: null, reason: "ERROR", errorCode: "GENERAL", errorMessage: message }));
+    }
+    if (wasm.memory.buffer.byteLength > this.recycleAbove) this.respawn();
+    return results;
+  }
+
+  /**
+   * Write a batch's ids into the instance's batch buffer, allocating or
+   * growing it first when too small (geometric growth), and return its pointer.
+   */
+  private writeBatchIds(ids: Uint8Array): number {
+    if (ids.byteLength > this.batchCap) {
+      const size = Math.max(ids.byteLength, 2 * this.batchCap, 1024);
+      if (this.batchCap > 0) {
+        this.wasm.dealloc(this.batchPtr, this.batchCap);
+        this.batchPtr = 0;
+        this.batchCap = 0;
+      }
+      const ptr = this.wasm.alloc(size);
+      if (ptr === 0) throw new Error(`failed to allocate ${size} bytes for the batch`);
+      this.batchPtr = ptr;
+      this.batchCap = size;
+    }
+    new Uint8Array(this.wasm.memory.buffer, this.batchPtr, ids.byteLength).set(ids);
+    return this.batchPtr;
   }
 
   /**
@@ -427,9 +561,14 @@ export class FlagEvaluator {
 
   /** The result of a binary code for the flag at `flagIndex`. */
   private decode(flagIndex: number, code: number): EvaluationResult {
+    return this.decodeWith(flagIndex, code, this.readBinaryMessage);
+  }
+
+  /** The result of a binary code, its message (if any) read by `readMessage`. */
+  private decodeWith(flagIndex: number, code: number, readMessage: () => string): EvaluationResult {
     const flag = this.binaryTable[flagIndex];
     const result =
-      flag && decodeBinaryResult(code, flag, this.readBinaryMessage);
+      flag && decodeBinaryResult(code, flag, readMessage);
     return (
       result ?? {
         value: null,
@@ -452,7 +591,38 @@ export class FlagEvaluator {
     if (this.disposed) return;
     this.disposed = true;
     this.wasm.dealloc(this.contextBuf.ptr, this.contextBuf.capacity);
+    if (this.batchCap > 0) this.wasm.dealloc(this.batchPtr, this.batchCap);
+    this.batchPtr = 0;
+    this.batchCap = 0;
   }
+}
+
+const utf8 = new TextDecoder();
+function readUtf8(bytes: Uint8Array): string {
+  return utf8.decode(bytes);
+}
+
+/** Set `results[key]`, also for a key such as `__proto__` (own property, no setter). */
+function setResult(results: Record<string, EvaluationResult>, key: string, result: EvaluationResult): void {
+  if (key === "__proto__") {
+    Object.defineProperty(results, key, { value: result, writable: true, enumerable: true, configurable: true });
+  } else {
+    results[key] = result;
+  }
+}
+
+/** Lay out a snapshot's flags for evaluateAll: the host-answered ones, then the others in index order. */
+function buildSnapshotBatch(cache: CacheSnapshot): SnapshotBatch {
+  const staticKeys = [...cache.preEvaluated.keys()].sort();
+  const entries: [string, number][] = [];
+  for (const [key, index] of cache.flagIndices) {
+    if (!cache.preEvaluated.has(key)) entries.push([key, index]);
+  }
+  entries.sort((a, b) => a[1] - b[1]);
+  const ids = new Uint8Array(4 * entries.length);
+  const view = new DataView(ids.buffer);
+  entries.forEach(([, index], i) => view.setUint32(4 * i, index, true));
+  return { static: staticKeys, keys: entries.map((e) => e[0]), indices: entries.map((e) => e[1]), ids };
 }
 
 /** The variant table of an instance's current state, from the `variant_table` export. */

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using Wasmtime;
 
@@ -33,6 +34,8 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int, int, long, int> _evaluateByIndexBin;
     private readonly Func<long> _variantTable;
     private readonly Func<long> _binaryResultMessage;
+    // Batch export (stateful mode): (indices_ptr, indices_len, ctx_ptr, ctx_len, timestamp) -> packed output
+    private readonly Func<int, int, int, int, long, long> _evaluateByIndexBatchBin;
 
     // Compile-cache exports; null unless compile-cache mode is enabled
     private readonly Func<int, int, long>? _prepareFlags;
@@ -40,6 +43,12 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<long, int, int, int, int, long, int>? _evalCompileBin;
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
+    private readonly Func<int, int, int, int, long, long>? _evalCachedBatchBin;
+
+    // Batch ids buffer in WASM memory: allocated on first use, grown geometrically (a host whose
+    // batches grow reallocates rarely). Not part of any snapshot: spawned instances start without.
+    private int _batchPtr;
+    private int _batchCap;
 
     // Context buffer in WASM linear memory (part of every snapshot; see WriteContext)
     internal int ContextBufferPtr { get; private set; }
@@ -175,6 +184,8 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'update_state' export");
         _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_bin' export");
+        _evaluateByIndexBatchBin = instance.GetFunction<int, int, int, int, long, long>("evaluate_by_index_batch_bin")
+            ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_batch_bin' export");
         _variantTable = instance.GetFunction<long>("variant_table")
             ?? throw new EvaluatorException("WASM module missing 'variant_table' export");
         _binaryResultMessage = instance.GetFunction<long>("binary_result_message")
@@ -193,6 +204,8 @@ internal sealed class WasmInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
+            _evalCachedBatchBin = instance.GetFunction<int, int, int, int, long, long>("eval_cached_batch_bin")
+                ?? throw new EvaluatorException(missing + "'eval_cached_batch_bin'");
         }
     }
 
@@ -320,18 +333,128 @@ internal sealed class WasmInstance : IDisposable
         if (code != BinaryResult.CacheMiss)
             return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
+        code = CompileEntry(entry, contextPtr, contextLen, now);
+        return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
+    }
+
+    /// <summary>Compiles a flag the cache misses (eval_compile_bin) and evaluates it: its binary result code.</summary>
+    private int CompileEntry(CompiledFlagEntry entry, int contextPtr, int contextLen, long now)
+    {
         int flagPtr = _alloc(entry.Payload.Length);
         WriteBytes(flagPtr, entry.Payload);
         try
         {
-            code = _evalCompileBin((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen, now);
+            int code = _evalCompileBin!((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen, now);
             _cacheCount++;
+            return code;
         }
         finally
         {
             _dealloc(flagPtr, entry.Payload.Length);
         }
-        return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
+    }
+
+    /// <summary>
+    /// A batch's miss: clears the cache first when <paramref name="limit"/> (&gt; 0) is reached,
+    /// compiles the flag against the batch's context (still in the context buffer) and returns its
+    /// code, to be decoded with <see cref="DecodeCompiled"/>.
+    /// </summary>
+    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, int limit)
+    {
+        if (limit > 0 && _cacheCount >= limit)
+        {
+            _clearCache!();
+            _cacheCount = 0;
+        }
+        return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now);
+    }
+
+    /// <summary>Decodes the code of <see cref="CompileMiss"/> (its message, if any, is read from the module).</summary>
+    internal EvaluationResult DecodeCompiled(int code, FlagTableEntry table) =>
+        BinaryResult.Decode(code, table, _readMessage ??= ReadBinaryMessage);
+
+    /// <summary>The decoded output of a batch call (see "Batch evaluation" in ARCHITECTURE.md).</summary>
+    internal readonly struct BatchOutput
+    {
+        internal int Status { get; init; }
+        internal int[] Codes { get; init; }
+        /// <summary>The message of each code with the message bit (null for the others); null when there is none.</summary>
+        internal string?[]? Messages { get; init; }
+        internal int ContextPtr { get; init; }
+        internal int ContextLen { get; init; }
+        internal long Now { get; init; }
+    }
+
+    /// <summary>The module's status word of a batch whose context it read and parsed.</summary>
+    internal const int BatchOk = 0;
+
+    /// <summary>
+    /// Evaluates a batch with one export call: the ids (little-endian u64 hashes in compile-cache
+    /// mode, u32 flag indices otherwise) against one context. The module-owned output is decoded
+    /// into managed arrays before anything else runs in the module (a compile may grow its
+    /// memory). In compile-cache mode the cache is cleared first when it is stale or full.
+    /// </summary>
+    internal BatchOutput CallBatch(bool cached, ReadOnlySpan<byte> ids, int count, ReadOnlySpan<byte> context, ulong generation, int limit)
+    {
+        var export = cached ? _evalCachedBatchBin : _evaluateByIndexBatchBin;
+        if (export == null)
+            throw new EvaluatorException("batch exports not available");
+        if (cached)
+            ClearCacheIfStale(generation, limit);
+
+        var (contextPtr, contextLen) = WriteContext(context);
+        int idsPtr = WriteBatchIds(ids);
+        long now = NowSeconds();
+        long packed = export(idsPtr, ids.Length, contextPtr, contextLen, now);
+        int ptr = (int)((ulong)packed >> 32);
+        int len = (int)((ulong)packed & 0xFFFFFFFFL);
+        var view = _memory.GetSpan(ptr, len);
+        if (view.Length < 4 + 4 * count)
+            throw new EvaluatorException($"batch output of {view.Length} bytes is unreadable");
+        int status = (int)BinaryPrimitives.ReadUInt32LittleEndian(view);
+        var codes = new int[count];
+        string?[]? messages = null;
+        if (status == BatchOk)
+        {
+            var rest = view[(4 + 4 * count)..];
+            for (int i = 0; i < count; i++)
+            {
+                int code = (int)BinaryPrimitives.ReadUInt32LittleEndian(view[(4 + 4 * i)..]);
+                codes[i] = code;
+                if ((code & BinaryResult.HasMessage) == 0)
+                    continue;
+                if (rest.Length < 4)
+                    throw new EvaluatorException("batch output is truncated");
+                uint n = BinaryPrimitives.ReadUInt32LittleEndian(rest);
+                if ((ulong)rest.Length - 4 < n)
+                    throw new EvaluatorException("batch output is truncated");
+                messages ??= new string?[count];
+                messages[i] = Encoding.UTF8.GetString(rest.Slice(4, (int)n));
+                rest = rest[(4 + (int)n)..];
+            }
+        }
+        return new BatchOutput { Status = status, Codes = codes, Messages = messages, ContextPtr = contextPtr, ContextLen = contextLen, Now = now };
+    }
+
+    private int WriteBatchIds(ReadOnlySpan<byte> ids)
+    {
+        if (ids.Length > _batchCap)
+        {
+            int size = Math.Max(Math.Max(ids.Length, 2 * _batchCap), 1024);
+            if (_batchCap > 0)
+            {
+                _dealloc(_batchPtr, _batchCap);
+                _batchPtr = 0;
+                _batchCap = 0;
+            }
+            int ptr = _alloc(size);
+            if (ptr == 0)
+                throw new EvaluatorException($"alloc of {size} bytes failed");
+            _batchPtr = ptr;
+            _batchCap = size;
+        }
+        ids.CopyTo(_memory.GetSpan(_batchPtr, ids.Length));
+        return _batchPtr;
     }
 
     // Content-addressed entries stay correct across generations; clearing only drops flags the

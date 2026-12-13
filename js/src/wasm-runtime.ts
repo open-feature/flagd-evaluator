@@ -14,6 +14,17 @@ export interface WasmExports {
     /** Unix seconds: the core sets `$flagd.timestamp` to it. */
     timestamp: bigint,
   ) => number;
+  /**
+   * Batch form of evaluate_by_index_bin: little-endian u32 indices in, a
+   * module-owned output (status word, codes, messages) out, packed ptr/len.
+   */
+  evaluate_by_index_batch_bin: (
+    idsPtr: number,
+    idsLen: number,
+    contextPtr: number,
+    contextLen: number,
+    timestamp: bigint,
+  ) => bigint;
   variant_table: () => bigint;
   binary_result_message: () => bigint;
 }
