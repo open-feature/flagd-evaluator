@@ -147,6 +147,40 @@ describe("binary evaluation result", () => {
     expect(ruleFallbackWithVariant).toBeGreaterThan(0);
   });
 
+  // evaluateAll: every flag of the configuration, with one call into the module,
+  // equals the golden result (and so evaluateFlag) on both kinds of instance.
+  it.each([
+    ["the instance that loaded the configuration", false],
+    ["an instance spawned from the snapshot", true],
+  ])("evaluateAll matches the golden result for every flag and context on %s", (_, spawned) => {
+    let checked = 0;
+    for (const { path, results } of GOLDEN.configs) {
+      const file = resolve(ROOT, path);
+      if (!existsSync(file)) {
+        console.warn(`${path} is missing (testbed not checked out): skipped`);
+        continue;
+      }
+      const state = binary.updateState(readFileSync(file, "utf8"));
+      expect(state.success, `${path}: ${state.error}`).toBe(true);
+      if (spawned) (binary as unknown as { respawn(): void }).respawn();
+      GOLDEN.contexts.forEach((context, i) => {
+        // Twice: the second batch runs on an instance that has already batched.
+        for (let round = 0; round < 2; round++) {
+          const all = binary.evaluateAll(context ?? undefined);
+          const keys = Object.keys(results).filter((k) => k !== GOLDEN.missingFlag);
+          expect(Object.keys(all).sort(), `${path} ${JSON.stringify(context)}`).toEqual([...keys].sort());
+          for (const key of keys) {
+            expect(normalized(all[key]), `${path} ${key} ${JSON.stringify(context)}`).toEqual(
+              normalized(reported(results[key][i])),
+            );
+            checked++;
+          }
+        }
+      });
+    }
+    expect(checked).toBeGreaterThan(1000);
+  });
+
   // A disabled flag is answered on the host from preEvaluated, without WASM:
   // the cached entry and every evaluation of it are the golden result
   // (DISABLED, no error code, no variant, the flag's metadata).

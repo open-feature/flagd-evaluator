@@ -324,6 +324,49 @@ async function runEvalScenarios(adapters: Record<Impl, Adapter>, rows: Row[]): P
   }
 }
 
+/**
+ * Bulk evaluation (OFREP bulk / ResolveAll): every flag of a 56- and a
+ * 1,006-flag configuration against SMALL, one `evaluateFlag` per flag against
+ * one `evaluateAll`. Evaluator only (flagd-core has no bulk call); serial,
+ * since JS has no shared-memory threads. Each op is one whole bulk request.
+ */
+async function runBulk(rows: Row[]): Promise<void> {
+  for (const n of [56, 1006]) {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    const r = ev.updateState(generateFlags(n));
+    if (!r.success) throw new Error(`bulk updateState failed: ${r.error}`);
+    const keys = Object.keys(ev.evaluateAll(SMALL as Record<string, unknown>));
+    const ctx = SMALL as Record<string, unknown>;
+    const all = ev.evaluateAll(ctx);
+    for (const k of keys) {
+      if (JSON.stringify(all[k]) !== JSON.stringify(ev.evaluateFlag(k, ctx))) {
+        throw new Error(`bulk ${n}: evaluateAll differs from evaluateFlag for ${k}`);
+      }
+    }
+    const variants: [string, () => unknown][] = [
+      ["per-flag", () => { for (const k of keys) consume(ev.evaluateFlag(k, ctx)); }],
+      ["batch", () => consume(ev.evaluateAll(ctx))],
+    ];
+    const bench = new Bench({ time: TIME_MS, warmupTime: WARMUP_MS });
+    for (const [name, fn] of variants) bench.add(`B${n} ${name}`, fn);
+    await bench.run();
+    for (const [name, fn] of variants) {
+      const { mean, rme, samples } = stats(bench, `B${n} ${name}`);
+      const ns = mean * 1e6;
+      rows.push(
+        row("evaluator", `B${n}-${name}`, {
+          threads: 1,
+          ns_per_op: round(ns, 1),
+          ops_per_sec: Math.round(1e9 / ns),
+          bytes_per_op: measureAllocPerOp(fn),
+          notes: `bulk of ${keys.length} flags, SMALL context; rme=±${rme.toFixed(2)}%; samples=${samples}; one op = one whole bulk request`,
+        }),
+      );
+    }
+    ev.dispose();
+  }
+}
+
 async function runL1(rows: Row[]): Promise<void> {
   const config = generateFlags(1000);
   const bench = new Bench({ time: TIME_MS, warmupTime: WARMUP_MS });
@@ -452,6 +495,8 @@ async function main(): Promise<void> {
 
   console.log("\nU1–U5 (setup assertions):");
   await runEvalScenarios(adapters, rows);
+  console.log("\nBulk ...");
+  await runBulk(rows);
   console.log("\nL1 ...");
   await runL1(rows);
   console.log("M1 ...");
