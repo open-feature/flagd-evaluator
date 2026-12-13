@@ -34,6 +34,10 @@ wasm-local: build-wasm
     mkdir -p python/flagd_evaluator_wasm
     cp {{wasm_built}} python/flagd_evaluator_wasm/flagd_evaluator.wasm
 
+# Note: the test-* recipes that need the WASM module rebuild it and overwrite the committed
+# flagd_evaluator.wasm and go/flagd_evaluator.wasm, so `git status` shows them modified after an
+# uncommitted Rust edit.
+
 # Every test suite.
 test: test-rust test-go test-js test-dotnet test-java test-python test-python-wasm
 
@@ -41,7 +45,7 @@ test: test-rust test-go test-js test-dotnet test-java test-python test-python-wa
 test-rust:
     cargo test -- --test-threads=1
 
-# Go (the latency tests are skipped, as in CI).
+# Go (the latency tests are skipped, as in CI). Needs the testbed submodule for the golden tests.
 test-go:
     cd go && go test -short -count=1 ./...
 
@@ -67,6 +71,7 @@ test-java: build-wasm
 test-python:
     cd python && uv sync --group dev
     cd python && .venv/bin/maturin develop
+    cd python && .venv/bin/python -m mypy.stubtest flagd_evaluator --allowlist stubtest-allowlist.txt
     cd python && FLAGD_REQUIRE_NATIVE=1 .venv/bin/pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 
 # Python: the WASM evaluator.
@@ -74,10 +79,12 @@ test-python-wasm: wasm-local
     cd python && uv sync --group dev --group wasm
     cd python && FLAGD_REQUIRE_WASM=1 .venv/bin/pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 
-# Lint: clippy (whole workspace), go vet, tsc.
+# Lint: clippy (whole workspace), go vet (go, benchmarks/go, the conformance module), tsc.
 lint: js-deps
     cargo clippy --workspace --all-targets -- -D warnings
     cd go && go vet ./...
+    cd benchmarks/go && go vet ./...
+    cd go/internal/conformance && go vet ./...
     cd js && npx tsc --noEmit
 
 # Format in place: rustfmt, gofmt, dotnet format (whitespace).
