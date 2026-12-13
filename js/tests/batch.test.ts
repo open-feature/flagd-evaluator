@@ -138,7 +138,7 @@ describe("evaluateAll", () => {
   });
 
   it("falls back after the module rejects the context (status 1)", () => {
-    const context = { a: 1, junk: deep(5000) };
+    const context = { a: 1, junk: deep(300) }; // past the core's depth limit (128), within any JS stack
     const { calls } = countCalls(evaluator, () => evaluator.evaluateAll(context));
     expect(calls["evaluate_by_index_batch_bin"]).toBe(1);
     expect(calls["evaluate_by_index_bin"]).toBe(2);

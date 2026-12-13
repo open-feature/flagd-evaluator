@@ -203,9 +203,9 @@ def test_native_a_rule_error_keeps_the_batch():
 def test_wasm_batch_trap_gives_general_errors_then_recovers(failure):
     """A trap in the batch call (or a failed ids alloc) fails every WASM flag with GENERAL,
     retires the instance, and the next batch works on a fresh one."""
+    evaluator = wasm_class()(permissive=True)  # skips when the WASM wrapper is unavailable
     import wasmtime
 
-    evaluator = wasm_class()(permissive=True)
     try:
         assert evaluator.update_state(CONFIG)["success"]
         inst = evaluator._inst
