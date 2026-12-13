@@ -9,7 +9,7 @@ A Rust engine that evaluates [flagd](https://flagd.dev) flag definitions (target
 
 - **One core** replaces the per-language JSON Logic evaluators (json-logic-java and friends): one implementation, one test suite, the same results everywhere.
 - **Shared golden results** (`tests/fixtures/evaluation-golden.jsonl`): every wrapper is compared against the core's output.
-- **The runtime is chosen per language by benchmark**: PyO3 native bindings for Python, WASM runtimes elsewhere. See [BENCHMARKS.md](BENCHMARKS.md).
+- **The runtime is chosen per language by benchmark**: PyO3 native bindings for Python, WASM runtimes elsewhere. See [PERFORMANCE.md](PERFORMANCE.md) for the results and [BENCHMARKS.md](BENCHMARKS.md) for the method.
 - **Not an OpenFeature provider.** It has no readiness state: with no configuration loaded, an evaluation returns `ERROR` / `FLAG_NOT_FOUND`. Providers are built on top of it.
 
 ## Status
@@ -106,7 +106,8 @@ When the Rust code changes, copy the new module to the committed `flagd_evaluato
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): design, exports, memory model, Wrapper API Contract
-- [BENCHMARKS.md](BENCHMARKS.md): benchmark matrix. The recorded results predate several recent changes; a fresh run is pending ([#61](https://github.com/open-feature/flagd-evaluator/issues/61))
+- [PERFORMANCE.md](PERFORMANCE.md): evaluator vs the native JSON Logic implementation, per language (raw runs on [#61](https://github.com/open-feature/flagd-evaluator/issues/61))
+- [BENCHMARKS.md](BENCHMARKS.md): benchmark scenarios, method and how to run
 - [CONTRIBUTING.md](CONTRIBUTING.md), [docs/operators.md](docs/operators.md), [schemas/README.md](schemas/README.md)
 - Wrappers: [Java](java/README.md), [Go](go/README.md), [.NET](dotnet/README.md), [JavaScript](js/README.md), [Python](python/README.md)
 - External: [flag definitions](https://flagd.dev/reference/flag-definitions/), [custom operations](https://flagd.dev/reference/specifications/custom-operations/), [provider specification](https://github.com/open-feature/flagd/blob/main/docs/reference/specifications/providers.md), [JSON Logic](https://jsonlogic.com/)
