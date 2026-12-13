@@ -4,8 +4,10 @@ using System.Text.Json.Serialization;
 namespace FlagdEvaluator;
 
 /// <summary>
-/// Result of the <c>prepare_flags</c> WASM export (compile-cache mode): the usual update_state
-/// fields plus, per targeting flag, its content hash and payload, and a definition hash per flag.
+/// Result of the <c>prepare_flags</c> WASM export (compile-cache mode): success or the error,
+/// pre-evaluated results, required context keys and flag-set metadata (by flag key, see
+/// <see cref="UpdateStateResponse"/>), plus, per targeting flag, its content hash and payload,
+/// and a definition hash per flag.
 /// </summary>
 internal sealed class PrepareResult
 {

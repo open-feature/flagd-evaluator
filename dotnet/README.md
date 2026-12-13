@@ -209,9 +209,15 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
 
 `FlagEvaluator` is thread-safe:
 
-- `UpdateState()` is serialized by a lock and runs on one instance spawned from the validator image (an instance after setup that has loaded an empty configuration: the flag schema is compiled in it, no configuration is), outside the pool, so evaluations continue meanwhile. `ChangedFlags` is computed on the host from
-  the flags' definition hashes, relative to the generation that was serving. On failure `UpdateState` returns `Success = false`
-  and the current generation keeps serving. In stateful mode that instance loads and validates
+- `UpdateState()` is serialized by a lock and runs on one instance spawned from the validator
+  image (an instance after setup that has loaded an empty configuration: the flag schema is
+  compiled in it, no configuration is), outside the pool, so evaluations continue meanwhile.
+  `ChangedFlags` is computed on the host from each flag's 64-bit definition hash: the flags added,
+  removed or changed since the configuration that was serving (every flag on the first load),
+  sorted by Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not
+  collision-resistant; a collision would hide a change, which assumes trusted configuration
+  sources. On failure `UpdateState` returns `Success = false` and the current generation keeps
+  serving. In stateful mode that instance loads and validates
   the configuration (`load_flags`); on success its memory, which holds that load only, becomes the
   new generation's snapshot and the pool
   switches to it at once: free instances of

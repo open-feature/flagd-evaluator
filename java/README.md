@@ -229,12 +229,17 @@ only by a successful one.
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
-- **Updates** load and validate the configuration on one new instance, spawned from the validator image (an instance after setup that has loaded an empty configuration: the flag schema is compiled in it, no configuration is). The changed flags are computed on the host from the flags' definition hashes:
-  added, removed, or changed relative to the generation that was serving. On failure it is
-  retired, `updateState` returns `success: false` and the current generation keeps serving.
-  On success the snapshot is published with one volatile write as a new generation; the loading
-  instance joins the pool, free instances of the previous generation are retired at once and busy
-  ones when they are returned. An evaluation answers from the generation of the instance it took,
+- **Updates** load and validate the configuration on one new instance, spawned from the validator
+  image (an instance after setup that has loaded an empty configuration: the flag schema is
+  compiled in it, no configuration is). The changed flags are computed on the host from each
+  flag's 64-bit definition hash: the flags added, removed or changed since the configuration that
+  was serving (every flag on the first load), sorted by Unicode code point (UTF-8 byte order, the
+  same in every wrapper). The hash is not collision-resistant; a collision would hide a change,
+  which assumes trusted configuration sources. On failure it is retired, `updateState` returns
+  `success: false` and the current generation keeps serving. On success the snapshot is published
+  with one volatile write as a new generation; the loading instance joins the pool, free instances
+  of the previous generation are retired at once and busy ones when they are returned. An
+  evaluation answers from the generation of the instance it took,
   so it sees the old or the new configuration, never a mix. With the compile cache, the loading
   instance runs `prepare_flags` and is then retired; instances hold no flag state, so the new
   generation keeps the setup memory and each new instance starts with an empty cache. In stateful

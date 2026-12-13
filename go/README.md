@@ -237,9 +237,14 @@ whole configuration.
   other instance is *spawned*: instantiated, its memory grown to the snapshot's size, and the
   snapshot copied in, with no parsing or validation. The snapshot of a generation is the linear
   memory of an idle instance after a successful `UpdateState` (stateful mode) or after setup
-  (compile-cache mode). Every update loads in an instance spawned from the validator image (an instance after setup that has loaded an empty configuration: the flag schema is compiled in it, no configuration is), so a generation's
-  snapshot holds its own load only; `ChangedFlags` is computed on the host from the flags'
-  definition hashes, in both modes. Memory is all of an instance's state between calls: the module's only
+  (compile-cache mode). Every update loads in an instance spawned from the validator image (an
+  instance after setup that has loaded an empty configuration: the flag schema is compiled in it,
+  no configuration is), so a generation's snapshot holds its own load only. `ChangedFlags` is
+  computed on the host from each flag's 64-bit definition hash: the flags added, removed or
+  changed since the configuration that was serving (every flag on the first load), sorted by
+  Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not
+  collision-resistant; a collision would hide a change, which assumes trusted configuration
+  sources. Memory is all of an instance's state between calls: the module's only
   mutable global, the stack pointer, is back at its initial value then (`TestSnapshotGlobals` checks
   this). The pool is built from spawn and retire:
   - it starts with `WithPoolMin` instances;

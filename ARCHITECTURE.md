@@ -80,7 +80,11 @@ The `load_flags` response:
 
 The response has no changed flags: hosts compute `changedFlags` themselves, in both modes, from
 the hashes: the flags added, removed, or whose hash differs from the configuration that was
-serving, sorted. A rejected update keeps the hashes of the configuration still serving.
+serving (every flag on the first load), sorted by Unicode code point, which is the byte order of
+the UTF-8 keys: the same order in every wrapper (Java, .NET and JS compare code points, not their
+default UTF-16 order). A rejected update keeps the hashes of the configuration still serving. The
+hash is 64-bit FNV-1a, not collision-resistant: a collision would hide a change, which assumes
+trusted configuration sources.
 
 ## WASM Exports
 

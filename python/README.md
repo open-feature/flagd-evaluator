@@ -96,9 +96,11 @@ instance's memory (instantiated, memory grown to the snapshot's page count, snap
 from the validator snapshot (an instance after setup that has loaded an empty configuration: the
 flag schema is compiled in it, no configuration is), so a generation's memory holds its own load
 only. It swaps the instance in, with its snapshot and the host caches, only on success;
-evaluations go on with the serving instance while it loads. `changedFlags` is computed from the
-flags' definition hashes: added, removed, or changed relative to the configuration that was
-serving. An evaluation that traps returns `ERROR`/`GENERAL` and the
+evaluations go on with the serving instance while it loads. `changedFlags` is computed on the host
+from each flag's 64-bit definition hash: the flags added, removed or changed since the
+configuration that was serving (every flag on the first load), sorted by Unicode code point (UTF-8
+byte order, the same in every wrapper). The hash is not collision-resistant; a collision would
+hide a change, which assumes trusted configuration sources. An evaluation that traps returns `ERROR`/`GENERAL` and the
 instance is replaced from the snapshot, as is an instance whose memory grows past twice the
 snapshot.
 

@@ -734,6 +734,8 @@ function buildCacheSnapshot(result: LoadFlagsResponse): { cache: CacheSnapshot; 
     if (hashes.has(flag.key)) throw new Error(`load_flags returned flag ${flag.key} twice`);
     hashes.set(flag.key, flag.hash);
     flagIndices.set(flag.key, index);
+    // The entries come from a fresh JSON.parse and are not shared with
+    // anything else, so they are kept as they are (no copy).
     if (flag.preEvaluated) {
       // Cached results report the same reasons as evaluations.
       const pre = flag.preEvaluated;
