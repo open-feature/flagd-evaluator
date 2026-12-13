@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -279,6 +280,53 @@ func TestContextEnrichment(t *testing.T) {
 	result := e.EvaluateFlag("targeting-key-flag", ctx)
 	assertEqual(t, "known-user", result.Value)
 	assertEqual(t, "TARGETING_MATCH", result.Reason)
+}
+
+// TestUpdateStateChangedFlagsExact pins the changed flags exactly, in both
+// modes: every flag on the first load; then added, removed and modified flags
+// only (unchanged ones absent), compared with the configuration that was
+// serving, so a rejected update in between changes nothing (#309).
+func TestUpdateStateChangedFlagsExact(t *testing.T) {
+	flag := func(state, variant string) string {
+		return fmt.Sprintf(`{"state":%q,"defaultVariant":%q,"variants":{"on":true,"off":false}}`, state, variant)
+	}
+	targeted := func(email string) string {
+		return fmt.Sprintf(`{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},`+
+			`"targeting":{"if":[{"==":[{"var":"email"},%q]},"on","off"]}}`, email)
+	}
+	configA := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"gone":%s,"rule":%s,"same-rule":%s}}`,
+		flag("ENABLED", "on"), flag("ENABLED", "on"), flag("ENABLED", "off"), targeted("a@x"), targeted("s@x"))
+	configB := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"new":%s,"rule":%s,"same-rule":%s}}`,
+		flag("ENABLED", "on"), flag("DISABLED", "on"), flag("ENABLED", "on"), targeted("b@x"), targeted("s@x"))
+
+	for _, cc := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compileCache=%v", cc), func(t *testing.T) {
+			e, err := NewFlagEvaluator(WithCompileCache(cc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			steps := []struct {
+				name, config string
+				success      bool
+				changed      []string
+			}{
+				{"first load", configA, true, []string{"change", "gone", "keep", "rule", "same-rule"}},
+				{"rejected", `{"flags":{"keep":`, false, []string{}},
+				{"reload", configB, true, []string{"change", "gone", "new", "rule"}},
+				{"same again", configB, true, []string{}},
+			}
+			for _, step := range steps {
+				r := e.UpdateState(step.config)
+				if r.Success != step.success {
+					t.Fatalf("%s: success %v, want %v (%s)", step.name, r.Success, step.success, r.Error)
+				}
+				if r.ChangedFlags == nil || !slices.Equal(r.ChangedFlags, step.changed) {
+					t.Errorf("%s: changed flags %#v, want %#v", step.name, r.ChangedFlags, step.changed)
+				}
+			}
+		})
+	}
 }
 
 func TestUpdateStateChangedFlags(t *testing.T) {
