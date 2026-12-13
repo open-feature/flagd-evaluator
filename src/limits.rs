@@ -270,21 +270,26 @@ pub const MAX_REF_DEPTH: usize = 64;
 ///
 /// The validator (boon) recurses through the targeting schema's
 /// `anyOf`/`oneOf` layers (`args` → `ruleArg` → `anyRule` → the operator's
-/// rule and operands), about 28 frames per operation. On the 1 MiB WASM
-/// shadow stack that is 14–16.5 KiB per operation for most operators, up to
-/// 19.5 KiB for `fractional` with a rule as a bucket's variant, and about
-/// nothing per plain object or array; mixed shapes cost the average. Within
-/// [`MAX_JSON_DEPTH`], `{"!": {...}}` (one JSON level per operation) trapped
-/// from about 68 levels, in both validation modes (#303). 40 operations use
-/// at most ~790 KiB (the fractional variant position), about 77% of the
-/// stack; Go's `TestValidationStackHeadroom` measures the worst shapes at
-/// this bound and keeps them below 85%. Validation time is polynomial in the
-/// nesting (the targeting schema tells `fractional`'s and terminal `if`'s
-/// forms apart with `if`/`then`/`else`, #308), so the bound also bounds the
-/// time spent per rule. A deeper
-/// rule is not run through the validator: it is a validation error (strict
-/// mode rejects the configuration; permissive mode loads it as before).
-pub const MAX_RULE_DEPTH: usize = 40;
+/// rule and operands), about 28 frames per operation: up to ~20 KB of WASM
+/// shadow stack per operation (`fractional` with a rule as a bucket's
+/// variant; 14–16.5 KiB for most operators) and about nothing per plain
+/// object or array. It is by far the deepest path: every other one, driven
+/// to its own limit (parsing at [`MAX_JSON_DEPTH`], resolving and compiling
+/// at [`MAX_RESOLVED_DEPTH`], evaluating, deep contexts), uses at most
+/// ~250 KB. The limit therefore sets the size of the shadow stack, which
+/// every instance holds resident: at 20 operations validation uses at most
+/// ~411 KB, 78% of the 512 KiB stack (`.cargo/config.toml`); Go's
+/// `TestStackHeadroom` measures every path and keeps it under 85%. 40, the
+/// limit before #318, needed the 1 MiB default stack (~810 KB); `{"!": {...}}`
+/// trapped there from about 68 levels (#303). Published flag configurations
+/// nest at most 6 objects. Validation time is polynomial in the nesting (the
+/// targeting schema tells `fractional`'s and terminal `if`'s forms apart
+/// with `if`/`then`/`else`, #308), so the bound also bounds the time spent
+/// per rule. A deeper rule is not run through the validator: it is a
+/// validation error (strict mode rejects the configuration; permissive mode
+/// loads it, and parsing, compiling and evaluating it stay within the
+/// stack).
+pub const MAX_RULE_DEPTH: usize = 20;
 
 /// Whether `value` nests objects deeper than `max` (the value's own object is
 /// level 1). Stops as soon as it knows; recursion is bounded by `max`.
@@ -311,8 +316,8 @@ pub const MAX_JSON_DEPTH: usize = 128;
 /// number of `$ref` hops, but each hop can add up to [`MAX_JSON_DEPTH`]
 /// levels, so a resolved rule could otherwise nest thousands of levels deep.
 /// Resolving, serializing, compiling and evaluating a rule each recurse once
-/// per level: on the 1 MiB WASM shadow stack, loading such a rule trapped at
-/// about 4,500 levels (`{"!": ...}` nesting, ~230 bytes of stack per level;
+/// per level: on the 1 MiB WASM shadow stack of the time, loading such a
+/// rule trapped at about 4,500 levels (`{"!": ...}` nesting, ~230 bytes of stack per level;
 /// #297).
 ///
 /// 256 is the depth the rest of the pipeline accepts anyway: datalogic

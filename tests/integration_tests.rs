@@ -2070,7 +2070,7 @@ fn rule_deeper_than_validation_supports() {
             assert!(!r.success);
             let error = r.error.unwrap();
             assert!(error.contains("/flags/f/targeting"), "{error}");
-            assert!(error.contains("deeper than the maximum of 40 objects"), "{error}");
+            assert!(error.contains("deeper than the maximum of 20 objects"), "{error}");
 
             let mut permissive = FlagEvaluator::new(ValidationMode::Permissive);
             assert!(permissive.update_state(&config).success);

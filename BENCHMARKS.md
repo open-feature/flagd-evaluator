@@ -124,13 +124,15 @@ loaders spawned from the validator image.
 
 Every update loads in an instance spawned from the **validator image**: an instance after setup
 that has loaded an empty configuration, so the flag schema (~0.9 MiB live) is compiled in it. It
-is 59 pages (~3.7 MiB), made on the first update and kept by every wrapper (Go, Java, .NET, JS,
+is 51 pages (~3.2 MiB), made on the first update and kept by every wrapper (Go, Java, .NET, JS,
 Python WASM) for the evaluator's lifetime in both modes, next to the setup image: host memory
 per evaluator, not per instance, worth counting for hosts with many evaluators. Go's `Close`,
 Java's `close`, .NET's `Dispose` and the Python WASM evaluator's `close` drop it; JS releases it
 with the evaluator. In stateful mode every generation image, and so every pool instance, holds
-the compiled schema too, so small configurations stay at 59 pages rather than 28. Compile-cache
-pool instances stay at the setup image's 28 pages (the loader is retired after each update).
+the compiled schema too, so small configurations stay at 51 pages rather than 20. Compile-cache
+pool instances stay at the setup image's 20 pages (the loader is retired after each update).
+These counts include the 512 KiB shadow stack (#318). The table above was measured with the
+1 MiB stack before it; every instance is now 8 pages smaller (10k mixed: 140 → 132 pages).
 
 ### Concurrency Benchmarks
 

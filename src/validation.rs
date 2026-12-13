@@ -383,14 +383,17 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
-                // 40 objects (MAX_RULE_DEPTH: 39 operations and the var),
-                // then plain arrays.
+                // MAX_RULE_DEPTH objects (operations and the var), then
+                // plain arrays up to 128 levels: the document's 3 levels,
+                // 2 per operation, the arrays and the var.
+                let ops = MAX_RULE_DEPTH - 1;
+                let arrays = crate::limits::MAX_JSON_DEPTH - 3 - 2 * ops - 1;
                 let rule = format!(
                     "{}{}{{\"var\":\"x\"}}{}{}",
-                    r#"{"!!":["#.repeat(39),
-                    "[".repeat(46),
-                    "]".repeat(46),
-                    "]}".repeat(39)
+                    r#"{"!!":["#.repeat(ops),
+                    "[".repeat(arrays),
+                    "]".repeat(arrays),
+                    "]}".repeat(ops)
                 );
                 let at_limit = format!(
                     r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}}}}}"#
@@ -478,9 +481,9 @@ mod tests {
                 let err = validate_flags_config(&deep).unwrap_err();
                 assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
                 assert_eq!(err.errors[0].path, path);
-                assert!(err.errors[0]
-                    .message
-                    .contains("deeper than the maximum of 40 objects"));
+                assert!(err.errors[0].message.contains(&format!(
+                    "deeper than the maximum of {MAX_RULE_DEPTH} objects"
+                )));
             }
             // Arrays do not count: MAX_RULE_DEPTH - 1 levels of {"!": [...]} plus the var.
             let arrays = format!(
