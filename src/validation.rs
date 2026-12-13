@@ -243,11 +243,17 @@ fn validate_document(json_str: &str) -> Result<(), ValidationResult> {
 /// of the JSON text, the high-water mark of a load; #277).
 ///
 /// The `flagsMap` schema constrains each property on its own (pattern and
-/// `additionalProperties`), so the document is valid exactly when the
-/// document without its flags (`"flags": {}`) is valid and every
+/// `additionalProperties`), so the document is valid when the document
+/// without its flags (`"flags": {}`) is valid and every
 /// `{"flags": {key: flag}}` is. `Some(())` when valid; `None` when the
 /// configuration is invalid or not of this shape (e.g. `flags` as an array):
 /// the caller then validates the whole document, for the same errors.
+///
+/// One difference from validating the whole document: a configuration
+/// nested exactly 128 levels deep (the `MAX_JSON_DEPTH` limit, checked
+/// before) is accepted, where parsing it as one `Value` hit serde_json's
+/// recursion limit. Each flag's document is shallower, so it parses; the
+/// documented limit and permissive mode accepted it already.
 fn validate_flag_by_flag(json_str: &str) -> Option<()> {
     use serde_json::value::RawValue;
     use serde_json::Map;
@@ -287,6 +293,36 @@ mod tests {
 
     /// Flag-by-flag validation accepts exactly the configurations the
     /// whole-document validation accepts (#277).
+    /// Nested exactly 128 levels (`MAX_JSON_DEPTH`): too deep for serde_json
+    /// as one document, accepted flag by flag (#296). Within the documented
+    /// limit, so valid, as in permissive mode.
+    fn flag_by_flag_accepts_the_depth_limit() {
+        // Validation recurses per level: unoptimized frames need more than a
+        // test thread's default stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let rule = format!(
+                    "{}{{\"var\":\"x\"}}{}",
+                    r#"{"!!":["#.repeat(62),
+                    "]}".repeat(62)
+                );
+                let at_limit = format!(
+                    r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}}}}}"#
+                );
+                assert!(crate::limits::check_json_depth(&at_limit).is_ok());
+                assert!(validate_document(&at_limit).is_err(), "whole document");
+                assert!(validate_flag_by_flag(&at_limit).is_some(), "flag by flag");
+                assert!(validate_flags_config(&at_limit).is_ok());
+                // One level deeper is rejected by the depth limit, as before.
+                let over = at_limit.replacen(r#"{"!!":["#, r#"{"!!":[{"!!":["#, 1).replacen("]}", "]}]}", 1);
+                assert!(crate::limits::check_json_depth(&over).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn flag_by_flag_matches_whole_document() {
         let flag =
@@ -342,6 +378,8 @@ mod tests {
             }
             assert_eq!(validate_flags_config(config).is_ok(), whole, "{config}");
         }
+        // The one difference: a configuration at the depth limit.
+        flag_by_flag_accepts_the_depth_limit();
     }
 
     #[test]
