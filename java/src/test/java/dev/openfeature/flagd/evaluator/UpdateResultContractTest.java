@@ -53,6 +53,31 @@ class UpdateResultContractTest {
         }
     }
 
+    /** Two configurations whose keys include U+FFFD and U+1F600 (UTF-16 order differs from code point order). */
+    private static final String EXACT_A = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"gone\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"a@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+    private static final String EXACT_B = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"DISABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"new\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"b@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+
+    /**
+     * changedFlags exactly, in both modes: every flag on the first load, sorted by code point; a
+     * rejected update changes nothing, so the reload is compared with the configuration that kept
+     * serving (modified, added and removed flags, unchanged ones absent); the same configuration
+     * again changes nothing.
+     */
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void changedFlagsAreExactAcrossARejectedUpdate(boolean compileCache) throws Exception {
+        try (FlagEvaluator evaluator = evaluator(compileCache)) {
+            assertThat(evaluator.updateState(EXACT_A).getChangedFlags())
+                    .containsExactly("change", "gone", "keep", "rule", "same-rule", "\uFFFD", "\uD83D\uDE00");
+            UpdateStateResult rejected = evaluator.updateState("{\"flags\":{\"keep\":");
+            assertThat(rejected.isSuccess()).isFalse();
+            assertThat(rejected.getChangedFlags()).isEmpty();
+            assertThat(evaluator.updateState(EXACT_B).getChangedFlags())
+                    .containsExactly("change", "gone", "new", "rule");
+            assertThat(evaluator.updateState(EXACT_B).getChangedFlags()).isEmpty();
+        }
+    }
+
     @ParameterizedTest(name = "compileCache={0}")
     @CsvSource({"false", "true"})
     void theMetadataGetterIsReadOnlyWithoutDollarKeys(boolean compileCache) throws Exception {

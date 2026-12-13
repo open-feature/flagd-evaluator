@@ -643,7 +643,8 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array): LoadFlagsRespons
 
 /**
  * The flags added, removed, or with a different definition hash from `old` to
- * `hashes`, sorted; every flag when there is no old configuration.
+ * `hashes`, sorted by Unicode code point (the byte order of their UTF-8 keys,
+ * as every wrapper sorts them); every flag when there is no old configuration.
  */
 function diffHashes(old: Map<string, string> | undefined, hashes: Map<string, string>): string[] {
   const changed: string[] = [];
@@ -655,7 +656,25 @@ function diffHashes(old: Map<string, string> | undefined, hashes: Map<string, st
       if (!hashes.has(key)) changed.push(key);
     }
   }
-  return changed.sort();
+  return changed.sort(compareCodePoints);
+}
+
+/**
+ * Order strings by Unicode code point, which is the byte order of their UTF-8
+ * encoding. The default sort orders by UTF-16 code unit, which differs for keys
+ * that mix characters U+E000 to U+FFFF with characters above U+FFFF.
+ */
+export function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return (a.length - i) - (b.length - j);
 }
 
 function invalidContext(message: string): EvaluationResult {

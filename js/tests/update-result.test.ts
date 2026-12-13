@@ -5,6 +5,7 @@ import { describe, it, expect } from "vitest";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
+import { compareCodePoints } from "../src/flag-evaluator.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");
@@ -85,5 +86,32 @@ describe("oversized configuration", () => {
     expect(result.error).toContain("exceeds maximum size");
     expect(ev.evaluateFlag("static", {}).value).toBe(true);
     ev.dispose();
+  });
+});
+
+// Keys include U+FFFD and U+1F600: UTF-16 order differs from code point order.
+const EXACT_A = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"gone\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"a@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+const EXACT_B = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"DISABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"new\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"b@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+
+describe("changedFlags", () => {
+  it("is exact across a rejected update, sorted by code point", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    expect(ev.updateState(EXACT_A).changedFlags).toEqual(
+      ["change", "gone", "keep", "rule", "same-rule", "\uFFFD", "\u{1F600}"],
+    );
+    const rejected = ev.updateState("{\"flags\":{\"keep\":");
+    expect(rejected.success).toBe(false);
+    expect(rejected.changedFlags).toEqual([]);
+    // Compared with the configuration that kept serving; unchanged flags are absent.
+    expect(ev.updateState(EXACT_B).changedFlags).toEqual(["change", "gone", "new", "rule"]);
+    expect(ev.updateState(EXACT_B).changedFlags).toEqual([]);
+    ev.dispose();
+  });
+
+  it("orders keys by code point, which is UTF-8 byte order", () => {
+    const keys = ["\u{1F600}", "\uFFFD", "a", "", "\uE000", "\u{10000}"];
+    const utf8 = (k: string) => Buffer.from(k, "utf8").toString("hex");
+    const byBytes = [...keys].sort((a, b) => (utf8(a) < utf8(b) ? -1 : utf8(a) > utf8(b) ? 1 : 0));
+    expect([...keys].sort(compareCodePoints)).toEqual(byBytes);
   });
 });

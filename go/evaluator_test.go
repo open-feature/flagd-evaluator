@@ -294,10 +294,12 @@ func TestUpdateStateChangedFlagsExact(t *testing.T) {
 		return fmt.Sprintf(`{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},`+
 			`"targeting":{"if":[{"==":[{"var":"email"},%q]},"on","off"]}}`, email)
 	}
-	configA := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"gone":%s,"rule":%s,"same-rule":%s}}`,
-		flag("ENABLED", "on"), flag("ENABLED", "on"), flag("ENABLED", "off"), targeted("a@x"), targeted("s@x"))
-	configB := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"new":%s,"rule":%s,"same-rule":%s}}`,
-		flag("ENABLED", "on"), flag("DISABLED", "on"), flag("ENABLED", "on"), targeted("b@x"), targeted("s@x"))
+	// Keys include U+FFFD and U+1F600: UTF-16 order (Java, .NET, JS defaults)
+	// differs from the code point (UTF-8 byte) order every wrapper uses.
+	configA := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"gone":%s,"rule":%s,"same-rule":%s,"\uFFFD":%s,"\uD83D\uDE00":%s}}`,
+		flag("ENABLED", "on"), flag("ENABLED", "on"), flag("ENABLED", "off"), targeted("a@x"), targeted("s@x"), flag("ENABLED", "on"), flag("ENABLED", "on"))
+	configB := fmt.Sprintf(`{"flags":{"keep":%s,"change":%s,"new":%s,"rule":%s,"same-rule":%s,"\uFFFD":%s,"\uD83D\uDE00":%s}}`,
+		flag("ENABLED", "on"), flag("DISABLED", "on"), flag("ENABLED", "on"), targeted("b@x"), targeted("s@x"), flag("ENABLED", "on"), flag("ENABLED", "on"))
 
 	for _, cc := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compileCache=%v", cc), func(t *testing.T) {
@@ -311,7 +313,7 @@ func TestUpdateStateChangedFlagsExact(t *testing.T) {
 				success      bool
 				changed      []string
 			}{
-				{"first load", configA, true, []string{"change", "gone", "keep", "rule", "same-rule"}},
+				{"first load", configA, true, []string{"change", "gone", "keep", "rule", "same-rule", "\uFFFD", "\U0001F600"}},
 				{"rejected", `{"flags":{"keep":`, false, []string{}},
 				{"reload", configB, true, []string{"change", "gone", "new", "rule"}},
 				{"same again", configB, true, []string{}},

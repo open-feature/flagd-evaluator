@@ -915,7 +915,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * The flags added, removed, or with a different definition hash from {@code old} to
-     * {@code hashes}, sorted; every flag when {@code old} is null (no configuration yet).
+     * {@code hashes}, sorted by Unicode code point (the byte order of their UTF-8 keys, as every
+     * wrapper sorts them); every flag when {@code old} is null (no configuration yet).
      */
     private static List<String> changedFlags(Map<String, String> old, Map<String, String> hashes) {
         Map<String, String> before = old != null ? old : Collections.emptyMap();
@@ -930,8 +931,28 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 changed.add(key);
             }
         }
-        Collections.sort(changed);
+        changed.sort(FlagEvaluator::compareCodePoints);
         return changed;
+    }
+
+    /**
+     * Orders strings by Unicode code point, which is the byte order of their UTF-8 encoding.
+     * {@link String#compareTo} orders by UTF-16 code unit, which differs for keys that mix
+     * characters U+E000 to U+FFFF with characters above U+FFFF.
+     */
+    static int compareCodePoints(String a, String b) {
+        int i = 0;
+        int j = 0;
+        while (i < a.length() && j < b.length()) {
+            int ca = a.codePointAt(i);
+            int cb = b.codePointAt(j);
+            if (ca != cb) {
+                return Integer.compare(ca, cb);
+            }
+            i += Character.charCount(ca);
+            j += Character.charCount(cb);
+        }
+        return Integer.compare(a.length() - i, b.length() - j);
     }
 
     /**

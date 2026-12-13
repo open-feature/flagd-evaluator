@@ -87,8 +87,8 @@ internal sealed class LoadedConfig
 
     /// <summary>
     /// The flags added, removed, or with a different definition hash from <paramref name="old"/>
-    /// to <paramref name="hashes"/>, sorted ordinally; every flag when there is no old
-    /// configuration.
+    /// to <paramref name="hashes"/>, sorted by Unicode code point (the byte order of their UTF-8
+    /// keys, as every wrapper sorts them); every flag when there is no old configuration.
     /// </summary>
     internal static string[] ChangedFlags(IReadOnlyDictionary<string, string>? old, IReadOnlyDictionary<string, string> hashes)
     {
@@ -106,7 +106,41 @@ internal sealed class LoadedConfig
                     changed.Add(key);
             }
         }
-        changed.Sort(StringComparer.Ordinal);
+        changed.Sort(CompareCodePoints);
         return changed.ToArray();
+    }
+
+    /// <summary>
+    /// Orders strings by Unicode code point, which is the byte order of their UTF-8 encoding.
+    /// <see cref="StringComparer.Ordinal"/> orders by UTF-16 code unit, which differs for keys
+    /// that mix characters U+E000 to U+FFFF with characters above U+FFFF.
+    /// </summary>
+    internal static int CompareCodePoints(string? a, string? b)
+    {
+        if (a == null || b == null)
+            return a == null ? (b == null ? 0 : -1) : 1;
+        int i = 0, j = 0;
+        while (i < a.Length && j < b.Length)
+        {
+            int ca = CodePointAt(a, i, out int la);
+            int cb = CodePointAt(b, j, out int lb);
+            if (ca != cb)
+                return ca.CompareTo(cb);
+            i += la;
+            j += lb;
+        }
+        return (a.Length - i).CompareTo(b.Length - j);
+    }
+
+    /// <summary>The code point at <paramref name="i"/> and its length in UTF-16 units (a lone surrogate is itself).</summary>
+    private static int CodePointAt(string s, int i, out int length)
+    {
+        if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+        {
+            length = 2;
+            return char.ConvertToUtf32(s[i], s[i + 1]);
+        }
+        length = 1;
+        return s[i];
     }
 }

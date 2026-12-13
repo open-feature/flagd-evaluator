@@ -661,6 +661,8 @@ class WasmFlagEvaluator:
                         required_context_keys[key] = set(flag["requiredContextKeys"])
                 old = self._hashes
                 changed = sorted(
+                # Sorted by code point: the byte order of the UTF-8 keys, as
+                # every wrapper sorts them.
                     [k for k, h in hashes.items() if old.get(k) != h]
                     + [k for k in old if k not in hashes]
                 )
