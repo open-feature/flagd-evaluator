@@ -116,11 +116,24 @@ const WASM_PAGE = 65536;
  */
 export interface MemorySnapshot {
   readonly bytes: Uint8Array;
+  /**
+   * The snapshot source's context buffer, allocated in `bytes`: where an
+   * instance spawned from the snapshot starts with its buffer.
+   */
+  readonly contextPtr: number;
+  readonly contextSize: number;
 }
 
-/** A copy of the memory of an idle instance (no call running). */
-export function takeSnapshot(memory: WebAssembly.Memory): MemorySnapshot {
-  return { bytes: new Uint8Array(memory.buffer.slice(0)) };
+/**
+ * A copy of the memory of an idle instance (no call running), with that
+ * instance's context buffer.
+ */
+export function takeSnapshot(
+  memory: WebAssembly.Memory,
+  contextPtr: number,
+  contextSize: number,
+): MemorySnapshot {
+  return { bytes: new Uint8Array(memory.buffer.slice(0)), contextPtr, contextSize };
 }
 
 /**

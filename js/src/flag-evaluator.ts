@@ -79,9 +79,7 @@ export class FlagEvaluator {
   /** Whether a configuration was loaded: before, no flag has an index. */
   private loaded = false;
   private disposed = false;
-  /** The initial context buffer, allocated before the first snapshot: at the same address in every instance. */
-  private readonly contextPtr: number;
-  /** The instance's context buffer: the initial one, or a larger one it grew to. */
+  /** The instance's context buffer: its snapshot's, or a larger one it grew to. */
   private contextBuf: WasmBuffer;
   /** The current second for `$flagd.timestamp`, and as a BigInt for the i64 export argument (converted once per second). */
   private second = -1;
@@ -104,22 +102,23 @@ export class FlagEvaluator {
       notFoundMetadata: undefined,
     };
     // Pre-allocate the reusable context buffer
-    this.contextPtr = wasm.alloc(CONTEXT_BUF_SIZE);
+    const contextPtr = wasm.alloc(CONTEXT_BUF_SIZE);
     // The setup is done: the first generation, without a configuration.
     this.wasm = wasm;
-    this.snapshot = takeSnapshot(wasm.memory);
+    this.snapshot = takeSnapshot(wasm.memory, contextPtr, CONTEXT_BUF_SIZE);
     this.recycleAbove = 2 * this.snapshot.bytes.byteLength;
-    this.contextBuf = this.contextBufferOf(wasm);
+    this.contextBuf = FlagEvaluator.contextBufferOf(wasm, this.snapshot);
   }
 
-  private contextBufferOf(wasm: WasmExports): WasmBuffer {
-    return new WasmBuffer(wasm.memory, this.contextPtr, CONTEXT_BUF_SIZE);
+  /** The context buffer of `wasm`, an instance spawned from `snapshot`. */
+  private static contextBufferOf(wasm: WasmExports, snapshot: MemorySnapshot): WasmBuffer {
+    return new WasmBuffer(wasm.memory, snapshot.contextPtr, snapshot.contextSize);
   }
 
   /** Serve with `wasm`, an instance at `snapshot`; the previous instance is dropped. */
   private attach(wasm: WasmExports, snapshot: MemorySnapshot): void {
     this.wasm = wasm;
-    this.contextBuf = this.contextBufferOf(wasm);
+    this.contextBuf = FlagEvaluator.contextBufferOf(wasm, snapshot);
     this.snapshot = snapshot;
     this.recycleAbove = 2 * snapshot.bytes.byteLength;
   }
@@ -215,7 +214,9 @@ export class FlagEvaluator {
     // instance and host-side cache keep serving.
     if (result.success && binaryTable) {
       const cache = buildCacheSnapshot(result);
-      const snapshot = takeSnapshot(wasm.memory);
+      // The loader never evaluated: its context buffer is the one of the
+      // snapshot it was spawned from.
+      const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
       // Swap the generation: instance, snapshot and cache together.
       this.attach(wasm, snapshot);
       this.cache = cache;
