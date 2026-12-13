@@ -449,9 +449,7 @@ pub extern "C" fn binary_result_message() -> u64 {
 pub extern "C" fn variant_table() -> u64 {
     alloc_stats::phase("vt_entry");
     let packed = wasm_evaluator::with_evaluator(|eval| {
-        let table = eval.variant_table();
-        alloc_stats::phase("vt_table");
-        json_to_memory(&table).unwrap_or_else(|_| string_to_memory("[]"))
+        json_to_memory(&eval.variant_table_json()).unwrap_or_else(|_| string_to_memory("[]"))
     });
     alloc_stats::phase("vt_export");
     packed

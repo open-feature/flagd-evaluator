@@ -1855,25 +1855,40 @@ impl FlagEvaluator {
     /// binary result) and the metadata of its results without an error.
     /// Empty without a configuration.
     pub fn variant_table(&self) -> Vec<VariantTableEntry<'_>> {
-        let Some(state) = &self.state else {
-            return Vec::new();
-        };
+        self.variant_table_entries().collect()
+    }
+
+    /// The variant table as JSON, each entry made as it is written (the
+    /// WASM export: no table of every entry at once, #309).
+    pub(crate) fn variant_table_json(&self) -> impl serde::Serialize + '_ {
+        struct Table<'a>(&'a FlagEvaluator);
+        impl serde::Serialize for Table<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.variant_table_entries())
+            }
+        }
+        Table(self)
+    }
+
+    /// The entries of [`Self::variant_table`], in flag index order.
+    fn variant_table_entries(&self) -> impl Iterator<Item = VariantTableEntry<'_>> {
+        let state = self.state.as_ref();
         self.flag_index_map
             .iter()
             .zip(&self.binary_plans)
-            .map(|(key, plan)| {
+            .filter_map(move |(key, plan)| {
+                let state = state?;
                 let names = &plan.variant_names;
                 let flag = &state.flags[key];
-                VariantTableEntry {
+                Some(VariantTableEntry {
                     key,
                     variants: names
                         .iter()
                         .map(|name| (name.as_str(), &flag.variants[name]))
                         .collect(),
                     flag_metadata: Self::merge_metadata(&state.flag_set_metadata, &flag.metadata),
-                }
+                })
             })
-            .collect()
     }
 
     /// The top-level context keys each targeting rule reads, sorted, by flag
@@ -2161,7 +2176,8 @@ mod tests {
     use serde_json::json;
 
     /// The WASM export's response, written from the loaded state, is the
-    /// JSON of `update_state`'s response: for every testbed configuration
+    /// JSON of `update_state`'s response, and its variant table the JSON of
+    /// `variant_table`: for every testbed configuration
     /// loaded after the previous one (changed flags), YAML, and rejections,
     /// in both modes (#309).
     #[test]
@@ -2197,6 +2213,11 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(actual, expected, "{mode:?}: {config}");
+                assert_eq!(
+                    serde_json::to_value(actual_ev.variant_table_json()).unwrap(),
+                    serde_json::to_value(expected_ev.variant_table()).unwrap(),
+                    "variant table, {mode:?}: {config}"
+                );
             }
         }
     }
