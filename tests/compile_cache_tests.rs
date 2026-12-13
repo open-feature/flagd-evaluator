@@ -312,3 +312,58 @@ fn deep_ref_chain() {
         );
     }
 }
+
+/// #297: a `$ref` chain within every per-text limit that resolves deeper than
+/// `MAX_RESOLVED_DEPTH` prepares (no stack overflow), and its flag is a
+/// PARSE_ERROR when compiled from its payload, as in the stateful evaluator.
+#[test]
+fn ref_chain_resolving_too_deep_prepares() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(ref_chain_too_deep)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn ref_chain_too_deep() {
+    let hops = 64;
+    let depth = 50;
+    let mut evaluators = Map::new();
+    for h in 0..hops {
+        let mut rule = if h + 1 < hops {
+            json!({"$ref": format!("e{}", h + 1)})
+        } else {
+            json!({"var": "x"})
+        };
+        for _ in 0..depth {
+            rule = json!({"!": [rule]});
+        }
+        evaluators.insert(format!("e{h}"), rule);
+    }
+    let config = json!({
+        "$evaluators": evaluators,
+        "flags": {"f": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": true, "off": false},
+            "targeting": {"if": [{"$ref": "e0"}, "on", "off"]}}}
+    })
+    .to_string();
+
+    let prepared = prepare_flags(&config, ValidationMode::Permissive);
+    assert!(prepared.update.success, "{:?}", prepared.update.error);
+    let pf = &prepared.cache_flags.as_ref().unwrap()["f"];
+    clear_cache();
+    let bin = eval_compile_bin(pf.hash, &pf.payload, r#"{"x": true}"#, TS);
+    let on = json!(true);
+    let off = json!(false);
+    let entry = VariantTableEntry {
+        key: "f",
+        variants: vec![("off", &off), ("on", &on)],
+        flag_metadata: None,
+    };
+    let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry).unwrap();
+    assert_eq!(
+        got.error_code,
+        Some(flagd_evaluator::types::ErrorCode::ParseError)
+    );
+    clear_cache();
+}

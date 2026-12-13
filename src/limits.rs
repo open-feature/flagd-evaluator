@@ -270,6 +270,23 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// stack overflows from malicious inputs.
 pub const MAX_JSON_DEPTH: usize = 128;
 
+/// Maximum nesting depth of a targeting rule after its `$ref`s are resolved.
+///
+/// [`MAX_JSON_DEPTH`] bounds the configuration text and [`MAX_REF_DEPTH`] the
+/// number of `$ref` hops, but each hop can add up to [`MAX_JSON_DEPTH`]
+/// levels, so a resolved rule could otherwise nest thousands of levels deep.
+/// Resolving, compiling and evaluating a rule each recurse once per level: on
+/// the 1 MiB WASM shadow stack, loading such a rule trapped at about 4,500
+/// levels (`{"!": ...}` nesting, ~230 bytes of stack per level; #297). 512
+/// levels keep a margin of about 9x, and are twice datalogic's own compile
+/// depth cap (256 rule levels; an operator with an argument array is two JSON
+/// levels), so the rules it cuts off could rarely compile anyway. Bounding
+/// the compile alone is not enough: resolving, serializing and dropping the
+/// tree recurse before it. A flag whose rule resolves deeper is
+/// left uncompiled and is a `PARSE_ERROR` at evaluation, like an unknown or
+/// circular `$ref`; the rest of the configuration loads.
+pub const MAX_RESOLVED_DEPTH: usize = 4 * MAX_JSON_DEPTH;
+
 /// Validates that a JSON string does not exceed `MAX_JSON_DEPTH` nesting levels.
 ///
 /// Scans raw bytes before serde_json parsing to prevent stack overflows from

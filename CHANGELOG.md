@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Core
+
+- A targeting rule whose `$ref`s resolve deeper than `MAX_RESOLVED_DEPTH` (512 levels) fails only its flag (`PARSE_ERROR` at evaluation, in both validation modes). Such a `$ref` chain was within every other limit but overflowed the WASM stack in `update_state` / `prepare_flags`, failing the whole load (#297). Behaviour change: rules resolving past 512 levels used to load when they fit on the stack; they now fail per flag (datalogic already refused to compile rules past 256 rule levels).
+
 ### .NET (breaking)
 
 - Typed `EvaluateBoolean/String/Integer/Double/Object` return `EvaluationResult<T>`; the bare-value `EvaluateBool/String/Int/Double` are removed.

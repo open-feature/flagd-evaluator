@@ -3,7 +3,7 @@
 //! This module provides data structures for parsing and working with flagd feature flag
 //! configurations as defined in the [flagd specification](https://flagd.dev/reference/flag-definitions/).
 
-use crate::limits::MAX_REF_DEPTH;
+use crate::limits::{MAX_REF_DEPTH, MAX_RESOLVED_DEPTH};
 use crate::operators::engine;
 use datalogic_rs::Logic;
 use serde::{Deserialize, Serialize};
@@ -318,8 +318,9 @@ impl ParsingResult {
         flag.key = Some(flag_name.to_string());
 
         // Resolve $ref references in targeting rules if evaluators exist.
-        // A $ref that cannot be resolved (unknown evaluator, circular or too
-        // deep) fails only this flag, at evaluation time: its targeting stays
+        // A $ref that cannot be resolved (unknown evaluator, circular, too
+        // many hops, or a resolved rule nested deeper than
+        // MAX_RESOLVED_DEPTH) fails only this flag, at evaluation time: its targeting stays
         // unresolved and uncompiled, and the `$ref` operator it still
         // contains is a PARSE_ERROR when the flag is evaluated (as in flagd,
         // whose `$ref` substitution leaves unknown references in place).
@@ -334,7 +335,7 @@ impl ParsingResult {
         let mut compile = true;
         if !evaluators.is_empty() {
             let mut visited = std::collections::HashSet::new();
-            match Self::resolve_refs(&targeting, evaluators, &mut visited, 0) {
+            match Self::resolve_refs(&targeting, evaluators, &mut visited, 0, 0) {
                 Ok(resolved) => targeting = resolved,
                 Err(_) => compile = false,
             }
@@ -439,6 +440,10 @@ impl ParsingResult {
     /// * `value` - The JSON value to process (typically a targeting rule)
     /// * `evaluators` - Map of evaluator names to their definitions
     /// * `visited` - Set of evaluator names already being resolved (for circular reference detection)
+    /// * `depth` - Number of `$ref` hops taken, bounded by [`MAX_REF_DEPTH`]
+    /// * `level` - Structural nesting of `value` in the resolved rule (objects
+    ///   and arrays entered), bounded by [`MAX_RESOLVED_DEPTH`]: checked here,
+    ///   before the deep tree is built, compiled or evaluated (#297)
     ///
     /// # Returns
     /// * `Ok(Value)` - The JSON value with all $refs resolved
@@ -448,8 +453,16 @@ impl ParsingResult {
         evaluators: &HashMap<String, serde_json::Value>,
         visited: &mut std::collections::HashSet<String>,
         depth: usize,
+        level: usize,
     ) -> Result<serde_json::Value, String> {
         use serde_json::{Map, Value};
+
+        if matches!(value, Value::Object(_) | Value::Array(_)) && level >= MAX_RESOLVED_DEPTH {
+            return Err(format!(
+                "resolved targeting nests deeper than the maximum of {} levels",
+                MAX_RESOLVED_DEPTH
+            ));
+        }
 
         if depth > MAX_REF_DEPTH {
             return Err(format!(
@@ -479,7 +492,7 @@ impl ParsingResult {
                         // Add to visited set and recurse
                         visited.insert(ref_name.clone());
                         let resolved =
-                            Self::resolve_refs(evaluator, evaluators, visited, depth + 1)?;
+                            Self::resolve_refs(evaluator, evaluators, visited, depth + 1, level)?;
                         visited.remove(ref_name);
 
                         return Ok(resolved);
@@ -487,12 +500,12 @@ impl ParsingResult {
                 }
 
                 // Not a $ref, recursively resolve any nested $refs without incrementing depth.
-                // depth only counts $ref hops, not structural JSON traversal.
+                // depth only counts $ref hops; level counts the structural nesting.
                 let mut resolved_obj = Map::new();
                 for (key, val) in obj {
                     resolved_obj.insert(
                         key.clone(),
-                        Self::resolve_refs(val, evaluators, visited, depth)?,
+                        Self::resolve_refs(val, evaluators, visited, depth, level + 1)?,
                     );
                 }
                 Ok(Value::Object(resolved_obj))
@@ -501,7 +514,13 @@ impl ParsingResult {
                 // Recursively resolve $refs in array elements without incrementing depth.
                 let mut resolved_arr = Vec::new();
                 for item in arr {
-                    resolved_arr.push(Self::resolve_refs(item, evaluators, visited, depth)?);
+                    resolved_arr.push(Self::resolve_refs(
+                        item,
+                        evaluators,
+                        visited,
+                        depth,
+                        level + 1,
+                    )?);
                 }
                 Ok(Value::Array(resolved_arr))
             }
@@ -559,6 +578,65 @@ mod streaming_parse_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A config whose flag `f` resolves, through `$ref` hops of at most 100
+    /// levels each (within every per-text limit), to a rule of exactly
+    /// `levels` nested objects (`{"!": ...}`; #297).
+    fn resolved_depth_config(levels: usize) -> String {
+        // Root `{"!": {"$ref": "e0"}}` (1 level) + evaluators + leaf `{"var": "x"}`.
+        let nest =
+            |n: usize, leaf: String| format!("{}{}{}", r#"{"!":"#.repeat(n), leaf, "}".repeat(n));
+        let mut rest = levels - 2;
+        let mut evaluators = Vec::new();
+        while rest > 0 {
+            let n = rest.min(100);
+            rest -= n;
+            let h = evaluators.len();
+            let leaf = if rest > 0 {
+                format!(r#"{{"$ref":"e{}"}}"#, h + 1)
+            } else {
+                r#"{"var":"x"}"#.to_string()
+            };
+            evaluators.push(format!(r#""e{}":{}"#, h, nest(n, leaf)));
+        }
+        format!(
+            r#"{{"$evaluators":{{{}}},"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"!":{{"$ref":"e0"}}}}}}}}}}"#,
+            evaluators.join(",")
+        )
+    }
+
+    #[test]
+    fn test_resolved_depth_limit() {
+        // Resolving and compiling recurse per level: debug frames need more
+        // than a test thread's default stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                // At the limit the rule resolves (datalogic's own compile
+                // depth cap may still refuse it, at evaluation).
+                let at = ParsingResult::parse(&resolved_depth_config(MAX_RESOLVED_DEPTH)).unwrap();
+                assert!(!at.flags["f"]
+                    .targeting
+                    .as_ref()
+                    .unwrap()
+                    .get()
+                    .contains("$ref"));
+                // A shallower rule through the same chain resolves and compiles.
+                let ok = ParsingResult::parse(&resolved_depth_config(200)).unwrap();
+                assert!(ok.flags["f"].compiled_targeting.is_some());
+
+                // Over it, resolution stops: the source rule is kept unresolved
+                // and uncompiled (a PARSE_ERROR at evaluation).
+                let over =
+                    ParsingResult::parse(&resolved_depth_config(MAX_RESOLVED_DEPTH + 1)).unwrap();
+                let f = &over.flags["f"];
+                assert!(f.compiled_targeting.is_none());
+                assert!(f.targeting.as_ref().unwrap().get().contains("$ref"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn test_basic_flag_parsing() {

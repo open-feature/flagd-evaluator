@@ -383,6 +383,7 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
 | `MAX_CONTEXT_BYTES` | **1 MB** | ~26,000 context fields at ~40 bytes each — far exceeds any realistic evaluation context |
 | `MAX_REF_DEPTH` | **64** | Maximum `$ref` hops during evaluator resolution — more than any real-world chain needs |
 | `MAX_JSON_DEPTH` | **128** | Maximum JSON nesting depth checked before parsing — prevents stack overflows |
+| `MAX_RESOLVED_DEPTH` | **512** (4 × `MAX_JSON_DEPTH`) | Maximum nesting of a targeting rule after its `$ref`s are resolved — twice datalogic's own compile depth (256 rule levels), with a ~9× margin to the WASM stack |
 
 ### Where limits are enforced
 
@@ -392,13 +393,14 @@ The evaluator enforces strict resource limits at the WASM boundary and within th
   - a parsed context (`evaluate_flag`, `evaluate_flag_ref`, the typed methods; Python native) on the same bytes as a WASM host sends: the context after filtering to the flag's required keys, **before** `$flagd` is added (a caller's `$flagd` is replaced, so it does not count). The size is summed by `limits::ContextSize` inside the filtering loop (`build_eval_context`, and Python native's `build_filtered_context`), so there is no second walk: each kept value adds a cheap upper bound (6 bytes per string byte, 24 per number, no formatting). Only when the bound passes 1 MB is the exact length counted. Both passes stop early and reject nesting deeper than `MAX_JSON_DEPTH` (`INVALID_CONTEXT`), so a deeply nested value cannot overflow the stack. A pre-enriched context (`evaluate_flag_by_index`, `evaluate_flag_pre_enriched` with `$flagd`) was measured by its host and is not measured again. Static and disabled flags never read the context, so it is not checked for them.
 - **JSON depth** (`MAX_JSON_DEPTH`): Pre-parse byte scan in `FlagEvaluator::update_state` (see `limits::check_json_depth`). Fires before `serde_json` recursion, preventing stack overflows from adversarial nesting. Also covers YAML configs, since `update_state_from_yaml` converts to JSON first.
 - **`$ref` depth** (`MAX_REF_DEPTH`): Depth counter in `resolve_refs` (see `feature_flag.rs`). Counts only `$ref` hops — JSON structural traversal does not consume the budget.
+- **Resolved depth** (`MAX_RESOLVED_DEPTH`): Level counter in `resolve_refs`, checked on every object and array before it is copied into the resolved rule. `MAX_JSON_DEPTH` bounds each text and `MAX_REF_DEPTH` the hops, but every hop can add up to 128 levels, so without this a chain within both limits resolved to a rule thousands of levels deep. Resolving, serializing, compiling and evaluating it each recurse once per level, and the load trapped on the 1 MiB WASM shadow stack (at about 4,500 levels for `{"!": ...}` nesting, ~230 bytes per level; #297). The limit applies in both validation modes and in both evaluation modes (stateful and compile cache).
 
 ### Behavior when limits are exceeded
 
 All limit violations return deterministic errors — no panics, no crashes:
 - Config size violation → `{"success": false, "error": "Config size (...) exceeds the maximum allowed size ..."}`
 - JSON depth violation → `{"success": false, "error": "JSON nesting depth exceeds ..."}`
-- `$ref` depth violation → `{"success": false, "error": "$ref resolution depth limit of 64 exceeded ..."}`
+- `$ref` that cannot be resolved (unknown evaluator, circular, more than `MAX_REF_DEPTH` hops, or resolving deeper than `MAX_RESOLVED_DEPTH`) → the configuration loads; only that flag keeps its unresolved, uncompiled rule and evaluates to reason `ERROR`, error code `PARSE_ERROR`, in strict and permissive mode alike (as flagd leaves an unknown `$ref` in place)
 - Evaluation with an oversized context → reason `ERROR`, error code `INVALID_CONTEXT`, with a message. The limit applies to the bytes the host sends: the context after filtering to the flag's `requiredContextKeys`, serialized
 - Evaluation with an oversized flag payload (`eval_compile_bin`) → reason `ERROR`, error code `PARSE_ERROR`, with a message
 
@@ -575,7 +577,7 @@ Every typed method applies this rule in the wrapper; the Rust API's typed evalua
 |---|---|---|
 | **Caller misuse**: null key, null configuration, null context where the language has null, a call after close, invalid constructor options, a module that is missing or lacks exports | **throw**. In Go the constructor returns an `error`; after `Close` an evaluation returns an `ERROR` / `GENERAL` result with a "closed" message, and an update returns `success: false` with a "closed" error | the language's standard exception: `IllegalArgumentException` / `IllegalStateException`, `ArgumentNullException` / `ObjectDisposedException`, `TypeError` / `ValueError` / `RuntimeError`; `EvaluatorException` only for construction failures |
 | Empty key, unknown key, **no configuration loaded** (including after a rejected first update) | result | `ERROR` / `FLAG_NOT_FOUND`, with the flag-set metadata; never `PROVIDER_NOT_READY`: the evaluator has no readiness state |
-| **Rejected configuration**: invalid JSON or YAML, schema error (strict mode), depth or `$ref` limit, bad compile-cache payload | update result `success: false` and `error`; state, metadata and caches stay unchanged | none |
+| **Rejected configuration**: invalid JSON or YAML, schema error (strict mode), `MAX_JSON_DEPTH` or size limit (a `$ref` limit fails only its flag), bad compile-cache payload | update result `success: false` and `error`; state, metadata and caches stay unchanged | none |
 | **Oversized configuration** (over 100 MB) | the same as a rejected configuration | none |
 | **Oversized context** (over 1 MB, measured on what is sent after filtering) | result | `ERROR` / `INVALID_CONTEXT` |
 | Context that cannot be serialized (cycles, unsupported types) | result | `ERROR` / `INVALID_CONTEXT` |
