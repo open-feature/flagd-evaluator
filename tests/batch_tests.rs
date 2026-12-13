@@ -64,9 +64,7 @@ fn index_batch_matches_single_evaluation() {
     let mut compared = 0;
     for path in config_paths() {
         let mut ev = FlagEvaluator::new(ValidationMode::Permissive);
-        let response = ev
-            .update_state(&fs::read_to_string(&path).unwrap())
-            .unwrap();
+        let response = ev.update_state(&fs::read_to_string(&path).unwrap());
         assert!(response.success, "{}: {:?}", path.display(), response.error);
         let mut indices: Vec<u32> = response.flag_indices.unwrap().into_values().collect();
         indices.sort();
@@ -145,7 +143,7 @@ fn batch_context_errors_match_single_evaluation() {
               "targeting": {"if": [{"var": "x"}, "on", "off"]}},
         "b": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": "1", "off": "0"},
               "targeting": {"if": [{"var": "y"}, "off", null]}}}}"#;
-    assert!(ev.update_state(config).unwrap().success);
+    assert!(ev.update_state(config).success);
     for context in ["{not json", "[1,", "\"unterminated"] {
         let batch = ev.evaluate_by_index_batch_bin(&[0, 1], context, TIMESTAMP);
         for (i, got) in batch.iter().enumerate() {
