@@ -2394,6 +2394,12 @@ mod tests {
             "not: [valid".to_string(),
             "{".to_string(),
             r#"{"flags":{}}"#.to_string(),
+            // A duplicate field in the second flag: the streaming parser
+            // fails after it has visited the first, and the document parser
+            // (which keeps the last value) starts the load again.
+            r#"{"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}},"b":{"state":"ENABLED","state":"DISABLED","defaultVariant":"on","variants":{"on":true}}}}"#.to_string(),
+            // A resolved and an unresolved $ref, and flag-set metadata.
+            r#"{"$evaluators":{"gold":{"==":[{"var":"tier"},"gold"]}},"metadata":{"team":"t"},"flags":{"r":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"gold"},"on","off"]}},"u":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"missing"},"on","off"]}}}}"#.to_string(),
             configs[0].clone(),
         ]);
         let contexts = [
@@ -2417,6 +2423,26 @@ mod tests {
                 };
                 assert_eq!(actual, expected, "{mode:?}: {config}");
                 assert_eq!(lean.is_loaded(), full.is_loaded());
+
+                // The hashes are the ones prepare_flags reports, which the
+                // hosts compare across modes.
+                let prepared = crate::compile_cache::prepare_flags(config, mode);
+                assert_eq!(
+                    prepared.update.success, update.success,
+                    "{mode:?}: {config}"
+                );
+                if update.success {
+                    let hashes: HashMap<String, String> = actual["flags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|flag| {
+                            let field = |name: &str| flag[name].as_str().unwrap().to_string();
+                            (field("key"), field("hash"))
+                        })
+                        .collect();
+                    assert_eq!(Some(hashes), prepared.hashes, "{mode:?}: {config}");
+                }
 
                 // The plans answer as the full state's do, also after a
                 // rejection (the previous configuration keeps serving).
