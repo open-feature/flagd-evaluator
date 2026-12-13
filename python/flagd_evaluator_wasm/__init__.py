@@ -32,8 +32,8 @@ def _unpack_ptr_len(packed: int) -> tuple:
 # Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md)
 #
 # evaluate_by_index_bin returns one non-negative i32 instead of a JSON result;
-# the host rebuilds the result from it and the variant table that the
-# variant_table export returns once per update_state.
+# the host rebuilds the result from it and the variant table built from the
+# flag entries load_flags returns.
 # ---------------------------------------------------------------------------
 
 # Bits 0-23: the variant index; 0xFFFFFF means "no variant" (value None).
@@ -320,13 +320,12 @@ class _Instance:
         "memory",
         "alloc",
         "dealloc",
-        "update_state",
+        "load_flags",
         "set_validation_mode",
         "evaluate_by_index_bin",
         "evaluate_by_index_batch_bin",
         "batch_ptr",
         "batch_cap",
-        "variant_table",
         "binary_result_message",
         "view",
         "_mem_len",
@@ -340,12 +339,11 @@ class _Instance:
             self.memory = exports["memory"]
             self.alloc = exports["alloc"]
             self.dealloc = exports["dealloc"]
-            self.update_state = exports["update_state"]
+            self.load_flags = exports["load_flags"]
             self.set_validation_mode = exports["set_validation_mode"]
             # Binary evaluation result (see ARCHITECTURE.md)
             self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
             self.evaluate_by_index_batch_bin = exports["evaluate_by_index_batch_bin"]
-            self.variant_table = exports["variant_table"]
             self.binary_result_message = exports["binary_result_message"]
         except KeyError as e:
             raise RuntimeError(
@@ -383,7 +381,7 @@ class _Instance:
         memory size in bytes.
 
         Must be called after every export call that can grow memory (alloc,
-        update_state, evaluate_*) before the view is used again. Memory never
+        load_flags, evaluate_*) before the view is used again. Memory never
         shrinks, so an unchanged size means the view is still valid.
         """
         size = self.memory.data_len(self.store)
@@ -418,9 +416,13 @@ class _Instance:
         self.refresh_view()
         return str(self.view[ptr : ptr + length], "utf-8")
 
-    def fetch_binary_table(self) -> list:
-        """The variant table of the instance's state, from the variant_table export."""
-        return [_BinaryFlag(entry) for entry in self.take_result(self.variant_table(self.store))]
+    def load(self, config_bytes: bytes):
+        """Call load_flags with a configuration; the parsed response: a
+        rejection, or one entry per flag in index order (see update_state)."""
+        config_ptr, config_len = self.write(config_bytes)
+        packed = self.load_flags(self.store, config_ptr, config_len)
+        self.dealloc(self.store, config_ptr, config_len)
+        return self.take_result(packed)
 
     def snapshot(self) -> bytes:
         """A copy of the whole linear memory. Taken only while no call runs.
@@ -459,7 +461,9 @@ class WasmFlagEvaluator:
     validation:
 
     - **update:** ``update_state`` loads and validates the configuration in a
-      fresh instance spawned from the current snapshot. On success, that
+      fresh instance spawned from the validator snapshot (set up, with the
+      flag schema compiled, and no configuration), so a generation's memory
+      holds its own load only. On success, that
       instance, its snapshot and the host-side caches become the current
       generation together; on failure, it is dropped and the current instance
       keeps serving, untouched.
@@ -505,6 +509,8 @@ class WasmFlagEvaluator:
         self._pre_evaluated: dict = {}
         self._required_context_keys: dict = {}
         self._flag_indices: dict = {}
+        # Each flag's definition hash: the next update's changedFlags are computed against it.
+        self._hashes: dict = {}
         self._batch_layout = None  # (pending, ids) of evaluate_all, per configuration
         # Metadata of an ERROR/FLAG_NOT_FOUND result: flag-set metadata without $ keys.
         self._not_found_metadata = None
@@ -512,6 +518,8 @@ class WasmFlagEvaluator:
         self._binary_table: list = []
         # Whether a configuration was loaded: before, no flag has an index.
         self._loaded = False
+        # The snapshot updates load in (see _validator_snapshot); made on the first update.
+        self._validator = None
 
         # Serializes calls into the serving instance and generation swaps.
         self._lock = threading.Lock()
@@ -536,6 +544,20 @@ class WasmFlagEvaluator:
         inst = _Instance(self._engine, self._module)
         inst.restore(snapshot)
         return inst
+
+    def _validator_snapshot(self) -> bytes:
+        """The snapshot every update loads in: an instance at setup that has
+        loaded an empty configuration, so the flag schema is compiled in it
+        and no update compiles it again, while no configuration is in it.
+        Made on the first update (under the update lock) from the current
+        snapshot, which is the setup one until then."""
+        if self._validator is None:
+            inst = self._spawn(self._snapshot)
+            warm_up = inst.load(b'{"flags":{}}')
+            if not isinstance(warm_up, dict) or not warm_up.get("success"):
+                raise RuntimeError(f"loading an empty configuration failed: {warm_up}")
+            self._validator = inst.snapshot()
+        return self._validator
 
     def _respawn(self) -> None:
         """Replace the instance with one spawned from the current snapshot.
@@ -593,12 +615,14 @@ class WasmFlagEvaluator:
         ``close()``, ``RuntimeError``.
 
         The configuration is loaded and validated in a fresh instance spawned
-        from the current snapshot, so the changed flags are relative to the
-        serving configuration. On success, that instance, its snapshot and the
-        host-side caches (pre-evaluated flags, required context keys, flag
-        indices, variant table) replace the current ones together. On failure
-        (a rejected configuration, or a trap while loading), the current
-        instance keeps serving.
+        from the validator snapshot. On success, that instance, its snapshot
+        and the host-side caches (pre-evaluated flags, required context keys,
+        flag indices, variant table, definition hashes) replace the current
+        ones together. On failure (a rejected configuration, or a trap while
+        loading), the current instance keeps serving. The changed flags are
+        those added, removed, or with a different definition hash than in the
+        configuration that was serving; a rejected update changes nothing, so
+        the next one is compared with the configuration still serving.
         """
         if not isinstance(config, str):
             raise TypeError(f"config must be a str, not {type(config).__name__}")
@@ -610,26 +634,36 @@ class WasmFlagEvaluator:
             # one keeps serving.
             try:
                 config_bytes = config.encode("utf-8")
-                inst = self._spawn(self._snapshot)
-                config_ptr, config_len = inst.write(config_bytes)
-                packed = inst.update_state(inst.store, config_ptr, config_len)
-                inst.dealloc(inst.store, config_ptr, config_len)
-                result = inst.take_result(packed)
+                inst = self._spawn(self._validator_snapshot())
+                result = inst.load(config_bytes)
                 if not isinstance(result, dict):
                     raise TypeError("the update result is not a JSON object")
                 if not result.get("success"):
                     return self._update_failed(result.get("error") or "configuration rejected")
-                binary_table = inst.fetch_binary_table()
                 snapshot = inst.snapshot()
 
-                pre_evaluated = {
-                    k: _report_fallback_as_default(v)
-                    for k, v in (result.get("preEvaluated") or {}).items()
-                }
-                # requiredContextKeys: list -> set
-                required_context_keys = {
-                    k: set(v) for k, v in (result.get("requiredContextKeys") or {}).items()
-                }
+                # One entry per flag; a flag's index is its position.
+                pre_evaluated = {}
+                required_context_keys = {}
+                flag_indices = {}
+                hashes = {}
+                binary_table = []
+                for index, flag in enumerate(result["flags"]):
+                    key = flag["key"]
+                    if key in hashes:
+                        raise ValueError(f"load_flags returned flag {key} twice")
+                    hashes[key] = flag["hash"]
+                    flag_indices[key] = index
+                    binary_table.append(_BinaryFlag(flag))
+                    if "preEvaluated" in flag:
+                        pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
+                    if "requiredContextKeys" in flag:
+                        required_context_keys[key] = set(flag["requiredContextKeys"])
+                old = self._hashes
+                changed = sorted(
+                    [k for k, h in hashes.items() if old.get(k) != h]
+                    + [k for k in old if k not in hashes]
+                )
                 visible = {
                     k: v
                     for k, v in (result.get("flagSetMetadata") or {}).items()
@@ -647,17 +681,14 @@ class WasmFlagEvaluator:
                 self._attach(inst, snapshot)
                 self._pre_evaluated = pre_evaluated
                 self._required_context_keys = required_context_keys
-                self._flag_indices = result.get("flagIndices") or {}
+                self._flag_indices = flag_indices
+                self._hashes = hashes
                 self._batch_layout = None
                 self._not_found_metadata = visible or None
                 self._binary_table = binary_table
                 self._loaded = True
 
-            return {
-                "success": True,
-                "error": None,
-                "changedFlags": list(result.get("changedFlags") or []),
-            }
+            return {"success": True, "error": None, "changedFlags": changed}
 
     @staticmethod
     def _update_failed(error: str) -> dict:
@@ -834,6 +865,8 @@ class WasmFlagEvaluator:
             self._pre_evaluated = {}
             self._required_context_keys = {}
             self._flag_indices = {}
+            self._hashes = {}
+            self._validator = None
             self._batch_layout = None
             self._not_found_metadata = None
             self._binary_table = []

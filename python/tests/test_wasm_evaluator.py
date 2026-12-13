@@ -1006,6 +1006,7 @@ class TestUpdate:
             "pre": ev._pre_evaluated,
             "indices": ev._flag_indices,
             "table": ev._binary_table,
+            "hashes": ev._hashes,
         }
 
     def test_keeps_the_current_instance_serving_when_a_configuration_is_rejected(
@@ -1028,8 +1029,8 @@ class TestUpdate:
 
         def trapping_spawn(snapshot):
             inst = spawn(snapshot)
-            real = inst.update_state
-            inst.update_state = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
+            real = inst.load_flags
+            inst.load_flags = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
             return inst
 
         monkeypatch.setattr(ev, "_spawn", trapping_spawn)
@@ -1059,7 +1060,7 @@ class TestUpdate:
                 ptr, length = inst.write(output)
                 return (ptr << 32) | length
 
-            inst.update_state = garbled
+            inst.load_flags = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
@@ -1070,7 +1071,7 @@ class TestUpdate:
         monkeypatch.undo()
         self._assert_unchanged(ev, before)
 
-    def test_keeps_the_current_instance_serving_when_the_variant_table_does_not_decode(
+    def test_keeps_the_current_instance_serving_when_a_flag_entry_does_not_decode(
         self, lifecycle_evaluator, monkeypatch
     ):
         ev = lifecycle_evaluator
@@ -1080,11 +1081,11 @@ class TestUpdate:
         def garbling_spawn(snapshot):
             inst = spawn(snapshot)
 
-            def garbled(store):
-                ptr, length = inst.write(b'[{"no-variants": 1}]')
+            def garbled(store, _ptr, _length):
+                ptr, length = inst.write(b'{"success": true, "flags": [{"key": "a", "hash": "0"}]}')
                 return (ptr << 32) | length
 
-            inst.variant_table = garbled
+            inst.load_flags = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
