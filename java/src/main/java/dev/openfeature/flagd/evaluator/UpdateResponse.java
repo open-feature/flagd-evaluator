@@ -4,9 +4,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The module's {@code update_state} output: the public {@link UpdateStateResult} fields plus the
- * data the host builds its caches from (pre-evaluated results, required context keys, flag
- * indices, flag-set metadata). Internal: it never reaches callers.
+ * The data the host builds its caches from (pre-evaluated results, required context keys, flag
+ * indices, flag-set metadata): read from {@code prepare_flags} (see {@link PrepareResult}), or
+ * assembled from the per-flag entries of {@code load_flags}. Internal: it never reaches callers.
  */
 class UpdateResponse {
 

@@ -5,6 +5,7 @@ import run.endive.runtime.Instance;
 import run.endive.runtime.Memory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import dev.openfeature.flagd.evaluator.jackson.EvaluationResultDeserializer;
 import dev.openfeature.flagd.evaluator.jackson.ImmutableMetadataDeserializer;
@@ -106,7 +107,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private static class WasmInstance {
         final Instance instance;
-        final ExportFunction updateStateFunction;
+        final ExportFunction loadFlagsFunction;
         final ExportFunction allocFunction;
         final ExportFunction deallocFunction;
         final Memory memory;
@@ -123,7 +124,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
         // Binary-result exports (see BinaryResult)
         final ExportFunction evaluateByIndexBinFunction;
-        final ExportFunction variantTableFunction;
         final ExportFunction binaryMessageFunction;
         final ExportFunction evaluateByIndexBatchFunction;
 
@@ -152,13 +152,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                      int contextBufferSize) {
             this.instance = instance;
             this.generation = generation;
-            this.updateStateFunction = instance.export("update_state");
+            this.loadFlagsFunction = instance.export("load_flags");
             this.allocFunction = instance.export("alloc");
             this.deallocFunction = instance.export("dealloc");
             this.memory = instance.memory();
 
             this.evaluateByIndexBinFunction = instance.export("evaluate_by_index_bin");
-            this.variantTableFunction = instance.export("variant_table");
             this.binaryMessageFunction = instance.export("binary_result_message");
             this.evaluateByIndexBatchFunction = instance.export("evaluate_by_index_batch_bin");
 
@@ -179,7 +178,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * instance of this generation starts from ({@code pages} WASM pages, copied byte for byte).
      *
      * <p>The memory is taken while the instance is idle: after setup (generation 0), after a
-     * successful {@code update_state} (stateful mode), or reused from the previous generation in
+     * successful {@code load_flags} on a loader spawned from the validator memory (stateful
+     * mode), or reused from the previous generation in
      * compile-cache mode, where instances hold no flag state. The module's only mutable global,
      * {@code __stack_pointer}, is back at its initial value between calls, so the memory is the
      * whole state.
@@ -242,7 +242,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Compile-cache mode only (null otherwise): the host-held "cold storage".
         /** Targeting flags by key: content hash plus the payload an instance compiles on a miss. */
         final Map<String, CompiledFlagEntry> cacheFlags;
-        /** Definition hash of every flag (including pre-evaluated ones), for changedFlags. */
+        /**
+         * Definition hash of every flag (including pre-evaluated ones), both modes: the next
+         * update's changedFlags are computed against it. Null before the first configuration.
+         */
         final Map<String, String> hashes;
 
         CacheSnapshot(long generation,
@@ -419,7 +422,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /**
      * Pages an instance may grow by, on top of {@value #RECYCLE_FACTOR} times its recycle
      * reference, for the compiled flag schema (2 MiB): the first {@code prepare_flags} or
-     * {@code update_state} on an instance compiles it (~1 MiB live, ~27 pages at its peak). With
+     * {@code load_flags} on an instance compiles it (~1 MiB live, ~27 pages at its peak). With
      * the 16 KiB context buffer a fresh instance is small enough that, without it, an instance
      * holding the schema would be retired over and over (#277).
      */
@@ -431,6 +434,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // The generation new instances are spawned at; its CacheSnapshot is what evaluations read
     // first. Replaced atomically on updateState.
     private volatile Generation current;
+
+    /** The memory update loaders are spawned from (see {@link #validator()}); under the update lock. */
+    private Generation validator;
 
     // Set by close(); every evaluation and update then throws IllegalStateException
     private volatile boolean closed;
@@ -688,7 +694,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * validation.
      */
     private WasmInstance spawn() {
-        Generation gen = current;
+        return spawn(current);
+    }
+
+    /** Spawns an instance at {@code gen}, as {@link #spawn()} does at the current generation. */
+    private WasmInstance spawn(Generation gen) {
         Instance instance = newInstance(bytecode);
         try {
             Memory memory = instance.memory();
@@ -718,16 +728,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                         <= RECYCLE_FACTOR * inst.generation.recyclePages + VALIDATION_ALLOWANCE_PAGES;
     }
 
-    /**
-     * Whether a compile-cache loader is too large to join the pool: {@code prepare_flags} leaves
-     * nothing in the instance (its compile cache is empty), so a loader grown by a large
-     * configuration would only hold that memory: ~755 pages at 10,000 flags, against ~28 for a
-     * fresh instance (#277). The limit is the recycle limit of a fresh instance of the generation.
-     */
-    private static boolean oversizedLoader(WasmInstance loader, Generation gen) {
-        return loader.memory.pages() > RECYCLE_FACTOR * gen.pages + VALIDATION_ALLOWANCE_PAGES;
-    }
-
     /** Returns an instance to the pool, or retires it when a call on it trapped. */
     private void release(WasmInstance inst) {
         if (inst.trapped) {
@@ -744,11 +744,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * format detection and any necessary conversion internally. Both JSON and YAML
      * flag configurations are accepted.
      *
-     * <p>The configuration is loaded and validated on one new instance, spawned at the current
-     * generation, so the changed flags are computed against the current state. On failure the
-     * instance is retired and the current generation keeps serving. On success its memory becomes
-     * the new generation, published with one volatile write; instances of the previous
-     * generation are retired when they are returned.
+     * <p>The configuration is loaded and validated on one new instance, spawned from the
+     * validator memory (set up, with the flag schema compiled, and no configuration), so the new
+     * generation's memory holds this load and nothing of earlier ones (#309). The changed flags
+     * are computed on the host: added, removed, or a different definition hash than in the
+     * current generation. On failure the instance is retired and the current generation keeps
+     * serving. On success its memory becomes the new generation, published with one volatile
+     * write; instances of the previous generation are retired when they are returned.
      *
      * @param config the flag configuration as either a JSON or YAML string
      * @return the update result: {@code success} with the changed flag keys, or {@code success:false}
@@ -789,8 +791,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
             }
             WasmInstance loader;
+            Generation validator = validator();
             try {
-                loader = spawn();
+                loader = spawn(validator);
             } catch (RuntimeException e) {
                 throw new EvaluatorException("Failed to create a WASM instance", e);
             }
@@ -811,8 +814,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     // stale instances are retired when they are returned
                 }
                 try {
-                    if (compileCache && oversizedLoader(loader, next)) {
-                        loader.instance.close(); // pool.fill() below spawns a fresh one
+                    if (compileCache) {
+                        // The loader holds the compiled schema and what prepare_flags needed, none
+                        // of which evaluating uses: pool.fill() below spawns from the setup memory.
+                        loader.instance.close();
                     } else {
                         pool.adopt(loader);
                     }
@@ -837,33 +842,116 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
+    /**
+     * The memory every update's loader is spawned from: a set-up instance that has loaded an
+     * empty configuration, so the flag schema is compiled in it and no loader compiles it again.
+     * Made on the first update (under the update lock) from the current generation, which is then
+     * the setup memory.
+     */
+    private Generation validator() throws EvaluatorException {
+        if (validator == null) {
+            WasmInstance inst;
+            try {
+                inst = spawn(current);
+            } catch (RuntimeException e) {
+                throw new EvaluatorException("Failed to create a WASM instance", e);
+            }
+            try {
+                loadInstance(inst, "{\"flags\":{}}".getBytes(StandardCharsets.UTF_8));
+                validator = snapshot(inst.memory, inst.contextBufferPtr, inst.contextBufferSize, -1,
+                        CacheSnapshot.EMPTY);
+            } finally {
+                inst.instance.close();
+            }
+        }
+        return validator;
+    }
+
     /** Stateful update on the loader instance; returns the new generation. */
     private Generation load(WasmInstance loader, byte[] configBytes) throws EvaluatorException {
-        UpdateResponse response = updateInstance(loader, configBytes);
-        Map<String, BinaryResult.Flag> binaryFlags = readVariantTable(loader);
+        JsonNode response = loadInstance(loader, configBytes);
+        // load_flags lists each flag's entries in index order; they are put back in the shape the
+        // caches are built from (and decoded as before).
+        ObjectNode update = OBJECT_MAPPER.createObjectNode();
+        update.put("success", true);
+        ObjectNode preEvaluated = update.putObject("preEvaluated");
+        ObjectNode requiredContextKeys = update.putObject("requiredContextKeys");
+        ObjectNode flagIndices = update.putObject("flagIndices");
+        Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>();
+        Map<String, String> hashes = new HashMap<>();
+        UpdateResponse parsed;
+        try {
+            int index = 0;
+            for (JsonNode flag : response.path("flags")) {
+                String key = flag.path("key").asText();
+                if (hashes.put(key, flag.path("hash").asText()) != null) {
+                    throw new EvaluatorException("load_flags returned flag " + key + " twice");
+                }
+                flagIndices.put(key, index++);
+                if (flag.has("preEvaluated")) {
+                    preEvaluated.set(key, flag.get("preEvaluated"));
+                }
+                if (flag.has("requiredContextKeys")) {
+                    requiredContextKeys.set(key, flag.get("requiredContextKeys"));
+                }
+                binaryFlags.put(key, BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, flag));
+            }
+            if (response.has("flagSetMetadata")) {
+                update.set("flagSetMetadata", response.get("flagSetMetadata"));
+            }
+            parsed = OBJECT_MAPPER.treeToValue(update, UpdateResponse.class);
+        } catch (EvaluatorException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new EvaluatorException("Failed to read the load_flags response", e);
+        }
         long id = current.id + 1;
-        CacheSnapshot cache = buildCacheSnapshot(id, response, binaryFlags);
+        CacheSnapshot cache = buildCacheSnapshot(id, parsed, binaryFlags,
+                Collections.unmodifiableMap(hashes));
         Generation gen = snapshot(loader.memory, loader.contextBufferPtr, loader.contextBufferSize, id, cache);
-        gen.result = new UpdateStateResult(true, null, response.getChangedFlags());
+        gen.result = new UpdateStateResult(true, null, changedFlags(current.cache.hashes, hashes));
         return gen;
     }
 
     /**
-     * Updates a single WASM instance with the given config bytes.
+     * The flags added, removed, or with a different definition hash from {@code old} to
+     * {@code hashes}, sorted; every flag when {@code old} is null (no configuration yet).
      */
-    private static UpdateResponse updateInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
+    private static List<String> changedFlags(Map<String, String> old, Map<String, String> hashes) {
+        Map<String, String> before = old != null ? old : Collections.emptyMap();
+        List<String> changed = new ArrayList<>();
+        for (Map.Entry<String, String> e : hashes.entrySet()) {
+            if (!e.getValue().equals(before.get(e.getKey()))) {
+                changed.add(e.getKey());
+            }
+        }
+        for (String key : before.keySet()) {
+            if (!hashes.containsKey(key)) {
+                changed.add(key);
+            }
+        }
+        Collections.sort(changed);
+        return changed;
+    }
+
+    /**
+     * Calls {@code load_flags} on an instance: the response, or an exception with the error of a
+     * rejected configuration.
+     */
+    private static JsonNode loadInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
         long configPtr = inst.allocFunction.apply(configBytes.length)[0];
         try {
             inst.memory.write((int) configPtr, configBytes);
-            long packedResult = inst.updateStateFunction.apply(configPtr, configBytes.length)[0];
+            long packedResult = inst.loadFlagsFunction.apply(configPtr, configBytes.length)[0];
             int resultPtr = ptr(packedResult);
             int resultLen = len(packedResult);
-            String resultJson = inst.memory.readString(resultPtr, resultLen);
+            byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
             inst.deallocFunction.apply(resultPtr, resultLen);
-            UpdateResponse result = OBJECT_MAPPER.readValue(resultJson, UpdateResponse.class);
-            if (!result.isSuccess()) {
+            JsonNode result = OBJECT_MAPPER.readTree(resultBytes);
+            if (!result.path("success").asBoolean(false)) {
+                JsonNode error = result.get("error");
                 throw new EvaluatorException(
-                        result.getError() != null ? result.getError() : "update_state returned success=false");
+                        error != null ? error.asText() : "load_flags returned success=false");
             }
             return result;
         } catch (EvaluatorException e) {
@@ -879,7 +967,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Builds an immutable CacheSnapshot from the module's update output.
      */
     private static CacheSnapshot buildCacheSnapshot(
-            long generation, UpdateResponse result, Map<String, BinaryResult.Flag> binaryFlags) {
+            long generation, UpdateResponse result, Map<String, BinaryResult.Flag> binaryFlags,
+            Map<String, String> hashes) {
         Map<String, EvaluationResult<Object>> preEval = result.getPreEvaluated();
         if (preEval == null) preEval = Collections.emptyMap();
 
@@ -899,7 +988,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
         Map<String, Object> flagSetMeta = visibleMetadata(result.getFlagSetMetadata());
 
-        return new CacheSnapshot(generation, preEval, keySets, indices, flagSetMeta, null, null,
+        return new CacheSnapshot(generation, preEval, keySets, indices, flagSetMeta, null, hashes,
                 notFoundMetadata(flagSetMeta), binaryFlags);
     }
 
@@ -943,28 +1032,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** The metadata of a FLAG_NOT_FOUND result: the flag-set metadata without {@code $} keys. */
     private static ImmutableMetadata notFoundMetadata(Map<String, Object> visible) {
         return visible.isEmpty() ? null : OBJECT_MAPPER.convertValue(visible, ImmutableMetadata.class);
-    }
-
-    /**
-     * Reads the {@code variant_table} export of an instance that has just been updated: one entry
-     * per flag index.
-     */
-    private static Map<String, BinaryResult.Flag> readVariantTable(WasmInstance inst) throws EvaluatorException {
-        try {
-            long packed = inst.variantTableFunction.apply()[0];
-            int ptr = ptr(packed);
-            int len = len(packed);
-            byte[] bytes = inst.memory.readBytes(ptr, len);
-            inst.deallocFunction.apply(ptr, len);
-            JsonNode table = OBJECT_MAPPER.readTree(bytes);
-            Map<String, BinaryResult.Flag> flags = new HashMap<>(table.size() * 2);
-            for (JsonNode entry : table) {
-                flags.put(entry.get("key").asText(), BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, entry));
-            }
-            return flags;
-        } catch (Exception e) {
-            throw new EvaluatorException("Failed to read the variant table", e);
-        }
     }
 
     /**
@@ -1658,21 +1725,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, String> hashes = prepared.getHashes() != null ? prepared.getHashes() : Collections.emptyMap();
         Generation oldGen = current;
         CacheSnapshot old = oldGen.cache;
-        Map<String, String> oldHashes = old.hashes != null ? old.hashes : Collections.emptyMap();
-
-        // changedFlags: added, removed, or definition hash differs.
-        List<String> changed = new ArrayList<>();
-        for (Map.Entry<String, String> e : hashes.entrySet()) {
-            if (!e.getValue().equals(oldHashes.get(e.getKey()))) {
-                changed.add(e.getKey());
-            }
-        }
-        for (String key : oldHashes.keySet()) {
-            if (!hashes.containsKey(key)) {
-                changed.add(key);
-            }
-        }
-        Collections.sort(changed);
+        List<String> changed = changedFlags(old.hashes, hashes);
 
         Map<String, CompiledFlagEntry> cacheFlags = new HashMap<>();
         Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>();
@@ -1697,7 +1750,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         long gen = oldGen.id + 1;
         CacheSnapshot base;
         try {
-            base = buildCacheSnapshot(gen, prepared, null);
+            base = buildCacheSnapshot(gen, prepared, null, null);
         } catch (IllegalArgumentException e) {
             throw new EvaluatorException("Failed to convert flag-set metadata", e);
         }

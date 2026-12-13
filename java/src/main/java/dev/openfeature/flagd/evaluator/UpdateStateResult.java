@@ -42,7 +42,10 @@ public final class UpdateStateResult {
     }
 
     /**
-     * Gets the keys of the flags that were added, modified, or removed.
+     * Gets the keys of the flags that were added, modified, or removed, sorted: relative to the
+     * configuration that was serving (the last successful update), compared by a 64-bit hash of
+     * each flag's definition. After a rejected update, the next one is compared with the
+     * configuration that kept serving.
      *
      * @return an unmodifiable list, never null (empty when the update failed)
      */

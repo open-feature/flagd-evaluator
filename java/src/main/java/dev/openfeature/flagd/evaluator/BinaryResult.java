@@ -71,8 +71,8 @@ final class BinaryResult {
         }
 
         /**
-         * An entry of the {@code variant_table} export: {@code {"key", "variants": [[name, value],
-         * ...], "flagMetadata"?}}. Values and metadata are bound exactly as the pre-evaluated
+         * A flag entry of the {@code load_flags} response: {@code {"key", "variants": [[name, value],
+         * ...], "flagMetadata"?, ...}}. Values and metadata are bound exactly as the pre-evaluated
          * results are, so both kinds of result are equal for equal flags.
          */
         static Flag fromTableEntry(ObjectMapper mapper, JsonNode entry) throws JsonProcessingException {
