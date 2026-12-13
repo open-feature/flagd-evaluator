@@ -176,15 +176,22 @@ pub fn json_to_memory<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64, se
         return Ok(0);
     }
     serde_json::to_writer(&mut buf, value)?;
+    Ok(vec_to_memory(buf))
+}
+
+/// Hands `buf` over to the host, packed as [`string_to_memory`] does (the
+/// host frees it with `dealloc` and the length). The buffer itself when its
+/// capacity is its length, otherwise a copy.
+pub fn vec_to_memory(buf: Vec<u8>) -> u64 {
     if buf.is_empty() || buf.len() != buf.capacity() {
         // Not the buffer `dealloc(ptr, len)` frees: hand over a copy.
-        return Ok(bytes_to_memory(&buf));
+        return bytes_to_memory(&buf);
     }
     let len = buf.len() as u32;
     // The host owns the buffer from here: `dealloc(ptr, len)` frees it with
     // the layout it was allocated with (`len` bytes, alignment 1, as `alloc`).
     let mut buf = std::mem::ManuallyDrop::new(buf);
-    Ok(pack_ptr_len(buf.as_mut_ptr(), len))
+    pack_ptr_len(buf.as_mut_ptr(), len)
 }
 
 /// Borrows a UTF-8 string from WASM memory without copying it.

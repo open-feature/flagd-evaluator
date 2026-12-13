@@ -2,8 +2,8 @@
  * Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md).
  *
  * `evaluate_by_index_bin` returns one non-negative i32 instead of a JSON
- * result; the host rebuilds the result from it and the variant table that
- * `variant_table` returns once per `update_state`.
+ * result; the host rebuilds the result from it and the variant table built
+ * from the flag entries `load_flags` returns.
  */
 import type { EvaluationResult } from "./types.js";
 
@@ -59,7 +59,7 @@ export function publicReason(reason: string): string {
   return reason === "FALLBACK" ? "DEFAULT" : reason;
 }
 
-/** One entry of the `variant_table` export's JSON array. */
+/** The part of a `load_flags` flag entry a variant table is built from. */
 export interface VariantTableEntry {
   key: string;
   variants: [string, unknown][];

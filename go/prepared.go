@@ -136,15 +136,21 @@ const maxPooledPrepare = 64 << 10
 // keeps no state in the instance it runs on (it reads only the validation
 // mode), so a small configuration runs on a pool instance: no spawn, no copy
 // of the image, and its memory grows by little (the recycle check retires
-// it otherwise). A large one runs on a loader spawned from the current image,
-// as UpdateState does, which then joins the pool if there is room.
+// it otherwise). A large one runs on a loader spawned from the validator
+// image, as UpdateState does (the schema is compiled there already), which is
+// retired afterwards: it holds the schema and prepare_flags' peak, none of
+// which evaluating uses (#309).
 func (e *FlagEvaluator) prepare(configBytes []byte) (*prepareResult, error) {
 	if len(configBytes) > maxPooledPrepare {
-		loader, res, err := e.prepareOnLoader(e.cache.Load().image, configBytes)
+		validator, err := e.validatorImage()
+		if err != nil {
+			return nil, fmt.Errorf("failed to create WASM instance: %w", err)
+		}
+		loader, res, err := e.prepareOnLoader(validator, configBytes)
 		if err != nil {
 			return nil, err
 		}
-		e.adoptLoader(loader)
+		evaluatorSource{e}.retire(loader)
 		return res, nil
 	}
 	inst, err := e.pool.get()

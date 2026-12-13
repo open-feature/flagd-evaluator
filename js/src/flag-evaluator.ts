@@ -10,16 +10,18 @@ import {
 import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
-import type { BinaryFlag, VariantTableEntry } from "./binary-result.js";
-import type { EvaluationResult, UpdateStateResponse, UpdateStateResult } from "./types.js";
+import type { BinaryFlag } from "./binary-result.js";
+import type { EvaluationResult, LoadFlagsResponse, UpdateStateResult } from "./types.js";
 
 export type { EvaluationResult, UpdateStateResult };
 
-/** Host-side cache built from the module's update_state output. */
+/** Host-side cache built from the module's load_flags output. */
 interface CacheSnapshot {
   preEvaluated: Map<string, EvaluationResult>;
   requiredContextKeys: Map<string, Set<string>>;
   flagIndices: Map<string, number>;
+  /** Each flag's definition hash: the next update's changedFlags are computed against it. */
+  hashes: Map<string, string>;
   /** The flag-set metadata without `$` keys: what getFlagSetMetadata() returns. */
   flagSetMetadata: Record<string, unknown>;
   /** The metadata of an unknown flag's result (FLAG_NOT_FOUND): flagSetMetadata, absent when empty. */
@@ -57,11 +59,10 @@ export interface FlagEvaluatorOptions {
 const REQUIRED_EXPORTS = [
   "alloc",
   "dealloc",
-  "update_state",
+  "load_flags",
   "set_validation_mode",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
-  "variant_table",
   "binary_result_message",
 ] as const;
 
@@ -73,9 +74,11 @@ const REQUIRED_EXPORTS = [
  * idle. A replacement instance is spawned from the snapshot (see `spawn`):
  *
  * - **update:** `updateState` loads and validates the configuration in a fresh
- *   instance spawned from the current snapshot. On success, that instance and
- *   its snapshot become the current generation; on failure, it is dropped and
- *   the current instance keeps serving, untouched.
+ *   instance spawned from the validator snapshot (set up, with the flag schema
+ *   compiled, and no configuration), so a generation's memory holds its own
+ *   load only. On success, that instance and its snapshot become the current
+ *   generation; on failure, it is dropped and the current instance keeps
+ *   serving, untouched.
  * - **recovery:** an evaluation whose WASM call traps returns a GENERAL error;
  *   the instance, whose memory may be mid-operation, is replaced by one spawned
  *   from the snapshot, so the next evaluation succeeds.
@@ -88,6 +91,8 @@ export class FlagEvaluator {
   private wasm: WasmExports;
   /** The current generation's memory snapshot. */
   private snapshot: MemorySnapshot;
+  /** The snapshot updates load in (see `validatorSnapshot`); made on the first update. */
+  private validator: MemorySnapshot | undefined;
   /** Memory size in bytes above which the instance is recycled: twice the snapshot. */
   private recycleAbove: number;
   private cache: CacheSnapshot;
@@ -116,6 +121,7 @@ export class FlagEvaluator {
       preEvaluated: new Map(),
       requiredContextKeys: new Map(),
       flagIndices: new Map(),
+      hashes: new Map(),
       flagSetMetadata: {},
       notFoundMetadata: undefined,
     };
@@ -184,10 +190,11 @@ export class FlagEvaluator {
    * Update flag state. Returns the parsed result with changed flags.
    *
    * The configuration is loaded and validated in a fresh instance spawned from
-   * the current snapshot, so the changed flags are relative to the current
-   * state. On success, that instance and its snapshot replace the current
-   * ones; on failure (a rejected configuration, or a trap while loading), the
-   * current instance keeps serving and the result reports the error.
+   * the validator snapshot. On success, that instance and its snapshot replace
+   * the current ones; on failure (a rejected configuration, or a trap while
+   * loading), the current instance keeps serving and the result reports the
+   * error. The changed flags are those added, removed, or with a different
+   * definition hash than in the configuration that was serving.
    */
   updateState(configJson: string): UpdateStateResult {
     this.assertNotDisposed();
@@ -200,56 +207,49 @@ export class FlagEvaluator {
       };
     }
 
-    const wasm = spawn(this.module, this.snapshot);
-    let result: UpdateStateResponse;
-    let binaryTable: BinaryFlag[] | undefined;
+    let wasm: WasmExports;
+    let validator: MemorySnapshot;
+    let loaded: { cache: CacheSnapshot; binaryTable: BinaryFlag[] };
     try {
-      // Allocate and write config
-      const configPtr = wasm.alloc(configBytes.byteLength);
-      if (configPtr === 0) {
-        throw new Error("Failed to allocate WASM memory for config");
+      validator = this.validatorSnapshot();
+      wasm = spawn(this.module, validator);
+      const result = loadFlags(wasm, configBytes);
+      // A rejected configuration drops the loading instance: the current
+      // instance and host-side cache keep serving.
+      if (!result.success) {
+        return { success: false, error: result.error ?? "load_flags returned success=false", changedFlags: [] };
       }
-      new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
-
-      const packed = wasm.update_state(configPtr, configBytes.byteLength);
-      const [resultPtr, resultLen] = unpackPtrLen(packed);
-
-      // Read result before dealloc
-      const resultJson = readString(wasm.memory, resultPtr, resultLen);
-      wasm.dealloc(resultPtr, resultLen);
-      wasm.dealloc(configPtr, configBytes.byteLength);
-
-      result = JSON.parse(resultJson);
-      if (result.success) binaryTable = fetchBinaryTable(wasm);
+      loaded = buildCacheSnapshot(result);
     } catch (e) {
       // The loading instance is dropped; the current one keeps serving.
-      return { success: false, error: `update_state failed: ${errorMessage(e)}`, changedFlags: [] };
+      return { success: false, error: `load_flags failed: ${errorMessage(e)}`, changedFlags: [] };
     }
 
-    // Cached results report the same reasons as evaluations.
-    for (const pre of Object.values(result.preEvaluated ?? {})) {
-      pre.reason = publicReason(pre.reason);
-    }
+    const changedFlags = diffHashes(this.loaded ? this.cache.hashes : undefined, loaded.cache.hashes);
+    // The loader never evaluated: its context buffer is the one of the
+    // snapshot it was spawned from.
+    const snapshot = takeSnapshot(wasm.memory, validator.contextPtr, validator.contextSize);
+    // Swap the generation: instance, snapshot and cache together.
+    this.attach(wasm, snapshot);
+    this.cache = loaded.cache;
+    this.binaryTable = loaded.binaryTable;
+    this.loaded = true;
+    return { success: true, error: null, changedFlags };
+  }
 
-    // A rejected configuration drops the loading instance: the current
-    // instance and host-side cache keep serving.
-    if (result.success && binaryTable) {
-      const cache = buildCacheSnapshot(result);
-      // The loader never evaluated: its context buffer is the one of the
-      // snapshot it was spawned from.
-      const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
-      // Swap the generation: instance, snapshot and cache together.
-      this.attach(wasm, snapshot);
-      this.cache = cache;
-      this.binaryTable = binaryTable;
-      this.loaded = true;
-    }
-
-    return {
-      success: result.success,
-      error: result.error ?? null,
-      changedFlags: result.success ? [...(result.changedFlags ?? [])] : [],
-    };
+  /**
+   * The snapshot every update loads in: an instance at setup that has loaded an
+   * empty configuration, so the flag schema is compiled in it and no update
+   * compiles it again, while no configuration is in it. Made on the first
+   * update, from the current snapshot, which is the setup one until then.
+   */
+  private validatorSnapshot(): MemorySnapshot {
+    if (this.validator) return this.validator;
+    const wasm = spawn(this.module, this.snapshot);
+    const warmUp = loadFlags(wasm, new TextEncoder().encode('{"flags":{}}'));
+    if (!warmUp.success) throw new Error(`loading an empty configuration failed: ${warmUp.error}`);
+    this.validator = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
+    return this.validator;
   }
 
   /**
@@ -387,7 +387,7 @@ export class FlagEvaluator {
         value: null,
         reason: "ERROR",
         errorCode: "FLAG_NOT_FOUND",
-        errorMessage: "Flag state not initialized. Call update_state first.",
+        errorMessage: "Flag state not initialized. Load a flag configuration first.",
       };
     }
     const result: EvaluationResult = {
@@ -625,12 +625,56 @@ function buildSnapshotBatch(cache: CacheSnapshot): SnapshotBatch {
   return { static: staticKeys, keys: entries.map((e) => e[0]), indices: entries.map((e) => e[1]), ids };
 }
 
-/** The variant table of an instance's current state, from the `variant_table` export. */
-function fetchBinaryTable(wasm: WasmExports): BinaryFlag[] {
-  const [ptr, len] = unpackPtrLen(wasm.variant_table());
-  const json = readString(wasm.memory, ptr, len);
-  wasm.dealloc(ptr, len);
-  return buildBinaryTable(JSON.parse(json) as VariantTableEntry[]);
+/** Call `load_flags` on an instance with a configuration; the parsed response. */
+function loadFlags(wasm: WasmExports, configBytes: Uint8Array): LoadFlagsResponse {
+  const configPtr = wasm.alloc(configBytes.byteLength);
+  if (configPtr === 0) {
+    throw new Error("Failed to allocate WASM memory for config");
+  }
+  new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
+  const packed = wasm.load_flags(configPtr, configBytes.byteLength);
+  const [resultPtr, resultLen] = unpackPtrLen(packed);
+  // Read the result before freeing it.
+  const resultJson = readString(wasm.memory, resultPtr, resultLen);
+  wasm.dealloc(resultPtr, resultLen);
+  wasm.dealloc(configPtr, configBytes.byteLength);
+  return JSON.parse(resultJson) as LoadFlagsResponse;
+}
+
+/**
+ * The flags added, removed, or with a different definition hash from `old` to
+ * `hashes`, sorted by Unicode code point (the byte order of their UTF-8 keys,
+ * as every wrapper sorts them); every flag when there is no old configuration.
+ */
+function diffHashes(old: Map<string, string> | undefined, hashes: Map<string, string>): string[] {
+  const changed: string[] = [];
+  for (const [key, hash] of hashes) {
+    if (old?.get(key) !== hash) changed.push(key);
+  }
+  if (old) {
+    for (const key of old.keys()) {
+      if (!hashes.has(key)) changed.push(key);
+    }
+  }
+  return changed.sort(compareCodePoints);
+}
+
+/**
+ * Order strings by Unicode code point, which is the byte order of their UTF-8
+ * encoding. The default sort orders by UTF-16 code unit, which differs for keys
+ * that mix characters U+E000 to U+FFFF with characters above U+FFFF.
+ */
+export function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const ca = a.codePointAt(i)!;
+    const cb = b.codePointAt(j)!;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
+    j += cb > 0xffff ? 2 : 1;
+  }
+  return (a.length - i) - (b.length - j);
 }
 
 function invalidContext(message: string): EvaluationResult {
@@ -676,33 +720,39 @@ function copyMetadata(md: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/** Build a CacheSnapshot from the WASM update_state response. */
-function buildCacheSnapshot(result: UpdateStateResponse): CacheSnapshot {
+/**
+ * Build a CacheSnapshot and the variant table from a successful load_flags
+ * response: a flag's index is its position in `flags`.
+ */
+function buildCacheSnapshot(result: LoadFlagsResponse): { cache: CacheSnapshot; binaryTable: BinaryFlag[] } {
+  const flags = result.flags ?? [];
   const preEvaluated = new Map<string, EvaluationResult>();
-  if (result.preEvaluated) {
-    for (const [key, val] of Object.entries(result.preEvaluated)) {
-      preEvaluated.set(key, cloneJson(val) as EvaluationResult);
-    }
-  }
-
   const requiredContextKeys = new Map<string, Set<string>>();
-  if (result.requiredContextKeys) {
-    for (const [key, keys] of Object.entries(result.requiredContextKeys)) {
-      requiredContextKeys.set(key, new Set(keys));
-    }
-  }
-
   const flagIndices = new Map<string, number>();
-  if (result.flagIndices) {
-    for (const [key, idx] of Object.entries(result.flagIndices)) {
-      flagIndices.set(key, idx);
+  const hashes = new Map<string, string>();
+  flags.forEach((flag, index) => {
+    if (hashes.has(flag.key)) throw new Error(`load_flags returned flag ${flag.key} twice`);
+    hashes.set(flag.key, flag.hash);
+    flagIndices.set(flag.key, index);
+    // The entries come from a fresh JSON.parse and are not shared with
+    // anything else, so they are kept as they are (no copy).
+    if (flag.preEvaluated) {
+      // Cached results report the same reasons as evaluations.
+      const pre = flag.preEvaluated;
+      pre.reason = publicReason(pre.reason);
+      preEvaluated.set(flag.key, pre);
     }
-  }
+    if (flag.requiredContextKeys) requiredContextKeys.set(flag.key, new Set(flag.requiredContextKeys));
+  });
+  const binaryTable = buildBinaryTable(flags);
 
   // The flag-set metadata without `$` keys; FLAG_NOT_FOUND carries it too
   // (absent when empty).
   const visible = Object.entries(result.flagSetMetadata ?? {}).filter(([key]) => !key.startsWith("$"));
   const flagSetMetadata = Object.fromEntries(visible);
   const notFoundMetadata = visible.length > 0 ? flagSetMetadata : undefined;
-  return { preEvaluated, requiredContextKeys, flagIndices, flagSetMetadata, notFoundMetadata };
+  return {
+    cache: { preEvaluated, requiredContextKeys, flagIndices, hashes, flagSetMetadata, notFoundMetadata },
+    binaryTable,
+  };
 }

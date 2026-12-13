@@ -209,7 +209,7 @@ func TestUnknownFlagKeyBeforeConfiguration(t *testing.T) {
 				var res *EvaluationResult
 				withoutPool(t, e, func() { res = e.EvaluateFlag(key, nil) })
 				if res.ErrorCode != ErrorFlagNotFound || res.Reason != ReasonError ||
-					res.ErrorMessage != "Flag state not initialized. Call update_state first." {
+					res.ErrorMessage != "Flag state not initialized. Load a flag configuration first." {
 					t.Errorf("key %.20q: got %+v, want an error result", key, res)
 				}
 			}

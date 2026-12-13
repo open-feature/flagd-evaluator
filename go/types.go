@@ -3,6 +3,7 @@ package evaluator
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"time"
@@ -82,9 +83,11 @@ type UpdateStateResult struct {
 	ChangedFlags []string `json:"changedFlags"`
 }
 
-// updateResponse is the module's update_state output: the public result plus
-// the data the host builds its caches from (pre-evaluated results, context
-// keys per flag, flag indices, flag-set metadata). It never leaves the package.
+// updateResponse is what the host builds a generation's caches from: the
+// public result plus pre-evaluated results, context keys per flag, flag
+// indices and flag-set metadata. prepare_flags returns it (compile cache);
+// load_flags' output is turned into it (loadResponse.caches). It never
+// leaves the package.
 type updateResponse struct {
 	Success             bool                           `json:"success"`
 	Error               string                         `json:"error,omitempty"`
@@ -93,6 +96,65 @@ type updateResponse struct {
 	RequiredContextKeys map[string][]string            `json:"requiredContextKeys,omitempty"`
 	FlagIndices         map[string]uint32              `json:"flagIndices,omitempty"`
 	FlagSetMetadata     map[string]interface{}         `json:"flagSetMetadata,omitempty"`
+}
+
+// loadResponse is the module's load_flags output: per flag, in flag index
+// order, what the host keeps of it.
+type loadResponse struct {
+	Success         bool                   `json:"success"`
+	Error           string                 `json:"error,omitempty"`
+	Flags           []loadedFlag           `json:"flags"`
+	FlagSetMetadata map[string]interface{} `json:"flagSetMetadata,omitempty"`
+}
+
+// loadedFlag is a flag of load_flags' output: its definition hash, variant
+// table entry, pre-evaluated result (static and disabled flags) and the
+// context keys its rule reads (absent: the whole context).
+type loadedFlag struct {
+	Key                 string                 `json:"key"`
+	Hash                string                 `json:"hash"`
+	Variants            [][]json.RawMessage    `json:"variants"`
+	FlagMetadata        map[string]interface{} `json:"flagMetadata"`
+	PreEvaluated        *preEvaluatedResult    `json:"preEvaluated"`
+	RequiredContextKeys []string               `json:"requiredContextKeys"`
+}
+
+// caches splits a successful load_flags output into the update response the
+// snapshot is built from (without changedFlags), the variant table by flag
+// index and the definition hashes by key.
+func (r *loadResponse) caches() (*updateResponse, []*binaryFlag, map[string]string, error) {
+	n := len(r.Flags)
+	update := &updateResponse{
+		Success:         true,
+		PreEvaluated:    make(map[string]*preEvaluatedResult),
+		FlagIndices:     make(map[string]uint32, n),
+		FlagSetMetadata: r.FlagSetMetadata,
+	}
+	table := make([]*binaryFlag, n)
+	hashes := make(map[string]string, n)
+	for i := range r.Flags {
+		f := &r.Flags[i]
+		if _, dup := update.FlagIndices[f.Key]; dup {
+			return nil, nil, nil, fmt.Errorf("load_flags returned flag %q twice", f.Key)
+		}
+		update.FlagIndices[f.Key] = uint32(i)
+		hashes[f.Key] = f.Hash
+		if f.PreEvaluated != nil {
+			update.PreEvaluated[f.Key] = f.PreEvaluated
+		}
+		if f.RequiredContextKeys != nil {
+			if update.RequiredContextKeys == nil {
+				update.RequiredContextKeys = make(map[string][]string)
+			}
+			update.RequiredContextKeys[f.Key] = f.RequiredContextKeys
+		}
+		bin, err := binaryFlagFromPairs(f.Variants, f.FlagMetadata)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("flag %q: %w", f.Key, err)
+		}
+		table[i] = bin
+	}
+	return update, table, hashes, nil
 }
 
 // public returns the caller's result: changed flags as a new, non-nil slice.

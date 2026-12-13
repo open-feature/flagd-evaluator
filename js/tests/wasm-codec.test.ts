@@ -7,8 +7,8 @@ import type { EvaluationResult } from "../src/evaluator.js";
 import { serializeContext, serializeFilteredContext } from "../src/context.js";
 import { instantiate, setValidationMode, unpackPtrLen } from "../src/wasm-runtime.js";
 import { compileWasm } from "../src/node-wasm.js";
-import { buildBinaryTable, decodeBinaryResult } from "../src/binary-result.js";
-import type { VariantTableEntry } from "../src/binary-result.js";
+import { decodeBinaryResult } from "../src/binary-result.js";
+import type { BinaryFlag } from "../src/binary-result.js";
 import type { WasmExports } from "../src/wasm-runtime.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -60,18 +60,19 @@ interface Internals {
     flagSetMetadata: Record<string, unknown>;
   };
   contextBuf: { ptr: number };
+  binaryTable: BinaryFlag[];
 }
 
 /**
  * A reference evaluation the plain way: TextEncoder.encode + set, the whole
- * context (never filtered), slice() + decode, and a variant table read anew.
+ * context (never filtered), slice() + decode, and the evaluator's variant table.
  */
 function legacyEvaluate(
   evaluator: FlagEvaluator,
   flagKey: string,
   context?: Record<string, unknown>,
 ): EvaluationResult {
-  const { wasm, cache, contextBuf } = evaluator as unknown as Internals;
+  const { wasm, cache, contextBuf, binaryTable } = evaluator as unknown as Internals;
   const flagIndex = cache.flagIndices.get(flagKey);
   if (flagIndex === undefined) {
     return {
@@ -95,12 +96,7 @@ function legacyEvaluate(
     BigInt(Math.floor(Date.now() / 1000)),
   );
 
-  const packed = wasm.variant_table();
-  const tableJson = read(packed);
-  const [ptr, len] = unpackPtrLen(packed);
-  wasm.dealloc(ptr, len);
-  const table = buildBinaryTable(JSON.parse(tableJson) as VariantTableEntry[]);
-  const result = decodeBinaryResult(code, table[flagIndex], () =>
+  const result = decodeBinaryResult(code, binaryTable[flagIndex], () =>
     read(wasm.binary_result_message()),
   );
   if (!result) throw new Error(`code ${code} does not fit the variant table`);

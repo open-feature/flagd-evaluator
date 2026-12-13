@@ -88,7 +88,7 @@ class EvaluatorPoolTest {
             byte[] config = CONFIG_A.getBytes(StandardCharsets.UTF_8);
             long ptr = instance.export("alloc").apply(config.length)[0];
             instance.memory().write((int) ptr, config);
-            instance.export("update_state").apply(ptr, config.length);
+            instance.export("load_flags").apply(ptr, config.length);
             assertThat(instance.global(0).getValue()).isEqualTo(initial);
             instance.export("evaluate_by_index_bin").apply(0, 0, 0, 0);
             assertThat(instance.global(0).getValue()).isEqualTo(initial);

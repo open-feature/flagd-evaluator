@@ -492,9 +492,10 @@ func TestPreparedSame(t *testing.T) {
 }
 
 // A small configuration is prepared on a pool instance (no loader); a large
-// one on a loader that then joins the pool, in stateful mode next to the
-// current configuration, which keeps serving from it.
-func TestPreparedLoaderAdopted(t *testing.T) {
+// one on a loader spawned from the validator image, which is retired, not
+// added to the pool (#309); in stateful mode the current configuration keeps
+// serving from the pool's instances.
+func TestPreparedLoaderRetired(t *testing.T) {
 	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(2), WithCompileCache(false))
 	if err != nil {
 		t.Fatal(err)
@@ -526,17 +527,20 @@ func TestPreparedLoaderAdopted(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("%d idle instances, want 1", len(first))
 	}
+	retired = e.retired.Load()
 	prepared, err := e.PrepareFlags(big)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.pool.len() != 2 {
-		t.Fatalf("loader not adopted: pool %d", e.pool.len())
+	if e.pool.len() != 1 || e.retired.Load() != retired+1 {
+		t.Fatalf("large configuration: pool %d, %d retired, want the loader retired (pool 1, 1 retired)",
+			e.pool.len(), e.retired.Load()-retired)
 	}
-	// With the first instance held, the evaluations run on the adopted one.
-	samePrepared(t, "cfgA on the adopted loader", e.EvaluateFlag("flag-3", ctx), want)
+	// With the first instance held, the evaluations run on a new instance of
+	// the current generation.
+	samePrepared(t, "cfgA on a new instance", e.EvaluateFlag("flag-3", ctx), want)
 	if r := e.EvaluatePrepared(prepared["flag-3"], map[string]interface{}{"email": "g2-3@example.com"}); r.Variant != "yes" {
-		t.Errorf("prepared on the adopted loader: %+v", r)
+		t.Errorf("prepared on a new instance: %+v", r)
 	}
 	for _, inst := range first {
 		e.pool.put(inst)

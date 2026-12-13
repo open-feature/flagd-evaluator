@@ -70,6 +70,41 @@ public class UpdateResultContractTests
         ev.GetFlagSetMetadata().Keys.Should().BeEquivalentTo("flagSet");
     }
 
+    // Keys include U+FFFD and U+1F600: UTF-16 order differs from code point order.
+    private const string ExactA = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"gone\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"a@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+    private const string ExactB = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"DISABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"new\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"b@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}";
+
+    /// <summary>
+    /// ChangedFlags exactly, in both modes: every flag on the first load, sorted by code point; a
+    /// rejected update changes nothing, so the reload is compared with the configuration that kept
+    /// serving (modified, added and removed flags, unchanged ones absent); the same configuration
+    /// again changes nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChangedFlagsAreExactAcrossARejectedUpdate(bool cache)
+    {
+        using var ev = New(cache);
+        ev.UpdateState(ExactA).ChangedFlags.Should()
+            .Equal("change", "gone", "keep", "rule", "same-rule", "\uFFFD", "\U0001F600");
+        var rejected = ev.UpdateState("{\"flags\":{\"keep\":");
+        rejected.Success.Should().BeFalse();
+        rejected.ChangedFlags.Should().BeEmpty();
+        ev.UpdateState(ExactB).ChangedFlags.Should().Equal("change", "gone", "new", "rule");
+        ev.UpdateState(ExactB).ChangedFlags.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void CodePointOrderIsUtf8ByteOrder()
+    {
+        string[] keys = ["\U0001F600", "\uFFFD", "a", "", "\uE000", "\U00010000"];
+        var byCodePoint = keys.ToList();
+        byCodePoint.Sort(LoadedConfig.CompareCodePoints);
+        var byUtf8 = keys.OrderBy(k => Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(k)), StringComparer.Ordinal).ToList();
+        byCodePoint.Should().Equal(byUtf8);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

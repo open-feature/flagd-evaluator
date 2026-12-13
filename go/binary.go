@@ -5,9 +5,8 @@ package evaluator
 // evaluate_by_index_bin, eval_cached_bin and eval_compile_bin return one
 // non-negative i32 instead of a JSON result: no result memory, no dealloc, no
 // JSON parse. The host rebuilds the result from the code and a per-flag
-// variant table: from the variant_table export after each successful
-// update_state (stateful mode), or from the flag's prepare_flags payload
-// (compile-cache mode).
+// variant table: from load_flags' output (stateful mode), or from the flag's
+// prepare_flags payload (compile-cache mode).
 
 import (
 	"context"
@@ -64,13 +63,6 @@ func (f *binaryFlag) setExactInts(raw []json.RawMessage) {
 	}
 }
 
-// variantTableEntry is one entry of the variant_table export's JSON array.
-type variantTableEntry struct {
-	Key          string                 `json:"key"`
-	Variants     [][]json.RawMessage    `json:"variants"`
-	FlagMetadata map[string]interface{} `json:"flagMetadata"`
-}
-
 // newBinaryFlag builds a table entry from [name, value] pairs in table order.
 func newBinaryFlag(names []string, values []interface{}, metadata map[string]interface{}) *binaryFlag {
 	f := &binaryFlag{names: names, values: values, copy: make([]bool, len(values))}
@@ -87,42 +79,28 @@ func newBinaryFlag(names []string, values []interface{}, metadata map[string]int
 	return f
 }
 
-// parseVariantTable parses the variant_table export's JSON array and checks
-// it against the flag indices of the same update_state. It returns an error
-// when the table does not fit them.
-func parseVariantTable(data []byte, flagIndices map[string]uint32) ([]*binaryFlag, error) {
-	var entries []variantTableEntry
-	if err := json.Unmarshal(data, &entries); err != nil {
-		return nil, fmt.Errorf("failed to parse variant table: %w", err)
-	}
-	if len(entries) != len(flagIndices) {
-		return nil, fmt.Errorf("variant table has %d entries, state has %d flags", len(entries), len(flagIndices))
-	}
-	table := make([]*binaryFlag, len(entries))
-	for key, idx := range flagIndices {
-		if int(idx) >= len(entries) || entries[idx].Key != key {
-			return nil, fmt.Errorf("variant table does not match flag index %d (%q)", idx, key)
+// binaryFlagFromPairs builds a flag's table entry from its load_flags
+// variants, [name, value] pairs sorted by name (the variant index), and
+// its metadata.
+func binaryFlagFromPairs(pairs [][]json.RawMessage, metadata map[string]interface{}) (*binaryFlag, error) {
+	names := make([]string, len(pairs))
+	values := make([]interface{}, len(pairs))
+	raw := make([]json.RawMessage, len(pairs))
+	for i, pair := range pairs {
+		if len(pair) != 2 {
+			return nil, fmt.Errorf("malformed variant")
 		}
-		e := entries[idx]
-		names := make([]string, len(e.Variants))
-		values := make([]interface{}, len(e.Variants))
-		raw := make([]json.RawMessage, len(e.Variants))
-		for i, pair := range e.Variants {
-			if len(pair) != 2 {
-				return nil, fmt.Errorf("variant table entry %q: malformed variant", key)
-			}
-			if err := json.Unmarshal(pair[0], &names[i]); err != nil {
-				return nil, fmt.Errorf("variant table entry %q: %w", key, err)
-			}
-			if err := json.Unmarshal(pair[1], &values[i]); err != nil {
-				return nil, fmt.Errorf("variant table entry %q: %w", key, err)
-			}
-			raw[i] = pair[1]
+		if err := json.Unmarshal(pair[0], &names[i]); err != nil {
+			return nil, err
 		}
-		table[idx] = newBinaryFlag(names, values, e.FlagMetadata)
-		table[idx].setExactInts(raw)
+		if err := json.Unmarshal(pair[1], &values[i]); err != nil {
+			return nil, err
+		}
+		raw[i] = pair[1]
 	}
-	return table, nil
+	f := newBinaryFlag(names, values, metadata)
+	f.setExactInts(raw)
+	return f, nil
 }
 
 // binaryFlagFromPayload builds a compile-cache flag's table entry from its
@@ -268,19 +246,4 @@ func readBinaryMessage(ctx context.Context, inst *wasmInstance) (string, bool) {
 		return "", false
 	}
 	return string(view), true
-}
-
-// fetchVariantTable reads the variant table of inst's current state.
-func fetchVariantTable(ctx context.Context, inst *wasmInstance, flagIndices map[string]uint32) ([]*binaryFlag, error) {
-	packed, err := inst.call(ctx, inst.variantTableFn)
-	if err != nil {
-		return nil, fmt.Errorf("variant_table call failed: %w", err)
-	}
-	ptr, n := unpackPtrLen(packed)
-	defer inst.call(ctx, inst.deallocFn, uint64(ptr), uint64(n))
-	view, ok := inst.module.Memory().Read(ptr, n)
-	if !ok {
-		return nil, fmt.Errorf("variant table read failed at ptr=%d len=%d", ptr, n)
-	}
-	return parseVariantTable(view, flagIndices)
 }

@@ -4,8 +4,8 @@ import java.math.BigInteger;
 import java.util.Map;
 
 /**
- * Result of the {@code prepare_flags} WASM export (compile-cache mode): the usual
- * {@code update_state} fields plus, per targeting flag, its content hash and payload
+ * Result of the {@code prepare_flags} WASM export (compile-cache mode): the
+ * {@link UpdateResponse} fields plus, per targeting flag, its content hash and payload
  * ({@code cacheFlags}), and a definition hash per flag ({@code hashes}) for host-side
  * {@code changedFlags}.
  */

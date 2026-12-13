@@ -78,22 +78,29 @@ depends only on `errorCode`.
 The module function `evaluate_targeting(targeting: dict, context: dict)` evaluates a JSON Logic
 rule with the flagd operators and returns `{"success", "result", "error"}`.
 
-`FlagEvaluator` answers static and disabled flags from the `preEvaluated` results of
+`FlagEvaluator` answers static and disabled flags from the pre-evaluated results of
 `update_state`, converts only a flag's `requiredContextKeys` from the context dict, and adds
 `$flagd` itself (no default `targetingKey`; see [Context](../ARCHITECTURE.md#wasm-exports) in
 ARCHITECTURE.md).
 
 `WasmFlagEvaluator(permissive=False)` takes the configuration as JSON or YAML text, evaluates through the
-binary exports (`evaluate_by_index_bin`, `variant_table`, `binary_result_message`, see
+binary exports (`evaluate_by_index_bin`, `binary_result_message`, with the variant table from
+`load_flags`; see
 [Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
 `close()` drops the instance, the snapshot and the host-side caches. It refuses a module that has imports or lacks an export.
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
-`update_state` loads and validates a configuration in a fresh instance spawned from the snapshot
-and swaps it in, with its snapshot and the host caches, only on success; evaluations go on with
-the serving instance while it loads. An evaluation that traps returns `ERROR`/`GENERAL` and the
+`update_state` loads and validates a configuration (`load_flags`) in a fresh instance spawned
+from the validator snapshot (an instance after setup that has loaded an empty configuration: the
+flag schema is compiled in it, no configuration is), so a generation's memory holds its own load
+only. It swaps the instance in, with its snapshot and the host caches, only on success;
+evaluations go on with the serving instance while it loads. `changedFlags` is computed on the host
+from each flag's 64-bit definition hash: the flags added, removed or changed since the
+configuration that was serving (every flag on the first load), sorted by Unicode code point (UTF-8
+byte order, the same in every wrapper). The hash is not collision-resistant; a collision would
+hide a change, which assumes trusted configuration sources. An evaluation that traps returns `ERROR`/`GENERAL` and the
 instance is replaced from the snapshot, as is an instance whose memory grows past twice the
 snapshot.
 

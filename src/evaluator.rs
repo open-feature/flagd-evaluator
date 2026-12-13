@@ -28,7 +28,7 @@ thread_local! {
 /// The error message of every evaluation before the first successful update
 /// (error code `FLAG_NOT_FOUND`), in the Rust API, the WASM exports and every
 /// wrapper alike.
-pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Call update_state first.";
+pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Load a flag configuration first.";
 /// Runs `f` with this thread's evaluation arena, freshly reset.
 fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
     ARENA.with(|cell| match cell.try_borrow_mut() {
@@ -261,105 +261,145 @@ impl BinaryPlan {
     }
 }
 
-/// The response of a successful load, serialized straight from the loaded
-/// state ([`FlagEvaluator::load_json_or_yaml`]): the same JSON as the
-/// [`UpdateStateResponse`] that [`FlagEvaluator::update_state`] returns, but
-/// the pre-evaluated results are evaluated one at a time while they are
-/// written, and the indices, required keys and flag-set metadata are written
-/// from the state instead of copies of it (#309).
-pub(crate) struct LoadedResponse<'a> {
-    evaluator: &'a FlagEvaluator,
-    changed_flags: Vec<String>,
-}
+/// A flag's variants as `[name, value]` pairs in `names` order (sorted: the
+/// variant index of a binary result).
+struct VariantPairs<'a>(&'a [String], &'a HashMap<String, JsonValue>);
 
-impl serde::Serialize for LoadedResponse<'_> {
+impl serde::Serialize for VariantPairs<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-
-        /// Writes `items` as a JSON object, each entry made as it is written.
-        struct Entries<F>(F);
-        impl<F, I, K, V> serde::Serialize for Entries<F>
-        where
-            F: Fn() -> I,
-            I: Iterator<Item = (K, V)>,
-            K: serde::Serialize,
-            V: serde::Serialize,
-        {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let mut map = serializer.serialize_map(None)?;
-                for (key, value) in (self.0)() {
-                    map.serialize_entry(&key, &value)?;
-                }
-                map.end()
-            }
-        }
-
-        let ev = self.evaluator;
-        let (no_flags, no_metadata) = (HashMap::new(), HashMap::new());
-        let (flags, flag_set_metadata) = match &ev.state {
-            Some(state) => (&state.flags, &state.flag_set_metadata),
-            None => (&no_flags, &no_metadata),
-        };
-        // UpdateStateResponse's fields, in its order (`error` is absent).
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("success", &true)?;
-        map.serialize_entry("changedFlags", &self.changed_flags)?;
-        if flags.values().any(FlagEvaluator::is_pre_evaluated) {
-            let entries = Entries(|| {
-                flags.iter().filter_map(|(key, flag)| {
-                    ev.pre_evaluated(key, flag, flag_set_metadata)
-                        .map(|result| (key, result))
-                })
-            });
-            map.serialize_entry("preEvaluated", &entries)?;
-        }
-        if !ev.required_context_keys.is_empty() {
-            map.serialize_entry("requiredContextKeys", &ev.required_context_keys)?;
-        }
-        if !ev.flag_index_map.is_empty() {
-            let entries = Entries(|| {
-                ev.flag_index_map
-                    .iter()
-                    .enumerate()
-                    .map(|(index, key)| (key, index as u32))
-            });
-            map.serialize_entry("flagIndices", &entries)?;
-        }
-        if !flag_set_metadata.is_empty() {
-            map.serialize_entry("flagSetMetadata", flag_set_metadata)?;
-        }
-        map.end()
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|name| (name.as_str(), self.1.get(name).unwrap_or(&JsonValue::Null))),
+        )
     }
 }
 
-/// A [`VariantTableEntry`] as the WASM export writes it, borrowed from the
-/// state: the variants are written in `names` order and the metadata merged
-/// as it is written, so no entry is copied (#309).
-struct VariantTableJsonEntry<'a> {
-    key: &'a str,
-    names: &'a [String],
-    variants: &'a HashMap<String, JsonValue>,
-    metadata: MergedMetadata<'a>,
+/// The WASM load ([`FlagEvaluator::load_lean`], #309). Each flag, as it is
+/// parsed, gets its binary plan and its entry in the response, and is
+/// dropped: the instance keeps the plans, the host the rest. The response is
+///
+/// ```json
+/// {"success": true,
+///  "flags": [{"key", "hash", "variants": [[name, value]], "flagMetadata"?,
+///             "preEvaluated"?, "requiredContextKeys"?}],
+///  "flagSetMetadata"?: {}}
+/// ```
+///
+/// with the flags in index order (sorted keys). Per flag: `hash` is
+/// [`flag_hash`](crate::compile_cache::flag_hash) in hex, as `prepare_flags`
+/// reports it (the host diffs it for `changedFlags`); `variants` and
+/// `flagMetadata` are its variant table entry; `preEvaluated` is the result
+/// of a static or disabled flag; `requiredContextKeys` the sorted context
+/// keys its rule reads, absent when it reads the whole context.
+struct LeanLoad<'a> {
+    evaluator: &'a FlagEvaluator,
+    config_len: usize,
+    out: Vec<u8>,
+    plans: Vec<BinaryPlan>,
+    error: Option<serde_json::Error>,
 }
 
-impl serde::Serialize for VariantTableJsonEntry<'_> {
+impl LeanLoad<'_> {
+    /// Ends the response: the flags array and the flag-set metadata. The
+    /// buffer is then exactly the text, as `dealloc(ptr, len)` frees it.
+    fn finish(
+        out: &mut Vec<u8>,
+        flag_set_metadata: &HashMap<String, JsonValue>,
+    ) -> Result<(), serde_json::Error> {
+        out.push(b']');
+        if !flag_set_metadata.is_empty() {
+            out.extend_from_slice(br#","flagSetMetadata":"#);
+            serde_json::to_writer(&mut *out, flag_set_metadata)?;
+        }
+        out.push(b'}');
+        out.shrink_to_fit();
+        Ok(())
+    }
+}
+
+impl crate::model::FlagSink for LeanLoad<'_> {
+    fn start(&mut self, flags: usize) {
+        self.out = Vec::new();
+        self.plans = Vec::new();
+        self.error = None;
+        // Reserved before any flag is parsed, so the response sits below the
+        // plans instead of being moved up past them as it grows. The entries
+        // hold the variants and metadata of the configuration, which take
+        // less than its text, plus a hash and keys per flag.
+        let _ = self.out.try_reserve_exact(self.config_len + flags * 64);
+        self.plans.reserve_exact(flags);
+        self.out.extend_from_slice(br#"{"success":true,"flags":["#);
+    }
+
+    fn flag(
+        &mut self,
+        key: &str,
+        flag: FeatureFlag,
+        flag_set_metadata: &HashMap<String, JsonValue>,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        let plan = BinaryPlan::new(self.evaluator.logic.engine(), &flag, key);
+        if !self.plans.is_empty() {
+            self.out.push(b',');
+        }
+        let entry = LeanEntry {
+            evaluator: self.evaluator,
+            key,
+            flag: &flag,
+            names: &plan.variant_names,
+            flag_set_metadata,
+        };
+        if let Err(e) = serde_json::to_writer(&mut self.out, &entry) {
+            self.error = Some(e);
+        }
+        self.plans.push(plan);
+    }
+}
+
+/// A flag's entry in the [`LeanLoad`] response.
+struct LeanEntry<'a> {
+    evaluator: &'a FlagEvaluator,
+    key: &'a str,
+    flag: &'a FeatureFlag,
+    names: &'a [String],
+    flag_set_metadata: &'a HashMap<String, JsonValue>,
+}
+
+impl serde::Serialize for LeanEntry<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        struct Pairs<'a>(&'a [String], &'a HashMap<String, JsonValue>);
-        impl serde::Serialize for Pairs<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(
-                    self.0
-                        .iter()
-                        .map(|name| (name.as_str(), self.1.get(name).unwrap_or(&JsonValue::Null))),
-                )
-            }
-        }
+        let flag = self.flag;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("key", self.key)?;
-        map.serialize_entry("variants", &Pairs(self.names, self.variants))?;
-        if !self.metadata.is_empty() {
-            map.serialize_entry("flagMetadata", &self.metadata)?;
+        map.serialize_entry(
+            "hash",
+            &format!("{:016x}", crate::compile_cache::flag_hash(flag)),
+        )?;
+        map.serialize_entry("variants", &VariantPairs(self.names, &flag.variants))?;
+        let metadata = MergedMetadata {
+            flag_set: self.flag_set_metadata,
+            flag: &flag.metadata,
+        };
+        if !metadata.is_empty() {
+            map.serialize_entry("flagMetadata", &metadata)?;
+        }
+        if let Some(result) = self
+            .evaluator
+            .pre_evaluated(self.key, flag, self.flag_set_metadata)
+        {
+            map.serialize_entry("preEvaluated", &result)?;
+        }
+        if let Some(keys) = flag
+            .compiled_targeting
+            .as_deref()
+            .and_then(extract_required_context_keys)
+        {
+            let mut keys: Vec<String> = keys.into_iter().collect();
+            keys.sort();
+            map.serialize_entry("requiredContextKeys", &keys)?;
         }
         map.end()
     }
@@ -494,6 +534,9 @@ pub struct FlagEvaluator {
     /// Binary result plan per flag index (sorted variant names and the
     /// outcomes that don't depend on the context).
     binary_plans: Vec<BinaryPlan>,
+    /// A configuration is loaded: by [`update_state`](Self::update_state)
+    /// (with the state above) or by the WASM load (binary plans only).
+    loaded: bool,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -522,6 +565,7 @@ impl FlagEvaluator {
             flag_index_map: Vec::new(),
             required_context_keys: HashMap::new(),
             binary_plans: Vec::new(),
+            loaded: false,
         }
     }
 
@@ -557,34 +601,7 @@ impl FlagEvaluator {
     /// flags, or the rejected update (the loaded state keeps serving).
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
     fn load(&mut self, json_config: &str) -> Result<Vec<String>, UpdateStateResponse> {
-        // Reject oversized and too deeply nested configurations before parsing;
-        // the state that is loaded keeps serving.
-        check_config_size("Config", json_config.len())
-            .and_then(|()| check_json_depth(json_config))
-            .map_err(UpdateStateResponse::rejected)?;
-        crate::alloc_stats::phase("checks");
-
-        // Validate the configuration
-        let validation_result = validate_flags_config(json_config);
-        crate::alloc_stats::phase("validate");
-
-        match self.validation_mode {
-            ValidationMode::Strict => {
-                if let Err(validation_error) = validation_result {
-                    return Err(UpdateStateResponse::rejected(
-                        validation_error.to_json_string(),
-                    ));
-                }
-            }
-            ValidationMode::Permissive => {
-                if let Err(validation_error) = validation_result {
-                    eprintln!(
-                        "Warning: Configuration has validation errors: {}",
-                        validation_error.to_json_string()
-                    );
-                }
-            }
-        }
+        self.admit(json_config)?;
 
         // Parse the configuration
         let new_parsing_result =
@@ -620,8 +637,103 @@ impl FlagEvaluator {
 
         // Store the new state
         self.state = Some(new_parsing_result);
+        self.loaded = true;
         crate::alloc_stats::phase("store");
         Ok(changed_flags)
+    }
+
+    /// The WASM load (`load_flags`, #309): validates and parses `json_config`
+    /// as [`update_state`](Self::update_state) does, keeping only the binary
+    /// plans, and returns the response JSON written flag by flag as each flag
+    /// is parsed (see [`LeanLoad`]). The flags themselves are not kept, so
+    /// the native evaluation API answers no flag after it; the binary
+    /// evaluations do. On a rejection the loaded configuration keeps serving.
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    pub(crate) fn load_lean(&mut self, json_config: &str) -> Result<Vec<u8>, UpdateStateResponse> {
+        self.admit(json_config)?;
+        let mut sink = LeanLoad {
+            evaluator: self,
+            config_len: json_config.len(),
+            out: Vec::new(),
+            plans: Vec::new(),
+            error: None,
+        };
+        let flag_set_metadata = ParsingResult::visit_flags(json_config, &mut sink)
+            .map_err(UpdateStateResponse::rejected)?;
+        crate::alloc_stats::phase("flags");
+        let LeanLoad {
+            mut out,
+            plans,
+            error,
+            ..
+        } = sink;
+        let finished = match error {
+            Some(e) => Err(e),
+            None => LeanLoad::finish(&mut out, &flag_set_metadata),
+        };
+        if let Err(e) = finished {
+            return Err(UpdateStateResponse::rejected(format!(
+                "Failed to serialize response: {}",
+                e
+            )));
+        }
+        drop(flag_set_metadata);
+        self.clear_state();
+        self.binary_plans = plans;
+        self.loaded = true;
+        crate::alloc_stats::phase("store");
+        Ok(out)
+    }
+
+    /// [`load_lean`](Self::load_lean) for JSON or YAML, as
+    /// [`update_state_json_or_yaml`](Self::update_state_json_or_yaml).
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    pub(crate) fn load_lean_json_or_yaml(
+        &mut self,
+        config: &str,
+    ) -> Result<Vec<u8>, UpdateStateResponse> {
+        if crate::yaml::is_json(config) {
+            self.load_lean(config)
+        } else {
+            check_config_size("Config", config.len()).map_err(UpdateStateResponse::rejected)?;
+            let json = crate::yaml::yaml_to_json(config).map_err(UpdateStateResponse::rejected)?;
+            self.load_lean(&json)
+        }
+    }
+
+    /// The checks before a configuration is parsed: size, depth, and the
+    /// schema (which rejects only in strict mode).
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    fn admit(&self, json_config: &str) -> Result<(), UpdateStateResponse> {
+        // Reject oversized and too deeply nested configurations before parsing;
+        // the state that is loaded keeps serving.
+        check_config_size("Config", json_config.len())
+            .and_then(|()| check_json_depth(json_config))
+            .map_err(UpdateStateResponse::rejected)?;
+        crate::alloc_stats::phase("checks");
+
+        // Validate the configuration
+        let validation_result = validate_flags_config(json_config);
+        crate::alloc_stats::phase("validate");
+
+        match self.validation_mode {
+            ValidationMode::Strict => {
+                if let Err(validation_error) = validation_result {
+                    return Err(UpdateStateResponse::rejected(
+                        validation_error.to_json_string(),
+                    ));
+                }
+            }
+            ValidationMode::Permissive => {
+                if let Err(validation_error) = validation_result {
+                    eprintln!(
+                        "Warning: Configuration has validation errors: {}",
+                        validation_error.to_json_string()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The response of a successful [`load`](Self::load), built from the
@@ -653,29 +765,6 @@ impl FlagEvaluator {
             flag_set_metadata: (!state.flag_set_metadata.is_empty())
                 .then(|| state.flag_set_metadata.clone()),
         }
-    }
-
-    /// [`update_state_json_or_yaml`](Self::update_state_json_or_yaml) for the
-    /// WASM export: on success, a [`LoadedResponse`] that serializes as the
-    /// same JSON straight from the loaded state, without the response's
-    /// copies of it (#309).
-    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
-    pub(crate) fn load_json_or_yaml(
-        &mut self,
-        config: &str,
-    ) -> Result<LoadedResponse<'_>, UpdateStateResponse> {
-        let changed_flags = if crate::yaml::is_json(config) {
-            self.load(config)?
-        } else {
-            // As update_state_from_yaml: the limit applies to the payload given.
-            check_config_size("Config", config.len()).map_err(UpdateStateResponse::rejected)?;
-            let json = crate::yaml::yaml_to_json(config).map_err(UpdateStateResponse::rejected)?;
-            self.load(&json)?
-        };
-        Ok(LoadedResponse {
-            evaluator: self,
-            changed_flags,
-        })
     }
 
     /// Load flag configuration from a YAML string.
@@ -740,6 +829,13 @@ impl FlagEvaluator {
         self.flag_index_map = Vec::new();
         self.required_context_keys = HashMap::new();
         self.binary_plans = Vec::new();
+        self.loaded = false;
+    }
+
+    /// True when a configuration is loaded (the binary evaluations answer
+    /// from it).
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     // =========================================================================
@@ -1925,34 +2021,6 @@ impl FlagEvaluator {
         self.variant_table_entries().collect()
     }
 
-    /// The variant table as JSON, each entry made as it is written (the
-    /// WASM export: no table of every entry at once, #309).
-    pub(crate) fn variant_table_json(&self) -> impl serde::Serialize + '_ {
-        struct Table<'a>(&'a FlagEvaluator);
-        impl serde::Serialize for Table<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let Some(state) = self.0.state.as_ref() else {
-                    return serializer.collect_seq(std::iter::empty::<()>());
-                };
-                serializer.collect_seq(self.0.flag_index_map.iter().zip(&self.0.binary_plans).map(
-                    |(key, plan)| {
-                        let flag = &state.flags[key];
-                        VariantTableJsonEntry {
-                            key,
-                            names: &plan.variant_names,
-                            variants: &flag.variants,
-                            metadata: MergedMetadata {
-                                flag_set: &state.flag_set_metadata,
-                                flag: &flag.metadata,
-                            },
-                        }
-                    },
-                ))
-            }
-        }
-        Table(self)
-    }
-
     /// The entries of [`Self::variant_table`], in flag index order.
     fn variant_table_entries(&self) -> impl Iterator<Item = VariantTableEntry<'_>> {
         let state = self.state.as_ref();
@@ -2300,8 +2368,13 @@ mod tests {
         assert!(differs, "both flags bucketed every key alike");
     }
 
+    /// The WASM load writes what `update_state` and `variant_table` give the
+    /// host, per flag, with the definition hash `prepare_flags` reports; and
+    /// its plans answer as the full state's. Every testbed configuration,
+    /// loaded after the previous one, YAML, the array form, and rejections,
+    /// in both modes (#309).
     #[test]
-    fn loaded_response_is_the_update_state_response() {
+    fn the_lean_load_is_the_update_state_response() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testbed/flags");
         let mut paths: Vec<_> = std::fs::read_dir(dir)
             .expect("testbed/flags is missing: run `git submodule update --init testbed`")
@@ -2316,30 +2389,118 @@ mod tests {
         configs.extend([
             "flags:\n  y:\n    state: ENABLED\n    defaultVariant: on\n    variants:\n      on: true\n".to_string(),
             r#"{"flags":{"bad":{"state":"BOGUS","variants":{"on":true}}}}"#.to_string(),
+            // Array form: the document-based parser, flags sorted by key.
+            r#"{"flags":[{"key":"z","state":"ENABLED","defaultVariant":"a","variants":{"a":1}},{"key":"m","state":"DISABLED","defaultVariant":"a","variants":{"a":2}}],"metadata":{"$id":"x","team":"t"}}"#.to_string(),
             "not: [valid".to_string(),
             "{".to_string(),
             r#"{"flags":{}}"#.to_string(),
+            // A duplicate field in the second flag: the streaming parser
+            // fails after it has visited the first, and the document parser
+            // (which keeps the last value) starts the load again.
+            r#"{"flags":{"a":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}},"b":{"state":"ENABLED","state":"DISABLED","defaultVariant":"on","variants":{"on":true}}}}"#.to_string(),
+            // A resolved and an unresolved $ref, and flag-set metadata.
+            r#"{"$evaluators":{"gold":{"==":[{"var":"tier"},"gold"]}},"metadata":{"team":"t"},"flags":{"r":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"gold"},"on","off"]}},"u":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"missing"},"on","off"]}}}}"#.to_string(),
             configs[0].clone(),
         ]);
+        let contexts = [
+            "",
+            r#"{"targetingKey":"user-1","email":"a@example.com","tier":"gold","version":"1.2.3"}"#,
+            r#"{"targetingKey":"user-2","color":"yellow","age":30}"#,
+        ];
         for mode in [ValidationMode::Strict, ValidationMode::Permissive] {
-            let mut expected_ev = FlagEvaluator::new(mode);
-            let mut actual_ev = FlagEvaluator::new(mode);
+            let mut full = FlagEvaluator::new(mode);
+            let mut lean = FlagEvaluator::new(mode);
             for config in &configs {
-                let expected =
-                    serde_json::to_value(expected_ev.update_state_json_or_yaml(config)).unwrap();
-                let actual = match actual_ev.load_json_or_yaml(config) {
-                    Ok(response) => serde_json::to_value(&response),
-                    Err(rejected) => serde_json::to_value(&rejected),
-                }
-                .unwrap();
+                let update = full.update_state_json_or_yaml(config);
+                let actual: serde_json::Value = match lean.load_lean_json_or_yaml(config) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                    Err(rejected) => serde_json::to_value(&rejected).unwrap(),
+                };
+                let expected = if update.success {
+                    lean_response(&full, &update)
+                } else {
+                    serde_json::to_value(&update).unwrap()
+                };
                 assert_eq!(actual, expected, "{mode:?}: {config}");
+                assert_eq!(lean.is_loaded(), full.is_loaded());
+
+                // The hashes are the ones prepare_flags reports, which the
+                // hosts compare across modes.
+                let prepared = crate::compile_cache::prepare_flags(config, mode);
                 assert_eq!(
-                    serde_json::to_value(actual_ev.variant_table_json()).unwrap(),
-                    serde_json::to_value(expected_ev.variant_table()).unwrap(),
-                    "variant table, {mode:?}: {config}"
+                    prepared.update.success, update.success,
+                    "{mode:?}: {config}"
                 );
+                if update.success {
+                    let hashes: HashMap<String, String> = actual["flags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|flag| {
+                            let field = |name: &str| flag[name].as_str().unwrap().to_string();
+                            (field("key"), field("hash"))
+                        })
+                        .collect();
+                    assert_eq!(Some(hashes), prepared.hashes, "{mode:?}: {config}");
+                }
+
+                // The plans answer as the full state's do, also after a
+                // rejection (the previous configuration keeps serving).
+                let (mut a, mut b) = (String::new(), String::new());
+                for index in 0..=full.binary_plans.len() as u32 {
+                    for context in contexts {
+                        a.clear();
+                        b.clear();
+                        assert_eq!(
+                            lean.evaluate_by_index_into(index, context, 1_700_000_000, &mut a),
+                            full.evaluate_by_index_into(index, context, 1_700_000_000, &mut b),
+                            "{mode:?}: index {index}, {context}: {config}"
+                        );
+                        assert_eq!(a, b);
+                    }
+                }
             }
         }
+    }
+
+    /// The `load_flags` response of `full`'s configuration, made from its
+    /// `update_state` response, variant table and flags.
+    fn lean_response(full: &FlagEvaluator, update: &UpdateStateResponse) -> serde_json::Value {
+        let state = full.get_state().unwrap();
+        let table = full.variant_table();
+        let mut indexed: Vec<(&String, &u32)> = update.flag_indices.iter().flatten().collect();
+        indexed.sort_by_key(|(_, index)| **index);
+        let flags: Vec<serde_json::Value> = indexed
+            .into_iter()
+            .map(|(key, index)| {
+                let entry = &table[*index as usize];
+                assert_eq!(entry.key, key);
+                let mut flag = json!({
+                    "key": key,
+                    "hash": format!("{:016x}", crate::compile_cache::flag_hash(&state.flags[key])),
+                    "variants": entry.variants,
+                });
+                if let Some(metadata) = &entry.flag_metadata {
+                    flag["flagMetadata"] = json!(metadata);
+                }
+                if let Some(result) = update.pre_evaluated.as_ref().and_then(|p| p.get(key)) {
+                    flag["preEvaluated"] = serde_json::to_value(result).unwrap();
+                }
+                if let Some(keys) = update
+                    .required_context_keys
+                    .as_ref()
+                    .and_then(|r| r.get(key))
+                {
+                    flag["requiredContextKeys"] = json!(keys);
+                }
+                flag
+            })
+            .collect();
+        let mut response = json!({"success": true, "flags": flags});
+        if let Some(metadata) = &update.flag_set_metadata {
+            response["flagSetMetadata"] = json!(metadata);
+        }
+        response
     }
 
     fn required_keys(rule: serde_json::Value) -> Option<Vec<String>> {

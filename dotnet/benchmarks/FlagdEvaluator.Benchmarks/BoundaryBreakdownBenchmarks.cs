@@ -48,15 +48,15 @@ public class BoundaryBreakdownBenchmarks
         var alloc = instance.GetFunction<int, int>("alloc")!;
         _dealloc = instance.GetAction<int, int>("dealloc")!;
         _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")!;
-        var variantTable = instance.GetFunction<long>("variant_table")!;
         _cacheLen = instance.GetFunction<int>("cache_len")!;
-        var updateState = instance.GetFunction<int, int, long>("update_state")!;
+        var loadFlags = instance.GetFunction<int, int, long>("load_flags")!;
 
         var config = System.Text.Encoding.UTF8.GetBytes(FlagsJson);
         int cfgPtr = alloc(config.Length);
         config.CopyTo(_memory.GetSpan(cfgPtr, config.Length));
-        long packed = updateState(cfgPtr, config.Length);
-        var update = JsonSerializer.Deserialize<Eval.UpdateStateResponse>(Read(packed))!;
+        long packed = loadFlags(cfgPtr, config.Length);
+        var loaded = Eval.LoadedConfig.Parse(Read(packed));
+        var update = loaded.Response;
         _flagIndex = (int)update.FlagIndices!["targeted-access"];
         var required = new Eval.ContextFilter(update.RequiredContextKeys!["targeted-access"]);
 
@@ -64,11 +64,7 @@ public class BoundaryBreakdownBenchmarks
         _ctxBytes = SerializeFilteredToArray(_small, required);
         _ctxBytes.CopyTo(_memory.GetSpan(_ctxPtr, _ctxBytes.Length));
         _code = _evaluateByIndexBin(_flagIndex, _ctxPtr, _ctxBytes.Length, Timestamp);
-        long table = variantTable();
-        int tablePtr = (int)((ulong)table >> 32);
-        int tableLen = (int)((ulong)table & 0xFFFFFFFFL);
-        _entry = Eval.BinaryResult.ParseVariantTable(_memory.GetSpan(tablePtr, tableLen))[_flagIndex];
-        _dealloc(tablePtr, tableLen);
+        _entry = loaded.Table[_flagIndex];
         _required = required;
 
         var first = Eval.WasmInstance.Create(_runtime, false, false);

@@ -311,7 +311,7 @@ def test_flag_evaluator_no_state_is_flag_not_found(make_evaluator):
     result = evaluator.evaluate("myFlag", {})
     assert result["reason"] == "ERROR"
     assert result["errorCode"] == "FLAG_NOT_FOUND"
-    assert result["errorMessage"] == "Flag state not initialized. Call update_state first."
+    assert result["errorMessage"] == "Flag state not initialized. Load a flag configuration first."
     assert result["value"] is None
     assert "variant" not in result
 

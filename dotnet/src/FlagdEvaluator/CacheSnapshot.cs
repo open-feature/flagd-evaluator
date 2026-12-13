@@ -20,11 +20,15 @@ internal sealed class CacheSnapshot
     /// <summary>Flag-set metadata without <c>$</c> keys, read-only: what GetFlagSetMetadata returns.</summary>
     internal IReadOnlyDictionary<string, JsonElement> FlagSetMetadata { get; init; }
 
+    /// <summary>
+    /// Definition hash of every flag (including pre-evaluated ones), both modes: the next update's
+    /// changedFlags are computed against it. Null before the first configuration.
+    /// </summary>
+    internal IReadOnlyDictionary<string, string>? Hashes { get; init; }
+
     // Compile-cache mode only (null otherwise): the host-held "cold storage".
     /// <summary>Targeting flags by key: content hash plus the payload an instance compiles on a miss.</summary>
     internal IReadOnlyDictionary<string, CompiledFlagEntry>? CacheFlags { get; init; }
-    /// <summary>Definition hash of every flag (including pre-evaluated ones), for changedFlags.</summary>
-    internal IReadOnlyDictionary<string, string>? Hashes { get; init; }
     /// <summary>Flag-set metadata without internal <c>$</c> keys, returned with FLAG_NOT_FOUND.</summary>
     internal IReadOnlyDictionary<string, JsonElement>? NotFoundMetadata { get; init; }
 
@@ -51,7 +55,8 @@ internal sealed class CacheSnapshot
     /// <summary>
     /// Builds a cache snapshot from the module's update output (stateful or compile-cache mode).
     /// </summary>
-    internal static CacheSnapshot Build(UpdateStateResponse result, ulong generation, FlagTableEntry[]? variantTable = null)
+    internal static CacheSnapshot Build(UpdateStateResponse result, ulong generation, FlagTableEntry[]? variantTable = null,
+        IReadOnlyDictionary<string, string>? hashes = null)
     {
         var preEvaluated = new Dictionary<string, EvaluationResult>(result.PreEvaluated?.Count ?? 0);
         if (result.PreEvaluated != null)
@@ -84,6 +89,7 @@ internal sealed class CacheSnapshot
             ContextFilters = filters,
             FlagIndices = flagIndices,
             VariantTable = variantTable ?? Array.Empty<FlagTableEntry>(),
+            Hashes = hashes,
             // Read-only over its own copy (its values are immutable JsonElements).
             FlagSetMetadata = notFoundMeta != null
                 ? new ReadOnlyDictionary<string, JsonElement>(new Dictionary<string, JsonElement>(notFoundMeta))

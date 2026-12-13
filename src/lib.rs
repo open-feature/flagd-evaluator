@@ -137,7 +137,9 @@ pub fn get_current_time() -> u64 {
 pub mod limits;
 
 pub use evaluator::{FlagEvaluator, ValidationMode};
-use memory::{json_to_memory, pack_ptr_len, string_to_memory, wasm_alloc, wasm_dealloc};
+use memory::{
+    json_to_memory, pack_ptr_len, string_to_memory, vec_to_memory, wasm_alloc, wasm_dealloc,
+};
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
@@ -190,40 +192,42 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
     0
 }
 
-/// Updates the feature flag state with a new configuration.
+/// Loads a configuration (JSON, or YAML when it does not start with `{`)
+/// into this instance's evaluator for the binary evaluations (#309).
 ///
-/// This function parses the provided configuration (JSON, or YAML when it does
-/// not start with `{`) and stores it in this instance's evaluator for later
-/// evaluation. It also detects which flags
-/// have changed by comparing the new configuration with the previous state.
+/// The instance keeps only what evaluating needs (a binary plan per flag);
+/// everything the host needs about a flag is in the response, written flag
+/// by flag as the configuration is parsed:
 ///
-/// # Arguments
-/// * `config_ptr` - Pointer to the JSON configuration string in WASM memory
-/// * `config_len` - Length of the JSON configuration string
-///
-/// # Returns
-/// A packed u64 containing the pointer (upper 32 bits) and length (lower 32 bits)
-/// of the response JSON string. The response includes the changed flag keys and the
-/// host caches (pre-evaluated results, required context keys, flag indices, flag-set metadata).
-///
-/// # Response Format
 /// ```json
 /// {
-///   "success": true|false,
-///   "error": "error message",   // only when success is false
-///   "changedFlags": ["flag1", "flag2", ...],
-///   "preEvaluated": {"flagKey": {...}},
-///   "requiredContextKeys": {"flagKey": ["key", ...]},
-///   "flagIndices": {"flagKey": 0},
+///   "success": true,
+///   "flags": [
+///     {"key": "my-flag", "hash": "8c3f…", "variants": [["off", false], ["on", true]],
+///      "flagMetadata": {"team": "a"}, "preEvaluated": {...}, "requiredContextKeys": ["targetingKey"]}
+///   ],
 ///   "flagSetMetadata": {...}
 /// }
 /// ```
 ///
-/// `error` and the cache fields are omitted when absent (`error` on success, the rest on `success: false`).
-/// The `changedFlags` array contains the keys of all flags that were:
-/// - Added (present in new config but not in old)
-/// - Removed (present in old config but not in new)
-/// - Mutated (default variant, targeting rules, or metadata changed)
+/// - `flags` is in flag index order (keys sorted): a flag's index for
+///   [`evaluate_by_index_bin`] is its position.
+/// - `hash`: the definition hash of the flag in hex, as `prepare_flags`
+///   reports it. The host computes `changedFlags` (added, removed, or the
+///   hash differs) against the configuration it loaded before.
+/// - `variants`: `[name, value]` pairs sorted by name (byte-wise over UTF-8;
+///   variant index `i` of a binary result is `variants[i]`).
+/// - `flagMetadata`: the metadata of the flag's results without an error
+///   (flag-set metadata without `$` keys, then the flag's own); absent when
+///   there is none.
+/// - `preEvaluated`: the result of a static or disabled flag, which the host
+///   answers without the module.
+/// - `requiredContextKeys`: the sorted top-level context keys the flag's rule
+///   reads; absent when it reads the whole context or has no rule.
+/// - `flagSetMetadata`: absent when empty.
+///
+/// A rejected configuration returns `{"success": false, "error": "..."}`, and
+/// the configuration loaded before keeps serving.
 ///
 /// # Safety
 /// The caller must ensure:
@@ -231,9 +235,9 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// - The memory region is valid UTF-8
 /// - The caller will free the returned memory using `dealloc`
 #[no_mangle]
-pub extern "C" fn update_state(config_ptr: *const u8, config_len: u32) -> u64 {
+pub extern "C" fn load_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     alloc_stats::phase("entry");
-    let packed = update_state_to(ToMemory, config_ptr, config_len);
+    let packed = load_flags_to(ToMemory, config_ptr, config_len);
     alloc_stats::phase("export");
     packed
 }
@@ -247,6 +251,8 @@ trait JsonSink {
         -> Result<Self::Out, serde_json::Error>;
     /// JSON text as is.
     fn text(&self, text: &str) -> Self::Out;
+    /// JSON text in a buffer, taken over.
+    fn bytes(&self, bytes: Vec<u8>) -> Self::Out;
 }
 
 /// Into host memory: the packed pointer and length.
@@ -259,6 +265,9 @@ impl JsonSink for ToMemory {
     }
     fn text(&self, text: &str) -> u64 {
         string_to_memory(text)
+    }
+    fn bytes(&self, bytes: Vec<u8>) -> u64 {
+        vec_to_memory(bytes)
     }
 }
 
@@ -275,20 +284,19 @@ impl JsonSink for ToText {
     fn text(&self, text: &str) -> String {
         text.to_string()
     }
+    fn bytes(&self, bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).expect("JSON is UTF-8")
+    }
 }
 
-/// [`update_state`] as text (tests).
+/// [`load_flags`] as text (tests).
 #[cfg(test)]
-fn update_state_internal(config_ptr: *const u8, config_len: u32) -> String {
-    update_state_to(ToText, config_ptr, config_len)
+fn load_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
+    load_flags_to(ToText, config_ptr, config_len)
 }
 
-/// Internal implementation of update_state, writing its JSON to `sink`.
-///
-/// The new state is stored before the response is written. Should writing
-/// it fail, the result is a rejection while the new state serves: as before
-/// #309, and not reachable with these types (string keys, finite numbers).
-fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32) -> S::Out {
+/// Internal implementation of [`load_flags`], writing its JSON to `sink`.
+fn load_flags_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32) -> S::Out {
     // Reject oversized payloads before touching memory
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return sink.text(&rejected_json(error));
@@ -298,9 +306,9 @@ fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32)
     // load's high-water mark.
     // SAFETY: the caller guarantees `config_len` readable bytes at
     // `config_ptr`, and the host neither frees nor writes that buffer until
-    // `update_state` returns. Nothing borrowed from it outlives the call:
-    // the evaluator's state owns its data (flags hold their targeting as an
-    // owned `Box<RawValue>`), and the response is built before returning.
+    // `load_flags` returns. Nothing borrowed from it outlives the call: the
+    // binary plans own their data, and the response is built before
+    // returning.
     let config_str = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(s) => s,
         Err(e) => {
@@ -312,17 +320,11 @@ fn update_state_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32)
     };
 
     // Parse and store the configuration (JSON or YAML) using the singleton evaluator
-    wasm_evaluator::with_evaluator(|eval| {
-        let written = match eval.load_json_or_yaml(config_str) {
-            Ok(response) => sink.json(&response),
-            Err(rejected) => sink.json(&rejected),
-        };
-        written.unwrap_or_else(|e| {
-            sink.text(&rejected_json(format!(
-                "Failed to serialize response: {}",
-                e
-            )))
-        })
+    wasm_evaluator::with_evaluator(|eval| match eval.load_lean_json_or_yaml(config_str) {
+        Ok(response) => sink.bytes(response),
+        Err(rejected) => sink
+            .json(&rejected)
+            .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string()))),
     })
 }
 
@@ -394,7 +396,7 @@ pub extern "C" fn evaluate_by_index_bin(
 ) -> u32 {
     run_binary(|message| {
         wasm_evaluator::with_evaluator(|eval| {
-            if eval.get_state().is_none() {
+            if !eval.is_loaded() {
                 return emit_binary(
                     &binary_result::BinaryResult::error(
                         &ResolutionReason::Error,
@@ -431,32 +433,6 @@ pub extern "C" fn binary_result_message() -> u64 {
         let m = m.borrow();
         pack_ptr_len(m.as_ptr(), m.len() as u32)
     })
-}
-
-/// Returns the variant table of the current configuration, for hosts using
-/// [`evaluate_by_index_bin`]: a JSON array with one entry per flag index,
-///
-/// ```json
-/// [{"key": "my-flag", "variants": [["off", false], ["on", true]], "flagMetadata": {"team": "a"}}]
-/// ```
-///
-/// with each flag's `[name, value]` pairs sorted by name (byte-wise over
-/// UTF-8; variant index `i` is `variants[i]`) and the metadata of its results
-/// without an error (absent when there is none). `[]` before the first
-/// successful `update_state`. Call it once after every successful
-/// `update_state`.
-///
-/// # Returns
-/// A packed u64 (pointer in the upper 32 bits, length in the lower 32 bits) of
-/// the JSON text. The caller must free it with `dealloc`.
-#[no_mangle]
-pub extern "C" fn variant_table() -> u64 {
-    alloc_stats::phase("vt_entry");
-    let packed = wasm_evaluator::with_evaluator(|eval| {
-        json_to_memory(&eval.variant_table_json()).unwrap_or_else(|_| string_to_memory("[]"))
-    });
-    alloc_stats::phase("vt_export");
-    packed
 }
 
 // ============================================================================
@@ -700,7 +676,7 @@ pub extern "C" fn evaluate_by_index_batch_bin(
         wasm_evaluator::with_evaluator(|eval| {
             // Without state, the single export answers before reading the
             // context: every item is the no-state error.
-            if eval.get_state().is_none() {
+            if !eval.is_loaded() {
                 return broadcast_error(
                     EvaluationResult::error(
                         ErrorCode::FlagNotFound,
@@ -1754,13 +1730,54 @@ mod wasm_tests {
             eval.clear_state();
             eval.set_validation_mode(ValidationMode::Strict);
         });
+        LOADED_FLAGS.with(|f| f.borrow_mut().clear());
         guard
     }
 
-    /// Helper to call update_state WASM export
-    fn update_state_wasm(config: &str) -> String {
+    thread_local! {
+        /// The `flags` of the last successful `load_flags`, kept as a host
+        /// keeps them: the variant table, by flag index.
+        static LOADED_FLAGS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Calls the `load_flags` export, and keeps the flags of a successful
+    /// load for [`loaded_table`].
+    fn load_flags_wasm(config: &str) -> String {
         let config_bytes = config.as_bytes();
-        update_state_internal(config_bytes.as_ptr(), config_bytes.len() as u32)
+        let response = load_flags_internal(config_bytes.as_ptr(), config_bytes.len() as u32);
+        let parsed: Value = serde_json::from_str(&response).unwrap();
+        if parsed["success"] == true {
+            let flags = parsed["flags"].as_array().unwrap().clone();
+            LOADED_FLAGS.with(|f| *f.borrow_mut() = flags);
+        }
+        response
+    }
+
+    /// The variant table of the last load: `{key, variants, flagMetadata?}`
+    /// per flag index.
+    fn loaded_table() -> Value {
+        LOADED_FLAGS.with(|f| {
+            f.borrow()
+                .iter()
+                .map(|flag| {
+                    let mut entry = json!({"key": flag["key"], "variants": flag["variants"]});
+                    if let Some(metadata) = flag.get("flagMetadata") {
+                        entry["flagMetadata"] = metadata.clone();
+                    }
+                    entry
+                })
+                .collect()
+        })
+    }
+
+    /// The index of `flag_key` in the last load.
+    fn loaded_index(flag_key: &str) -> u32 {
+        LOADED_FLAGS.with(|f| {
+            f.borrow()
+                .iter()
+                .position(|flag| flag["key"] == flag_key)
+                .expect("flag in the last load") as u32
+        })
     }
 
     /// The error message of the last binary result. Packed pointers are
@@ -1772,9 +1789,7 @@ mod wasm_tests {
     /// Calls `evaluate_by_index_bin` and rebuilds the result like a host:
     /// from the code, the variant table and the message.
     fn evaluate_index_wasm(index: u32, context: &str) -> EvaluationResult {
-        let table = wasm_evaluator::with_evaluator(|eval| {
-            serde_json::to_value(eval.variant_table()).unwrap()
-        });
+        let table = loaded_table();
         let code = if context.is_empty() {
             evaluate_by_index_bin(index, std::ptr::null(), 0, crate::get_current_time() as i64)
         } else {
@@ -1808,13 +1823,7 @@ mod wasm_tests {
     /// Evaluates a flag by key through the binary export, like a host: the
     /// index comes from the variant table (one entry per index, in order).
     fn evaluate_wasm(flag_key: &str, context: &str) -> EvaluationResult {
-        let index = wasm_evaluator::with_evaluator(|eval| {
-            eval.variant_table()
-                .iter()
-                .position(|entry| entry.key == flag_key)
-                .expect("flag in the variant table")
-        });
-        evaluate_index_wasm(index as u32, context)
+        evaluate_index_wasm(loaded_index(flag_key), context)
     }
 
     #[test]
@@ -1847,7 +1856,7 @@ mod wasm_tests {
             }
         }"#;
 
-        let response_json = update_state_wasm(config);
+        let response_json = load_flags_wasm(config);
         let response: Value = serde_json::from_str(&response_json).unwrap();
         assert_eq!(response["success"], true);
     }
@@ -1882,7 +1891,7 @@ mod wasm_tests {
             }
         }"#;
 
-        update_state_wasm(config);
+        load_flags_wasm(config);
 
         let result = evaluate_wasm("boolFlag", "{}");
         assert_eq!(result.value, json!(true));
@@ -1916,7 +1925,7 @@ mod wasm_tests {
             }
         }"#;
 
-        update_state_wasm(config);
+        load_flags_wasm(config);
 
         let result = evaluate_wasm("unicodeFlag", "{}");
         assert_eq!(result.value, json!("Hello 👋 World 🌍"));
@@ -1943,13 +1952,13 @@ mod wasm_tests {
             }
         }"#;
 
-        let response_json = update_state_wasm(config);
+        let response_json = load_flags_wasm(config);
         let response: Value = serde_json::from_str(&response_json).unwrap();
         assert!(response["success"].as_bool().unwrap());
 
-        // Get the flag index from the response
-        let flag_indices = response["flagIndices"].as_object().unwrap();
-        let bool_flag_index = flag_indices["boolFlag"].as_u64().unwrap() as u32;
+        // The flag's index is its position in the response
+        assert_eq!(response["flags"][0]["key"], "boolFlag");
+        let bool_flag_index = 0;
 
         // Test with pre-enriched context (matching)
         let context = json!({
@@ -2003,7 +2012,7 @@ mod wasm_tests {
             "g": {"state": "ENABLED", "variants": {"a": "a", "b": "b"}, "defaultVariant": "a",
                   "targeting": {"if": [{"var": "role"}, "missing-variant", null]}}
         }}"#;
-        update_state_wasm(config);
+        load_flags_wasm(config);
         // A trailing partial word is ignored.
         evaluate_by_index_batch_bin(indices.as_ptr(), 13, ctx.as_ptr(), ctx.len() as u32, ts);
         let got = batch_out(3);
@@ -2081,18 +2090,14 @@ mod wasm_tests {
         // Packed pointers are 32-bit (WASM); natively, read the buffers the
         // exports return directly.
         let message = binary_message;
-        let table_json = || {
-            wasm_evaluator::with_evaluator(|eval| {
-                serde_json::to_string(&eval.variant_table()).unwrap()
-            })
-        };
+        let table_json = || loaded_table().to_string();
 
         // Before update_state: an error with a message, and an empty table.
         let code = evaluate_by_index_bin(0, std::ptr::null(), 0, crate::get_current_time() as i64);
         assert_ne!(code & HAS_MESSAGE, 0);
         assert_eq!(
             message(),
-            "Flag state not initialized. Call update_state first."
+            "Flag state not initialized. Load a flag configuration first."
         );
         assert_eq!(
             code,
@@ -2110,8 +2115,8 @@ mod wasm_tests {
             "defaultVariant": "off",
             "targeting": {"if": [{"==": [{"var": "role"}, "admin"]}, "on", null]}
         }}}"#;
-        let response: Value = serde_json::from_str(&update_state_wasm(config)).unwrap();
-        let index = response["flagIndices"]["f"].as_u64().unwrap() as u32;
+        load_flags_wasm(config);
+        let index = loaded_index("f");
 
         let table: Value = serde_json::from_str(&table_json()).unwrap();
         assert_eq!(
@@ -2152,8 +2157,10 @@ mod wasm_tests {
         );
         assert_eq!(code & VARIANT_MASK, NO_VARIANT);
         assert_ne!(code & HAS_MESSAGE, 0);
-        let expected =
-            wasm_evaluator::with_evaluator(|eval| eval.evaluate_flag_by_index_str(index, bad));
+        // The native API's message (the WASM load keeps no flags for it).
+        let mut native = evaluator::FlagEvaluator::new(ValidationMode::Strict);
+        assert!(native.update_state(config).success);
+        let expected = native.evaluate_flag_by_index_str(index, bad);
         assert_eq!(message(), expected.error_message.unwrap());
     }
 
@@ -2171,7 +2178,7 @@ mod wasm_tests {
             }
         }"#;
 
-        update_state_wasm(config);
+        load_flags_wasm(config);
 
         let result = evaluate_index_wasm(999, "");
         assert_eq!(result.reason, ResolutionReason::Error);
@@ -2571,9 +2578,9 @@ mod adversarial_wasm_tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tiny_config = b"{";
         let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
-        let response_str = update_state_internal(tiny_config.as_ptr(), over_limit);
+        let response_str = load_flags_internal(tiny_config.as_ptr(), over_limit);
         let response: serde_json::Value = serde_json::from_str(&response_str)
-            .expect("update_state_internal must return valid JSON");
+            .expect("load_flags_internal must return valid JSON");
 
         assert_eq!(
             response["success"].as_bool(),
@@ -2648,7 +2655,7 @@ mod adversarial_wasm_tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tiny_config = b"{";
         let over_limit = (limits::MAX_CONFIG_BYTES + 1) as u32;
-        let update = update_state_internal(tiny_config.as_ptr(), over_limit);
+        let update = load_flags_internal(tiny_config.as_ptr(), over_limit);
         let prepare = prepare_flags_internal(tiny_config.as_ptr(), over_limit);
         assert_eq!(update, prepare);
         let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
@@ -2658,7 +2665,7 @@ mod adversarial_wasm_tests {
 
         // YAML that does not parse: the same shape from both exports.
         let bad_yaml = b"flags:\n  bad: [unclosed";
-        let update = update_state_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        let update = load_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
         let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
         assert_eq!(update, prepare);
         let parsed: serde_json::Value = serde_json::from_str(&update).unwrap();
@@ -2722,7 +2729,7 @@ mod adversarial_wasm_tests {
                 }
             }
         }"#;
-        update_state_internal(config.as_bytes().as_ptr(), config.len() as u32);
+        load_flags_internal(config.as_bytes().as_ptr(), config.len() as u32);
 
         let tiny_ctx = b"{";
         let over_limit = (limits::MAX_CONTEXT_BYTES + 1) as u32;

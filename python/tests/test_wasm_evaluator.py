@@ -634,7 +634,7 @@ class TestBinaryResult:
             "value": None,
             "reason": "ERROR",
             "errorCode": "FLAG_NOT_FOUND",
-            "errorMessage": "Flag state not initialized. Call update_state first.",
+            "errorMessage": "Flag state not initialized. Load a flag configuration first.",
         }
         evaluator.close()
 
@@ -1006,6 +1006,7 @@ class TestUpdate:
             "pre": ev._pre_evaluated,
             "indices": ev._flag_indices,
             "table": ev._binary_table,
+            "hashes": ev._hashes,
         }
 
     def test_keeps_the_current_instance_serving_when_a_configuration_is_rejected(
@@ -1028,8 +1029,8 @@ class TestUpdate:
 
         def trapping_spawn(snapshot):
             inst = spawn(snapshot)
-            real = inst.update_state
-            inst.update_state = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
+            real = inst.load_flags
+            inst.load_flags = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
             return inst
 
         monkeypatch.setattr(ev, "_spawn", trapping_spawn)
@@ -1059,7 +1060,7 @@ class TestUpdate:
                 ptr, length = inst.write(output)
                 return (ptr << 32) | length
 
-            inst.update_state = garbled
+            inst.load_flags = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
@@ -1070,7 +1071,7 @@ class TestUpdate:
         monkeypatch.undo()
         self._assert_unchanged(ev, before)
 
-    def test_keeps_the_current_instance_serving_when_the_variant_table_does_not_decode(
+    def test_keeps_the_current_instance_serving_when_a_flag_entry_does_not_decode(
         self, lifecycle_evaluator, monkeypatch
     ):
         ev = lifecycle_evaluator
@@ -1080,11 +1081,11 @@ class TestUpdate:
         def garbling_spawn(snapshot):
             inst = spawn(snapshot)
 
-            def garbled(store):
-                ptr, length = inst.write(b'[{"no-variants": 1}]')
+            def garbled(store, _ptr, _length):
+                ptr, length = inst.write(b'{"success": true, "flags": [{"key": "a", "hash": "0"}]}')
                 return (ptr << 32) | length
 
-            inst.variant_table = garbled
+            inst.load_flags = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
@@ -1228,3 +1229,55 @@ class TestRecycle:
         assert _memory_size(ev) == len(ev._snapshot)
 
         assert ev.evaluate("t", {"x": True})["value"] == "v1"
+
+
+# Keys include U+FFFD and U+1F600: UTF-16 order differs from code point order.
+_EXACT_A = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"gone\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"a@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}"
+_EXACT_B = "{\"flags\":{\"keep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"change\":{\"state\":\"DISABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"new\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"b@x\"]},\"on\",\"off\"]}},\"same-rule\":{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"==\":[{\"var\":\"email\"},\"s@x\"]},\"on\",\"off\"]}},\"\\uFFFD\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}},\"\\uD83D\\uDE00\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":true,\"off\":false}}}}"
+
+
+def test_changed_flags_are_exact_across_a_rejected_update():
+    """Every flag on the first load, sorted by code point (UTF-8 byte order,
+    as every wrapper sorts them); a rejected update changes nothing, so the
+    reload is compared with the configuration that kept serving; the same
+    configuration again changes nothing."""
+    ev = WasmFlagEvaluator()
+    try:
+        assert ev.update_state(_EXACT_A)["changedFlags"] == [
+            "change", "gone", "keep", "rule", "same-rule", "\uFFFD", "\U0001F600",
+        ]
+        rejected = ev.update_state("{\"flags\":{\"keep\":")
+        assert rejected["success"] is False
+        assert rejected["changedFlags"] == []
+        assert ev.update_state(_EXACT_B)["changedFlags"] == ["change", "gone", "new", "rule"]
+        assert ev.update_state(_EXACT_B)["changedFlags"] == []
+    finally:
+        ev.close()
+
+
+def test_a_failed_validator_warm_up_is_a_failed_update(monkeypatch):
+    """The warm-up that makes the validator snapshot failing gives success
+    False, not an exception, and the next update tries again."""
+    ev = WasmFlagEvaluator()
+    try:
+        spawn = ev._spawn
+
+        def garbling_spawn(snapshot):
+            inst = spawn(snapshot)
+
+            def garbled(store, _ptr, _length):
+                ptr, length = inst.write(b'{"success": false, "error": "no"}')
+                return (ptr << 32) | length
+
+            inst.load_flags = garbled
+            return inst
+
+        monkeypatch.setattr(ev, "_spawn", garbling_spawn)
+        result = ev.update_state(_EXACT_A)
+        assert result["success"] is False
+        assert "loading an empty configuration failed" in result["error"]
+        assert result["changedFlags"] == []
+        monkeypatch.undo()
+        assert ev.update_state(_EXACT_A)["success"] is True
+    finally:
+        ev.close()

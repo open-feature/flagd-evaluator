@@ -106,13 +106,12 @@ class WasmBackendTest {
         return result;
     }
 
-    /** update_state, variant_table, then evaluate_by_index_bin for every index and one past them. */
+    /** load_flags, then evaluate_by_index_bin for every index and one past them. */
     private static List<String> evaluateAll(Instance instance) throws Exception {
         List<String> results = new ArrayList<>();
-        String update = call(instance, "update_state", UnifiedFixtures.flagsJson());
+        String update = call(instance, "load_flags", UnifiedFixtures.flagsJson());
         results.add(update);
-        results.add(call(instance, "variant_table"));
-        int flags = new ObjectMapper().readTree(update).get("flagIndices").size();
+        int flags = new ObjectMapper().readTree(update).get("flags").size();
         for (int index = 0; index <= flags; index++) {
             results.add(callCode(instance, "evaluate_by_index_bin", new long[] {index}, SMALL));
         }

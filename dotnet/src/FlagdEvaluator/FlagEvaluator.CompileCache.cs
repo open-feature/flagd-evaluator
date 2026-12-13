@@ -31,9 +31,12 @@ public sealed partial class FlagEvaluator
         {
             string resultJson;
             long loaderPages;
-            var loader = Spawn(_pool.Current);
+            WasmInstance? loader = null;
             try
             {
+                // From the validator memory, which holds the compiled schema: the loader doesn't
+                // compile it again. It is disposed below; the pool keeps spawning from setup.
+                loader = Spawn(Validator());
                 resultJson = loader.CallPrepareFlags(configJson);
                 loaderPages = loader.MemoryPages;
             }
@@ -41,13 +44,14 @@ public sealed partial class FlagEvaluator
             {
                 return new UpdateStateResult { Success = false, Error = $"WASM instance trapped: {e.Message}" };
             }
-            catch (EvaluatorException e)
+            catch (Exception e) when (e is EvaluatorException or JsonException or KeyNotFoundException or InvalidOperationException)
             {
+                // Also a validator warm-up whose output does not decode: a failed update, not an exception.
                 return new UpdateStateResult { Success = false, Error = $"prepare_flags failed: {e.Message}" };
             }
             finally
             {
-                loader.Dispose();
+                loader?.Dispose();
             }
 
             PrepareResult? prepared;
@@ -65,21 +69,7 @@ public sealed partial class FlagEvaluator
                 return new UpdateStateResult { Success = false, Error = prepared.Error };
 
             var hashes = prepared.Hashes ?? new Dictionary<string, string>();
-            var old = _cache.Hashes ?? new Dictionary<string, string>();
-
-            // changedFlags: added, removed, or definition hash differs.
-            var changed = new List<string>();
-            foreach (var (key, hash) in hashes)
-            {
-                if (!old.TryGetValue(key, out var prev) || prev != hash)
-                    changed.Add(key);
-            }
-            foreach (var key in old.Keys)
-            {
-                if (!hashes.ContainsKey(key))
-                    changed.Add(key);
-            }
-            changed.Sort(StringComparer.Ordinal);
+            var changed = LoadedConfig.ChangedFlags(_cache.Hashes, hashes);
 
             var response = new UpdateStateResponse
             {
@@ -113,7 +103,7 @@ public sealed partial class FlagEvaluator
                 Hashes = hashes,
                 NotFoundMetadata = baseSnap.NotFoundMetadata,
             };
-            return new UpdateStateResult { Success = true, ChangedFlags = changed.ToArray() };
+            return new UpdateStateResult { Success = true, ChangedFlags = changed };
         }
     }
 

@@ -136,31 +136,23 @@ internal static class BinaryResult
     }
 
     /// <summary>
-    /// Parses the <c>variant_table</c> export's JSON: one entry per flag index, in index order.
+    /// The table entry of a flag entry of the <c>load_flags</c> response: its <c>variants</c>
+    /// (<c>[[name, value], ...]</c>, in the order the module numbers them) and <c>flagMetadata</c>.
     /// </summary>
-    internal static FlagTableEntry[] ParseVariantTable(ReadOnlySpan<byte> json)
+    internal static FlagTableEntry TableEntry(JsonElement flag)
     {
-        using var doc = JsonDocument.Parse(json.ToArray());
-        if (doc.RootElement.ValueKind != JsonValueKind.Array)
-            throw new EvaluatorException("variant_table did not return a JSON array");
-        var table = new FlagTableEntry[doc.RootElement.GetArrayLength()];
-        int i = 0;
-        foreach (var flag in doc.RootElement.EnumerateArray())
+        var variants = flag.GetProperty("variants");
+        var names = new string[variants.GetArrayLength()];
+        var values = new JsonElement?[names.Length];
+        int v = 0;
+        foreach (var pair in variants.EnumerateArray())
         {
-            var variants = flag.GetProperty("variants");
-            var names = new string[variants.GetArrayLength()];
-            var values = new JsonElement?[names.Length];
-            int v = 0;
-            foreach (var pair in variants.EnumerateArray())
-            {
-                names[v] = pair[0].GetString() ?? throw new EvaluatorException("variant_table: variant name is not a string");
-                values[v] = AsValue(pair[1]);
-                v++;
-            }
-            table[i++] = new FlagTableEntry(names, values,
-                flag.TryGetProperty("flagMetadata", out var meta) ? AsMetadata(meta) : null);
+            names[v] = pair[0].GetString() ?? throw new EvaluatorException("load_flags: variant name is not a string");
+            values[v] = AsValue(pair[1]);
+            v++;
         }
-        return table;
+        return new FlagTableEntry(names, values,
+            flag.TryGetProperty("flagMetadata", out var meta) ? AsMetadata(meta) : null);
     }
 
     /// <summary>

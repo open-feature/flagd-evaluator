@@ -178,13 +178,13 @@ configured formatter.
 - Include examples where helpful
 
 ```rust
-/// Returns the variant table of the current configuration, one entry per flag index.
+/// Returns the message of the last binary result on this instance.
 ///
 /// # Returns
 /// A packed u64 (pointer in the upper 32 bits, length in the lower 32 bits) of
-/// the JSON text. The caller must free it with `dealloc`.
+/// the UTF-8 text, in a module-owned buffer the caller must not free.
 #[no_mangle]
-pub extern "C" fn variant_table() -> u64 {
+pub extern "C" fn binary_result_message() -> u64 {
     // implementation
 }
 ```

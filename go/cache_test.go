@@ -218,9 +218,11 @@ func TestCompileCacheLimitBoundsEachInstance(t *testing.T) {
 }
 
 // TestCompileCacheOversizedLoaderIsRetired: a prepare_flags loader leaves
-// nothing in its memory, so one grown past a fresh instance's recycle limit
-// is retired instead of joining the pool (#277), after UpdateState and after
-// a large PrepareFlags; a small one still joins it.
+// nothing in its memory that evaluating uses, so UpdateState retires it
+// whatever its size: it is spawned from the validator image (the compiled
+// schema) and pool instances spawn from the setup image (#309). A large
+// PrepareFlags loader grown past a fresh instance's recycle limit is
+// retired too (#277).
 func TestCompileCacheOversizedLoaderIsRetired(t *testing.T) {
 	e, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(4), WithCompileCache(true))
 	if err != nil {
@@ -238,16 +240,40 @@ func TestCompileCacheOversizedLoaderIsRetired(t *testing.T) {
 		}
 	}
 
-	// Small: the loader stays within the limit and joins the pool.
+	// Small: the loader is retired as well (with the instance that made the
+	// validator image, on the first update), and the pool keeps its
+	// instances of the setup image.
 	retired := e.retired.Load()
 	if r := e.UpdateState(footprintConfig(20)); !r.Success {
 		t.Fatal(r.Error)
 	}
-	if got := e.retired.Load(); got != retired {
-		t.Errorf("small configuration: %d instances retired, want 0", got-retired)
+	if got := e.retired.Load(); got != retired+2 {
+		t.Errorf("small configuration: %d instances retired, want 2 (validator, loader)", got-retired)
 	}
-	if n := len(e.IdleFootprints()); n != 2 {
-		t.Errorf("small configuration: %d idle instances, want 2 (the loader joined)", n)
+	for _, fp := range e.IdleFootprints() {
+		if fp.Pages != setup {
+			t.Errorf("small configuration: a pool instance has %d pages, want the setup image's %d", fp.Pages, setup)
+		}
+	}
+
+	// A PrepareFlags over maxPooledPrepare runs on a loader of its own,
+	// spawned from the validator image, which is retired even when it is
+	// small enough to join the pool (#309).
+	mid := footprintConfig(400)
+	if len(mid) <= maxPooledPrepare {
+		t.Fatalf("the PrepareFlags configuration has %d bytes, not over %d: the test proves nothing", len(mid), maxPooledPrepare)
+	}
+	retired = e.retired.Load()
+	if _, err := e.PrepareFlags(mid); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.retired.Load(); got != retired+1 {
+		t.Errorf("PrepareFlags: %d instances retired, want 1 (the loader)", got-retired)
+	}
+	for _, fp := range e.IdleFootprints() {
+		if fp.Pages != setup {
+			t.Errorf("PrepareFlags: a pool instance has %d pages, want the setup image's %d", fp.Pages, setup)
+		}
 	}
 
 	// Large: the loader outgrows the limit and is retired.

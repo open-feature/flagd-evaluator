@@ -27,15 +27,27 @@ export interface UpdateStateResult {
 }
 
 /**
- * The module's update_state output: the public fields plus the data the host
- * builds its caches from. Internal: not exported from the package.
+ * The module's load_flags output: success or the rejection's error, and one
+ * entry per flag in index order (a flag's index is its position). Internal:
+ * not exported from the package.
  */
-export interface UpdateStateResponse {
+export interface LoadFlagsResponse {
   success: boolean;
   error?: string;
-  changedFlags?: string[];
-  preEvaluated?: Record<string, EvaluationResult>;
-  requiredContextKeys?: Record<string, string[]>;
-  flagIndices?: Record<string, number>;
+  flags?: LoadedFlag[];
   flagSetMetadata?: Record<string, unknown>;
+}
+
+/** One flag of a load_flags response. */
+export interface LoadedFlag {
+  key: string;
+  /** The flag's definition hash: changedFlags compares it with the previous configuration's. */
+  hash: string;
+  /** The variants, in the order binary results number them. */
+  variants: [string, unknown][];
+  flagMetadata?: Record<string, unknown>;
+  /** The result of a static or disabled flag, answered on the host. */
+  preEvaluated?: EvaluationResult;
+  /** The context keys the flag's rules read. */
+  requiredContextKeys?: string[];
 }

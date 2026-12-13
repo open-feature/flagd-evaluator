@@ -4,9 +4,10 @@ using System.Text.Json.Serialization;
 namespace FlagdEvaluator;
 
 /// <summary>
-/// The module's <c>update_state</c> output: the public <see cref="UpdateStateResult"/> fields plus
-/// the data the host builds its caches from (pre-evaluated results, required context keys, flag
-/// indices, flag-set metadata). Internal: it never reaches callers.
+/// Success or a rejection's error, plus the data the host builds its caches from (pre-evaluated
+/// results, required context keys, flag indices, flag-set metadata): read from the per-flag
+/// entries of <c>load_flags</c> (see <see cref="LoadedConfig"/>), or from <c>prepare_flags</c>.
+/// Internal: it never reaches callers.
 /// </summary>
 internal sealed class UpdateStateResponse
 {
@@ -15,9 +16,6 @@ internal sealed class UpdateStateResponse
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
-
-    [JsonPropertyName("changedFlags")]
-    public List<string>? ChangedFlags { get; set; }
 
     [JsonPropertyName("preEvaluated")]
     public Dictionary<string, EvaluationResult>? PreEvaluated { get; set; }
@@ -30,12 +28,4 @@ internal sealed class UpdateStateResponse
 
     [JsonPropertyName("flagSetMetadata")]
     public Dictionary<string, JsonElement>? FlagSetMetadata { get; set; }
-
-    /// <summary>The caller's result: success, error and a copy of the changed flags.</summary>
-    internal UpdateStateResult ToResult() => new()
-    {
-        Success = Success,
-        Error = Error,
-        ChangedFlags = ChangedFlags is { Count: > 0 } ? ChangedFlags.ToArray() : Array.Empty<string>(),
-    };
 }
