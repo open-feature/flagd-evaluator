@@ -28,6 +28,11 @@ internal sealed class CacheSnapshot
     /// <summary>Flag-set metadata without internal <c>$</c> keys, returned with FLAG_NOT_FOUND.</summary>
     internal IReadOnlyDictionary<string, JsonElement>? NotFoundMetadata { get; init; }
 
+    private BatchList? _batch;
+
+    /// <summary>The flags of this snapshot laid out for EvaluateAll, built on first use.</summary>
+    internal BatchList Batch() => LazyInitializer.EnsureInitialized(ref _batch, () => BatchList.Build(this))!;
+
     /// <summary>Built from a loaded configuration (generation 0 is the initial, empty snapshot).</summary>
     internal bool Loaded => Generation != 0;
 
@@ -112,3 +117,57 @@ internal sealed class CacheSnapshot
 /// </summary>
 /// <see cref="Table"/> is the flag's variant table entry, for its binary results.
 internal sealed record CompiledFlagEntry(ulong Hash, byte[] Payload, FlagTableEntry Table);
+
+
+/// <summary>
+/// A snapshot's flags laid out for a batch: the ones answered on the host, and the ones that need
+/// WASM, in batch order with their ids (little-endian u64 hashes in compile-cache mode, u32
+/// indices in stateful mode) and what decodes and filters each.
+/// </summary>
+internal sealed class BatchList
+{
+    internal string[] Static { get; private init; } = [];
+    internal string[] Keys { get; private init; } = [];
+    internal byte[] Ids { get; private init; } = [];
+    /// <summary>Compile-cache mode: each item's entry (null otherwise).</summary>
+    internal CompiledFlagEntry[]? Entries { get; private init; }
+    /// <summary>Stateful mode: each item's flag index and variant table entry (null: not in the table).</summary>
+    internal uint[]? Indices { get; private init; }
+    internal FlagTableEntry?[]? Tables { get; private init; }
+    internal ContextFilter?[] Filters { get; private init; } = [];
+
+    internal static BatchList Build(CacheSnapshot s)
+    {
+        var statics = s.PreEvaluated.Keys.ToArray();
+        Array.Sort(statics, StringComparer.Ordinal);
+        if (s.CacheFlags != null)
+        {
+            var keys = s.CacheFlags.Keys.ToArray();
+            Array.Sort(keys, StringComparer.Ordinal);
+            var ids = new byte[8 * keys.Length];
+            var entries = new CompiledFlagEntry[keys.Length];
+            var filters = new ContextFilter?[keys.Length];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                entries[i] = s.CacheFlags[keys[i]];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(ids.AsSpan(8 * i), entries[i].Hash);
+                s.ContextFilters.TryGetValue(keys[i], out filters[i]);
+            }
+            return new BatchList { Static = statics, Keys = keys, Ids = ids, Entries = entries, Filters = filters };
+        }
+        var sKeys = s.FlagIndices.Keys.Where(k => !s.PreEvaluated.ContainsKey(k)).ToArray();
+        Array.Sort(sKeys, (a, b) => s.FlagIndices[a].CompareTo(s.FlagIndices[b]));
+        var sIds = new byte[4 * sKeys.Length];
+        var indices = new uint[sKeys.Length];
+        var tables = new FlagTableEntry?[sKeys.Length];
+        var sFilters = new ContextFilter?[sKeys.Length];
+        for (int i = 0; i < sKeys.Length; i++)
+        {
+            indices[i] = s.FlagIndices[sKeys[i]];
+            tables[i] = indices[i] < s.VariantTable.Length ? s.VariantTable[indices[i]] : null;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(sIds.AsSpan(4 * i), indices[i]);
+            s.ContextFilters.TryGetValue(sKeys[i], out sFilters[i]);
+        }
+        return new BatchList { Static = statics, Keys = sKeys, Ids = sIds, Indices = indices, Tables = tables, Filters = sFilters };
+    }
+}
