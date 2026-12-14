@@ -20,7 +20,7 @@ crate-type = ["cdylib", "rlib"]
 datalogic-rs = { version = "=5.9.0", default-features = false, features = ["serde_json", "ext-array", "ext-object", "ext-control", "ext-math", "error-handling"] }
 serde = { version = "1.0", features = ["derive", "alloc"], default-features = false }
 serde_json = { version = "1.0", features = ["std", "float_roundtrip", "raw_value"], default-features = false }
-boon = "0.6"
+boon = { version = "0.6", optional = true }
 murmurhash3 = "0.0.5"
 # Override ahash to avoid SIMD/AES-NI instructions that not every WASM runtime supports
 # ahash is pulled in by boon and uses AES-NI by default
@@ -29,6 +29,18 @@ ahash = { version = "0.8.16", default-features = false, features = ["compile-tim
 serde_yaml = "0.9"
 
 [features]
+default = ["evaluator", "validation"]
+# The evaluation exports of the WASM module (load_flags, evaluate_*, the
+# compile cache). The Rust API is there either way.
+evaluator = []
+# JSON Schema validation (boon and the flagd schemas): the `validate_flags`
+# export and the schema check of Strict-mode loads.
+#
+# The two WASM modules are this crate built with one feature each (#348, see
+# scripts/build-wasm.sh): flagd_evaluator.wasm (`evaluator`, no schema) and
+# flagd_validator.wasm (`validation` only: alloc, dealloc, validate_flags).
+validation = ["dep:boon"]
+
 # Counting allocator, load phase marks and the alloc_stats exports for the
 # footprint harness (#309). Never in a release build.
 alloc-stats = []

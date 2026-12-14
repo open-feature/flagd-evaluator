@@ -10,6 +10,7 @@ use crate::model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
 use crate::types::{ErrorCode, EvaluationResult, ResolutionReason};
+#[cfg(feature = "validation")]
 use crate::validation::validate_flags_config;
 use datalogic_rs::bumpalo::collections::Vec as BumpVec;
 use datalogic_rs::bumpalo::Bump;
@@ -484,6 +485,11 @@ fn emit_error(
 /// without `state` or `variants`), so a configuration cannot exhaust memory or
 /// the stack. A flag the schema would reject but that parses is loaded, and
 /// its problem surfaces when it is evaluated.
+///
+/// Without the `validation` feature (the evaluator WASM module, #348) no mode
+/// validates: the host validates with the validator module instead
+/// (`validate_flags`, and `validate_flags_since` for Strict updates), and the
+/// module keeps the default mode, whose byte its reuse tokens hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum ValidationMode {
@@ -845,6 +851,7 @@ impl FlagEvaluator {
             .map_err(UpdateStateResponse::rejected)?;
         crate::alloc_stats::phase("checks");
 
+        #[cfg(feature = "validation")]
         if self.validation_mode == ValidationMode::Strict {
             let validation_result = validate_flags_config(json_config);
             crate::alloc_stats::phase("validate");
