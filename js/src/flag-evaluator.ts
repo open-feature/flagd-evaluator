@@ -11,9 +11,16 @@ import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
 import { serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag } from "./binary-result.js";
-import type { EvaluationResult, LoadFlagsResponse, UpdateStateResult } from "./types.js";
+import type {
+  EvaluationResult,
+  LoadFlagsResponse,
+  UpdateStateResult,
+  ValidationError,
+  ValidationMode,
+  ValidationWarnings,
+} from "./types.js";
 
-export type { EvaluationResult, UpdateStateResult };
+export type { EvaluationResult, UpdateStateResult, ValidationError, ValidationMode, ValidationWarnings };
 
 /** Host-side cache built from the module's load_flags output. */
 interface CacheSnapshot {
@@ -52,7 +59,40 @@ const MAX_CONFIG_SIZE  = 100 * 1024 * 1024;  // 100MB
 const CONTEXT_BUF_SIZE = 16 * 1024;
 
 export interface FlagEvaluatorOptions {
+  /** Same as `validationMode: "permissive"`; `validationMode`, when given, wins. */
   permissiveValidation?: boolean;
+  /** How updateState() validates against the flagd schema (default `strict`, see ValidationMode). */
+  validationMode?: ValidationMode;
+  /**
+   * Called in `permissive` mode when the background validation of the
+   * latest loaded configuration found schema errors (default: `console.warn`).
+   * An exception it throws is caught and logged.
+   */
+  onValidationWarnings?: (warnings: ValidationWarnings) => void;
+}
+
+/** The module's code of each validation mode. */
+const MODE_CODES: Record<ValidationMode, number> = { strict: 0, permissive: 1, off: 2 };
+
+/** The mode `options` select: `validationMode`, else `permissive` for `permissiveValidation`, else `strict`. */
+function validationModeOf(options: FlagEvaluatorOptions | undefined): ValidationMode {
+  const mode = options?.validationMode ?? (options?.permissiveValidation ? "permissive" : "strict");
+  if (!Object.hasOwn(MODE_CODES, mode)) {
+    throw new Error(`FlagEvaluator: unknown validationMode ${JSON.stringify(mode)} (strict, permissive or off)`);
+  }
+  return mode;
+}
+
+/** The default warnings handler: one console.warn. */
+function warnValidation(warnings: ValidationWarnings): void {
+  const errors = warnings.errors.map((e) => `${e.path || "(root)"}: ${e.message}`).join("; ");
+  console.warn(`flagd-evaluator: the loaded configuration fails schema validation: ${errors}`);
+}
+
+/** A configuration waiting for background validation, with the sequence number of its update. */
+interface PendingValidation {
+  seq: number;
+  configBytes: Uint8Array;
 }
 
 /** The exports the evaluator calls; a module without one of them is rejected. */
@@ -63,6 +103,7 @@ const REQUIRED_EXPORTS = [
   "take_load_tokens",
   "load_flags_since_possible",
   "set_validation_mode",
+  "validate_flags",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
   "binary_result_message",
@@ -87,6 +128,11 @@ const REQUIRED_EXPORTS = [
  * - **recycle:** WASM memory never shrinks. When an evaluation leaves the
  *   instance's memory above twice the snapshot's size, the instance is replaced
  *   by one spawned from the snapshot after that evaluation.
+ *
+ * In `permissive` mode, a load does not validate against the schema: each
+ * successful update schedules one deferred validation (`setTimeout(0)`, at
+ * most one at a time, latest wins) in a throwaway instance spawned from the
+ * validator snapshot, never the serving one.
  */
 export class FlagEvaluator {
   private readonly module: WebAssembly.Module;
@@ -124,14 +170,24 @@ export class FlagEvaluator {
   /** Incremental attempts that failed with an error (not a refusal), and the last error: each fell back to a whole load. */
   private incrementalErrors = 0;
   private lastIncrementalError: string | undefined;
+  private readonly validationMode: ValidationMode;
+  private readonly onValidationWarnings: (warnings: ValidationWarnings) => void;
+  /** Successful updates: a validation reports only for the latest one. */
+  private updateSeq = 0;
+  /** The latest update's configuration, waiting for the scheduled validation (latest wins). */
+  private pendingValidation: PendingValidation | undefined;
+  /** The scheduled validation; at most one. */
+  private validationTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly readBinaryMessage = (): string => {
     const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message());
     // Module-owned buffer: not freed.
     return readString(this.wasm.memory, ptr, len);
   };
 
-  protected constructor(module: WebAssembly.Module, wasm: WasmExports) {
+  protected constructor(module: WebAssembly.Module, wasm: WasmExports, options?: FlagEvaluatorOptions) {
     this.module = module;
+    this.validationMode = validationModeOf(options);
+    this.onValidationWarnings = options?.onValidationWarnings ?? warnValidation;
     this.cache = {
       preEvaluated: new Map(),
       requiredContextKeys: new Map(),
@@ -196,9 +252,10 @@ export class FlagEvaluator {
       );
     }
 
-    setValidationMode(wasm, options?.permissiveValidation ? 1 : 0);
+    // Set before the first snapshot: every instance spawned from it has the mode.
+    setValidationMode(wasm, MODE_CODES[validationModeOf(options)]);
 
-    return new this(module, wasm);
+    return new this(module, wasm, options);
   }
 
   /**
@@ -244,7 +301,10 @@ export class FlagEvaluator {
       // not in `wasm`, whose memory would keep the question's garbage.
       if (this.loaded && this.tokens.byteLength > 0 && loadPossible(this.wasm, configBytes, this.tokens)) {
         const incremental = this.updateIncremental(configBytes);
-        if (incremental) return incremental;
+        if (incremental) {
+          this.scheduleValidation(configBytes);
+          return incremental;
+        }
       }
       const result = loadFlags(wasm, configBytes);
       // A rejected configuration drops the loading instance: the current
@@ -271,7 +331,56 @@ export class FlagEvaluator {
     this.wholeBytes = snapshot.bytes.byteLength;
     this.wholeFlags = loaded.binaryTable.length;
     this.loaded = true;
+    this.scheduleValidation(configBytes);
     return { success: true, error: null, changedFlags };
+  }
+
+  /**
+   * After a successful update in `permissive` mode: make `configBytes` the
+   * pending validation (replacing any older one) and schedule the validation
+   * unless one is scheduled already.
+   */
+  private scheduleValidation(configBytes: Uint8Array): void {
+    this.updateSeq++;
+    if (this.validationMode !== "permissive") return;
+    this.pendingValidation = { seq: this.updateSeq, configBytes };
+    this.validationTimer ??= setTimeout(() => this.runValidation(), 0);
+  }
+
+  /**
+   * Validate the pending configuration in a throwaway instance spawned from
+   * the validator snapshot and report its errors, unless a newer update
+   * succeeded meanwhile or the evaluator is disposed.
+   */
+  private runValidation(): void {
+    this.validationTimer = undefined;
+    const pending = this.pendingValidation;
+    this.pendingValidation = undefined;
+    if (this.disposed || !pending || !this.validator) return;
+    let warnings: ValidationWarnings | undefined;
+    try {
+      const result = validateFlags(spawn(this.module, this.validator), pending.configBytes);
+      if (!result.valid) warnings = { errors: result.errors ?? [] };
+    } catch (e) {
+      console.warn(`flagd-evaluator: background schema validation failed: ${errorMessage(e)}`);
+      return;
+    }
+    if (!warnings || this.disposed || pending.seq !== this.updateSeq) return;
+    try {
+      this.onValidationWarnings(warnings);
+    } catch (e) {
+      console.warn(`flagd-evaluator: the validation warnings handler threw: ${errorMessage(e)}`);
+    }
+  }
+
+  /**
+   * Resolves once no background validation is scheduled.
+   * @internal Test hook.
+   */
+  async waitForValidation(): Promise<void> {
+    while (this.validationTimer !== undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   /**
@@ -335,14 +444,23 @@ export class FlagEvaluator {
   /**
    * The snapshot every update loads in: an instance at setup that has loaded an
    * empty configuration, so the flag schema is compiled in it and no update
-   * compiles it again, while no configuration is in it. Made on the first
-   * update, from the current snapshot, which is the setup one until then.
+   * compiles it again, while no configuration is in it. In `permissive` mode a
+   * load does not compile the schema: the instance validates an empty
+   * configuration instead, so the background validations start with it
+   * compiled. Made on the first update, from the current snapshot, which is
+   * the setup one until then.
    */
   private validatorSnapshot(): MemorySnapshot {
     if (this.validator) return this.validator;
     const wasm = spawn(this.module, this.snapshot);
-    const warmUp = loadFlags(wasm, new TextEncoder().encode('{"flags":{}}'));
-    if (!warmUp.success) throw new Error(`loading an empty configuration failed: ${warmUp.error}`);
+    const empty = new TextEncoder().encode('{"flags":{}}');
+    if (this.validationMode === "permissive") {
+      const warmUp = validateFlags(wasm, empty);
+      if (!warmUp.valid) throw new Error("validating an empty configuration failed");
+    } else {
+      const warmUp = loadFlags(wasm, empty);
+      if (!warmUp.success) throw new Error(`loading an empty configuration failed: ${warmUp.error}`);
+    }
     this.validator = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
     return this.validator;
   }
@@ -679,12 +797,16 @@ export class FlagEvaluator {
   }
 
   /**
-   * Release pre-allocated WASM buffers. Idempotent: a second call does
-   * nothing. Every other method throws afterwards.
+   * Release pre-allocated WASM buffers and drop a pending background
+   * validation (no warnings are reported afterwards). Idempotent: a second
+   * call does nothing. Every other method throws afterwards.
    */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.validationTimer !== undefined) clearTimeout(this.validationTimer);
+    this.validationTimer = undefined;
+    this.pendingValidation = undefined;
     this.wasm.dealloc(this.contextBuf.ptr, this.contextBuf.capacity);
     if (this.batchCap > 0) this.wasm.dealloc(this.batchPtr, this.batchCap);
     this.batchPtr = 0;
@@ -755,6 +877,18 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
     }
   }
   return result;
+}
+
+/** Call `validate_flags` on an instance with a configuration, as given; the parsed result. */
+function validateFlags(wasm: WasmExports, configBytes: Uint8Array): { valid: boolean; errors?: ValidationError[] } {
+  const configPtr = wasm.alloc(configBytes.byteLength);
+  if (configPtr === 0) throw new Error("Failed to allocate WASM memory for config");
+  new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
+  const [resultPtr, resultLen] = unpackPtrLen(wasm.validate_flags(configPtr, configBytes.byteLength));
+  const resultJson = readString(wasm.memory, resultPtr, resultLen);
+  wasm.dealloc(resultPtr, resultLen);
+  wasm.dealloc(configPtr, configBytes.byteLength);
+  return JSON.parse(resultJson) as { valid: boolean; errors?: ValidationError[] };
 }
 
 /** Asks an instance whether load_flags_since with `known` would load rather than refuse at once (#330). */

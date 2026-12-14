@@ -272,8 +272,10 @@ describe("set_validation_mode", () => {
     const wasm = instantiate(await compileWasm(WASM_PATH));
     expect(wasm.set_validation_mode(0)).toBe(0);
     expect(wasm.set_validation_mode(1)).toBe(0);
-    expect(wasm.set_validation_mode(2)).toBe(1);
+    expect(wasm.set_validation_mode(2)).toBe(0);
+    expect(wasm.set_validation_mode(3)).toBe(1);
     expect(() => setValidationMode(wasm, 1)).not.toThrow();
-    expect(() => setValidationMode(wasm, 2)).toThrow(/invalid mode/);
+    expect(() => setValidationMode(wasm, 2)).not.toThrow();
+    expect(() => setValidationMode(wasm, 3)).toThrow(/invalid mode/);
   });
 });

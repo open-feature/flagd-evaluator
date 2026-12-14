@@ -3,4 +3,7 @@ export type {
   FlagEvaluatorOptions,
   EvaluationResult,
   UpdateStateResult,
+  ValidationError,
+  ValidationMode,
+  ValidationWarnings,
 } from "./flag-evaluator.js";
