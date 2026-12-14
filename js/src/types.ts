@@ -27,15 +27,29 @@ export interface UpdateStateResult {
 }
 
 /**
- * The module's load_flags output: success or the rejection's error, and one
- * entry per flag in index order (a flag's index is its position). Internal:
- * not exported from the package.
+ * The module's load_flags_since output: success or the rejection's error, and
+ * one entry per flag in index order (a flag's index is its position).
+ * Internal: not exported from the package.
  */
 export interface LoadFlagsResponse {
   success: boolean;
   error?: string;
   flags?: LoadedFlag[];
   flagSetMetadata?: Record<string, unknown>;
+  /** The hex-encoded reuse token record of each of `flags` (absent: none can be reused). */
+  tokens?: string;
+  /**
+   * An incremental load (#330): `flags` are the loaded flags only, the flags
+   * held at the `stale` indices are not kept, `at` is the index of each of
+   * `flags` and `count` the number of flags; the kept flags take the other
+   * indices, in their order.
+   */
+  incremental?: boolean;
+  stale?: number[];
+  at?: number[];
+  count?: number;
+  /** Not loaded: the load could not be incremental; load the whole configuration in a fresh instance. */
+  reload?: boolean;
 }
 
 /** One flag of a load_flags response. */
