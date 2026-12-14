@@ -13,7 +13,7 @@ namespace FlagdEvaluator.Tests;
 public class IncrementalTests
 {
     /// <summary>A flag set: flag i exists unless removed, and its definition depends on Ver[i].</summary>
-    private sealed class IncFlags
+    internal sealed class IncFlags
     {
         internal readonly int[] Ver;
         internal readonly HashSet<int> Removed = new();
@@ -86,7 +86,7 @@ public class IncrementalTests
         }
     }
 
-    private static readonly Dictionary<string, object?>[] Contexts =
+    internal static readonly Dictionary<string, object?>[] Contexts =
     [
         new(),
         new() { ["targetingKey"] = "u-1", ["role"] = "admin", ["email"] = "a3@x.io", ["version"] = "1.4.0" },
@@ -96,7 +96,7 @@ public class IncrementalTests
     private static FlagEvaluator New(int pool, bool cache = true) =>
         new(new FlagEvaluatorOptions { PoolMin = pool, PoolMax = pool, UseCompileCache = cache, PermissiveValidation = true });
 
-    private static string Canonical(object? r) => Sort(JsonNode.Parse(JsonSerializer.Serialize(r)))?.ToJsonString() ?? "null";
+    internal static string Canonical(object? r) => Sort(JsonNode.Parse(JsonSerializer.Serialize(r)))?.ToJsonString() ?? "null";
 
     private static JsonNode? Sort(JsonNode? n) => n switch
     {

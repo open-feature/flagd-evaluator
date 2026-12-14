@@ -38,6 +38,39 @@ public sealed partial class FlagEvaluator : IDisposable
     // Generation counter — incremented on each UpdateState
     private ulong _generation;
 
+    // Stateful mode, under _updateLock (#330): the reuse token record of each flag of the current
+    // generation, by index (empty: the next update loads whole), and the image size (pages) and
+    // flag count of the last whole load, which bound an incremental load's memory (PageLimit).
+    private byte[] _tokens = Array.Empty<byte>();
+    private long _wholePages;
+    private int _wholeFlags;
+    private long _incrementalLoads;
+    private long _incrementalErrors;
+
+    /// <summary>
+    /// Stateful mode: updates that loaded only the changed flags (#330), and attempts that failed
+    /// with an error (each then loaded the whole configuration), with the last error. Refusals
+    /// (most flags or a top-level member changed) are not errors. Tests and diagnostics.
+    /// </summary>
+    internal (long Loads, long Errors, string? LastError) IncrementalStats =>
+        (Interlocked.Read(ref _incrementalLoads), Interlocked.Read(ref _incrementalErrors), _lastIncrementalError);
+
+    private volatile string? _lastIncrementalError;
+
+    /// <summary>Tests only: the next update loads the whole configuration (the generation keeps no tokens).</summary>
+    internal void WholeOnly()
+    {
+        lock (_updateLock)
+            _tokens = Array.Empty<byte>();
+    }
+
+    /// <summary>Tests only: the last whole load's image size, which bounds an incremental load's (pages).</summary>
+    internal long WholePages
+    {
+        get { lock (_updateLock) return _wholePages; }
+        set { lock (_updateLock) _wholePages = value; }
+    }
+
     /// <summary>
     /// Live WASM instances in the pool, checked out ones included: between
     /// <see cref="FlagEvaluatorOptions.PoolMin"/> and <see cref="FlagEvaluatorOptions.PoolMax"/>,
@@ -154,6 +187,13 @@ public sealed partial class FlagEvaluator : IDisposable
     /// <see cref="FlagEvaluatorOptions.ValidationWarningHandler"/>); with
     /// <see cref="ValidationMode.Off"/> it is not validated at all.
     /// </para>
+    /// <para>
+    /// Stateful mode, once a configuration is loaded: only the flags that changed are loaded, in
+    /// an instance spawned from the current generation's snapshot, which holds the others (#330).
+    /// When that is not possible (most flags or a top-level member changed, a rejection, the
+    /// instance's memory would exceed the last whole load's), the whole configuration is loaded
+    /// as above. The result is the same either way.
+    /// </para>
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
@@ -190,7 +230,14 @@ public sealed partial class FlagEvaluator : IDisposable
                 LoadedConfig loaded;
                 try
                 {
-                    loader = Spawn(Validator());
+                    var validator = Validator();
+                    if (_cache.Loaded && _tokens.Length > 0)
+                    {
+                        var incremental = UpdateIncremental(configJson, validator);
+                        if (incremental != null)
+                            return incremental;
+                    }
+                    loader = Spawn(validator);
                     loaded = loader.CallLoadFlags(configJson);
                     if (!loaded.Response.Success)
                         return new UpdateStateResult { Success = false, Error = loaded.Response.Error };
@@ -207,17 +254,14 @@ public sealed partial class FlagEvaluator : IDisposable
                 var changed = LoadedConfig.ChangedFlags(_cache.Hashes, loaded.Hashes);
                 var gen = ++_generation;
                 var cache = CacheSnapshot.Build(loaded.Response, gen, loaded.Table, loaded.Hashes);
+                var tokens = loaded.WholeTokens();
                 var snapshot = loader.CaptureSnapshot(gen, cache);
-                var joining = _spawnedOnly ? null : loader;
+                var joining = loader;
                 loader = null;
-                try
-                {
-                    _pool.Publish(snapshot, joining);
-                }
-                finally
-                {
-                    _cache = cache;
-                }
+                _tokens = tokens;
+                _wholePages = snapshot.Pages;
+                _wholeFlags = loaded.Table.Length;
+                Publish(snapshot, cache, joining);
                 return new UpdateStateResult { Success = true, ChangedFlags = changed };
             }
             finally
@@ -225,6 +269,109 @@ public sealed partial class FlagEvaluator : IDisposable
                 loader?.Dispose();
             }
         }
+    }
+
+    /// <summary>
+    /// Makes <paramref name="snapshot"/>, taken from <paramref name="loader"/>, the current
+    /// generation with its host-side caches (under the update lock). The loader joins the pool
+    /// unless only spawned instances serve.
+    /// </summary>
+    private void Publish(Snapshot snapshot, CacheSnapshot cache, WasmInstance loader)
+    {
+        WasmInstance? joining = loader;
+        if (_spawnedOnly)
+        {
+            loader.Dispose();
+            joining = null;
+        }
+        try
+        {
+            _pool.Publish(snapshot, joining);
+        }
+        finally
+        {
+            _cache = cache;
+        }
+    }
+
+    /// <summary>
+    /// Loads only the flags that changed since the current generation (#330), in an instance
+    /// spawned from its snapshot, which holds its flags, and publishes the result; or returns null,
+    /// with the current generation serving, when it does not: the module would refuse (asked first,
+    /// in a throwaway instance spawned from <paramref name="validator"/>, so an update that loads
+    /// whole copies no snapshot for nothing; not in the whole load's instance, whose memory would
+    /// keep the question's garbage), the module refuses (a rejection: the whole load reports it),
+    /// the instance's memory is over <see cref="PageLimit"/>, or anything failed (counted in
+    /// <see cref="IncrementalStats"/>). The caller then loads the whole configuration.
+    /// </summary>
+    private UpdateStateResult? UpdateIncremental(string configJson, Snapshot validator)
+    {
+        WasmInstance? loader = null;
+        WasmInstance publishing;
+        Snapshot snapshot;
+        CacheSnapshot cache;
+        string[] changed;
+        try
+        {
+            using (var probe = Spawn(validator))
+            {
+                if (!probe.CallLoadFlagsSincePossible(configJson, _tokens))
+                    return null;
+            }
+            var cur = _cache;
+            loader = Spawn(_pool.Current);
+            var loaded = loader.CallLoadFlagsSince(configJson, _tokens);
+            if (!loaded.Response.Success || !loaded.Incremental)
+                return null;
+            // Checked before the memory is copied.
+            if (loader.MemoryPages > PageLimit(loaded.Count))
+                return null;
+            var gen = _generation + 1;
+            byte[] tokens;
+            (cache, tokens) = loaded.Merge(cur, _tokens, gen);
+            changed = LoadedConfig.ChangedFlags(cur.Hashes, cache.Hashes!);
+            snapshot = loader.CaptureSnapshot(gen, cache);
+            _generation = gen;
+            _tokens = tokens;
+            publishing = loader;
+            loader = null;
+        }
+        catch (Exception e) when (e is Wasmtime.WasmtimeException or EvaluatorException or JsonException
+                                      or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            // Not a refusal: a failure the whole load recovers from, but which would otherwise
+            // only show as slower updates.
+            Interlocked.Increment(ref _incrementalErrors);
+            _lastIncrementalError = e.Message;
+            return null;
+        }
+        finally
+        {
+            // Every path but the publish below drops the loader.
+            loader?.Dispose();
+        }
+        Publish(snapshot, cache, publishing);
+        Interlocked.Increment(ref _incrementalLoads);
+        return new UpdateStateResult { Success = true, ChangedFlags = changed };
+    }
+
+    /// <summary>
+    /// The most pages an incremental load to <paramref name="count"/> flags may leave (0: load
+    /// whole), as Go's <c>pageLimit</c>. WASM memory never shrinks, so a load that removes flags
+    /// keeps the copied snapshot's size: below 3/4 of the last whole load's flag count the update
+    /// loads whole, and otherwise the limit is that load's image, scaled up above the validator
+    /// image (which every load starts from) for flags added since. A generation so holds at most
+    /// the image of a whole load of 4/3 of its flags.
+    /// </summary>
+    private long PageLimit(int count)
+    {
+        if (4L * count < 3L * _wholeFlags)
+            return 0;
+        long @base = _validator?.Pages ?? 0;
+        if (count <= _wholeFlags || _wholeFlags <= 0 || _wholePages <= @base)
+            return _wholePages;
+        double per = (double)(_wholePages - @base) / _wholeFlags;
+        return @base + (long)Math.Ceiling(per * count);
     }
 
     /// <summary>
