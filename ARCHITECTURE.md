@@ -120,7 +120,10 @@ cost. The two sorted flag lists are then merged.
   - Without records it is `load_flags` (and its tokens; none for a configuration no load can
     reuse). Hosts run it in a fresh instance (the validator image), as before.
   - With records it runs in an instance that holds those flags: a copy of the current
-    generation. The response holds the loaded flags' entries in their index order, plus
+    generation. It drops the plans of the flags not kept before it loads the changed ones, so
+    their memory is reused, and merges the plans in place (a new vector of every plan would
+    take the large free block the next load's configuration needs); from there a refusal
+    leaves the copy with nothing loaded, and the host discards it. The response holds the loaded flags' entries in their index order, plus
     `"incremental": true`, `"stale"` (indices of the flags held that are not kept: changed or
     removed), `"at"` (the new index of each entry) and `"count"` (the number of flags), and a
     token per entry. The kept flags take the other indices, in their order; the
@@ -132,6 +135,12 @@ cost. The two sorted flag lists are then merged.
     most of a whole load's memory on top of the state held), the changed flags are rejected or
     run out of the shared budget. The host then loads the whole configuration in a fresh
     instance. A host that doesn't know `reload` reads a rejection.
+  - `load_flags_since_possible(config, known) -> i32` answers, in any instance, whether the
+    load would load (1) or refuse at once (0: nothing reused, most of the configuration
+    changed). The hosts ask it in a throwaway instance spawned from the validator image
+    before they copy the current generation, so an update that loads whole copies nothing for
+    nothing. (Not in the whole load's own instance: the question's garbage would raise its
+    image, by 41 pages for 20,000 flags shrinking to 2,000.)
   - WASM memory never shrinks, so a copy keeps the size of the generation it was made from.
     The hosts (Go stateful mode, JS) bound it, before they copy the memory: below 3/4 of the
     last whole load's flag count the update loads the whole configuration, and otherwise the
@@ -143,11 +152,12 @@ The tokens hash source text: a flag whose text changes in whitespace or key orde
 again, with the same result, and so is a flag whose `$ref` resolution stopped at a limit (it has
 no token). Flags that share a rule share one compiled rule within a load; a loaded flag does not
 share with a kept one, so an incremental generation can hold a rule twice until the next whole
-load. In the WASM hosts the memory bound turns that drift into a whole load now and then (go's
-`TestSyncDrift`: with every rule shared by 100 flags (1k) or 2,000 flags (20k), syncs of 1%
-of the flags loaded whole about every 45 (1k) and 90 (20k) syncs, and the image stayed at the
-whole load's); the native evaluator has no such bound, and holds at most one copy of a rule per
-flag (no sharing).
+load. In the WASM hosts the memory bound turns that drift into a whole load now and then (Go's
+`TestSyncDrift`: with every rule shared by 100 flags (1k) or 2,000 flags (20k), 200 syncs of
+1% of the flags each loaded whole about every 48th sync at 1k flags and never at 20k, and the
+image stayed at the whole load's size); the native evaluator has no such bound, and holds at
+most one copy of a rule per flag (no sharing): in the Python sync-cost benchmark its RSS rose
+by about 2 MiB (1k flags) and 8 MiB (20k) over the first 100 such syncs, then stayed level.
 
 ## WASM Exports
 
@@ -162,6 +172,8 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `load_flags` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
 | `load_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `load_flags` with reuse tokens: loads only the changed flags (see [Incremental load](#incremental-load)) |
+| `load_flags_since_possible` | `(config_ptr, config_len, known_ptr, known_len) -> i32` | Whether `load_flags_since` with these tokens would load rather than refuse at once (see [Incremental load](#incremental-load)) |
+| `take_load_tokens` | `() -> u64` | The reuse token records of the last successful `load_flags_since` (24 bytes per flag), packed ptr/len for the host to free; 0 when none |
 | `set_validation_mode` | `(mode) -> u32` | Strict (0, default) or permissive (1) validation; returns status 0, or 1 for an invalid mode |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
