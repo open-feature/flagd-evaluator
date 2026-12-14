@@ -299,8 +299,8 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// targeting schema tells `fractional`'s and terminal `if`'s forms apart
 /// with `if`/`then`/`else`, #308), so the bound also bounds the time spent
 /// per rule. A deeper rule is not run through the validator: it is a
-/// validation error (strict mode rejects the configuration; permissive mode
-/// loads it, and parsing, compiling and evaluating it stay within the
+/// validation error (Strict mode rejects the configuration; Permissive and Off
+/// load it, and parsing, compiling and evaluating it stay within the
 /// stack).
 pub const MAX_RULE_DEPTH: usize = 20;
 

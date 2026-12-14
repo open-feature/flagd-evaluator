@@ -1940,7 +1940,11 @@ mod config_acceptance {
     use flagd_evaluator::{FlagEvaluator, ValidationMode};
     use serde_json::json;
 
-    const MODES: [ValidationMode; 2] = [ValidationMode::Strict, ValidationMode::Permissive];
+    const MODES: [ValidationMode; 3] = [
+        ValidationMode::Strict,
+        ValidationMode::Permissive,
+        ValidationMode::Off,
+    ];
 
     const VALID: &str = r#"{"flags": {"prev": {"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}}}"#;
 
@@ -2008,12 +2012,14 @@ mod config_acceptance {
     #[test]
     fn an_array_flag_without_a_key_is_rejected() {
         // Strict mode stops at the schema (`flagsArray` requires `key`);
-        // permissive mode at the parser.
+        // Permissive and Off at the parser.
         assert_rejected_with(
             r#"{"flags": [{"state": "ENABLED", "variants": {"on": true}, "defaultVariant": "on"}]}"#,
             |mode| match mode {
                 ValidationMode::Strict => "validation failed",
-                ValidationMode::Permissive => "flags[0]: missing or invalid 'key'",
+                ValidationMode::Permissive | ValidationMode::Off => {
+                    "flags[0]: missing or invalid 'key'"
+                }
             },
         );
     }

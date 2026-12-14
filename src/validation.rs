@@ -301,6 +301,50 @@ pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     validate_parsed(config)
 }
 
+/// Validates a configuration (JSON, or YAML when it does not start with `{`)
+/// without loading it: the background validation of
+/// [`ValidationMode::Permissive`](crate::ValidationMode::Permissive) (#341), and the
+/// `validate_flags` export. Touches no evaluator state.
+///
+/// The limits of a load apply first: a configuration over the size limit, or
+/// nested deeper than the JSON depth limit, or YAML that does not convert, is
+/// one error with an empty path (the loader rejects it in every mode).
+///
+/// ```
+/// use flagd_evaluator::validation::validate_config;
+///
+/// assert!(validate_config(r#"{"flags":{}}"#).valid);
+/// let result = validate_config(r#"{"flags":{"f":{"state":"ON","variants":{"a":1}}}}"#);
+/// assert!(!result.valid);
+/// assert!(result.errors.iter().any(|e| e.path.starts_with("/flags")));
+/// ```
+pub fn validate_config(config: &str) -> ValidationResult {
+    let limit =
+        |message: String| ValidationResult::failure(vec![ValidationError::new("", message)]);
+    if let Err(e) = crate::limits::check_config_size("Config", config.len()) {
+        return limit(e);
+    }
+    let converted;
+    let json = if crate::yaml::is_json(config) {
+        config
+    } else {
+        match crate::yaml::yaml_to_json(config) {
+            Ok(json) => {
+                converted = json;
+                converted.as_str()
+            }
+            Err(e) => return limit(e),
+        }
+    };
+    if let Err(e) = crate::limits::check_json_depth(json) {
+        return limit(e);
+    }
+    match validate_flags_config(json) {
+        Ok(()) => ValidationResult::success(),
+        Err(result) => result,
+    }
+}
+
 /// Validates the configuration as one document.
 #[cfg(test)]
 fn validate_document(json_str: &str) -> Result<(), ValidationResult> {

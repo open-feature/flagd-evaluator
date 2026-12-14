@@ -472,13 +472,29 @@ fn emit_error(
         | binary_result::HAS_MESSAGE
 }
 
-/// Validation mode determines how validation errors are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a load treats the JSON Schema validation of a configuration (#341).
+///
+/// Only [`Strict`](Self::Strict) validates during the load.
+/// [`Permissive`](Self::Permissive) and [`Off`](Self::Off) load alike, without
+/// the schema: the host of a `Permissive` evaluator validates afterwards, off
+/// the load path, with [`validate_config`](crate::validation::validate_config)
+/// (the `validate_flags` export) and reports the errors as warnings. Every
+/// other check stays in every mode: the size limit, the JSON depth, the `$ref`
+/// budget, the resolved depth and the parse (malformed JSON or YAML, a flag
+/// without `state` or `variants`), so a configuration cannot exhaust memory or
+/// the stack. A flag the schema would reject but that parses is loaded, and
+/// its problem surfaces when it is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum ValidationMode {
-    /// Reject invalid flag configurations (default, strict mode)
-    Strict,
-    /// Accept invalid flag configurations with warnings (permissive mode)
-    Permissive,
+    /// Validate during the load and reject an invalid configuration (the default).
+    #[default]
+    Strict = 0,
+    /// Load without validation; the host validates in the background and
+    /// reports the errors as warnings.
+    Permissive = 1,
+    /// Load without validation; for configurations validated upstream.
+    Off = 2,
 }
 
 /// Instance-based flag evaluator.
@@ -818,36 +834,24 @@ impl FlagEvaluator {
         }
     }
 
-    /// The checks before a configuration is parsed: size, depth, and the
-    /// schema (which rejects only in strict mode).
+    /// The checks before a configuration is parsed: size, depth, and (in
+    /// [`ValidationMode::Strict`] only) the schema.
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
     fn admit(&self, json_config: &str) -> Result<(), UpdateStateResponse> {
-        // Reject oversized and too deeply nested configurations before parsing;
-        // the state that is loaded keeps serving.
+        // Reject oversized and too deeply nested configurations before parsing,
+        // in every mode; the state that is loaded keeps serving.
         check_config_size("Config", json_config.len())
             .and_then(|()| check_json_depth(json_config))
             .map_err(UpdateStateResponse::rejected)?;
         crate::alloc_stats::phase("checks");
 
-        // Validate the configuration
-        let validation_result = validate_flags_config(json_config);
-        crate::alloc_stats::phase("validate");
-
-        match self.validation_mode {
-            ValidationMode::Strict => {
-                if let Err(validation_error) = validation_result {
-                    return Err(UpdateStateResponse::rejected(
-                        validation_error.to_json_string(),
-                    ));
-                }
-            }
-            ValidationMode::Permissive => {
-                if let Err(validation_error) = validation_result {
-                    eprintln!(
-                        "Warning: Configuration has validation errors: {}",
-                        validation_error.to_json_string()
-                    );
-                }
+        if self.validation_mode == ValidationMode::Strict {
+            let validation_result = validate_flags_config(json_config);
+            crate::alloc_stats::phase("validate");
+            if let Err(validation_error) = validation_result {
+                return Err(UpdateStateResponse::rejected(
+                    validation_error.to_json_string(),
+                ));
             }
         }
         Ok(())
