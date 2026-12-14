@@ -186,8 +186,12 @@ every instance holds the whole configuration.
   of one compilation per flag and instance on first use. Any change to `$evaluators`, the
   flag-set metadata or another top-level member (even whitespace) prepares every flag again.
 - **Stateful** (`compileCache(false)`): every instance holds the parsed flag state; the instance
-  that loads a configuration becomes the memory new instances are spawned from. Results are the
-  same in both modes.
+  that loads a configuration becomes the memory new instances are spawned from. Once a
+  configuration is loaded, an update loads only the flags that changed (`load_flags_since`, #330):
+  1 of 20,000 flags changed costs a fraction of a whole load. It loads the whole configuration
+  when most flags or a top-level member other than `flags` changed, when the set shrank below 3/4
+  of the last whole load's, or when the incremental load's memory would exceed the last whole
+  load's (WASM memory never shrinks). Results are the same in both modes, and either way.
 
 ### Results
 
@@ -288,9 +292,15 @@ only by a successful one.
   Instances hold no flag state and keep serving across updates: the update logs the compiled
   hashes of the flags that changed or went away, and each instance forgets them on its next use
   (or clears its cache when most changed). An update that changes nothing keeps the current
-  generation. In stateful mode the loading instance runs `load_flags`, its memory becomes the new
-  generation's (it holds that load only, so a reload costs what a first load costs) and it joins
-  the pool; free instances of the previous generation are retired at once and busy ones when they
+  generation. In stateful mode the loading instance runs `load_flags_since`, its memory becomes
+  the new generation's and it joins the pool. A whole load runs in an instance spawned from the
+  validator image (its memory holds that load only), and keeps each flag's 24-byte reuse token.
+  An update after it first asks a throwaway validator instance whether an incremental load would
+  go ahead (`load_flags_since_possible`); if so it sends the tokens to an instance spawned from
+  the current generation, which loads only the changed flags, and merges its host-side caches
+  (the loaded flags at their new indices, the kept ones in order). A refusal, a failure, or
+  memory over the last whole load's image (scaled for flags added) falls back to the whole load.
+  Free instances of the previous generation are retired at once and busy ones when they
   are returned, and an evaluation answers from the generation of the instance it took.
 
 `FlagEvaluator` is thread-safe and `AutoCloseable`.

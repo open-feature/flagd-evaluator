@@ -127,7 +127,7 @@ class IncrementalUpdateTest {
     }
 
     /** JSON of a result with object keys sorted, for deep comparison. */
-    private static String canonical(EvaluationResult<?> r) throws Exception {
+    static String canonical(EvaluationResult<?> r) throws Exception {
         Map<String, Object> m = new TreeMap<>();
         m.put("value", r.getValue());
         m.put("variant", r.getVariant());
@@ -138,7 +138,7 @@ class IncrementalUpdateTest {
         return CANONICAL.writeValueAsString(m);
     }
 
-    private static String canonical(Map<String, EvaluationResult<Object>> all) throws Exception {
+    static String canonical(Map<String, EvaluationResult<Object>> all) throws Exception {
         Map<String, String> m = new TreeMap<>();
         for (Map.Entry<String, EvaluationResult<Object>> e : all.entrySet()) {
             m.put(e.getKey(), canonical(e.getValue()));

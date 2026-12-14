@@ -34,6 +34,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -143,7 +144,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     private static class WasmInstance {
         final Instance instance;
-        final ExportFunction loadFlagsFunction;
+        /**
+         * {@code load_flags_since} (#330): {@code (config_ptr, config_len, known_ptr, known_len)};
+         * without records it is {@code load_flags}. Its reuse tokens come from
+         * {@code take_load_tokens}; {@code load_flags_since_possible} tells whether it would load.
+         */
+        final ExportFunction loadFlagsSinceFunction;
+        final ExportFunction takeLoadTokensFunction;
+        final ExportFunction loadPossibleFunction;
         final ExportFunction allocFunction;
         final ExportFunction deallocFunction;
         final Memory memory;
@@ -213,7 +221,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.instance = instance;
             this.generation = compileCache ? null : generation;
             this.image = generation.memory;
-            this.loadFlagsFunction = instance.export("load_flags");
+            this.loadFlagsSinceFunction = instance.export("load_flags_since");
+            this.takeLoadTokensFunction = instance.export("take_load_tokens");
+            this.loadPossibleFunction = instance.export("load_flags_since_possible");
             this.allocFunction = instance.export("alloc");
             this.deallocFunction = instance.export("dealloc");
             this.memory = instance.memory();
@@ -279,6 +289,18 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          */
         long[] forget;
         boolean forgetAll;
+        /**
+         * Stateful mode (#330): the reuse token record of each flag, by index (24 bytes each; empty:
+         * the next update loads whole), sent back to {@code load_flags_since} as {@code known}.
+         * Read and changed under the update lock only. Set before publishing.
+         */
+        byte[] tokens = NO_TOKENS;
+        /**
+         * Stateful mode: the image size (pages) and flag count of the last whole load, which bound
+         * an incremental load's memory (see {@link FlagEvaluator#pageLimit}). Set before publishing.
+         */
+        int wholePages;
+        int wholeFlags;
 
         Generation(long id, byte[] memory, int pages, long contextBufferPtr, int contextBufferSize,
                    CacheSnapshot cache) {
@@ -534,6 +556,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** The memory update loaders are spawned from (see {@link #validator()}); under the update lock. */
     private Generation validator;
+
+    /** Bytes of a reuse token record. */
+    private static final int TOKEN_RECORD = 24;
+    private static final byte[] NO_TOKENS = new byte[0];
+
+    // Stateful mode (#330): updates that loaded only the changed flags, and attempts that failed
+    // with an error (each then loaded the whole configuration), with the last error.
+    private final AtomicLong incrementalLoads = new AtomicLong();
+    private final AtomicLong incrementalErrors = new AtomicLong();
+    private volatile String lastIncrementalError;
 
     // Set by close(); every evaluation and update then throws IllegalStateException
     private volatile boolean closed;
@@ -972,7 +1004,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * current generation. On failure the instance is retired and the current generation keeps
      * serving. On success the new generation is published with one volatile write. Stateful
      * mode: the loader's memory becomes the new generation and instances of the previous one are
-     * retired when they are returned. Compile-cache mode: only the flags that changed are
+     * retired when they are returned. Once a configuration is loaded, stateful mode loads only the
+     * flags that changed, in an instance spawned from the current generation, which holds the
+     * others (#330); when that is not possible (most flags or a top-level member changed, a
+     * rejection, the instance's memory would exceed the last whole load's), it loads the whole
+     * configuration as above, with the same result. Compile-cache mode: only the flags that changed are
      * prepared, the instances keep the compiled flags that did not change, and an update that
      * changes nothing keeps the current generation.
      *
@@ -1032,18 +1068,32 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
             }
-            WasmInstance loader;
+            WasmInstance loader = null;
             Generation validator = validator();
-            try {
-                loader = spawn(validator);
-            } catch (RuntimeException e) {
-                throw new EvaluatorException("Failed to create a WASM instance", e);
+            Generation next = null;
+            boolean incremental = false;
+            if (!compileCache) {
+                Incremental inc = updateIncremental(configBytes, validator);
+                if (inc != null) {
+                    loader = inc.loader;
+                    next = inc.next;
+                    incremental = true;
+                }
+            }
+            if (loader == null) {
+                try {
+                    loader = spawn(validator);
+                } catch (RuntimeException e) {
+                    throw new EvaluatorException("Failed to create a WASM instance", e);
+                }
             }
             boolean published = false;
             try {
-                Generation next = compileCache
-                        ? loadCached(loader, configBytes)
-                        : load(loader, configBytes);
+                if (next == null) {
+                    next = compileCache
+                            ? loadCached(loader, configBytes)
+                            : load(loader, configBytes);
+                }
                 if (next == null) {
                     // Compile-cache mode, nothing changed: the current generation stays (the
                     // finally block retires the loader).
@@ -1055,6 +1105,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 }
                 this.current = next;
                 published = true;
+                if (incremental) {
+                    incrementalLoads.incrementAndGet();
+                }
                 if (next.forgetAll) {
                     forgets.reset();
                 } else if (next.forget != null) {
@@ -1326,24 +1379,50 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** Stateful update on the loader instance; returns the new generation. */
     private Generation load(WasmInstance loader, byte[] configBytes) throws EvaluatorException {
-        JsonNode response = loadInstance(loader, configBytes);
-        // load_flags lists each flag's entries in index order; they are put back in the shape the
-        // caches are built from (and decoded as before).
+        Loaded loaded = loadInstance(loader, configBytes);
+        Decoded decoded = decode(loaded.response);
+        long id = current.id + 1;
+        CacheSnapshot cache = buildCacheSnapshot(id, decoded.update, decoded.binaryFlags,
+                Collections.unmodifiableMap(decoded.hashes));
+        Generation gen = snapshot(loader.memory, loader.contextBufferPtr, loader.contextBufferSize, id, cache);
+        int count = decoded.keys.size();
+        gen.tokens = count > 0 && loaded.records.length == TOKEN_RECORD * count ? loaded.records : NO_TOKENS;
+        gen.wholePages = gen.pages;
+        gen.wholeFlags = count;
+        gen.result = new UpdateStateResult(true, null, changedFlags(current.cache.hashes, decoded.hashes));
+        return gen;
+    }
+
+    /** The flag entries of a {@code load_flags_since} response, in the shape the caches are built from. */
+    private static final class Decoded {
+        /** The entries' keys, in response order. */
+        final List<String> keys = new ArrayList<>();
+        final Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>();
+        final Map<String, String> hashes = new HashMap<>();
+        UpdateResponse update;
+    }
+
+    /**
+     * Decodes the flag entries of a successful {@code load_flags_since} response. A whole load lists
+     * every flag in index order, so the {@code flagIndices} of {@link Decoded#update} are the flags'
+     * indices; an incremental one lists only the loaded flags (their indices are {@code at}).
+     */
+    private static Decoded decode(JsonNode response) throws EvaluatorException {
+        // The entries are put back in the shape the caches are built from (and decoded as before).
         ObjectNode update = OBJECT_MAPPER.createObjectNode();
         update.put("success", true);
         ObjectNode preEvaluated = update.putObject("preEvaluated");
         ObjectNode requiredContextKeys = update.putObject("requiredContextKeys");
         ObjectNode flagIndices = update.putObject("flagIndices");
-        Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>();
-        Map<String, String> hashes = new HashMap<>();
-        UpdateResponse parsed;
+        Decoded decoded = new Decoded();
         try {
             int index = 0;
             for (JsonNode flag : response.path("flags")) {
                 String key = flag.path("key").asText();
-                if (hashes.put(key, flag.path("hash").asText()) != null) {
+                if (decoded.hashes.put(key, flag.path("hash").asText()) != null) {
                     throw new EvaluatorException("load_flags returned flag " + key + " twice");
                 }
+                decoded.keys.add(key);
                 flagIndices.put(key, index++);
                 if (flag.has("preEvaluated")) {
                     preEvaluated.set(key, flag.get("preEvaluated"));
@@ -1351,23 +1430,214 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 if (flag.has("requiredContextKeys")) {
                     requiredContextKeys.set(key, flag.get("requiredContextKeys"));
                 }
-                binaryFlags.put(key, BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, flag));
+                decoded.binaryFlags.put(key, BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, flag));
             }
             if (response.has("flagSetMetadata")) {
                 update.set("flagSetMetadata", response.get("flagSetMetadata"));
             }
-            parsed = OBJECT_MAPPER.treeToValue(update, UpdateResponse.class);
+            decoded.update = OBJECT_MAPPER.treeToValue(update, UpdateResponse.class);
         } catch (EvaluatorException e) {
             throw e;
         } catch (Exception e) {
             throw new EvaluatorException("Failed to read the load_flags response", e);
         }
-        long id = current.id + 1;
-        CacheSnapshot cache = buildCacheSnapshot(id, parsed, binaryFlags,
-                Collections.unmodifiableMap(hashes));
+        return decoded;
+    }
+
+    /** An incremental update's loader and the generation it holds, not yet published. */
+    private static final class Incremental {
+        final WasmInstance loader;
+        final Generation next;
+
+        Incremental(WasmInstance loader, Generation next) {
+            this.loader = loader;
+            this.next = next;
+        }
+    }
+
+    /**
+     * Loads only the flags that changed since the current generation (#330), in an instance spawned
+     * from it, which holds its flags, and returns that loader with the next generation (the caller
+     * publishes both); or null, with nothing changed, when it does not: no configuration or no
+     * tokens, the module would refuse (asked first, in a throwaway instance spawned from
+     * {@code validator}, so an update that loads whole copies no generation for nothing; not in the
+     * whole load's instance, whose memory would keep the question's garbage), the module refuses
+     * (a rejection: the whole load reports it), the loader's memory is over {@link #pageLimit}, or
+     * anything failed (counted in {@link #incrementalErrors()}). The caller then loads the whole
+     * configuration. Called under the update lock.
+     */
+    private Incremental updateIncremental(byte[] configBytes, Generation validator) {
+        Generation cur = current;
+        byte[] known = cur.tokens;
+        if (cur.cache.hashes == null || known.length == 0
+                || known.length != TOKEN_RECORD * cur.cache.flagIndices.size()) {
+            return null;
+        }
+        WasmInstance loader = null;
+        try {
+            WasmInstance probe = spawn(validator);
+            try {
+                if (!loadPossible(probe, configBytes, known)) {
+                    return null;
+                }
+            } finally {
+                probe.instance.close();
+            }
+            loader = spawn(cur);
+            Loaded loaded = loadInstanceSince(loader, configBytes, known);
+            JsonNode response = loaded.response;
+            if (!response.path("success").asBoolean(false) || !response.path("incremental").asBoolean(false)) {
+                return null;
+            }
+            int count = response.path("count").asInt(-1);
+            // Checked before the memory is copied.
+            if (loader.memory.pages() > pageLimit(cur, count)) {
+                return null;
+            }
+            long id = cur.id + 1;
+            Generation next = mergeLoad(cur, loader, decode(response), response, loaded.records, id);
+            Incremental inc = new Incremental(loader, next);
+            loader = null;
+            return inc;
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            // Not a refusal: a failure the whole load recovers from, but which would otherwise
+            // only show as slower updates.
+            incrementalErrors.incrementAndGet();
+            lastIncrementalError = e.getMessage() != null ? e.getMessage() : e.toString();
+            return null;
+        } finally {
+            if (loader != null) {
+                loader.instance.close();
+            }
+        }
+    }
+
+    /**
+     * The most pages an incremental load from {@code cur} to {@code count} flags may leave (0: load
+     * whole), as Go's {@code pageLimit}. WASM memory never shrinks, so a load that removes flags
+     * keeps the copied generation's size: below 3/4 of the last whole load's flag count the update
+     * loads whole, and otherwise the limit is that load's image, scaled up above the validator
+     * image (which every load starts from) for flags added since. A generation so holds at most
+     * the image of a whole load of 4/3 of its flags.
+     */
+    private int pageLimit(Generation cur, int count) {
+        if (4L * count < 3L * cur.wholeFlags) {
+            return 0;
+        }
+        int base = validator != null ? validator.pages : 0;
+        if (count <= cur.wholeFlags || cur.wholeFlags <= 0 || cur.wholePages <= base) {
+            return cur.wholePages;
+        }
+        double per = (double) (cur.wholePages - base) / cur.wholeFlags;
+        return base + (int) Math.ceil(per * count);
+    }
+
+    /**
+     * The next generation after an incremental load (#330), as Go's {@code mergeLoad}: the flags of
+     * {@code cur} not at the response's {@code stale} indices, in their order, and the loaded flags
+     * at their {@code at} indices, with the reuse token records merged the same way; the memory is
+     * the loader's. The flag-set metadata is {@code cur}'s (a changed one reuses nothing, so it
+     * never loads incrementally). Throws on an inconsistent response.
+     */
+    private Generation mergeLoad(Generation cur, WasmInstance loader, Decoded loaded, JsonNode response,
+                                 byte[] records, long id) throws EvaluatorException {
+        CacheSnapshot old = cur.cache;
+        int n = old.flagIndices.size();
+        int count = response.path("count").asInt(-1);
+        int[] stale = indices(response.path("stale"));
+        int[] at = indices(response.path("at"));
+        int m = loaded.keys.size();
+        if (at.length != m || records.length != TOKEN_RECORD * m || cur.tokens.length != TOKEN_RECORD * n
+                || count != n - stale.length + m) {
+            throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+        }
+        String[] keys = new String[n];
+        for (Map.Entry<String, Integer> e : old.flagIndices.entrySet()) {
+            int i = e.getValue();
+            if (i < 0 || i >= n || keys[i] != null) {
+                throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+            }
+            keys[i] = e.getKey();
+        }
+        Map<String, EvaluationResult<Object>> preEvaluated = new HashMap<>(old.preEvaluated);
+        Map<String, Set<String>> required = new HashMap<>(old.requiredContextKeys);
+        Map<String, String> hashes = new HashMap<>(old.hashes);
+        Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>(count * 2);
+        Map<String, Integer> flagIndices = new HashMap<>(count * 2);
+        boolean[] taken = new boolean[Math.max(count, 0)];
+        byte[] tokens = new byte[TOKEN_RECORD * Math.max(count, 0)];
+
+        boolean[] isStale = new boolean[n];
+        for (int i : stale) {
+            if (i < 0 || i >= n || isStale[i]) {
+                throw new EvaluatorException("load_flags_since: stale index " + i + " of " + n);
+            }
+            isStale[i] = true;
+            preEvaluated.remove(keys[i]);
+            required.remove(keys[i]);
+            hashes.remove(keys[i]);
+        }
+        Map<String, EvaluationResult<Object>> loadedPre = loaded.update.getPreEvaluated();
+        Map<String, List<String>> loadedRequired = loaded.update.getRequiredContextKeys();
+        for (int j = 0; j < m; j++) {
+            String key = loaded.keys.get(j);
+            int i = at[j];
+            if (i < 0 || i >= count || taken[i]) {
+                throw new EvaluatorException("load_flags_since: index " + i + " of " + count);
+            }
+            taken[i] = true;
+            System.arraycopy(records, j * TOKEN_RECORD, tokens, i * TOKEN_RECORD, TOKEN_RECORD);
+            flagIndices.put(key, i);
+            hashes.put(key, loaded.hashes.get(key));
+            binaryFlags.put(key, loaded.binaryFlags.get(key));
+            EvaluationResult<Object> pre = loadedPre != null ? loadedPre.get(key) : null;
+            if (pre != null) {
+                preEvaluated.put(key, pre);
+            }
+            List<String> keysRead = loadedRequired != null ? loadedRequired.get(key) : null;
+            if (keysRead != null) {
+                required.put(key, new HashSet<>(keysRead));
+            }
+        }
+        int slot = 0;
+        for (int i = 0; i < n; i++) {
+            if (isStale[i]) {
+                continue;
+            }
+            while (slot < count && taken[slot]) {
+                slot++;
+            }
+            if (slot >= count) {
+                throw new EvaluatorException("load_flags_since: more kept flags than indices");
+            }
+            taken[slot] = true;
+            System.arraycopy(cur.tokens, i * TOKEN_RECORD, tokens, slot * TOKEN_RECORD, TOKEN_RECORD);
+            String key = keys[i];
+            flagIndices.put(key, slot);
+            FlagPlan plan = old.plans.get(key);
+            binaryFlags.put(key, plan != null ? plan.binary : null);
+            slot++;
+        }
+        if (flagIndices.size() != count || hashes.size() != count) {
+            throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+        }
+        CacheSnapshot cache = new CacheSnapshot(id, preEvaluated, required, flagIndices, old.flagSetMetadata, null,
+                Collections.unmodifiableMap(hashes), old.notFoundMetadata, binaryFlags);
         Generation gen = snapshot(loader.memory, loader.contextBufferPtr, loader.contextBufferSize, id, cache);
-        gen.result = new UpdateStateResult(true, null, changedFlags(current.cache.hashes, hashes));
+        gen.tokens = tokens;
+        gen.wholePages = cur.wholePages;
+        gen.wholeFlags = cur.wholeFlags;
+        gen.result = new UpdateStateResult(true, null, changedFlags(old.hashes, hashes));
         return gen;
+    }
+
+    /** The integers of a JSON array (empty when it is absent). */
+    private static int[] indices(JsonNode array) {
+        int[] out = new int[array.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = array.get(i).asInt(-1);
+        }
+        return out;
     }
 
     /**
@@ -1412,32 +1682,100 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return Integer.compare(a.length() - i, b.length() - j);
     }
 
+    /** A {@code load_flags_since} response and the reuse token records of its flags (24 bytes each). */
+    private static final class Loaded {
+        final JsonNode response;
+        final byte[] records;
+
+        Loaded(JsonNode response, byte[] records) {
+            this.response = response;
+            this.records = records;
+        }
+    }
+
     /**
-     * Calls {@code load_flags} on an instance: the response, or an exception with the error of a
-     * rejected configuration.
+     * Loads a whole configuration on an instance ({@code load_flags_since} without records, which is
+     * {@code load_flags}): the response with the flags' reuse tokens, or an exception with the error
+     * of a rejected configuration.
      */
-    private static JsonNode loadInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
+    private static Loaded loadInstance(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
+        Loaded loaded = loadInstanceSince(inst, configBytes, NO_TOKENS);
+        JsonNode result = loaded.response;
+        if (!result.path("success").asBoolean(false)) {
+            JsonNode error = result.get("error");
+            throw new EvaluatorException(error != null ? error.asText() : "load_flags returned success=false");
+        }
+        return loaded;
+    }
+
+    /**
+     * Calls {@code load_flags_since} on an instance with {@code known}, the reuse token records of
+     * the flags it holds, in index order (none: a whole load). With records, in an instance that
+     * holds those flags, it loads only the flags that changed, or refuses with {@code reload}
+     * (loading nothing). After a successful load the reuse tokens of the response's flags are
+     * taken ({@code take_load_tokens}) and freed in the instance, before anyone snapshots it.
+     * Returns the response as it is, a rejection included.
+     */
+    private static Loaded loadInstanceSince(WasmInstance inst, byte[] configBytes, byte[] known)
+            throws EvaluatorException {
         long configPtr = inst.allocFunction.apply(configBytes.length)[0];
+        long knownPtr = 0;
         try {
             inst.memory.write((int) configPtr, configBytes);
-            long packedResult = inst.loadFlagsFunction.apply(configPtr, configBytes.length)[0];
+            if (known.length > 0) {
+                knownPtr = inst.allocFunction.apply(known.length)[0];
+                inst.memory.write((int) knownPtr, known);
+            }
+            long packedResult = inst.loadFlagsSinceFunction.apply(configPtr, configBytes.length, knownPtr,
+                    known.length)[0];
             int resultPtr = ptr(packedResult);
             int resultLen = len(packedResult);
             byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
             inst.deallocFunction.apply(resultPtr, resultLen);
             JsonNode result = OBJECT_MAPPER.readTree(resultBytes);
-            if (!result.path("success").asBoolean(false)) {
-                JsonNode error = result.get("error");
-                throw new EvaluatorException(
-                        error != null ? error.asText() : "load_flags returned success=false");
+            byte[] records = NO_TOKENS;
+            if (result.path("success").asBoolean(false)) {
+                long packed = inst.takeLoadTokensFunction.apply()[0];
+                int ptr = ptr(packed);
+                int len = len(packed);
+                if (len > 0) {
+                    records = inst.memory.readBytes(ptr, len);
+                    inst.deallocFunction.apply(ptr, len);
+                }
             }
-            return result;
-        } catch (EvaluatorException e) {
-            throw e;
+            return new Loaded(result, records);
         } catch (Exception e) {
             throw new EvaluatorException("Failed to update state", e);
         } finally {
+            if (knownPtr != 0) {
+                inst.deallocFunction.apply(knownPtr, known.length);
+            }
             inst.deallocFunction.apply(configPtr, configBytes.length);
+        }
+    }
+
+    /**
+     * Whether {@code load_flags_since} with {@code known}, in an instance holding those flags, would
+     * load rather than refuse at once ({@code load_flags_since_possible}, #330): false when nothing
+     * is reused or most of the configuration changed. Any instance can answer it.
+     */
+    private static boolean loadPossible(WasmInstance inst, byte[] configBytes, byte[] known) {
+        long configPtr = inst.allocFunction.apply(configBytes.length)[0];
+        long knownPtr = inst.allocFunction.apply(known.length)[0];
+        try {
+            if (configPtr == 0 || knownPtr == 0) {
+                return false;
+            }
+            inst.memory.write((int) configPtr, configBytes);
+            inst.memory.write((int) knownPtr, known);
+            return inst.loadPossibleFunction.apply(configPtr, configBytes.length, knownPtr, known.length)[0] == 1;
+        } finally {
+            if (knownPtr != 0) {
+                inst.deallocFunction.apply(knownPtr, known.length);
+            }
+            if (configPtr != 0) {
+                inst.deallocFunction.apply(configPtr, configBytes.length);
+            }
         }
     }
 
@@ -2841,6 +3179,49 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** The current generation's recycle reference in pages (tests). */
     int recyclePages() {
         return current.recyclePages;
+    }
+
+    /** Stateful mode: updates that loaded only the changed flags (#330) (tests). */
+    long incrementalLoads() {
+        return incrementalLoads.get();
+    }
+
+    /**
+     * Stateful mode: incremental attempts that failed with an error, each then loading the whole
+     * configuration (tests). Refusals (most flags or a top-level member changed) are not errors.
+     */
+    long incrementalErrors() {
+        return incrementalErrors.get();
+    }
+
+    /** The last incremental attempt's error, or null (tests). */
+    String lastIncrementalError() {
+        return lastIncrementalError;
+    }
+
+    /** The next update loads the whole configuration: the current generation forgets its tokens (tests). */
+    void wholeOnly() {
+        updateLock.lock();
+        try {
+            current.tokens = NO_TOKENS;
+        } finally {
+            updateLock.unlock();
+        }
+    }
+
+    /** The last whole load's image size, which bounds an incremental load's (pages; tests). */
+    int wholePages() {
+        return current.wholePages;
+    }
+
+    /** Sets the last whole load's image size the next update is bounded by (tests). */
+    void wholePages(int pages) {
+        updateLock.lock();
+        try {
+            current.wholePages = pages;
+        } finally {
+            updateLock.unlock();
+        }
     }
 
     /** The current generation's id (tests). */
