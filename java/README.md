@@ -114,6 +114,7 @@ FlagEvaluator evaluator = FlagEvaluator.builder()
     .idleTimeout(Duration.ofSeconds(60))                     // instances beyond poolMin retire after this; default 60 s
     .compileCache(false)                                     // stateful mode; default true (compile cache)
     .compileCacheLimit(1000)                                 // most flags one instance keeps compiled; 0 = unbounded (default)
+    .compileCacheBytes(64L << 20)                            // estimated compiled bytes one instance keeps; 0 = unbounded (default)
     .build();
 ```
 
