@@ -207,6 +207,11 @@ final class InstancePool<T> {
             // The slot is given back; the next take() below min spawns, where a persistent
             // failure surfaces.
         }
+        // Deliberately not Error (out of memory, stack overflow): spawnReserved gives the spawn's
+        // slot back, but a caller that already holds an instance (takeSlow) then throws without
+        // returning it, so that one stays counted in size and is never closed. Catching Error
+        // here would keep the books straight but swallow a failure the process is unlikely to
+        // survive; one stranded instance is the lesser cost.
     }
 
     /**
@@ -310,6 +315,8 @@ final class InstancePool<T> {
             long now = clock.getAsLong();
             T item;
             while ((item = handoff.poll()) != null) {
+                // closed: defensive. close() empties the handoff under the lock and nothing adds to
+                // it afterwards (returns and drains retire after close), so it is not reached today.
                 if (closed || offer(item, now, null) < 0) {
                     size--;
                     retired = add(retired, item);
@@ -711,13 +718,15 @@ final class InstancePool<T> {
      *
      * <p>The scan's timestamps are only a guide: an instance can be taken and returned to the
      * same slot between the scan and the claim. So the instance is claimed first and its
-     * timestamp read again; one that was returned meanwhile is published again, not retired.
+     * timestamp read again; one that was returned meanwhile is published again (if it is still
+     * current and the pool open), not retired.
      */
     private List<T> evictIdle(List<T> retired, long now) {
         if (now - nextSweep < 0) {
             return retired;
         }
         for (int attempt = 0; size > min && attempt < 4 * max; attempt++) {
+            // The oldest free instance; if it has not expired, none has.
             int oldest = -1;
             long oldestSince = 0;
             T item = null;
@@ -725,7 +734,7 @@ final class InstancePool<T> {
                 T candidate = itemAt(i * REF_STRIDE);
                 if (candidate != null) {
                     long s = since.getOpaque(i * LONG_STRIDE);
-                    if (now - s > idleTimeoutNanos && (oldest < 0 || s - oldestSince < 0)) {
+                    if (oldest < 0 || s - oldestSince < 0) {
                         oldest = i;
                         oldestSince = s;
                         item = candidate;
@@ -735,16 +744,24 @@ final class InstancePool<T> {
             if (oldest < 0) {
                 break;
             }
+            now = clock.getAsLong();
+            if (now - oldestSince <= idleTimeoutNanos) {
+                break;
+            }
+            // Between the scan and this claim it may have been taken and returned to the same slot.
             if (!slots.compareAndSet(oldest * REF_STRIDE, item, null)) {
                 continue; // taken meanwhile: scan again
             }
-            // Claimed. A returner that reserved the now-empty slot since may have stamped it, which
-            // only makes this look younger (kept): never older than its own return.
+            // Claimed: read its stamp again. A returner that reserved the now-empty slot since may
+            // have stamped it, which only makes this look younger (kept): never older than its own
+            // return.
             long stamped = since.getOpaque(oldest * LONG_STRIDE);
             if (now - stamped > idleTimeoutNanos) {
                 size--;
                 retired = add(retired, item);
-            } else if (offer(item, stamped, null) < 0) {
+            } else if (closed || !lifecycle.current(item) || offer(item, stamped, null) < 0) {
+                // Returned meanwhile; like every claimer, do not publish a stale instance or one
+                // of a closed pool.
                 size--;
                 retired = add(retired, item);
             }

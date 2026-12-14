@@ -34,6 +34,8 @@ class InstancePoolTest {
         final int id;
         final int generation;
         boolean oversized;
+        /** The thread holding it between take and put (set by the owner-only test). */
+        volatile Thread holder;
 
         Item(int id, int generation) {
             this.id = id;
@@ -58,6 +60,10 @@ class InstancePoolTest {
         /** One-shot hooks: run inside the next call, from the calling thread (race tests). */
         final AtomicReference<Consumer<Item>> onReusable = new AtomicReference<>();
         final AtomicReference<Consumer<Item>> onCurrent = new AtomicReference<>();
+        /** reusable() calls on an item another thread was holding at the time. */
+        final AtomicInteger foreignReusable = new AtomicInteger();
+        /** Runs at the start of every reusable() and current() call (not one-shot). */
+        volatile Consumer<Item> onCheck;
 
         @Override
         public Item spawn() {
@@ -74,6 +80,14 @@ class InstancePoolTest {
             if (hook != null) {
                 hook.accept(item);
             }
+            Consumer<Item> check = onCheck;
+            if (check != null) {
+                check.accept(item);
+            }
+            Thread holder = item.holder;
+            if (holder != null && holder != Thread.currentThread()) {
+                foreignReusable.incrementAndGet();
+            }
             return item.generation == generation && !item.oversized;
         }
 
@@ -82,6 +96,10 @@ class InstancePoolTest {
             Consumer<Item> hook = onCurrent.getAndSet(null);
             if (hook != null) {
                 hook.accept(item);
+            }
+            Consumer<Item> check = onCheck;
+            if (check != null) {
+                check.accept(item);
             }
             return item.generation == generation;
         }
@@ -96,9 +114,23 @@ class InstancePoolTest {
     /** A clock that moves only when told to. */
     static final class FakeClock {
         final AtomicLong now = new AtomicLong(1_000_000_000L);
+        private final AtomicInteger countdown = new AtomicInteger();
+        private final AtomicReference<Runnable> hook = new AtomicReference<>();
 
         long get() {
+            if (hook.get() != null && countdown.decrementAndGet() == 0) {
+                Runnable run = hook.getAndSet(null);
+                if (run != null) {
+                    run.run();
+                }
+            }
             return now.get();
+        }
+
+        /** Runs {@code action} inside the {@code n}-th read from now, once (race tests). */
+        void onRead(int n, Runnable action) {
+            countdown.set(n);
+            hook.set(action);
         }
 
         void advance(long nanos) {
@@ -422,6 +454,111 @@ class InstancePoolTest {
         assertThat(life.live).hasValue(0);
         assertThat(pool.size()).isZero();
         assertThat(pool.freeCount()).isZero();
+    }
+
+    @Test
+    void anInstanceReturnedBetweenTheSweepScanAndItsClaimIsKept() throws Exception {
+        Life life = new Life();
+        FakeClock clock = new FakeClock();
+        InstancePool<Item> pool = new InstancePool<>(life, 1, 2, IDLE, 0, clock::get); // grow on any wait
+        pool.fill();
+        Item held = pool.take();
+        Item idle = pool.take(); // the pool grows to 2
+        pool.put(idle);
+        clock.advance(IDLE + 1); // idle has expired
+        ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+            // take(): the first read starts the sweep; the second is the expiry check between the
+            // sweep's scan and its claim. There, another thread takes the instance and returns it
+            // to the same slot, stamped now: the claim succeeds on the same reference (ABA), and the
+            // re-read stamp shows it was just used.
+            clock.onRead(2, () -> {
+                Item again = get(other.submit(pool::take));
+                assertThat(again).isSameAs(idle);
+                get(other.submit(() -> {
+                    pool.put(again);
+                    return null;
+                }));
+            });
+            Item taken = pool.take();
+            assertThat(taken).isSameAs(idle);
+            assertThat(life.retired).as("kept, not evicted").hasValue(0);
+            assertThat(pool.size()).isEqualTo(2);
+            assertThat(life.spawned).hasValue(2);
+            pool.put(taken);
+            pool.put(held);
+        } finally {
+            other.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeRetiresAnInstanceWaitingInTheHandoff() throws Exception {
+        Life life = new Life();
+        FakeClock clock = new FakeClock();
+        InstancePool<Item> pool = pool(life, 1, 1, clock);
+        Item held = pool.take();
+        ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+            Future<Item> waiter = other.submit(pool::take);
+            awaitTrue(pool::hasParkedWaiter);
+            // With a waiter, the return goes to the handoff under the lock; the clock read after it
+            // (the idle check) still holds the lock: close there, before the waiter can take it.
+            clock.onRead(1, pool::close);
+            pool.put(held);
+            assertThatThrownBy(() -> waiter.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThat(life.retired).hasValue(1);
+            assertThat(life.live).hasValue(0);
+            assertThat(pool.size()).isZero();
+            assertThat(pool.freeCount()).isZero();
+            assertThat(pool.waiters()).isZero();
+        } finally {
+            other.shutdownNow();
+        }
+    }
+
+    @Test
+    void reusableIsNeverCalledOnAPublishedInstance() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
+        ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+            for (boolean stale : new boolean[] {false, true}) {
+                Item item = pool.take();
+                AtomicBoolean fired = new AtomicBoolean();
+                AtomicReference<Item> claimed = new AtomicReference<>();
+                // The first check the returner makes once the instance is visible in a slot:
+                // another thread claims it and starts "a call" on it. From then on only that
+                // thread may call reusable(); the returner may still call current().
+                life.onCheck = i -> {
+                    if (pool.freeCount() == 1 && fired.compareAndSet(false, true)) {
+                        claimed.set(get(other.submit(() -> {
+                            Item x = pool.take();
+                            x.holder = Thread.currentThread();
+                            return x;
+                        })));
+                        if (stale) {
+                            life.generation++;
+                        }
+                    }
+                };
+                pool.put(item);
+                life.onCheck = null;
+                assertThat(fired).as("the returner checked after the publish").isTrue();
+                assertThat(claimed.get()).isSameAs(item);
+                assertThat(life.foreignReusable).as("reusable() on the other thread's instance").hasValue(0);
+                Item taken = claimed.get();
+                other.submit(() -> {
+                    taken.holder = null;
+                    pool.put(taken);
+                    return null;
+                }).get(5, TimeUnit.SECONDS);
+                assertThat(pool.size()).isEqualTo(1);
+            }
+        } finally {
+            other.shutdownNow();
+        }
     }
 
     @Test
