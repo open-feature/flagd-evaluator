@@ -660,6 +660,9 @@ struct CachedFlag {
 /// in the parse's rule sharing (#309).
 struct SharedRule {
     logic: Arc<datalogic_rs::Logic>,
+    /// The length of its text: a key whose text length differs is a
+    /// collision (see [`rule_key`]), never shared.
+    text_len: usize,
     /// Cached flags that hold it; it is dropped with the last one.
     refs: u32,
     /// Its estimated compiled size, counted once in [`Cache::bytes`].
@@ -692,16 +695,27 @@ struct Cache {
 impl Cache {
     /// Drops what `flag` holds: its bytes, and its rule if it was the last
     /// flag holding it.
+    ///
+    /// The counts saturate, so a bookkeeping bug cannot panic in WASM; the
+    /// debug assertions catch one in tests.
     fn release(&mut self, flag: CachedFlag) {
+        debug_assert!(self.bytes >= flag.bytes, "cache bytes underflow");
         self.bytes = self.bytes.saturating_sub(flag.bytes);
         let Some(key) = flag.rule else {
             return;
         };
-        if let std::collections::hash_map::Entry::Occupied(mut e) = self.rules.entry(key) {
+        let entry = self.rules.entry(key);
+        debug_assert!(
+            matches!(entry, std::collections::hash_map::Entry::Occupied(_)),
+            "a cached flag's rule is missing"
+        );
+        if let std::collections::hash_map::Entry::Occupied(mut e) = entry {
             let rule = e.get_mut();
+            debug_assert!(rule.refs > 0, "rule refcount underflow");
             rule.refs = rule.refs.saturating_sub(1);
             if rule.refs == 0 {
                 let rule = e.remove();
+                debug_assert!(self.bytes >= rule.bytes, "cache bytes underflow");
                 self.bytes = self.bytes.saturating_sub(rule.bytes);
             }
         }
@@ -841,6 +855,14 @@ fn with_message(code: u32, message: String) -> BinaryResult {
 /// hashed on every miss; SipHash is several times faster than FNV-1a, whose
 /// 128-bit multiply is emulated in WASM. The key never leaves the instance,
 /// so `DefaultHasher` changing between Rust releases does not matter.
+///
+/// A hit is checked against the stored text length (see [`compile`]), not the
+/// text itself, which would cost a copy of every distinct rule (hundreds of
+/// KiB for #336's). Accepted residual risk: two texts of the same length
+/// whose two 128-bit SipHash passes both collide would share a compiled
+/// rule. `DefaultHasher` is unkeyed, so this is not proof against crafted
+/// texts; the configuration is trusted input, as the 64-bit FNV-1a payload
+/// hash already assumes, and an accidental collision is negligible.
 fn rule_key(text: &str) -> u128 {
     use std::hash::{Hash, Hasher};
     let pass = |seed: u8| {
@@ -870,22 +892,46 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
     // plan reports `resolve_error`, as the stateful evaluator does.
     let mut rule = None;
     let mut text_len = 0;
+    // A rule this flag compiled for itself (a key collision): its bytes are
+    // the flag's own.
+    let mut own_rule_bytes = 0;
     if flag.has_targeting() && flag.resolve_error.is_none() {
         if let Some(t) = flag.targeting.as_deref() {
             let text = t.get();
             text_len = text.len();
             let key = rule_key(text);
-            let shared = CACHE.with(|c| c.borrow().rules.get(&key).map(|r| r.logic.clone()));
-            let logic = match shared {
-                Some(logic) => logic,
-                None => engine().compile_arc(text).map_err(|e| {
+            let shared = CACHE.with(|c| {
+                c.borrow()
+                    .rules
+                    .get(&key)
+                    .map(|r| (r.text_len == text_len).then(|| r.logic.clone()))
+            });
+            let compile = || {
+                engine().compile_arc(text).map_err(|e| {
                     EvaluationResult::error(
                         ErrorCode::ParseError,
                         format!("Failed to compile targeting: {}", e),
                     )
-                })?,
+                })
             };
-            rule = Some((key, logic.clone()));
+            let logic = match shared {
+                // Same key and length: the same rule.
+                Some(Some(logic)) => {
+                    rule = Some((key, logic.clone()));
+                    logic
+                }
+                // Same key, another length: a collision. Compiled for this
+                // flag alone, never shared.
+                Some(None) => {
+                    own_rule_bytes = text_len.saturating_mul(RULE_BYTES_PER_TEXT_BYTE);
+                    compile()?
+                }
+                None => {
+                    let logic = compile()?;
+                    rule = Some((key, logic.clone()));
+                    logic
+                }
+            };
             flag.compiled_targeting = Some(logic);
             // The compiled rule is all evaluation needs; drop the JSON
             // text (a non-empty placeholder keeps "has targeting").
@@ -897,7 +943,7 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
     let cached = CachedFlag {
         plan: plan.clone(),
         rule: rule.as_ref().map(|(key, _)| *key),
-        bytes: payload.len().saturating_sub(text_len) + FLAG_OVERHEAD_BYTES,
+        bytes: payload.len().saturating_sub(text_len) + FLAG_OVERHEAD_BYTES + own_rule_bytes,
     };
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -906,6 +952,7 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
         if let Some((key, logic)) = rule {
             let added = match c.rules.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
+                    debug_assert_eq!(e.get().text_len, text_len);
                     e.get_mut().refs = e.get().refs.saturating_add(1);
                     0
                 }
@@ -913,6 +960,7 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
                     let bytes = text_len.saturating_mul(RULE_BYTES_PER_TEXT_BYTE);
                     e.insert(SharedRule {
                         logic,
+                        text_len,
                         refs: 1,
                         bytes,
                     });
@@ -973,6 +1021,58 @@ pub fn cache_rules() -> usize {
 /// bounds an instance's cache with it.
 pub fn cache_bytes() -> usize {
     CACHE.with(|c| c.borrow().bytes)
+}
+
+#[cfg(test)]
+mod rule_collision_tests {
+    use super::*;
+
+    /// A rule key already held by a rule text of another length (a forced
+    /// collision): the flag compiles its own rule, shares nothing, and
+    /// evaluates as it would alone.
+    #[test]
+    fn a_key_collision_compiles_without_sharing() {
+        let config = r#"{"flags":{"f":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false},"targeting":{"if":[{"==":[{"var":"x"},1]},"on","off"]}}}}"#;
+        let pf = prepare_flags(config, ValidationMode::Permissive)
+            .cache_flags
+            .unwrap()
+            .remove("f")
+            .unwrap();
+        let payload: Value = serde_json::from_str(&pf.payload).unwrap();
+        let text = payload["targeting"].to_string();
+        let on = |ctx: &str| eval_cached_bin(pf.hash, ctx, 0).unwrap().code;
+
+        // Alone: the codes of a match and a miss.
+        clear_cache();
+        eval_compile_bin(pf.hash, &pf.payload, "{}", 0);
+        let (hit, miss) = (on(r#"{"x":1}"#), on(r#"{"x":2}"#));
+        assert_ne!(hit, miss);
+        let alone = cache_bytes();
+
+        // A decoy under the same key: a rule that is always false.
+        clear_cache();
+        let decoy = engine().compile_arc("false").unwrap();
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            c.rules.insert(
+                rule_key(&text),
+                SharedRule {
+                    logic: decoy,
+                    text_len: text.len() + 1,
+                    refs: 1,
+                    bytes: 0,
+                },
+            );
+        });
+        eval_compile_bin(pf.hash, &pf.payload, "{}", 0);
+        assert_eq!((on(r#"{"x":1}"#), on(r#"{"x":2}"#)), (hit, miss));
+        // Its rule is its own: counted in its bytes, not in the rule table.
+        assert_eq!(cache_rules(), 1);
+        assert_eq!(cache_bytes(), alone);
+        assert_eq!(forget([pf.hash]), 1);
+        assert_eq!((cache_rules(), cache_bytes()), (1, 0));
+        clear_cache();
+    }
 }
 
 #[cfg(test)]

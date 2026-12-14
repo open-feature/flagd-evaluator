@@ -346,6 +346,26 @@ fn equal_rules_compile_once() {
     };
     keys.iter().for_each(|k| check(k));
 
+    // The shared fractional rule buckets per flag key: for some targeting
+    // key split-1 and split-2 (one compiled rule) give different variants,
+    // each as the stateful evaluator gives it.
+    let variant = |key: &str, ctx: &str| {
+        let pf = &cache_flags[key];
+        let payload = &payloads[keys.iter().position(|k| *k == key).unwrap()];
+        let bin = eval_cached_bin(pf.hash, ctx, TS).expect("hit");
+        let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry_of(key, payload))
+            .unwrap();
+        let want = stateful.evaluate_flag_by_index_str(idx[key], ctx);
+        assert_eq!(got.variant, want.variant, "{key} {ctx}");
+        got.variant
+    };
+    let differ = (0..100)
+        .map(|i| json!({"targetingKey": format!("user-{i}")}).to_string())
+        .filter(|ctx| variant("split-1", ctx) != variant("split-2", ctx))
+        .count();
+    assert!(differ > 0, "split-1 and split-2 bucket alike for 100 keys");
+    assert_eq!(cache_rules(), 2);
+
     // Forgetting flags keeps the rule for the others; the last one frees it.
     assert_eq!(forget([cache_flags["same-a"].hash]), 1);
     assert_eq!(cache_rules(), 2);
