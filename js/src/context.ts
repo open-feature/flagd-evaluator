@@ -20,23 +20,43 @@ export function serializeContext(
   return JSON.stringify(context);
 }
 
-/** The most keys a plan walks without an index: a smaller context costs as much to walk. */
-export const SMALL_PLAN = 8;
+/**
+ * The fewest plan keys for which the context is ever walked instead of the
+ * plan (#343): under it, the plan walk costs well under a microsecond.
+ */
+export const MIN_WALK_PLAN = 32;
 
 /**
- * A flag's required context keys, in the order they are sent. Plans of more
- * than {@link SMALL_PLAN} keys also hold each key's position, so a context
- * with fewer keys than the plan is walked instead of the plan (#343).
+ * Walk the context when it has at most 1/CONTEXT_WALK_FACTOR of the plan's
+ * keys (#343): each context key costs a Set lookup like each plan key, plus
+ * the own-key list and a sort (see benchmarks/context-walk.ts).
+ */
+export const CONTEXT_WALK_FACTOR = 4;
+
+/**
+ * A flag's required context keys, in the order they are sent (the module's,
+ * sorted). `sorted` says a context much smaller than the plan can be walked
+ * instead (#343): the keys found, sorted, are in plan order. Nothing is kept
+ * per key beyond the set itself.
  */
 export class ContextPlan extends Set<string> {
-  /** The keys in order (the set's own order). */
-  readonly order: string[];
-  readonly index: Map<string, number> | undefined;
+  readonly sorted: boolean;
 
   constructor(keys: Iterable<string>) {
     super(keys);
-    this.order = [...this];
-    this.index = this.order.length > SMALL_PLAN ? new Map(this.order.map((k, i) => [k, i])) : undefined;
+    let sorted = this.size >= MIN_WALK_PLAN;
+    if (sorted) {
+      let prev: string | undefined;
+      for (const key of this) {
+        // Default sort order: UTF-16 code units, what Array.prototype.sort uses.
+        if (prev !== undefined && !(prev < key)) {
+          sorted = false;
+          break;
+        }
+        prev = key;
+      }
+    }
+    this.sorted = sorted;
   }
 }
 
@@ -46,32 +66,53 @@ export function serializeFilteredContext(
   requiredKeys: Set<string>,
 ): string {
   if (!context) return "";
-  const filtered: Record<string, unknown> = {};
-  const index = requiredKeys instanceof ContextPlan ? requiredKeys.index : undefined;
-  const proto = index && Object.getPrototypeOf(context);
-  if (index && (proto === Object.prototype || proto === null)) {
-    // Walk the smaller side (#343): a rule may read thousands of keys of a
-    // context that has two. Only for a plain object, whose keys `in` finds
-    // are its own ones plus Object.prototype's members (functions, and
-    // __proto__), which JSON.stringify leaves out; the positions of its own
-    // keys, sorted, build the same object as the plan walk below.
-    const own = Object.getOwnPropertyNames(context);
-    const keys = (requiredKeys as ContextPlan).order;
-    if (own.length < keys.length) {
-      const found: number[] = [];
-      for (const key of own) {
-        const i = index.get(key);
-        if (i !== undefined) found.push(i);
+  if (requiredKeys instanceof ContextPlan && requiredKeys.sorted) {
+    const proto = Object.getPrototypeOf(context);
+    if (proto === Object.prototype || proto === null) {
+      const own = Object.getOwnPropertyNames(context);
+      if (own.length * CONTEXT_WALK_FACTOR <= requiredKeys.size) {
+        return serializeContextWalk(context, own, requiredKeys);
       }
-      found.sort((a, b) => a - b);
-      for (const i of found) filtered[keys[i]] = context[keys[i]];
-      return JSON.stringify(filtered);
     }
   }
+  return serializePlanWalk(context, requiredKeys);
+}
+
+/** The filtered context, looking up each plan key in the context. */
+export function serializePlanWalk(context: Record<string, unknown>, requiredKeys: Set<string>): string {
+  const filtered: Record<string, unknown> = {};
   for (const key of requiredKeys) {
     if (key in context) {
       filtered[key] = context[key];
     }
   }
+  return JSON.stringify(filtered);
+}
+
+/**
+ * The same document as {@link serializePlanWalk}, walking the context's own
+ * keys `own` (#343): a rule may read thousands of keys of a context that has
+ * two. The keys found, sorted, are in plan order (the plan must be sorted).
+ *
+ * Only for a plain object (`Object.prototype` or null prototype): the keys
+ * `in` finds beyond its own are then Object.prototype's members, functions
+ * and `__proto__`, which JSON.stringify leaves out. Two cases still differ,
+ * and are not supported contexts: a Proxy whose `has` and `ownKeys` traps
+ * disagree, and a polluted Object.prototype (an enumerable data property
+ * added to it), whose inherited key the plan walk sends and this walk does
+ * not.
+ */
+export function serializeContextWalk(
+  context: Record<string, unknown>,
+  own: string[],
+  requiredKeys: Set<string>,
+): string {
+  const found: string[] = [];
+  for (const key of own) {
+    if (requiredKeys.has(key)) found.push(key);
+  }
+  found.sort();
+  const filtered: Record<string, unknown> = {};
+  for (const key of found) filtered[key] = context[key];
   return JSON.stringify(filtered);
 }

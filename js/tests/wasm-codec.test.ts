@@ -4,7 +4,14 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
 import type { EvaluationResult } from "../src/evaluator.js";
-import { ContextPlan, SMALL_PLAN, serializeContext, serializeFilteredContext } from "../src/context.js";
+import {
+  ContextPlan,
+  MIN_WALK_PLAN,
+  serializeContext,
+  serializeContextWalk,
+  serializeFilteredContext,
+  serializePlanWalk,
+} from "../src/context.js";
 import { instantiate, setValidationMode, unpackPtrLen } from "../src/wasm-runtime.js";
 import { compileWasm } from "../src/node-wasm.js";
 import { decodeBinaryResult } from "../src/binary-result.js";
@@ -179,31 +186,34 @@ describe("WASM memory codec", () => {
   });
 
   it("walks a context smaller than a large plan, writing the plan walk's bytes (#343)", () => {
-    const keys = Array.from({ length: 64 }, (_, i) => `k${63 - i}`);
-    keys.push("__proto__", "toString", "1", "0");
+    // Sorted, as the module sends them: "0" < "1" < "__proto__" < "k.." < "toString".
+    const keys = ["0", "1", "__proto__", ...Array.from({ length: 64 }, (_, i) => `k${String(i).padStart(2, "0")}`), "toString"];
     const plan = new ContextPlan(keys);
-    expect(plan.index).toBeDefined();
-    expect(new ContextPlan(keys.slice(0, SMALL_PLAN)).index).toBeUndefined();
-    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { k5: 5, k60: "x" });
-    const inherited = Object.assign(Object.create({ k1: "inherited" }) as Record<string, unknown>, { k2: 2 });
-    const hidden: Record<string, unknown> = { k3: 3 };
-    Object.defineProperty(hidden, "k4", { value: 4, enumerable: false });
-    const large = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, i]));
+    expect(plan.sorted).toBe(true);
+    expect(new ContextPlan(keys.slice(0, MIN_WALK_PLAN - 1)).sorted).toBe(false);
+    expect(new ContextPlan([...keys].reverse()).sorted).toBe(false);
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { k05: 5, k60: "x" });
+    const hidden: Record<string, unknown> = { k03: 3 };
+    Object.defineProperty(hidden, "k04", { value: 4, enumerable: false });
+    const large = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${String(i).padStart(2, "0")}`, i]));
     const contexts: Record<string, unknown>[] = [
       {},
-      { k0: "v", targetingKey: "u" },
-      { k1: 1, k50: "x", k7: true, k63: null, z: [1], undef: undefined, k8: undefined },
-      { "1": "one", "0": "zero", k9: 9 },
-      JSON.parse('{"__proto__": {"a": 1}, "k2": 2}') as Record<string, unknown>,
+      { k00: "v", targetingKey: "u" },
+      { k01: 1, k50: "x", k07: true, k63: null, z: [1], undef: undefined, k08: undefined },
+      { "1": "one", "0": "zero", k09: 9 },
+      JSON.parse('{"__proto__": {"a": 1}, "k02": 2}') as Record<string, unknown>,
       nullProto,
-      inherited,
       hidden,
       large,
     ];
     for (const ctx of contexts) {
-      // The reference: the plan walk, as a plain Set takes it.
-      expect(serializeFilteredContext(ctx, plan)).toBe(serializeFilteredContext(ctx, new Set(keys)));
+      const want = serializePlanWalk(ctx, plan);
+      expect(serializeContextWalk(ctx, Object.getOwnPropertyNames(ctx), plan)).toBe(want);
+      expect(serializeFilteredContext(ctx, plan)).toBe(want);
     }
+    // Not a plain object: the plan walk, inherited keys included.
+    const inherited = Object.assign(Object.create({ k01: "inherited" }) as Record<string, unknown>, { k02: 2 });
+    expect(serializeFilteredContext(inherited, plan)).toBe('{"k01":"inherited","k02":2}');
   });
 
   it("encodes multi-byte UTF-8 context values", () => {
