@@ -148,8 +148,11 @@ every instance holds the whole configuration.
   one instance, and the host keeps each targeting flag's definition (a content hash and a
   self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
-  cheaper and memory follows the flags actually evaluated, at the cost of one compilation per flag
-  and instance on first use.
+  incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
+  instances keep their compiled flags across updates, forgetting only those of flags that changed
+  or went away. Updates are cheaper and memory follows the flags actually evaluated, at the cost
+  of one compilation per flag and instance on first use. Any change to `$evaluators`, the
+  flag-set metadata or another top-level member (even whitespace) prepares every flag again.
 - **Stateful** (`compileCache(false)`): every instance holds the parsed flag state; the instance
   that loads a configuration becomes the memory new instances are spawned from. Results are the
   same in both modes.
@@ -210,9 +213,10 @@ only by a successful one.
     evaluation returns an `ERROR` / `GENERAL` result.
   - **Recycle.** An instance whose memory has grown past twice its generation's recycle reference
     is retired when it is returned (WASM memory never shrinks). With the compile cache, the
-    reference is the larger of the setup memory and the memory `prepare_flags` needed for the
-    current configuration, so instances that hold a large compile cache are kept; in stateful
-    mode it is the generation's memory.
+    reference is the larger of the setup memory and the memory a whole prepare needs for the
+    current configuration (after an incremental update, the last whole prepare's memory per flag
+    scaled to the current flag count), so instances that hold a large compile cache are kept; in
+    stateful mode it is the generation's memory.
   - **Refill.** The thread that retires an instance (trap, recycle, previous generation) spawns
     its replacement from the current generation while the pool is below `poolMin`, so evaluations
     do not pay for it. A replacement that fails to spawn is left to the next caller. The pool size
@@ -239,14 +243,17 @@ only by a successful one.
   same in every wrapper). The hash is not collision-resistant; a collision would hide a change,
   which assumes trusted configuration sources. On failure it is retired, `updateState` returns
   `success: false` and the current generation keeps serving. On success the snapshot is published
-  with one volatile write as a new generation; the loading instance joins the pool, free instances
-  of the previous generation are retired at once and busy ones when they are returned. An
-  evaluation answers from the generation of the instance it took,
-  so it sees the old or the new configuration, never a mix. With the compile cache, the loading
-  instance runs `prepare_flags` and is then retired; instances hold no flag state, so the new
-  generation keeps the setup memory and each new instance starts with an empty cache. In stateful
-  mode the loading instance runs `load_flags` and its memory becomes the new generation's: it
-  holds that load only, so a reload costs what a first load costs.
+  with one volatile write as a new generation, so an evaluation sees the old or the new
+  configuration, never a mix. With the compile cache, the loading instance runs
+  `prepare_flags_since` with the reuse token of every flag held, so only the changed flags are
+  prepared, and is then retired; the next snapshot is the current one with those flags replaced.
+  Instances hold no flag state and keep serving across updates: the update logs the compiled
+  hashes of the flags that changed or went away, and each instance forgets them on its next use
+  (or clears its cache when most changed). An update that changes nothing keeps the current
+  generation. In stateful mode the loading instance runs `load_flags`, its memory becomes the new
+  generation's (it holds that load only, so a reload costs what a first load costs) and it joins
+  the pool; free instances of the previous generation are retired at once and busy ones when they
+  are returned, and an evaluation answers from the generation of the instance it took.
 
 `FlagEvaluator` is thread-safe and `AutoCloseable`.
 

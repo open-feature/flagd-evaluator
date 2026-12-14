@@ -273,7 +273,7 @@ targeting flag, and `hashes`, a definition hash per flag the host compares to co
 targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a stale hit is
 impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
 filled on first use; the wrappers clear it with `clear_cache` after a configuration change (Go
-and .NET: forget the changed flags' hashes instead, see below) and bound its size.
+and .NET and Java: forget the changed flags' hashes instead, see below) and bound its size.
 
 **Incremental prepare.** A host that already holds a configuration's results calls
 `prepare_flags_since` instead, so a sync costs what the changed flags cost (#274). It passes
@@ -308,8 +308,8 @@ and for a rejected configuration (for the whole configuration's error), the whol
 is prepared: `incremental` is absent, and the response replaces what the host holds.
 
 The Go wrapper uses it for `UpdateState` in compile-cache mode and for `PrepareFlagsFrom`, the
-.NET wrapper for `UpdateState` in compile-cache mode (both need a module with
-`prepare_flags_since`, #328 or later). As above, any change to a top-level member other than
+.NET and Java wrappers for `updateState` in compile-cache mode (#329; all three need a module
+with `prepare_flags_since`, #328 or later). As above, any change to a top-level member other than
 `flags` (`$evaluators`, flag-set `metadata`, even in whitespace) makes every token stale, so
 such an update prepares the whole configuration (the instances still forget only the flags
 whose payload hash changed); a flag set whose metadata carries a changing value never syncs
@@ -317,11 +317,12 @@ incrementally. A sync still costs a
 little per flag held (the tokens sent, each flag's text hashed, the snapshot copied), plus the
 changed flags. Since payload hashes are content addresses,
 their instances keep their compile caches across updates. An update logs the payload hashes of
-the flags that changed or went away, as `Forget` does (see below); when most compiled flags are
-gone it resets the log instead, and every instance clears its whole cache. An evaluation that
-compiled from a snapshot an update replaced meanwhile drops what it compiled on its next use,
-unless the current snapshot holds the flag unchanged. Java still calls `prepare_flags` and
-clears the caches.
+the flags that changed or went away (Go: as `Forget` does, see below), and each instance forgets
+them on its next use (`forget_cached`); when most compiled flags are gone it resets the log
+instead, and every instance clears its whole cache. An evaluation that compiled from a snapshot
+an update replaced meanwhile drops what it compiled on its next use, unless the current snapshot
+holds the flag unchanged. An update that changes nothing keeps the current snapshot. No wrapper
+calls `prepare_flags` on an update any more.
 
 **Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
 selectors) uses the same exports without `load_flags`: `PrepareFlags` runs `prepare_flags` and
