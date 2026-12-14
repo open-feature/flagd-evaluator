@@ -83,7 +83,7 @@ func (e *FlagEvaluator) EvaluateAll(ctx map[string]interface{}) map[string]*Eval
 			fail(&out[i], ErrorGeneral, "no WASM instance available: "+instErr.Error())
 		}
 	default:
-		e.evaluateBatchOn(e.ctx, inst, &b.items, ctx, out, batchRun{fail: fail, snap: snap})
+		e.evaluateBatchOn(e.ctx, inst, &b.items, ctx, out, batchRun{fail: fail, snap: snap, keys: b.keys})
 	}
 	for i, k := range b.keys {
 		results[k] = withMetadata(&out[i])
@@ -218,13 +218,22 @@ type batchRun struct {
 	// shape of the single evaluation: with the flag-set metadata for
 	// EvaluateAll, without for prepared flags).
 	fail func(out *EvaluationResult, code, message string)
-	// snap is the snapshot of an EvaluateAll (see noteCompiled), nil for
-	// prepared flags.
+	// snap is the snapshot of an EvaluateAll and keys its flag key per
+	// item (see noteCompiled); nil for prepared flags.
 	snap *cacheSnapshot
+	keys []string
 	// prepared counts each flag compiled for the batch as a prepared flag
 	// (wasmInstance.preparedLen), right after its compile, as
 	// EvaluatePrepared does: a cache cleared mid-batch resets the count.
 	prepared bool
+}
+
+// key returns item i's flag key (empty for prepared flags).
+func (r batchRun) key(i int) string {
+	if i < len(r.keys) {
+		return r.keys[i]
+	}
+	return ""
 }
 
 // evaluateBatchOn evaluates items on a checked-out instance and writes
@@ -345,7 +354,7 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 			inst.preparedLen++
 		}
 		if compiled {
-			e.noteCompiled(inst, run.snap, items.entries[i].hash)
+			e.noteCompiled(inst, run.snap, run.key(i), items.entries[i].hash)
 		}
 		decodeBinaryOrError(ctx, inst, code, items.entries[i].bin, &out[i])
 	}
@@ -381,7 +390,7 @@ func (e *FlagEvaluator) evaluateEachOn(ctx context.Context, inst *wasmInstance, 
 					inst.preparedLen++
 				}
 				if compiled {
-					e.noteCompiled(inst, run.snap, items.entries[i].hash)
+					e.noteCompiled(inst, run.snap, run.key(i), items.entries[i].hash)
 				}
 				return err
 			}()

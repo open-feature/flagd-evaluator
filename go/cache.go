@@ -18,9 +18,11 @@ package evaluator
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -43,23 +45,32 @@ type prepareResult struct {
 	Reuse       map[string]reuseToken `json:"reuse,omitempty"`
 }
 
-// reuseToken lets prepare_flags_since reuse a prepared flag: the hash of
-// its source (and everything else it depends on) and the $ref budget it
-// took.
-type reuseToken struct {
-	Hash uint64 `json:"hash"`
-	Cost uint64 `json:"cost"`
+// reuseToken lets prepare_flags_since reuse a prepared flag. It is opaque:
+// the record prepare_flags_since takes back, which the module sends as 48
+// hex digits (a 128-bit hash of the flag's source and everything else it
+// depends on, and the $ref budget it took).
+type reuseToken [24]byte
+
+func (t *reuseToken) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	if hex.DecodedLen(len(s)) != len(t) {
+		return fmt.Errorf("reuse token of %d hex digits, want %d", len(s), 2*len(t))
+	}
+	_, err := hex.Decode(t[:], []byte(s))
+	return err
 }
 
-// knownTokens lays out tokens for prepare_flags_since: 16-byte records
-// (hash, cost, little-endian) in the order of keys.
+// knownTokens lays out tokens for prepare_flags_since: their records in
+// the order of keys.
 func knownTokens(tokens map[string]reuseToken) (keys []string, known []byte) {
 	keys = make([]string, 0, len(tokens))
-	known = make([]byte, 0, 16*len(tokens))
+	known = make([]byte, 0, len(reuseToken{})*len(tokens))
 	for k, t := range tokens {
 		keys = append(keys, k)
-		known = binary.LittleEndian.AppendUint64(known, t.Hash)
-		known = binary.LittleEndian.AppendUint64(known, t.Cost)
+		known = append(known, t[:]...)
 	}
 	return keys, known
 }
@@ -132,12 +143,20 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 // (incremental), or a snapshot of the response alone. keys are the flags of
 // the tokens sent, in order. It stores the snapshot, logs the compiled
 // hashes no flag uses any more for the instances to forget, and retires the
-// loader. When a payload does not parse it retires the loader and returns
-// an error; the current generation keeps serving and the generation counter
-// is untouched.
+// loader. An update that changes nothing keeps the current snapshot and
+// generation. When a payload does not parse it retires the loader and
+// returns an error; the current generation keeps serving and the
+// generation counter is untouched.
 func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult, keys []string) (*UpdateStateResult, error) {
+	if res.Incremental && len(res.Stale) == 0 && len(res.Hashes) == 0 && len(old.untokened) == 0 {
+		// Every flag held is unchanged (and so are the flag-set metadata and
+		// $evaluators, which every token covers): nothing to store.
+		evaluatorSource{e}.retire(loader)
+		res.ChangedFlags = nil
+		return res.public(), nil
+	}
 	// Instances holding a compile cache of this configuration may grow as
-	// large: the recycle reference is at least this size.
+	// large as prepare_flags needed for it.
 	preparedPages := loader.module.Memory().Size() / wasmPageSize
 
 	entries := make(map[string]cacheEntry, len(res.CacheFlags))
@@ -156,22 +175,27 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	// prepare_flags keeps no state in the instance: every generation of
 	// this mode spawns from the setup image.
 	snap.image = old.image
-	// The flags whose old entries no longer hold: removed, or prepared again.
+	// The flags whose old entries no longer hold (removed, or prepared
+	// again), each once.
 	var gone []string
 	if res.Incremental {
 		gone = mergeSnapshot(snap, old, res, keys, entries)
 		res.ChangedFlags = changedSince(old.hashes, res.Hashes, gone)
-		// A full compile cache of the merged flags may be as large as an
-		// earlier generation's.
-		snap.recyclePages = max(old.recyclePages, preparedPages)
+		// The reduced prepare's memory says nothing about the merged set:
+		// scale the last whole prepare's to it, so the reference follows
+		// the set as it grows or shrinks.
+		snap.prepPagesPerFlag = old.prepPagesPerFlag
+		snap.recyclePages = max(old.image.pages, preparedPages, e.preparePagesFor(snap.prepPagesPerFlag, len(snap.hashes)))
 	} else {
 		snap.cacheFlags = entries
 		snap.hashes = res.Hashes
 		snap.reuse = res.Reuse
 		res.ChangedFlags = changedFlags(old.hashes, res.Hashes)
+		gone = make([]string, 0, len(old.cacheFlags))
 		for k := range old.cacheFlags {
 			gone = append(gone, k)
 		}
+		snap.prepPagesPerFlag = e.preparePagesPerFlag(preparedPages, len(res.Hashes))
 		snap.recyclePages = max(old.image.pages, preparedPages)
 	}
 	if snap.reuse == nil {
@@ -213,21 +237,56 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	return res.public(), nil
 }
 
+// defaultPreparePagesPerFlag is the memory per flag a prepare is assumed to
+// need when no whole prepare of a few flags measured it: a compiled flag's
+// allowance (see compiledFlagAllowance), in pages.
+const defaultPreparePagesPerFlag = float64(compiledFlagAllowance) / wasmPageSize
+
+// preparePagesPerFlag is what a whole prepare of n flags needed per flag, in
+// pages, above the validator image it ran on.
+func (e *FlagEvaluator) preparePagesPerFlag(preparedPages uint32, n int) float64 {
+	if n < 100 || e.validator == nil {
+		// Too few flags to tell the per-flag memory from the fixed part.
+		return defaultPreparePagesPerFlag
+	}
+	return float64(preparedPages-min(preparedPages, e.validator.pages)) / float64(n)
+}
+
+// preparePagesFor estimates the pages a whole prepare of n flags needs at
+// perFlag pages a flag: the recycle reference of an incremental update.
+func (e *FlagEvaluator) preparePagesFor(perFlag float64, n int) uint32 {
+	var base uint32
+	if e.validator != nil {
+		base = e.validator.pages
+	}
+	return base + uint32(math.Ceil(perFlag*float64(n)))
+}
+
 // mergeSnapshot fills snap (built from an incremental response: the
 // changed flags only) with the current snapshot's flags that did not
-// change, and returns the flags whose entries in old no longer hold: those
-// of stale tokens, those held without a token (always prepared again when
-// present) and those prepared again.
+// change, and returns the flags whose entries in old no longer hold, each
+// once: those of stale tokens, those held without a token (always prepared
+// again when present) and those prepared again.
 func mergeSnapshot(snap, old *cacheSnapshot, res *prepareResult, keys []string, entries map[string]cacheEntry) []string {
-	gone := make([]string, 0, len(res.Stale)+len(old.untokened)+len(res.Hashes))
-	for _, i := range res.Stale {
-		if int(i) < len(keys) {
-			gone = append(gone, keys[i])
+	n := len(res.Stale) + len(old.untokened) + len(res.Hashes)
+	seen := make(map[string]struct{}, n)
+	gone := make([]string, 0, n)
+	add := func(k string) {
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			gone = append(gone, k)
 		}
 	}
-	gone = append(gone, old.untokened...)
+	for _, i := range res.Stale {
+		if int(i) < len(keys) {
+			add(keys[i])
+		}
+	}
+	for _, k := range old.untokened {
+		add(k)
+	}
 	for k := range res.Hashes {
-		gone = append(gone, k)
+		add(k)
 	}
 
 	pre := maps.Clone(old.preEvaluated)
@@ -268,15 +327,11 @@ func mergeSnapshot(snap, old *cacheSnapshot, res *prepareResult, keys []string, 
 }
 
 // changedSince is changedFlags for an incremental update: only the flags in
-// the response (hashes) and the ones gone from old can have changed.
+// the response (hashes) and the ones gone from old (each once) can have
+// changed.
 func changedSince(old, hashes map[string]string, gone []string) []string {
 	changed := []string{}
-	seen := make(map[string]struct{}, len(gone))
 	for _, k := range gone {
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
 		now, present := hashes[k]
 		if was, held := old[k]; !present && held || present && (!held || was != now) {
 			changed = append(changed, k)
@@ -320,7 +375,7 @@ func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes, known
 }
 
 // evaluateCached evaluates via the instance's compile cache, compiling on a miss.
-func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, snap *cacheSnapshot, entry cacheEntry, contextBytes []byte, out *EvaluationResult) (err error) {
+func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, snap *cacheSnapshot, key string, entry cacheEntry, contextBytes []byte, out *EvaluationResult) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			inst.trapped = true
@@ -336,20 +391,25 @@ func (e *FlagEvaluator) evaluateCached(ctx context.Context, inst *wasmInstance, 
 	}
 	compiled, err := e.evaluateCachedBin(ctx, inst, entry, contextPtr, contextLen, out)
 	if compiled {
-		e.noteCompiled(inst, snap, entry.hash)
+		e.noteCompiled(inst, snap, key, entry.hash)
 	}
 	return err
 }
 
-// noteCompiled records a flag compiled from snap: when snap is no longer
-// the current snapshot, the hash may be one that the update replacing it
-// logged for the instances to forget, and that this instance applied
-// before compiling it. The instance forgets it on its next tidyCache (if
-// the flag is still current, it is compiled again). Rare: an evaluation
-// that compiles while an update commits.
-func (e *FlagEvaluator) noteCompiled(inst *wasmInstance, snap *cacheSnapshot, hash uint64) {
-	if snap != nil && e.cache.Load() != snap {
-		inst.staleCompiled = append(inst.staleCompiled, hash)
+// noteCompiled records the flag key compiled from snap with hash: when an
+// update has replaced snap meanwhile and the current snapshot holds key
+// with another hash (or not at all), hash may be one the update logged for
+// the instances to forget, and that this instance applied before compiling
+// it. The instance forgets it on its next tidyCache. A flag the update left
+// unchanged stays compiled.
+func (e *FlagEvaluator) noteCompiled(inst *wasmInstance, snap *cacheSnapshot, key string, hash uint64) {
+	if snap == nil {
+		return
+	}
+	if cur := e.cache.Load(); cur != snap {
+		if now, ok := cur.cacheFlags[key]; !ok || now.hash != hash {
+			inst.staleCompiled = append(inst.staleCompiled, hash)
+		}
 	}
 }
 

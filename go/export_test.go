@@ -42,7 +42,7 @@ func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[strin
 			if err != nil {
 				return err
 			}
-			if err := e.evaluateCached(e.ctx, inst, snap, entry, b, new(EvaluationResult)); err != nil {
+			if err := e.evaluateCached(e.ctx, inst, snap, k, entry, b, new(EvaluationResult)); err != nil {
 				return err
 			}
 		}

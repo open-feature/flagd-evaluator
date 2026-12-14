@@ -332,3 +332,208 @@ func TestIncrementalUpdateConcurrent(t *testing.T) {
 		t.Fatalf("instances hold %d compiled flags, want %d (%d instances × %d flags)", got, want, insts, len(snap.cacheFlags))
 	}
 }
+
+// An update that changes 30% of the compiled flags logs each of their
+// hashes once for the instances to forget, and does not reset the log
+// (which would clear every instance's cache).
+func TestIncrementalUpdateForgetsChangedOnce(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	f := newIncFlags(300)
+	if res := e.UpdateState(f.config()); !res.Success {
+		t.Fatal(res.Error)
+	}
+	old := e.cache.Load()
+	changed := 0
+	for i := range f.ver {
+		if _, compiled := old.cacheFlags[fmt.Sprintf("flag-%d", i)]; compiled && changed*10 < 3*len(old.cacheFlags) {
+			f.ver[i]++
+			changed++
+		}
+	}
+	e.forgets.mu.Lock()
+	base, epoch := e.forgets.base, e.forgets.epoch.Load()
+	e.forgets.mu.Unlock()
+	res := e.UpdateState(f.config())
+	if !res.Success || len(res.ChangedFlags) != changed {
+		t.Fatalf("update: %d changed flags, want %d (%s)", len(res.ChangedFlags), changed, res.Error)
+	}
+	e.forgets.mu.Lock()
+	defer e.forgets.mu.Unlock()
+	if e.forgets.base != base {
+		t.Fatalf("forget log reset at %d of %d flags changed", changed, len(old.cacheFlags))
+	}
+	if got := e.forgets.epoch.Load() - epoch; got != uint64(changed) {
+		t.Fatalf("%d hashes logged, want %d", got, changed)
+	}
+}
+
+// The recycle reference follows the flag set through incremental updates:
+// it grows with it (an instance with every flag compiled is not recycled)
+// and shrinks back, within a factor of what a whole prepare of the same set
+// gives (prepare memory is not linear in the flags).
+func TestIncrementalUpdateRecycleReference(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	whole := func(cfg string) uint32 {
+		fresh, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Close()
+		if res := fresh.UpdateState(cfg); !res.Success {
+			t.Fatal(res.Error)
+		}
+		return fresh.RecyclePages()
+	}
+	within := func(what string, got, want uint32) {
+		t.Helper()
+		if float64(got) < 0.6*float64(want) || float64(got) > 1.5*float64(want) {
+			t.Errorf("%s: recycle reference %d pages, a whole prepare %d", what, got, want)
+		}
+	}
+	const step, steps = 1000, 5
+	f := newIncFlags(step * steps)
+	for i := step; i < len(f.ver); i++ {
+		f.removed[i] = true
+	}
+	small := f.config()
+	if res := e.UpdateState(small); !res.Success {
+		t.Fatal(res.Error)
+	}
+	for s := 2; s <= steps; s++ {
+		for i := (s - 1) * step; i < s*step; i++ {
+			delete(f.removed, i)
+		}
+		if res := e.UpdateState(f.config()); !res.Success || len(res.ChangedFlags) != step {
+			t.Fatalf("growing to %d flags: %+v", s*step, res.Error)
+		}
+	}
+	within(fmt.Sprintf("grown to %d flags", step*steps), e.RecyclePages(), whole(f.config()))
+	// Every flag compiled on the instance: it is still pooled, not retired.
+	retired := e.retired.Load()
+	if err := e.EvaluateOnEveryInstance(f.keys(), incContexts[1]); err != nil {
+		t.Fatal(err)
+	}
+	if e.retired.Load() != retired {
+		t.Fatalf("an instance with the grown set compiled was recycled (reference %d pages, instance %d pages)",
+			e.RecyclePages(), e.MaxInstanceMemoryBytes()/wasmPageSize)
+	}
+	if res := e.UpdateState(small); !res.Success {
+		t.Fatal(res.Error)
+	}
+	within(fmt.Sprintf("shrunk to %d flags", step), e.RecyclePages(), whole(small))
+}
+
+// An update that changes nothing keeps the snapshot and the generation.
+func TestIncrementalUpdateNoChange(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	f := newIncFlags(50)
+	if res := e.UpdateState(f.config()); !res.Success {
+		t.Fatal(res.Error)
+	}
+	snap, gen := e.cache.Load(), e.generation.Load()
+	res := e.UpdateState(f.config())
+	if !res.Success || len(res.ChangedFlags) != 0 || res.ChangedFlags == nil {
+		t.Fatalf("no-op update: %+v", res)
+	}
+	if e.cache.Load() != snap || e.generation.Load() != gen {
+		t.Fatal("a no-op update replaced the snapshot")
+	}
+	// Any change does replace it.
+	f.ver[1]++
+	if res := e.UpdateState(f.config()); !res.Success || len(res.ChangedFlags) != 1 {
+		t.Fatalf("update: %+v", res)
+	}
+	if e.cache.Load() == snap {
+		t.Fatal("the update kept the snapshot")
+	}
+}
+
+// A flag compiled from a replaced snapshot is forgotten later only when the
+// current snapshot holds it with another hash or not at all.
+func TestNoteCompiledOnlyStale(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	f := newIncFlags(12)
+	if res := e.UpdateState(f.config()); !res.Success {
+		t.Fatal(res.Error)
+	}
+	old := e.cache.Load()
+	f.ver[1]++
+	f.removed[2] = true
+	if res := e.UpdateState(f.config()); !res.Success {
+		t.Fatal(res.Error)
+	}
+	inst := e.pool.takeIdle()[0]
+	defer e.pool.put(inst)
+	for _, k := range []string{"flag-1", "flag-2", "flag-3"} {
+		e.noteCompiled(inst, old, k, old.cacheFlags[k].hash)
+	}
+	e.noteCompiled(inst, e.cache.Load(), "flag-1", 42) // the current snapshot: nothing to do
+	want := []uint64{old.cacheFlags["flag-1"].hash, old.cacheFlags["flag-2"].hash}
+	if !reflect.DeepEqual(inst.staleCompiled, want) {
+		t.Fatalf("stale %v, want %v (flag-1 changed, flag-2 removed, flag-3 unchanged)", inst.staleCompiled, want)
+	}
+}
+
+// BenchmarkIncrementalMerge measures the host side of an incremental
+// update that changes one flag of 20,000 (#274 review): merging the
+// response into the current snapshot. It copies every map of the snapshot,
+// so it grows with all flags, not with the changed ones.
+func BenchmarkIncrementalMerge(b *testing.B) {
+	for _, n := range []int{1000, 20000} {
+		b.Run(fmt.Sprintf("flags=%d", n), func(b *testing.B) {
+			e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer e.Close()
+			f := newIncFlags(n)
+			if res := e.UpdateState(f.config()); !res.Success {
+				b.Fatal(res.Error)
+			}
+			old := e.cache.Load()
+			f.ver[1]++
+			keys, known := knownTokens(old.reuse)
+			validator, err := e.validatorImage()
+			if err != nil {
+				b.Fatal(err)
+			}
+			loader, res, err := e.prepareOnLoader(validator, []byte(f.config()), known)
+			if err != nil {
+				b.Fatal(err)
+			}
+			evaluatorSource{e}.retire(loader)
+			if !res.Incremental || len(res.Hashes) != 1 {
+				b.Fatalf("not an incremental one-flag response: %d flags", len(res.Hashes))
+			}
+			entries := map[string]cacheEntry{}
+			for k, f := range res.CacheFlags {
+				entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
+				entry.bin, _ = binaryFlagFromPayload(entry.payload)
+				entries[k] = entry
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				snap := buildCacheSnapshot(&res.updateResponse)
+				gone := mergeSnapshot(snap, old, res, keys, entries)
+				_ = changedSince(old.hashes, res.Hashes, gone)
+			}
+		})
+	}
+}
