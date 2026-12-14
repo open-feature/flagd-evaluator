@@ -57,7 +57,7 @@ fn bucket_assignments_match_go_reference() {
     let mut mismatches = Vec::new();
     for case in cases {
         let flag = case["flag"].as_str().unwrap();
-        let result = evaluator.evaluate_flag(flag, case["context"].clone());
+        let result = evaluator.evaluate_flag(flag, &case["context"]);
         let reason = serde_json::to_value(&result.reason).unwrap();
         let variant = result.variant.as_deref().unwrap_or("");
         if variant != case["variant"].as_str().unwrap() || reason != case["reason"] {

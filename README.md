@@ -52,7 +52,7 @@ It evaluates flag definitions like this one:
 | Python | PyO3 (native) | `0.1.0.dev0`, build from source | Python 3.10+ | native | [python](python/README.md) |
 | Rust | native library | in-repo crate | Rust toolchain | in-process | [example](examples/evaluators_demo.rs) |
 
-Every wrapper follows the same pattern, shown here in pseudocode. The names differ per language (Java `evaluateFlag`, Go `EvaluateFlag`, .NET `EvaluateFlag`, JavaScript `evaluateFlag`, Python `evaluate`, Rust `evaluate_flag_ref`):
+Every wrapper follows the same pattern, shown here in pseudocode. The names differ per language (Java `evaluateFlag`, Go `EvaluateFlag`, .NET `EvaluateFlag`, JavaScript `evaluateFlag`, Python `evaluate`, Rust `evaluate_flag`):
 
 ```
 evaluator = create()

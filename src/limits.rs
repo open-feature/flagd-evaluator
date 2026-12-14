@@ -108,6 +108,16 @@ impl ContextSize {
 
     /// Accepts or rejects `context`, the map whose entries were added.
     pub fn finish(self, context: &Map<String, Value>) -> Result<(), String> {
+        self.finish_entries(|| context.iter().map(|(key, value)| (key.as_str(), value)))
+    }
+
+    /// [`Self::finish`] for a context given as its entries: `entries` yields
+    /// the entries that were added (it is called again only for the exact
+    /// pass, when the bound is over the limit).
+    pub fn finish_entries<'v, I>(self, entries: impl FnOnce() -> I) -> Result<(), String>
+    where
+        I: Iterator<Item = (&'v str, &'v Value)>,
+    {
         if self.too_deep {
             return Err(too_deep_message());
         }
@@ -115,7 +125,9 @@ impl ContextSize {
             return Ok(());
         }
         let mut size = 2;
-        for (key, value) in context {
+        let mut count = 0usize;
+        for (key, value) in entries() {
+            count += 1;
             if key == "$flagd" {
                 continue;
             }
@@ -126,7 +138,7 @@ impl ContextSize {
             }
         }
         // Commas between the entries.
-        size += context.len().saturating_sub(1);
+        size += count.saturating_sub(1);
         if size > MAX_CONTEXT_BYTES {
             return Err(too_large_message());
         }

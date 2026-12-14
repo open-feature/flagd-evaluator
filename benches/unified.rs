@@ -5,10 +5,8 @@
 //! library for Rust, so this is the only Rust implementation in the comparison.
 //!
 //! Design notes:
-//! - Every timed op is `evaluator.evaluate_flag(key, ctx.clone())`. `evaluate_flag`
-//!   takes the context by value, so the clone of the pre-built context is part of
-//!   the op (and of bytes/op). `evaluate_flag_ref` borrows instead; it is not
-//!   what this bench measures. Contexts themselves are built once in setup.
+//! - Every timed op is `evaluator.evaluate_flag(key, &ctx)`: the pre-built
+//!   context is borrowed, never cloned (#335). Contexts are built once in setup.
 //! - U6/U7: `FlagEvaluator` is not shared across threads (the library's global
 //!   instance is thread-local / mutex-guarded). As a multi-threaded native host
 //!   would, every worker thread builds and loads its own evaluator. Threads are
@@ -250,7 +248,7 @@ fn record(key: &str, v: Value) {
 
 /// Asserts the expected value (fails loudly) and returns it.
 fn verify(s: &Scenario, e: &FlagEvaluator, ctx: &Value) -> Value {
-    let r = e.evaluate_flag(s.flag, ctx.clone());
+    let r = e.evaluate_flag(s.flag, ctx);
     assert!(
         (s.check)(&r.value),
         "{}: {} returned unexpected value {:?} (result: {:?})",
@@ -259,7 +257,7 @@ fn verify(s: &Scenario, e: &FlagEvaluator, ctx: &Value) -> Value {
         r.value,
         r
     );
-    let again = e.evaluate_flag(s.flag, ctx.clone());
+    let again = e.evaluate_flag(s.flag, ctx);
     assert_eq!(r.value, again.value, "{}: non-deterministic result", s.id);
     r.value
 }
@@ -267,11 +265,11 @@ fn verify(s: &Scenario, e: &FlagEvaluator, ctx: &Value) -> Value {
 fn bytes_per_op(e: &FlagEvaluator, flag: &str, ctx: &Value) -> f64 {
     const N: usize = 10_000;
     for _ in 0..1_000 {
-        black_box(e.evaluate_flag(flag, ctx.clone()));
+        black_box(e.evaluate_flag(flag, ctx));
     }
     let (_, alloc, _) = count_allocs(|| {
         for _ in 0..N {
-            black_box(e.evaluate_flag(black_box(flag), black_box(ctx.clone())));
+            black_box(e.evaluate_flag(black_box(flag), black_box(ctx)));
         }
     });
     alloc as f64 / N as f64
@@ -291,7 +289,7 @@ fn bench_scenarios(c: &mut Criterion) {
 
         if s.threads == 1 {
             group.bench_function(s.id, |b| {
-                b.iter(|| evaluator.evaluate_flag(black_box(s.flag), black_box(ctx.clone())))
+                b.iter(|| evaluator.evaluate_flag(black_box(s.flag), black_box(&ctx)))
             });
         } else {
             let threads = s.threads;
@@ -307,8 +305,8 @@ fn bench_scenarios(c: &mut Criterion) {
         let mut e = FlagEvaluator::new(ValidationMode::Strict);
         let resp = e.update_state(&config_1k);
         assert!(resp.success, "L1 config failed: {:?}", resp.error);
-        assert!(is_true(&e.evaluate_flag("flag-0", ctx_empty()).value));
-        assert!(is_true(&e.evaluate_flag("flag-1", ctx_small()).value));
+        assert!(is_true(&e.evaluate_flag("flag-0", &ctx_empty()).value));
+        assert!(is_true(&e.evaluate_flag("flag-1", &ctx_small()).value));
     }
     group.bench_function("L1", |b| {
         b.iter_batched(
@@ -333,7 +331,7 @@ fn run_threaded(threads: usize, s: &Scenario, iters: u64) -> Duration {
                 let ctx = (s.ctx)();
                 barrier.wait();
                 for _ in 0..iters {
-                    black_box(e.evaluate_flag(black_box(s.flag), black_box(ctx.clone())));
+                    black_box(e.evaluate_flag(black_box(s.flag), black_box(&ctx)));
                 }
             });
         }

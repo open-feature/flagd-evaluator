@@ -366,11 +366,11 @@ async fn when_flag_evaluated(world: &mut FlagdWorld) {
 
     let evaluator = &world.evaluator;
     let result = match world.flag_type.as_deref().expect("no flag type set") {
-        "Boolean" => evaluator.evaluate_bool(flag_key, context),
-        "String" => evaluator.evaluate_string(flag_key, context),
-        "Integer" => evaluator.evaluate_int(flag_key, context),
-        "Float" => evaluator.evaluate_float(flag_key, context),
-        "Object" => evaluator.evaluate_object(flag_key, context),
+        "Boolean" => evaluator.evaluate_bool(flag_key, &context),
+        "String" => evaluator.evaluate_string(flag_key, &context),
+        "Integer" => evaluator.evaluate_int(flag_key, &context),
+        "Float" => evaluator.evaluate_float(flag_key, &context),
+        "Object" => evaluator.evaluate_object(flag_key, &context),
         other => panic!("unknown flag type {:?}", other),
     };
     world.last_result = Some(result);
