@@ -36,8 +36,11 @@ export interface LoadFlagsResponse {
   error?: string;
   flags?: LoadedFlag[];
   flagSetMetadata?: Record<string, unknown>;
-  /** The hex-encoded reuse token record of each of `flags` (absent: none can be reused). */
-  tokens?: string;
+  /**
+   * The reuse token record of each of `flags`, taken with take_load_tokens
+   * (set by the host, not part of the JSON; empty: none can be reused).
+   */
+  records?: Uint8Array;
   /**
    * An incremental load (#330): `flags` are the loaded flags only, the flags
    * held at the `stale` indices are not kept, `at` is the index of each of

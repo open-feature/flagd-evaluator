@@ -60,6 +60,7 @@ const REQUIRED_EXPORTS = [
   "alloc",
   "dealloc",
   "load_flags_since",
+  "take_load_tokens",
   "set_validation_mode",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
@@ -114,10 +115,14 @@ export class FlagEvaluator {
    * sends to load only the changed flags. Empty: it loads the whole configuration.
    */
   private tokens: Uint8Array = new Uint8Array(0);
-  /** The memory size of the last whole load's snapshot: an incremental load's may not be larger. */
+  /** The memory size and flag count of the last whole load's snapshot: bound an incremental load's (`incrementalLimit`). */
   private wholeBytes = 0;
-  /** Updates that loaded only the changed flags (tests). */
+  private wholeFlags = 0;
+  /** Updates that loaded only the changed flags. */
   private incrementalLoads = 0;
+  /** Incremental attempts that failed with an error (not a refusal), and the last error: each fell back to a whole load. */
+  private incrementalErrors = 0;
+  private lastIncrementalError: string | undefined;
   private readonly readBinaryMessage = (): string => {
     const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message());
     // Module-owned buffer: not freed.
@@ -238,7 +243,7 @@ export class FlagEvaluator {
         return { success: false, error: result.error ?? "load_flags returned success=false", changedFlags: [] };
       }
       loaded = buildCacheSnapshot(result);
-      tokens = decodeTokens(result.tokens, loaded.binaryTable.length);
+      tokens = recordsOf(result, loaded.binaryTable.length);
     } catch (e) {
       // The loading instance is dropped; the current one keeps serving.
       return { success: false, error: `load_flags failed: ${errorMessage(e)}`, changedFlags: [] };
@@ -254,6 +259,7 @@ export class FlagEvaluator {
     this.binaryTable = loaded.binaryTable;
     this.tokens = tokens;
     this.wholeBytes = snapshot.bytes.byteLength;
+    this.wholeFlags = loaded.binaryTable.length;
     this.loaded = true;
     return { success: true, error: null, changedFlags };
   }
@@ -262,9 +268,9 @@ export class FlagEvaluator {
    * Load only the flags that changed since the current generation, in an
    * instance spawned from its snapshot (#330), and swap the generation; or
    * `undefined`, with nothing changed, when that is not possible: no tokens,
-   * the module refuses (it then loads nothing), the instance's memory grew past
-   * the last whole load's snapshot, or anything failed. The caller then loads
-   * the whole configuration.
+   * the module refuses (it then loads nothing), the instance's memory is over
+   * `incrementalLimit`, or anything failed (counted in `incrementalErrors`).
+   * The caller then loads the whole configuration.
    */
   private updateIncremental(configBytes: Uint8Array): UpdateStateResult | undefined {
     if (!this.loaded || this.tokens.byteLength === 0) return undefined;
@@ -272,7 +278,7 @@ export class FlagEvaluator {
       const wasm = spawn(this.module, this.snapshot);
       const result = loadFlags(wasm, configBytes, this.tokens);
       if (!result.success || !result.incremental) return undefined;
-      if (wasm.memory.buffer.byteLength > this.wholeBytes) return undefined;
+      if (wasm.memory.buffer.byteLength > this.incrementalLimit(result.count ?? 0)) return undefined;
       const merged = mergeCacheSnapshot(this.cache, this.binaryTable, this.tokens, result);
       const changedFlags = diffHashes(this.cache.hashes, merged.cache.hashes);
       const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
@@ -282,9 +288,38 @@ export class FlagEvaluator {
       this.tokens = merged.tokens;
       this.incrementalLoads++;
       return { success: true, error: null, changedFlags };
-    } catch {
+    } catch (e) {
+      // Not a refusal: a failure the whole load recovers from, but which
+      // would otherwise only show as slower updates.
+      this.incrementalErrors++;
+      this.lastIncrementalError = errorMessage(e);
       return undefined;
     }
+  }
+
+  /**
+   * The most memory an incremental load to `count` flags may leave (0: load
+   * whole). WASM memory never shrinks, so a load that removes flags keeps the
+   * spawned snapshot's size: below 3/4 of the last whole load's flag count the
+   * update loads whole, and otherwise the limit is that load's memory, scaled
+   * up above the validator snapshot for flags added since. A generation so
+   * holds at most the memory of a whole load of 4/3 of its flags.
+   */
+  private incrementalLimit(count: number): number {
+    if (4 * count < 3 * this.wholeFlags) return 0;
+    const base = this.validator?.bytes.byteLength ?? 0;
+    if (count <= this.wholeFlags || this.wholeFlags <= 0 || this.wholeBytes <= base) return this.wholeBytes;
+    return base + Math.ceil(((this.wholeBytes - base) / this.wholeFlags) * count);
+  }
+
+  /**
+   * Incremental update counts: updates that loaded only the changed flags, and
+   * attempts that failed with an error (each then loaded the whole
+   * configuration), with the last error. Refusals (most flags changed, a
+   * top-level member changed, …) are not errors.
+   */
+  incrementalStats(): { loads: number; errors: number; lastError?: string } {
+    return { loads: this.incrementalLoads, errors: this.incrementalErrors, lastError: this.lastIncrementalError };
   }
 
   /**
@@ -699,30 +734,27 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
   wasm.dealloc(resultPtr, resultLen);
   if (knownPtr !== 0) wasm.dealloc(knownPtr, knownLen);
   wasm.dealloc(configPtr, configBytes.byteLength);
-  return JSON.parse(resultJson) as LoadFlagsResponse;
+  const result = JSON.parse(resultJson) as LoadFlagsResponse;
+  if (result.success) {
+    // The tokens come apart from the response; taken (and freed in the
+    // instance) before the instance is snapshotted.
+    const [ptr, len] = unpackPtrLen(wasm.take_load_tokens());
+    if (len > 0) {
+      result.records = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+      wasm.dealloc(ptr, len);
+    }
+  }
+  return result;
 }
 
 /** Bytes of a reuse token record. */
 const TOKEN_RECORD = 24;
 
 /** The token records of a response's `count` flags; empty when they are absent or do not match. */
-function decodeTokens(hex: string | undefined, count: number): Uint8Array {
-  if (!hex || hex.length !== 2 * TOKEN_RECORD * count) return new Uint8Array(0);
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    const hi = hexDigit(hex.charCodeAt(2 * i));
-    const lo = hexDigit(hex.charCodeAt(2 * i + 1));
-    if (hi < 0 || lo < 0) return new Uint8Array(0);
-    out[i] = (hi << 4) | lo;
-  }
-  return out;
-}
-
-/** The value of a lowercase hex digit's char code, or -1. */
-function hexDigit(c: number): number {
-  if (c >= 48 && c <= 57) return c - 48;
-  if (c >= 97 && c <= 102) return c - 87;
-  return -1;
+function recordsOf(result: LoadFlagsResponse, count: number): Uint8Array {
+  const records = result.records;
+  if (!records || count === 0 || records.byteLength !== TOKEN_RECORD * count) return new Uint8Array(0);
+  return records;
 }
 
 /**
@@ -741,8 +773,8 @@ function mergeCacheSnapshot(
   const at = result.at ?? [];
   const n = curTable.length;
   const count = result.count ?? -1;
-  const tokens = decodeTokens(result.tokens, flags.length);
-  if (at.length !== flags.length || count !== n - stale.length + flags.length || (flags.length > 0 && tokens.byteLength === 0)) {
+  const tokens = result.records ?? new Uint8Array(0);
+  if (at.length !== flags.length || count !== n - stale.length + flags.length || tokens.byteLength !== TOKEN_RECORD * flags.length) {
     throw new Error("inconsistent incremental load_flags_since response");
   }
   const keys: string[] = new Array(n);

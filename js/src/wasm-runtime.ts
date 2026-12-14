@@ -9,6 +9,11 @@ export interface WasmExports {
    * instance holds (`knownLen` > 0), only the changed flags (#330).
    */
   load_flags_since: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => bigint;
+  /**
+   * The reuse token records of the last successful load_flags_since (24 bytes
+   * per flag of its response), packed ptr/len the host frees; 0 when none.
+   */
+  take_load_tokens: () => bigint;
   /** Status: 0 when the mode is set, 1 when the mode is invalid. */
   set_validation_mode: (mode: number) => number;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */

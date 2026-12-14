@@ -13,6 +13,8 @@ interface Internals {
   tokens: Uint8Array;
   wholeBytes: number;
   incrementalLoads: number;
+  incrementalErrors: number;
+  snapshot: { bytes: Uint8Array };
 }
 const internals = (ev: FlagEvaluator) => ev as unknown as Internals;
 
@@ -131,6 +133,7 @@ describe("incremental updateState (#330)", () => {
         fresh.dispose();
       }
       expect(internals(ev).incrementalLoads).toBeGreaterThanOrEqual(10);
+      expect(internals(ev).incrementalErrors).toBe(0);
       expect(internals(whole).incrementalLoads).toBe(0);
     });
   }
@@ -149,5 +152,26 @@ describe("incremental updateState (#330)", () => {
     expect(internals(ev).incrementalLoads).toBe(1);
     expect(internals(ev).wholeBytes).toBeGreaterThan(1);
     expect(ev.evaluateFlag("flag-10", {}).value).toBe(2);
+  });
+
+  it("loads a set that shrank well below the last whole load's whole", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    const flags = new Flags(3000);
+    expect(ev.updateState(flags.config()).success).toBe(true);
+    const big = internals(ev).snapshot.bytes.byteLength;
+    for (let i = 0; i < 30; i++) flags.removed.add(i);
+    expect(ev.updateState(flags.config()).changedFlags).toHaveLength(30);
+    expect(internals(ev).incrementalLoads).toBe(1);
+    for (let i = 300; i < 3000; i++) flags.removed.add(i);
+    expect(ev.updateState(flags.config()).success).toBe(true);
+    expect(internals(ev).incrementalLoads).toBe(1);
+    const fresh = await FlagEvaluator.create(WASM_PATH);
+    expect(fresh.updateState(flags.config()).success).toBe(true);
+    const got = internals(ev).snapshot.bytes.byteLength;
+    expect(got).toBeLessThan(big);
+    expect(got).toBeLessThanOrEqual(internals(fresh).snapshot.bytes.byteLength);
+    for (const ctx of CONTEXTS) expect(ev.evaluateAll(ctx)).toEqual(fresh.evaluateAll(ctx));
+    expect(internals(ev).incrementalErrors).toBe(0);
+    fresh.dispose();
   });
 });
