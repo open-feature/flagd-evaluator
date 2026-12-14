@@ -2,9 +2,11 @@
 //! gives what a whole load of the same configuration gives.
 
 use super::super::{FlagEvaluator, ValidationMode};
-use super::{merge_order, LoadSince};
+use super::{merge_order, LoadSince, StateDelta};
 use crate::compile_cache::ReuseToken;
+use crate::model::UpdateStateResponse;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const MODES: [ValidationMode; 2] = [ValidationMode::Strict, ValidationMode::Permissive];
@@ -70,8 +72,8 @@ fn sequence() -> Vec<(String, Option<bool>)> {
         // A top-level member changed: whole.
         (config(36, three, "q", "s"), Some(false)),
         (config(36, three, "q", "t"), Some(false)),
-        // Most flags changed.
-        (config(36, most, "q", "t"), None),
+        // Most flags changed: whole, in both paths (the share check).
+        (config(36, most, "q", "t"), Some(false)),
         // A rejection (strict) between two syncs.
         (
             config(36, most, "q", "t").replacen(
@@ -120,7 +122,7 @@ fn same_plans(a: &FlagEvaluator, b: &FlagEvaluator, what: &str) {
 /// `update_state` does: the response and whether it was incremental.
 fn update(ev: &mut FlagEvaluator, config: &str) -> (Value, bool) {
     match ev.load_since(config) {
-        Some(changed) => (
+        Some((changed, _)) => (
             serde_json::to_value(ev.loaded_response(changed)).unwrap(),
             true,
         ),
@@ -188,6 +190,75 @@ fn native_update_state_equals_a_whole_load() {
     }
 }
 
+/// The caches a host keeps from update responses (the Python wrapper's).
+#[derive(Debug, Default, PartialEq)]
+struct Caches {
+    pre_evaluated: HashMap<String, Value>,
+    required: HashMap<String, Vec<String>>,
+    indices: HashMap<String, u32>,
+}
+
+impl Caches {
+    fn whole(r: &UpdateStateResponse) -> Self {
+        Caches {
+            pre_evaluated: r
+                .pre_evaluated
+                .iter()
+                .flatten()
+                .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap()))
+                .collect(),
+            required: r.required_context_keys.clone().unwrap_or_default(),
+            indices: r.flag_indices.clone().unwrap_or_default(),
+        }
+    }
+
+    fn apply(&mut self, r: &UpdateStateResponse, delta: Option<&StateDelta>) {
+        let Some(delta) = delta else {
+            *self = Self::whole(r);
+            return;
+        };
+        for key in delta.loaded.iter().chain(&delta.removed) {
+            self.pre_evaluated.remove(key);
+            self.required.remove(key);
+        }
+        self.pre_evaluated.extend(Self::whole(r).pre_evaluated);
+        self.required
+            .extend(r.required_context_keys.clone().unwrap_or_default());
+        if delta.keys_changed {
+            self.indices = r.flag_indices.clone().unwrap_or_default();
+        }
+    }
+}
+
+/// A host that applies `update_state_delta`'s responses has the caches of a
+/// whole load's response, and `changedFlags` is the whole load's.
+#[test]
+fn delta_caches_equal_a_whole_load() {
+    for mode in MODES {
+        let mut inc = FlagEvaluator::new(mode);
+        let mut whole = FlagEvaluator::new(mode);
+        let mut caches = Caches::default();
+        let mut deltas = 0;
+        for (step, (config, _)) in sequence().iter().enumerate() {
+            let what = format!("{mode:?} step {step}");
+            let (got, delta) = inc.update_state_delta(config);
+            whole.reuse.clear();
+            let want = whole.update_state(config);
+            assert_eq!(got.success, want.success, "{what}");
+            assert_eq!(got.changed_flags, want.changed_flags, "{what}");
+            assert_eq!(got.error, want.error, "{what}");
+            if !got.success {
+                assert!(delta.is_none(), "{what}");
+                continue;
+            }
+            deltas += delta.is_some() as usize;
+            caches.apply(&got, delta.as_ref());
+            assert_eq!(caches, Caches::whole(&want), "{what}");
+        }
+        assert!(deltas >= 5, "{mode:?}: {deltas} delta responses");
+    }
+}
+
 /// What a WASM host holds of a lean load (#330): the instance (a copy of
 /// the current generation), each flag's entry and token by index, and the
 /// flag-set metadata.
@@ -198,12 +269,7 @@ struct Host {
     metadata: Value,
 }
 
-fn decode_tokens(response: &Value) -> Vec<ReuseToken> {
-    let hex = response["tokens"].as_str().unwrap_or("");
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
+fn decode_tokens(bytes: &[u8]) -> Vec<ReuseToken> {
     bytes
         .as_chunks::<{ ReuseToken::RECORD }>()
         .0
@@ -217,11 +283,14 @@ fn decode_tokens(response: &Value) -> Vec<ReuseToken> {
 fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
     let mut instance = FlagEvaluator::new(mode);
     match instance.load_lean_since(config, &[]) {
-        LoadSince::Loaded(bytes) => {
+        LoadSince::Loaded {
+            response: bytes,
+            tokens,
+        } => {
             let r: Value = serde_json::from_slice(&bytes).unwrap();
             assert!(r.get("incremental").is_none());
             let entries = r["flags"].as_array().unwrap().clone();
-            let tokens = decode_tokens(&r);
+            let tokens = decode_tokens(&tokens);
             assert_eq!(tokens.len(), entries.len());
             Ok(Host {
                 instance,
@@ -240,7 +309,10 @@ fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
 /// incremental, or the rejection (the host is unchanged).
 fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Value> {
     match host.instance.load_lean_since(config, &host.tokens) {
-        LoadSince::Loaded(bytes) => {
+        LoadSince::Loaded {
+            response: bytes,
+            tokens,
+        } => {
             let r: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(r["incremental"], true);
             let stale: Vec<usize> = r["stale"]
@@ -257,7 +329,7 @@ fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Val
                 .collect();
             let count = r["count"].as_u64().unwrap() as usize;
             let new = r["flags"].as_array().unwrap();
-            let tokens = decode_tokens(&r);
+            let tokens = decode_tokens(&tokens);
             assert_eq!((at.len(), tokens.len()), (new.len(), new.len()));
             let mut entries: Vec<Option<Value>> = vec![None; count];
             let mut merged = vec![ReuseToken::NONE; count];
@@ -324,24 +396,20 @@ fn lean_load_since_equals_a_whole_load() {
     }
 }
 
-/// The whole load with tokens is `load_flags`' response plus the tokens.
+/// The whole load's response is `load_flags`' (the tokens come apart).
 #[test]
-fn whole_load_is_load_flags_plus_tokens() {
+fn whole_load_is_load_flags() {
     for mode in MODES {
         let c = config(12, |_| 1, "p", "s");
         let mut plain = FlagEvaluator::new(mode);
-        let mut want: Value = serde_json::from_slice(&plain.load_lean(&c).unwrap()).unwrap();
-        let host = whole_load(mode, &c).unwrap();
-        want["tokens"] = Value::Null;
-        let mut got: Value =
-            serde_json::from_slice(&match FlagEvaluator::new(mode).load_lean_since(&c, &[]) {
-                LoadSince::Loaded(b) => b,
-                _ => unreachable!(),
-            })
-            .unwrap();
-        assert_eq!(decode_tokens(&got), host.tokens);
-        got["tokens"] = Value::Null;
-        assert_eq!(got, want);
+        let want = plain.load_lean(&c).unwrap();
+        let LoadSince::Loaded { response, tokens } =
+            FlagEvaluator::new(mode).load_lean_since(&c, &[])
+        else {
+            unreachable!()
+        };
+        assert_eq!(response, want);
+        assert_eq!(tokens.len(), 12 * ReuseToken::RECORD);
     }
 }
 

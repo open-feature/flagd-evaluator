@@ -262,17 +262,6 @@ impl ReuseToken {
     /// The token of a flag that is never reused (all zero: matches nothing).
     pub const NONE: ReuseToken = ReuseToken { hash: 0, cost: 0 };
 
-    /// Appends the record of each of `tokens`, hex-encoded, to `out`.
-    pub(crate) fn write_hex<'t>(out: &mut Vec<u8>, tokens: impl Iterator<Item = &'t ReuseToken>) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for t in tokens {
-            for b in t.record() {
-                out.push(HEX[usize::from(b >> 4)]);
-                out.push(HEX[usize::from(b & 15)]);
-            }
-        }
-    }
-
     /// The token of a record (`bytes` is [`Self::RECORD`] long).
     pub fn from_record(bytes: &[u8]) -> Self {
         Self {

@@ -33,6 +33,7 @@ pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Load a flag conf
 mod incremental;
 
 pub(crate) use incremental::LoadSince;
+pub use incremental::StateDelta;
 
 fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
     ARENA.with(|cell| match cell.try_borrow_mut() {
@@ -638,23 +639,63 @@ impl FlagEvaluator {
     /// loaded state keeps serving). There is no `Err`.
     pub fn update_state(&mut self, json_config: &str) -> UpdateStateResponse {
         match self.load(json_config) {
-            Ok(changed_flags) => self.loaded_response(changed_flags),
+            Ok((changed_flags, _)) => self.loaded_response(changed_flags),
             Err(rejected) => rejected,
+        }
+    }
+
+    /// [`update_state_json_or_yaml`](Self::update_state_json_or_yaml), with
+    /// a response in proportion to the flags the update loaded (#330) for a
+    /// host that keeps the response's caches: after an incremental load, the
+    /// [`StateDelta`] names the flags loaded and removed, the response's
+    /// `pre_evaluated` and `required_context_keys` hold entries of the
+    /// loaded flags only, and `flag_indices` is present only when the set of
+    /// keys changed (whole then). Without a delta the response is
+    /// `update_state`'s.
+    pub fn update_state_delta(
+        &mut self,
+        config: &str,
+    ) -> (UpdateStateResponse, Option<StateDelta>) {
+        let converted;
+        let json = if crate::yaml::is_json(config) {
+            config
+        } else {
+            if let Err(e) = check_config_size("Config", config.len()) {
+                return (UpdateStateResponse::rejected(e), None);
+            }
+            match crate::yaml::yaml_to_json(config) {
+                Ok(json) => {
+                    converted = json;
+                    &converted
+                }
+                Err(e) => return (UpdateStateResponse::rejected(e), None),
+            }
+        };
+        match self.load(json) {
+            Ok((changed_flags, None)) => (self.loaded_response(changed_flags), None),
+            Ok((changed_flags, Some(delta))) => {
+                (self.delta_response(changed_flags, &delta), Some(delta))
+            }
+            Err(rejected) => (rejected, None),
         }
     }
 
     /// Validates, parses and stores `json_config` (see
     /// [`update_state`](Self::update_state)): the sorted keys of the changed
     /// flags, or the rejected update (the loaded state keeps serving).
+    /// With the [`StateDelta`] of an incremental load.
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
-    fn load(&mut self, json_config: &str) -> Result<Vec<String>, UpdateStateResponse> {
+    fn load(
+        &mut self,
+        json_config: &str,
+    ) -> Result<(Vec<String>, Option<StateDelta>), UpdateStateResponse> {
         // Only the flags that changed since the loaded configuration, when
         // it can (#330); the result is the whole load's.
         if !self.incremental {
-            return self.load_whole(json_config);
+            return self.load_whole(json_config).map(|c| (c, None));
         }
-        if let Some(changed_flags) = self.load_since(json_config) {
-            return Ok(changed_flags);
+        if let Some((changed_flags, delta)) = self.load_since(json_config) {
+            return Ok((changed_flags, Some(delta)));
         }
         // The whole load, recording each flag's `$ref` cost for its reuse
         // token. The tokens are hashed after the load, so the split adds
@@ -669,7 +710,7 @@ impl FlagEvaluator {
             &recorded,
         )
         .unwrap_or_default();
-        Ok(changed_flags)
+        Ok((changed_flags, None))
     }
 
     /// Validates, parses and stores the whole of `json_config` (see
@@ -853,6 +894,54 @@ impl FlagEvaluator {
             required_context_keys: (!required_context_keys.is_empty())
                 .then_some(required_context_keys),
             flag_indices: (!flag_indices.is_empty()).then_some(flag_indices),
+            flag_set_metadata: (!state.flag_set_metadata.is_empty())
+                .then(|| state.flag_set_metadata.clone()),
+        }
+    }
+
+    /// [`loaded_response`](Self::loaded_response) after an incremental load,
+    /// with the caches of the loaded flags only (see
+    /// [`update_state_delta`](Self::update_state_delta)).
+    fn delta_response(
+        &self,
+        changed_flags: Vec<String>,
+        delta: &StateDelta,
+    ) -> UpdateStateResponse {
+        let Some(state) = &self.state else {
+            return UpdateStateResponse::rejected("No state after a successful update");
+        };
+        let pre_evaluated: HashMap<String, EvaluationResult> = delta
+            .loaded
+            .iter()
+            .filter_map(|key| {
+                let flag = state.flags.get(key)?;
+                self.pre_evaluated(key, flag, &state.flag_set_metadata)
+                    .map(|result| (key.clone(), result))
+            })
+            .collect();
+        let required_context_keys: HashMap<String, Vec<String>> = delta
+            .loaded
+            .iter()
+            .filter_map(|key| {
+                let keys = self.required_context_keys.get(key)?;
+                Some((key.clone(), keys.to_vec()))
+            })
+            .collect();
+        let flag_indices = delta.keys_changed.then(|| {
+            self.flag_index_map
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (key.clone(), index as u32))
+                .collect::<HashMap<String, u32>>()
+        });
+        UpdateStateResponse {
+            success: true,
+            error: None,
+            changed_flags: Some(changed_flags),
+            pre_evaluated: (!pre_evaluated.is_empty()).then_some(pre_evaluated),
+            required_context_keys: (!required_context_keys.is_empty())
+                .then_some(required_context_keys),
+            flag_indices: flag_indices.filter(|m| !m.is_empty()),
             flag_set_metadata: (!state.flag_set_metadata.is_empty())
                 .then(|| state.flag_set_metadata.clone()),
         }

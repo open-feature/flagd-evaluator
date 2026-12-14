@@ -26,16 +26,19 @@ use crate::compile_cache::{tokens_of, Incremental, ReuseToken};
 use crate::model::{resolve_scope, ParsingResult, UpdateStateResponse};
 use std::collections::HashMap;
 
-/// An incremental load in a copy of the current generation is refused when
-/// the configuration with only the changed flags is over `1 / MAX_SHARE` of
-/// the whole: its load would need most of a whole load's memory on top of
-/// the state the instance holds.
+/// An incremental load is refused when the configuration with only the
+/// changed flags is over `1 / MAX_SHARE` of the whole: its load would need
+/// most of a whole load's memory on top of the state held (a copy of the
+/// current generation, or the native evaluator's state), where a whole load
+/// frees the old state first.
 const MAX_SHARE: usize = 2;
 
 /// The outcome of [`FlagEvaluator::load_lean_since`].
 pub(crate) enum LoadSince {
-    /// Loaded: the response.
-    Loaded(Vec<u8>),
+    /// Loaded: the response, and the reuse token records of its flags (24
+    /// bytes each, in its order; empty when no load can reuse them), which
+    /// the host takes apart from the response (`take_load_tokens`).
+    Loaded { response: Vec<u8>, tokens: Vec<u8> },
     /// The configuration is rejected (a whole load only).
     Rejected(Box<UpdateStateResponse>),
     /// Not loaded incrementally, for the given reason: the host loads the
@@ -130,11 +133,16 @@ fn write_numbers(out: &mut Vec<u8>, name: &str, numbers: impl Iterator<Item = us
     out.push(b']');
 }
 
-/// Writes `"tokens":"<hex>"`, after a comma.
-fn write_tokens(out: &mut Vec<u8>, tokens: &[ReuseToken]) {
-    out.extend_from_slice(br#","tokens":""#);
-    ReuseToken::write_hex(out, tokens.iter());
-    out.push(b'"');
+/// The records of `tokens`, back to back. Allocated after the load, when
+/// its garbage is free: kept apart from the response, whose buffer would
+/// otherwise grow past what the load reserved and be moved, raising the
+/// instance's high-water mark (the generation image).
+fn records(tokens: &[ReuseToken]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(tokens.len() * ReuseToken::RECORD);
+    for t in tokens {
+        out.extend_from_slice(&t.record());
+    }
+    out
 }
 
 impl FlagEvaluator {
@@ -143,22 +151,21 @@ impl FlagEvaluator {
     /// this instance holds, by index, as the previous response gave them.
     ///
     /// - Without `known`: [`load_lean`](Self::load_lean)'s load and
-    ///   response, plus `"tokens"`: the 24-byte record of each flag's token
-    ///   in index order, hex-encoded (absent for a configuration that does
-    ///   not split: no load can reuse it).
+    ///   response, and the token of each flag in index order (none for a
+    ///   configuration that does not split: no load can reuse it).
     /// - With `known`: only the flags without a known token are loaded, and
     ///   the response holds their entries (in index order of the new
     ///   configuration), plus `"incremental": true`, `"stale"` (the indices
     ///   of the flags held that are not kept: changed or removed), `"at"`
-    ///   (the new index of each entry), `"count"` (the number of flags) and
-    ///   `"tokens"` (one per entry). The kept flags take the remaining
+    ///   (the new index of each entry) and `"count"` (the number of flags),
+    ///   and the token of each entry. The kept flags take the remaining
     ///   indices, in their order. When that is not possible
     ///   ([`LoadSince::Reload`]), nothing is loaded.
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
     pub(crate) fn load_lean_since(&mut self, json: &str, known: &[ReuseToken]) -> LoadSince {
         if !known.is_empty() {
             return match self.load_lean_incremental(json, known) {
-                Ok(response) => LoadSince::Loaded(response),
+                Ok((response, tokens)) => LoadSince::Loaded { response, tokens },
                 Err(reason) => LoadSince::Reload(reason),
             };
         }
@@ -175,14 +182,12 @@ impl FlagEvaluator {
             &recorded,
         );
         drop(recorded);
-        let finished = parts.finish(|out| {
-            if let Some(tokens) = &tokens {
-                write_tokens(out, tokens);
-            }
-        });
-        drop(tokens);
-        match finished {
-            Ok(()) => LoadSince::Loaded(self.store_lean(parts)),
+        let tokens = tokens.as_deref().map(records).unwrap_or_default();
+        match parts.finish(|_| {}) {
+            Ok(()) => LoadSince::Loaded {
+                response: self.store_lean(parts),
+                tokens,
+            },
             Err(rejected) => LoadSince::Rejected(Box::new(rejected)),
         }
     }
@@ -194,7 +199,7 @@ impl FlagEvaluator {
         &mut self,
         json: &str,
         known: &[ReuseToken],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
         if !self.loaded || known.len() != self.binary_plans.len() {
             return Err("the tokens are not those of the loaded flags");
         }
@@ -227,6 +232,7 @@ impl FlagEvaluator {
             &recorded,
         );
         drop(recorded);
+        let tokens = records(&tokens);
         let at = order
             .iter()
             .enumerate()
@@ -240,10 +246,8 @@ impl FlagEvaluator {
                 write_numbers(out, "at", at);
                 use std::io::Write;
                 let _ = write!(out, r#","count":{count}"#);
-                write_tokens(out, &tokens);
             })
             .map_err(|_| "the response does not serialize")?;
-        drop(tokens);
         drop(plan);
         let LeanParts { out, plans, .. } = parts;
         let old = std::mem::take(&mut self.binary_plans);
@@ -256,7 +260,7 @@ impl FlagEvaluator {
             plans.into_iter(),
         );
         crate::alloc_stats::phase("store");
-        Ok(out)
+        Ok((out, tokens))
     }
 
     /// The incremental case of [`update_state`](Self::update_state): the
@@ -264,12 +268,22 @@ impl FlagEvaluator {
     /// state or tokens, nothing reused, a rejection or the `$ref` budget
     /// running out, for the whole configuration's result). Changes nothing
     /// unless it loads.
-    pub(super) fn load_since(&mut self, json: &str) -> Option<Vec<String>> {
+    pub(super) fn load_since(&mut self, json: &str) -> Option<(Vec<String>, StateDelta)> {
         let n = self.flag_index_map.len();
         if self.state.is_none() || self.reuse.len() != n || n == 0 {
             return None;
         }
+        // The whole configuration's limits, as its whole load checks them.
+        crate::limits::check_config_size("Config", json.len()).ok()?;
+        crate::limits::check_json_depth(json).ok()?;
         let plan = Incremental::plan(json, self.validation_mode, &self.reuse)?;
+        // As in the WASM load: the changed flags are parsed while the state
+        // they replace is held, so most of the configuration changed would
+        // hold about two states at once; a whole load frees the old state
+        // first.
+        if plan.reduced.len().saturating_mul(MAX_SHARE) > json.len() {
+            return None;
+        }
         self.admit(&plan.reduced).ok()?;
         let (parsed, recorded) =
             resolve_scope::scoped(Some(plan.budget), || ParsingResult::parse(&plan.reduced));
@@ -310,6 +324,16 @@ impl FlagEvaluator {
                 .map(|(k, _)| k.clone()),
         );
         changed.sort();
+        let removed: Vec<String> = self
+            .flag_index_map
+            .iter()
+            .zip(&stale)
+            .filter(|(k, s)| **s && !parsed.flags.contains_key(*k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let keys_changed =
+            !removed.is_empty() || new_keys.iter().any(|k| !old.flags.contains_key(k));
+        let loaded = new_keys.clone();
 
         let tokens = new_tokens(
             new_keys.iter().map(String::as_str),
@@ -368,8 +392,29 @@ impl FlagEvaluator {
             tokens.into_iter(),
         );
         self.loaded = true;
-        Some(changed)
+        Some((
+            changed,
+            StateDelta {
+                loaded,
+                removed,
+                keys_changed,
+            },
+        ))
     }
+}
+
+/// What an incremental [`FlagEvaluator::update_state_delta`] changed (#330),
+/// for a host that keeps the response's caches: it drops the entries of the
+/// `loaded` and `removed` flags and takes the response's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateDelta {
+    /// The flags loaded (changed, added, or only their text changed), sorted.
+    pub loaded: Vec<String>,
+    /// The flags removed, sorted.
+    pub removed: Vec<String>,
+    /// Whether the set of keys changed: the flag indices then moved, and the
+    /// response holds all of them.
+    pub keys_changed: bool,
 }
 
 #[cfg(test)]

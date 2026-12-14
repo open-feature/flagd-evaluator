@@ -136,7 +136,7 @@ pub fn get_current_time() -> u64 {
 
 pub mod limits;
 
-pub use evaluator::{FlagEvaluator, ValidationMode};
+pub use evaluator::{FlagEvaluator, StateDelta, ValidationMode};
 use memory::{
     json_to_memory, pack_ptr_len, string_to_memory, vec_to_memory, wasm_alloc, wasm_dealloc,
 };
@@ -297,6 +297,8 @@ fn load_flags_since_to<S: JsonSink>(
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return sink.text(&rejected_json(error));
     }
+    // Tokens of an earlier load that the host did not take are dropped.
+    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
     // SAFETY: The caller guarantees known_len readable bytes at known_ptr
     // (or a null pointer).
     let known: Vec<compile_cache::ReuseToken> =
@@ -324,7 +326,10 @@ fn load_flags_since_to<S: JsonSink>(
     let outcome = wasm_evaluator::with_evaluator(|eval| eval.load_lean_since(&json, &known));
     drop(known);
     match outcome {
-        evaluator::LoadSince::Loaded(response) => sink.bytes(response),
+        evaluator::LoadSince::Loaded { response, tokens } => {
+            LOAD_TOKENS.with(|t| *t.borrow_mut() = tokens);
+            sink.bytes(response)
+        }
         evaluator::LoadSince::Rejected(rejected) => sink
             .json(&rejected)
             .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string()))),
@@ -332,6 +337,27 @@ fn load_flags_since_to<S: JsonSink>(
             r#"{{"success":false,"reload":true,"error":"incremental load not possible: {reason}"}}"#
         )),
     }
+}
+
+thread_local! {
+    /// The reuse token records of the last successful [`load_flags_since`],
+    /// until the host takes them ([`take_load_tokens`]).
+    static LOAD_TOKENS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hands the host the reuse token records of the last successful
+/// [`load_flags_since`] (#330): 24 bytes per flag of its response, in the
+/// response's order, as a packed pointer and length the host frees with
+/// `dealloc` (0 when there are none). Kept apart from the response so its
+/// buffer stays the size `load_flags` gives it. A host takes them before it
+/// snapshots the instance, so the instance holds none.
+#[no_mangle]
+pub extern "C" fn take_load_tokens() -> u64 {
+    let tokens = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if tokens.is_empty() {
+        return 0;
+    }
+    vec_to_memory(tokens)
 }
 
 /// [`load_flags_since`] as text (tests).
@@ -2925,12 +2951,11 @@ mod adversarial_wasm_tests {
                 .collect();
             format!(r#"{{"flags":{{{}}}}}"#, flags.join(","))
         };
-        let tokens = |r: &serde_json::Value| -> Vec<compile_cache::ReuseToken> {
-            let hex = r["tokens"].as_str().unwrap();
-            let bytes: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect();
+        // The records the last load left for the host, taken once.
+        // (Read from the thread-local: `take_load_tokens` packs a 32-bit
+        // pointer, which a native test cannot follow.)
+        let take = || -> Vec<compile_cache::ReuseToken> {
+            let bytes = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
             bytes
                 .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
                 .0
@@ -2940,14 +2965,14 @@ mod adversarial_wasm_tests {
         };
         let first: serde_json::Value =
             serde_json::from_str(&load_flags_since_internal(&config("2"), &[])).unwrap();
-        let mut plain: serde_json::Value = serde_json::from_str(&load_flags_internal(
+        let known = take();
+        assert_eq!(known.len(), 12);
+        assert!(take().is_empty(), "taken once");
+        let plain: serde_json::Value = serde_json::from_str(&load_flags_internal(
             config("2").as_ptr(),
             config("2").len() as u32,
         ))
         .unwrap();
-        let known = tokens(&first);
-        assert_eq!(known.len(), 12);
-        plain["tokens"] = first["tokens"].clone();
         assert_eq!(first, plain);
 
         // YAML: the same tokens as its JSON.
@@ -2958,6 +2983,7 @@ mod adversarial_wasm_tests {
         let from_yaml: serde_json::Value =
             serde_json::from_str(&load_flags_since_internal(&yaml, &[])).unwrap();
         assert_eq!(from_yaml["flags"], first["flags"]);
+        assert_eq!(take().len(), 12);
 
         // The instance holds config("2") (loaded last from YAML): k05
         // changed.
@@ -2968,7 +2994,7 @@ mod adversarial_wasm_tests {
         assert_eq!(next["at"], serde_json::json!([5]));
         assert_eq!(next["count"], 12);
         assert_eq!(next["flags"][0]["key"], "k05");
-        assert_eq!(tokens(&next).len(), 1);
+        assert_eq!(take().len(), 1);
 
         // Tokens of another configuration: reload, nothing loaded.
         let reload: serde_json::Value =
