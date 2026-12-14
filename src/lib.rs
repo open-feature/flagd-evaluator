@@ -22,6 +22,8 @@
 //!
 //! - `alloc` / `dealloc`: allocate and free WASM linear memory
 //! - `load_flags`, `load_flags_since`, `set_validation_mode`: load the flag configuration
+//! - `validate_flags`: validate a configuration against the flagd schema without loading it
+//!   (the background validation of Permissive mode)
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
 //! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
@@ -143,7 +145,7 @@ use memory::{
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
-pub use validation::{validate_flags_config, ValidationError, ValidationResult};
+pub use validation::{validate_config, validate_flags_config, ValidationError, ValidationResult};
 
 /// Allocates `len` bytes in WASM linear memory for the host to write into.
 ///
@@ -161,10 +163,14 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: u32) {
 
 /// Sets the validation mode for flag state updates (WASM export).
 ///
-/// This function controls how validation errors are handled when updating flag state.
+/// This function controls whether a load validates the configuration against
+/// the flagd schema (see [`ValidationMode`]).
 ///
 /// # Arguments
-/// * `mode` - Validation mode: 0 = Strict (reject invalid configs), 1 = Permissive (accept with warnings)
+/// * `mode` - Validation mode: 0 = Strict (validate, reject invalid configs),
+///   1 = Permissive (load without validation; the host validates with
+///   `validate_flags` afterwards and reports warnings), 2 = Off (load
+///   without validation)
 ///
 /// # Returns
 /// A status code: `0` when the mode is set, `1` when `mode` is not a valid
@@ -181,6 +187,7 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
     let validation_mode = match mode {
         0 => ValidationMode::Strict,
         1 => ValidationMode::Permissive,
+        2 => ValidationMode::Off,
         _ => return 1,
     };
 
@@ -1009,6 +1016,41 @@ pub extern "C" fn alloc_stats() -> u64 {
 #[no_mangle]
 pub extern "C" fn alloc_stats_reset() {
     alloc_stats::reset()
+}
+
+/// Validates a configuration (JSON, or YAML when it does not start with `{`)
+/// against the flagd schema without loading it (#341): the background
+/// validation of a Permissive-mode host. Leaves this instance's state alone.
+///
+/// # Returns
+/// A packed pointer/length of `{"valid":bool,"errors":[{"path","message"}]}`
+/// ([`validation::validate_config`]); the host frees it with `dealloc`. A
+/// configuration over a load limit, or that is not UTF-8, is one error with
+/// an empty path.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn validate_flags(config_ptr: *const u8, config_len: u32) -> u64 {
+    string_to_memory(&validate_flags_internal(config_ptr, config_len))
+}
+
+fn validate_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
+    let failure = |message: String| {
+        ValidationResult::failure(vec![ValidationError::new("", message)]).to_json_string()
+    };
+    // Reject oversized payloads before touching memory.
+    if let Err(e) = limits::check_config_size("Config", config_len as usize) {
+        return failure(e);
+    }
+    // SAFETY: the caller guarantees `config_len` readable bytes at
+    // `config_ptr`, unchanged until `validate_flags` returns; nothing
+    // borrowed from them outlives the call.
+    match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => validation::validate_config(config).to_json_string(),
+        Err(e) => failure(format!("Failed to read configuration: {e}")),
+    }
 }
 
 /// The retained bytes of `config` by component as a JSON object (see
@@ -2124,13 +2166,63 @@ mod wasm_tests {
 
         assert_eq!(set_validation_mode_wasm(1), 0);
         assert_eq!(mode(), ValidationMode::Permissive);
+        assert_eq!(set_validation_mode_wasm(2), 0);
+        assert_eq!(mode(), ValidationMode::Off);
         assert_eq!(set_validation_mode_wasm(0), 0);
         assert_eq!(mode(), ValidationMode::Strict);
 
         // An invalid mode is rejected and leaves the mode unchanged.
-        assert_eq!(set_validation_mode_wasm(2), 1);
+        assert_eq!(set_validation_mode_wasm(3), 1);
         assert_eq!(set_validation_mode_wasm(u32::MAX), 1);
         assert_eq!(mode(), ValidationMode::Strict);
+    }
+
+    /// `validate_flags` validates without loading, in every mode (#341),
+    /// and an Off- or Permissive-mode `load_flags` loads what it would reject.
+    #[test]
+    fn test_wasm_validate_flags_export() {
+        let _guard = reset_wasm_evaluator();
+        let validate = |config: &str| -> Value {
+            let b = config.as_bytes();
+            serde_json::from_str(&validate_flags_internal(b.as_ptr(), b.len() as u32)).unwrap()
+        };
+        let invalid =
+            r#"{"flags":{"f":{"state":"ON","variants":{"a":true},"defaultVariant":"a"}}}"#;
+
+        assert_eq!(
+            validate(r#"{"flags":{}}"#),
+            json!({"valid": true, "errors": []})
+        );
+        let result = validate(invalid);
+        assert_eq!(result["valid"], false);
+        assert!(result["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"].as_str().unwrap().starts_with("/flags")));
+        // YAML is converted in the core, as by a load.
+        let yaml = "flags:\n  f:\n    state: ON\n    variants:\n      a: true\n";
+        assert_eq!(validate(yaml)["valid"], false);
+        // Limits are one error with an empty path; nothing traps.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let r = validate(&deep);
+        assert_eq!(
+            (r["valid"].clone(), r["errors"][0]["path"].clone()),
+            (json!(false), json!(""))
+        );
+        assert_eq!(validate("{not json")["valid"], false);
+
+        for mode in [0, 1, 2] {
+            assert_eq!(set_validation_mode_wasm(mode), 0);
+            let r: Value = serde_json::from_str(&load_flags_wasm(invalid)).unwrap();
+            assert_eq!(r["success"], mode != 0, "mode {mode}: {r}");
+            // Validation leaves the loaded state alone.
+            assert_eq!(validate(r#"{"flags":{}}"#)["valid"], true);
+        }
+        // Off still rejects what does not parse.
+        let r: Value =
+            serde_json::from_str(&load_flags_wasm(r#"{"flags":{"f":{"variants":{}}}}"#)).unwrap();
+        assert_eq!(r["success"], false);
     }
 
     #[test]

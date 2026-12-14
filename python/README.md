@@ -16,7 +16,7 @@ It is not part of the package: it exists for the WASM tests and the benchmark co
 import json
 from flagd_evaluator import FlagEvaluator
 
-evaluator = FlagEvaluator()              # FlagEvaluator(permissive=True) accepts invalid configs
+evaluator = FlagEvaluator()              # strict: rejects configs that fail the flagd schema
 evaluator.update_state(json.dumps({
     "flags": {
         "myFlag": {
@@ -38,8 +38,47 @@ evaluator.evaluate("myFlag", {"targetingKey": "user-1"})
 
 The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
 
-`FlagEvaluator(permissive=False)`: strict validation rejects configurations that fail the flagd
-schema; permissive validation accepts them.
+### Validation modes
+
+`FlagEvaluator(permissive=False, *, validation_mode=None, on_validation_warnings=None)` (and
+`WasmFlagEvaluator` with the same keyword arguments):
+
+| `validation_mode` | Behavior |
+|-------------------|----------|
+| `"strict"` (default) | `update_state` validates against the flagd schema and rejects an invalid configuration (`success: False`). |
+| `"permissive"` | `update_state` loads at once, without the schema, and the configuration is validated in the background. Schema errors arrive later through `on_validation_warnings`. |
+| `"off"` | No schema validation, for configurations validated upstream. |
+
+Every mode still applies the limits that do not need the schema: the size limit, the JSON depth
+limit, the parse, the `$ref` budget and the resolved depth. The rule depth limit is part of the
+schema, so Permissive and Off do not apply it. `permissive=True` is an alias for `validation_mode="permissive"`; combined with
+another `validation_mode` it raises `ValueError`.
+
+`on_validation_warnings(errors)` is called in Permissive mode only, from a background thread,
+with a list of `{"path": ..., "message": ...}` dicts when the latest successful update failed the
+schema. A newer update supersedes a pending or running validation, so only the latest
+configuration is reported; an update identical to the previous one (the same bytes) is not
+validated or reported again. The default handler logs a warning on the `flagd_evaluator` logger; a
+handler that raises is logged there too. Each evaluator has at most one validation thread
+(started on the first update); it holds no configuration while idle.
+
+- **`close()` blocks** while a validation or a handler call is in flight: up to one validation,
+  seconds for a very large configuration. It drops a pending validation, every `close()` call
+  waits, and no handler is called after it returns.
+- **Memory:** a validation in flight holds one copy of the configuration; the WASM evaluator's
+  also holds a throwaway instance spawned from the validator snapshot, outside the serving
+  instance, which for a very large configuration can be several times its size.
+- **Collection:** the validation thread reaches the handler only weakly, so an evaluator that is
+  never closed is collected (and its thread exits) even when its handler refers back to it, for
+  example a bound method of the object that owns the evaluator.
+- **Fork:** after `os.fork()` (gunicorn `--preload`, `multiprocessing`), the child starts its own
+  validation thread on its next update; the parent's thread is not inherited.
+- **WASM:** the module's `validate_flags` export is required in Permissive mode only; a module
+  without it still serves Strict and Off.
+
+**Breaking (#341):** in Permissive mode `update_state` no longer validates synchronously; the
+warnings arrive later through the handler, `close()` blocks while a validation or handler call is
+in flight, and the WASM evaluator refuses a module without `validate_flags`.
 
 | Method | Returns |
 |--------|---------|
@@ -88,7 +127,7 @@ binary exports (`evaluate_by_index_bin`, `binary_result_message`, with the varia
 `load_flags`; see
 [Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
-`close()` drops the instance, the snapshot and the host-side caches. It refuses a module that has imports or lacks an export.
+`close()` drops the instance, the snapshot and the host-side caches. It refuses a module that has imports or lacks an export (`validate_flags` is needed in Permissive mode only).
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).

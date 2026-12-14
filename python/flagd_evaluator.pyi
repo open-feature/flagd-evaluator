@@ -1,6 +1,7 @@
 """Type stubs for the flagd_evaluator module (PyO3 bindings, see src/lib.rs)."""
 
-from typing import Any, TypedDict, final, type_check_only
+from collections.abc import Callable
+from typing import Any, Literal, TypedDict, final, type_check_only
 
 from typing_extensions import NotRequired
 
@@ -53,6 +54,13 @@ class UpdateStateResult(TypedDict):
     changedFlags: list[str]
 
 @type_check_only
+class ValidationWarning(TypedDict):
+    """One schema error of a Permissive-mode configuration (see `on_validation_warnings`)."""
+
+    path: str
+    message: str
+
+@type_check_only
 class TargetingResult(TypedDict):
     """Result of `evaluate_targeting()`. `error` is present only when `success` is False."""
 
@@ -78,13 +86,33 @@ class FlagEvaluator:
         True
     """
 
-    def __new__(cls, permissive: bool = False) -> FlagEvaluator:
+    def __new__(
+        cls,
+        permissive: bool = False,
+        *,
+        validation_mode: Literal["strict", "permissive", "off"] | None = None,
+        on_validation_warnings: Callable[[list[ValidationWarning]], object] | None = None,
+    ) -> FlagEvaluator:
         """
         Create a new FlagEvaluator instance.
 
         Args:
-            permissive: If True, accept invalid configurations (permissive
-                validation). If False (the default), reject them (strict).
+            permissive: An alias for `validation_mode="permissive"`.
+            validation_mode: "strict" (the default) validates against the
+                flagd schema and rejects invalid configurations. "permissive"
+                loads without the schema and validates in the background
+                after each successful update_state(). "off" does not validate
+                against the schema (for configurations validated upstream).
+            on_validation_warnings: Permissive only: called from a background
+                thread with the schema errors (`path`, `message`) of the latest
+                successful update, if it is invalid and still the latest when
+                validated; an update identical to the previous one is not
+                validated again. Defaults to a warning on the "flagd_evaluator"
+                logger; a handler that raises is logged.
+
+        Raises:
+            ValueError: An unknown mode, or permissive=True with another mode
+            TypeError: on_validation_warnings is not callable
         """
         ...
 
@@ -197,7 +225,10 @@ class FlagEvaluator:
         """
         Release the configuration and the caches. Afterwards every evaluation,
         update_state() and get_flag_set_metadata() raise RuntimeError.
-        Closing again is a no-op.
+        Closing again releases nothing more but also waits for the background
+        worker. A pending background validation is dropped,
+        one in flight is waited for (by every close() call); no warnings are
+        reported after close.
         """
         ...
 

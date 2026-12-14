@@ -67,10 +67,56 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 | `PoolMin` | `2` | WASM instances the pool starts with (spawned eagerly) and never shrinks below |
 | `PoolMax` | `Environment.ProcessorCount` | Most WASM instances the pool grows to under sustained contention (at least `PoolMin`); honours container CPU limits and `DOTNET_PROCESSOR_COUNT` |
 | `IdleTimeout` | `60 s` | Instances above `PoolMin` unused for this long are retired |
-| `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting them |
+| `ValidationMode` | `Strict` | How `UpdateState` checks configurations against the flag schema (see [Validation modes](#validation-modes)) |
+| `PermissiveValidation` | `false` | Alias: `true` selects `ValidationMode.Permissive` (an explicitly set `ValidationMode` wins) |
+| `ValidationWarningHandler` | writes to `Console.Error` | `Action<ValidationWarnings>` called with the schema errors background validation found (`Permissive` only) |
 | `UseCompileCache` | `true` | Compile-cache mode: the host holds the flag state, instances compile flags on first use; `false` selects stateful mode (see below) |
 | `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; its whole cache is dropped when exceeded (0 = unbounded) |
 | `CompileCacheBytes` | `0` | With `UseCompileCache`: byte budget for one instance's compile cache, by the module's estimate of the compiled size (flags with the same rule share it); its whole cache is dropped when reached (0 = unbounded; needs a module with `cache_bytes`, #344) |
+
+#### Validation modes
+
+| Mode | Behaviour |
+|------|-----------|
+| `Strict` (default) | `UpdateState` validates against the schema during the load and rejects an invalid configuration |
+| `Permissive` | `UpdateState` loads without validation, so the configuration serves at once, and validates it in the background; schema errors go to `ValidationWarningHandler` |
+| `Off` | No schema validation, for configurations validated upstream |
+
+The other limits apply in every mode: the size limit, the JSON depth limit, the parse, the `$ref`
+budget and the resolved depth.
+
+In `Permissive`, each successful update puts its configuration into one latest-wins slot, and at
+most one background task per evaluator validates it on a throwaway instance (`validate_flags`).
+The handler gets a `ValidationWarnings` (`Errors`: an `IReadOnlyList<ValidationError>` of `Path`,
+a JSON pointer such as `/flags/my-flag/state`, and `Message`) only when errors were found, only
+for the configuration still serving (a newer update supersedes a pending or running validation),
+and never after `Dispose`. An update whose configuration is identical to the last one posted is
+not validated or reported again (a file watcher re-sending the same configuration fires the
+handler once). It runs on a thread-pool thread. The default handler writes the errors to
+`Console.Error`; an exception the handler throws, and a validation that fails, are written there
+too.
+
+```csharp
+using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions
+{
+    ValidationMode = ValidationMode.Permissive,
+    ValidationWarningHandler = w => logger.LogWarning("Invalid flag configuration: {Errors}", w),
+});
+```
+
+**Breaking (#341):** in `Permissive`, `UpdateState` no longer validates synchronously (it used to
+validate and accept with warnings); warnings now arrive later, via the handler. Also:
+
+- `Dispose()` blocks while a handler call is in flight, until it returns. It does not wait for a
+  running validation (up to one validation, seconds for very large configurations): that
+  finishes in the background, reports nothing, and the pool and runtime are freed when it ends.
+- Each in-flight validation holds one copy of the configuration and one throwaway instance
+  spawned from the validator memory, outside the pool's accounting (`PoolMax`, idle retirement).
+  For a very large configuration that instance can take several times the configuration's size.
+- The `validate_flags` export is required only in `Permissive`: a module without it still works
+  in `Strict` and `Off`, and in `Permissive` the constructor throws `EvaluatorException`.
+- The default `ValidationWarningHandler` writes to `Console.Error` (it is not routed through
+  `Trace` or an `ILogger`; set a handler to log elsewhere).
 
 #### Steady high concurrency
 
@@ -126,7 +172,7 @@ The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api
 Only an unusable installation and caller misuse throw:
 
 - the `FlagEvaluator` constructor throws `EvaluatorException` when the embedded WASM module is
-  missing, lacks an export or rejects the validation mode;
+  missing, lacks an export (`validate_flags` only in `Permissive`) or rejects the validation mode;
 - a `null` flag key or configuration throws `ArgumentNullException`, and every evaluation
   (host-answered flags included) and `UpdateState` after `Dispose()` throws
   `ObjectDisposedException`. `Dispose()` is idempotent.

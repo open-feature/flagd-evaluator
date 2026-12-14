@@ -63,8 +63,9 @@ public class PoolTests
         using var runtime = new WasmRuntime();
         using var inst = WasmInstance.Create(runtime, false, false);
         inst.SetValidationMode(1);
+        inst.SetValidationMode(2);
         inst.SetValidationMode(0);
-        var act = () => inst.SetValidationMode(2);
+        var act = () => inst.SetValidationMode(3);
         act.Should().Throw<EvaluatorException>().WithMessage("*invalid mode*");
     }
 

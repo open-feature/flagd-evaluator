@@ -56,7 +56,7 @@ evaluator.dispose();
 |--------|-------------|
 | `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
 | `static fromModule(source: WebAssembly.Module \| BufferSource, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Create an evaluator from a precompiled module or the module's bytes, without `node:fs` (available from both entries; see [Edge runtimes](#edge-runtimes-cloudflare-workers)) |
-| `updateState(configJson: string): UpdateStateResult` | Load and validate a flag configuration; the new state is used only on success |
+| `updateState(configJson: string): UpdateStateResult` | Load a flag configuration, validated per the [validation mode](#validation-modes); the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result with the raw JSON value |
 | `evaluateBoolean` / `evaluateString` / `evaluateNumber` / `evaluateObject` `(flagKey, context, defaultValue): EvaluationResult<T>` | Typed details; `evaluateObject<T>` takes the default's type as `T`. `flagKey` must be a string (a `TypeError` otherwise). A value of another type (an array for `evaluateObject`, or a number JavaScript cannot represent, such as `1e999`) is `ERROR` / `TYPE_MISMATCH` with the default and the flag's metadata; an error result or a flag without a value returns `defaultValue`. JavaScript has one number type, so there is no integer method |
 | `getFlagSetMetadata(): Record<string, unknown>` | Flag-set metadata of the last successful `updateState` without `$`-prefixed keys, as a copy; `{}` before the first one |
@@ -66,7 +66,42 @@ evaluator.dispose();
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `permissiveValidation` | `false` | Accept configurations that fail JSON Schema validation (strict mode rejects them) |
+| `validationMode` | `"strict"` | `"strict"`, `"permissive"` or `"off"`: how `updateState` validates against the flagd schema (see [Validation modes](#validation-modes)) |
+| `permissiveValidation` | `false` | Same as `validationMode: "permissive"`; an explicit `validationMode` wins |
+| `onValidationWarnings` | `console.warn` | `(warnings: ValidationWarnings) => void`, called in `permissive` mode when the background validation finds schema errors; `warnings.errors` is a list of `{ path, message }` (`path` a JSON pointer, `""` for the root). An exception it throws is caught and logged with `console.warn` |
+
+### Validation modes
+
+| Mode | `updateState` | Schema errors |
+|------|---------------|---------------|
+| `strict` (default) | Validates during the load | Reject the configuration (`success: false`) |
+| `permissive` | Loads at once, without validation; validates afterwards, deferred with `setTimeout(0)` on a throwaway instance | Reported to `onValidationWarnings`; the configuration stays loaded |
+| `off` | Loads without validation | Not checked: for configurations validated upstream |
+
+Every other check applies in every mode: the size limit, the JSON depth limit, the parse, the
+`$ref` budget and the resolved depth. In `permissive` mode, one validation runs at a time and only
+the latest successful update is validated: an update supersedes a pending validation, and warnings
+are only reported for the configuration that is serving. An update with the same configuration
+as the latest validated one is not validated or reported again (a poller re-sending an invalid
+configuration gets one report per change). `dispose()` drops a pending validation.
+
+**`permissive` blocks the event loop while it validates.** The validation is deferred with
+`setTimeout(0)`, not run in parallel: it runs on the event loop, after `updateState` returns, and
+blocks it for the validation's whole duration, as long as a `strict` load's validation (seconds
+for very large configurations, about 4 s for 13.5 MiB). `permissive` moves that stall out of
+`updateState`; it does not remove it. For large configurations, use `off` and validate upstream
+(in the pipeline that produces the configuration, or in a worker thread).
+
+`dispose()` never waits for a validation: JavaScript runs one thread, so a validation in progress
+has finished before `dispose()` can run, and a scheduled one is dropped. While a validation runs,
+it holds a copy of the configuration and a throwaway instance spawned from the validator snapshot,
+on top of the serving instance; for a very large configuration that instance can be several times
+the configuration's size.
+
+> **Breaking:** in `permissive` mode, `updateState` no longer validates synchronously; schema
+> errors arrive later through `onValidationWarnings` (by default a `console.warn`). The module's
+> `validate_flags` export is required only in `permissive` mode: `create` rejects a module without
+> it there, and accepts one in `strict` and `off`.
 
 ### `EvaluationResult`
 

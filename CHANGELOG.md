@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Validation modes (#341, all languages)
+
+- New validation mode **Off** (2) in the core and every wrapper: the load skips schema validation; every other check (size, JSON depth, parse, `$ref` budget, resolved depth) stays. For configurations validated upstream.
+- **Permissive** no longer validates during the load: the new generation serves at once, and the wrapper validates in the background (at most one worker per evaluator, latest update wins, close drops it) and reports the errors through a new warnings handler. Breaking: Permissive's warnings arrive asynchronously, through the handler, never from `UpdateState`. (They used to go to stderr only, which WASM hosts never saw.) Native Rust users of `ValidationMode::Permissive` get no warnings from the load; call `validate_config` themselves.
+- New WASM export `validate_flags` and Rust `validate_config`: validate without loading. A wrapper requires the export only in Permissive mode; Strict and Off still instantiate an older or custom module without it.
+- Breaking (Rust API): `ValidationMode` has a third variant, `Off`, so an exhaustive `match` on it no longer compiles. The load's `eprintln!` warning in Permissive is gone.
+- Breaking (all wrappers): close/`Close()` waits for a background validation or handler call in flight (up to one validation: seconds for a very large configuration); .NET `Dispose()` waits only for a handler call in flight, and a running validation frees the runtime when it ends. Each in-flight validation holds one copy of the configuration and one throwaway instance spawned from the validator image, outside the pool's accounting. An update whose configuration bytes equal the last one validated is neither validated nor reported again.
+- Breaking (Python): `permissive=True` with a conflicting `validation_mode` raises `ValueError`; the other wrappers let the explicit mode win.
+- Breaking (.NET): the default warnings handler writes to `Console.Error`, and the `PermissiveValidation` getter reflects the resolved mode.
+- JS: Permissive's validation is deferred on the event loop, not parallel: it blocks the loop for the validation's duration. For large configurations use `off` with upstream validation.
+- Options: Go `WithValidationMode` and `WithValidationWarningHandler`; Java `ValidationMode.OFF` and `Builder.validationWarningHandler`; .NET `ValidationMode` enum, `FlagEvaluatorOptions.ValidationMode` and `ValidationWarningHandler`; JS `validationMode` and `onValidationWarnings`; Python `validation_mode` and `on_validation_warnings`. The boolean options (`WithPermissiveValidation`, `PermissiveValidation`, `permissiveValidation`, `permissive=`) stay as aliases of Permissive.
+
 ### Core (breaking)
 
 - `$ref` resolution is bounded by depth and size, so a configuration within every other limit can no longer trap the WASM stack or exhaust memory (#297). A rule that resolves deeper than `MAX_RESOLVED_DEPTH` (256 levels), or whose `$ref`s copy more than 1 MiB out of `$evaluators` (fan-out: an evaluator referring to the next one twice), fails only its flag; all flags together may copy at most 16× the configuration's size (at most 100 MB). Such a flag is a `PARSE_ERROR` at evaluation, with the limit as the message, in both validation and both evaluation modes. Before, a deep chain overflowed the stack in `update_state` / `prepare_flags`, failing the whole load, and fan-out ran out of memory.

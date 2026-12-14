@@ -76,7 +76,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory 
 
 ## Configuration input
 
-`updateState` takes JSON or YAML text. `flags` is an object keyed by flag key or an array of flags with a `key`. Validation against the [flagd schemas](schemas/README.md) is **strict** by default (an invalid configuration is rejected) or **permissive** (accepted with warnings). In both modes a duplicate key in a flags array, or a `defaultVariant` that is not one of the flag's variants, rejects the configuration ([details](ARCHITECTURE.md#validation)).
+`updateState` takes JSON or YAML text. `flags` is an object keyed by flag key or an array of flags with a `key`. Validation against the [flagd schemas](schemas/README.md) is **strict** by default (an invalid configuration is rejected), **permissive** (loaded at once without the schema, then validated in the background; errors arrive later through a warnings handler) or **off** (no schema validation, for configurations already validated upstream, e.g. by flagd's sync). In every mode the size and depth limits apply and a configuration that does not parse, a duplicate key in a flags array, or a `defaultVariant` that is not one of the flag's variants, rejects the configuration ([details](ARCHITECTURE.md#validation)).
 
 ## Limits and errors
 

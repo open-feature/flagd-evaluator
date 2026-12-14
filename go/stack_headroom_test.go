@@ -16,7 +16,7 @@ type stackPath struct {
 	config     string
 	flag       string
 	ctx        map[string]interface{}
-	permissive bool // only permissive mode loads it (deeper than MAX_RULE_DEPTH)
+	permissive bool // only permissive and off modes load it (deeper than MAX_RULE_DEPTH)
 	cold       bool // the instance's first load, which compiles the schema
 }
 
@@ -66,8 +66,9 @@ func stackPaths() []stackPath {
 			})
 		}
 	}
-	// Past MAX_RULE_DEPTH, up to MAX_JSON_DEPTH: permissive mode parses,
-	// compiles and evaluates what validation does not see.
+	// Past MAX_RULE_DEPTH, up to MAX_JSON_DEPTH: permissive and off modes
+	// parse, compile and evaluate what validation does not see, and the
+	// background validation (validate_flags) sees it whole.
 	for _, shape := range deepRuleShapes {
 		objects := 200
 		for depthOf(deepRuleConfig(shape.rule(objects), true)) > 127 {
@@ -194,13 +195,9 @@ func used(t *testing.T, inst *wasmInstance, size int) int {
 // stackUse loads p on a fresh instance (after a warm-up load that compiles
 // the schema, unless p.cold) and evaluates its flag there, and returns the stack
 // high-water mark of the load and of the evaluation, with what went wrong.
-func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load, eval int, problem string) {
+func stackUse(t *testing.T, p stackPath, cache bool, mode ValidationMode, size int) (load, eval int, problem string) {
 	t.Helper()
-	opts := []Option{WithCompileCache(cache), WithPoolMin(1)}
-	if permissive {
-		opts = append(opts, WithPermissiveValidation())
-	}
-	e, err := NewFlagEvaluator(opts...)
+	e, err := NewFlagEvaluator(WithCompileCache(cache), WithPoolMin(1), WithValidationMode(mode))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,9 +283,40 @@ func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load
 	return load, eval, problem
 }
 
+// validateStackUse runs ValidationPermissive's background validation of
+// p.config (validate_flags) on a spawn of the validator image, as the worker
+// does, and returns its stack high-water mark, with what went wrong.
+func validateStackUse(t *testing.T, p stackPath, size int) (int, string) {
+	t.Helper()
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithValidationMode(ValidationPermissive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	e.updateMu.Lock()
+	img, err := e.validatorImage() // compiles the schema: the validation below is warm
+	e.updateMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := e.spawnFrom(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.closeInstance(inst)
+	paint(t, inst, size)
+	res, err := validateInstance(e.ctx, inst, []byte(p.config))
+	n := used(t, inst, size)
+	if err != nil {
+		return n, "validate failed: " + err.Error()
+	}
+	return n, fmt.Sprintf("valid=%v errors=%d", res.Valid, len(res.Errors))
+}
+
 // Every code path, driven to the limits that bound its recursion, stays
 // under 85% of the shadow stack: schema validation at MAX_RULE_DEPTH,
-// parsing at MAX_JSON_DEPTH, $ref resolution, compilation and evaluation at
+// parsing (in every mode) and the background validate_flags at
+// MAX_JSON_DEPTH, $ref resolution, compilation and evaluation at
 // MAX_RESOLVED_DEPTH, deep contexts and variants. A boon, schema, compiler
 // or toolchain change that makes frames larger fails here before it brings
 // back a trap (#303, #309).
@@ -296,30 +324,42 @@ func TestStackHeadroom(t *testing.T) {
 	size := stackSize(t)
 	worst := map[string]int{}
 	for _, p := range stackPaths() {
+		modes := []ValidationMode{ValidationStrict, ValidationPermissive}
+		if p.permissive {
+			// Off loads past MAX_RULE_DEPTH like permissive; strict rejects.
+			modes = []ValidationMode{ValidationPermissive, ValidationOff}
+			n, problem := validateStackUse(t, p, size)
+			t.Logf("%-46s background validate_flags         %7d (%3.0f%%) %s", p.name, n, pct(n, size), problem)
+			if !strings.HasPrefix(problem, "valid=") {
+				t.Errorf("%s background validation: %s", p.name, problem)
+			}
+			worst["validate_flags"] = max(worst["validate_flags"], n)
+			if pct(n, size) > 85 {
+				t.Errorf("%s background validation: %d of %d bytes of stack (%.0f%%), want at most 85%%",
+					p.name, n, size, pct(n, size))
+			}
+		}
 		for _, cache := range []bool{false, true} {
-			for _, permissive := range []bool{false, true} {
-				if p.permissive && !permissive {
-					continue
-				}
-				load, eval, problem := stackUse(t, p, cache, permissive, size)
-				t.Logf("%-46s cache=%-5v permissive=%-5v load %7d (%3.0f%%) eval %7d (%3.0f%%) %s",
-					p.name, cache, permissive, load, pct(load, size), eval, pct(eval, size), problem)
+			for _, mode := range modes {
+				load, eval, problem := stackUse(t, p, cache, mode, size)
+				t.Logf("%-46s cache=%-5v %-10v load %7d (%3.0f%%) eval %7d (%3.0f%%) %s",
+					p.name, cache, mode, load, pct(load, size), eval, pct(eval, size), problem)
 				// No call fails (a trap would): a load is accepted, or
 				// rejected by the schema (the invalid shapes, in strict
 				// mode) but not by a depth limit, and an evaluation returns
 				// a result (a flag resolved too deep is a PARSE_ERROR).
 				rejected := strings.HasPrefix(problem, "rejected: ")
-				if rejected && (permissive || strings.Contains(problem, "deeper than") || strings.Contains(problem, "nesting depth")) ||
+				if rejected && (mode != ValidationStrict || strings.Contains(problem, "deeper than") || strings.Contains(problem, "nesting depth")) ||
 					!rejected && problem != "" && !strings.HasPrefix(problem, "variant ") && !strings.HasPrefix(problem, "eval: ") {
-					t.Errorf("%s cache=%v permissive=%v: %s", p.name, cache, permissive, problem)
+					t.Errorf("%s cache=%v %v: %s", p.name, cache, mode, problem)
 				}
 				group := p.name[:strings.Index(p.name, "/")]
 				worst[group+"/load"] = max(worst[group+"/load"], load)
 				worst[group+"/eval"] = max(worst[group+"/eval"], eval)
 				for what, n := range map[string]int{"load": load, "eval": eval} {
 					if pct(n, size) > 85 {
-						t.Errorf("%s cache=%v permissive=%v %s: %d of %d bytes of stack (%.0f%%), want at most 85%%",
-							p.name, cache, permissive, what, n, size, pct(n, size))
+						t.Errorf("%s cache=%v %v %s: %d of %d bytes of stack (%.0f%%), want at most 85%%",
+							p.name, cache, mode, what, n, size, pct(n, size))
 					}
 				}
 			}

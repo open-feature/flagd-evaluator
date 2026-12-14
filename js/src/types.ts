@@ -27,6 +27,26 @@ export interface UpdateStateResult {
 }
 
 /**
+ * How updateState() validates a configuration against the flagd schema:
+ * `strict` (the default) validates during the load and rejects an invalid
+ * configuration; `permissive` loads without validation and validates in the
+ * background, reporting errors to `onValidationWarnings`; `off` does not
+ * validate (for configurations validated upstream).
+ */
+export type ValidationMode = "strict" | "permissive" | "off";
+
+/** One schema error of a configuration: the JSON pointer of the value and the message. */
+export interface ValidationError {
+  path: string;
+  message: string;
+}
+
+/** The schema errors the background validation of `permissive` mode found in a loaded configuration. */
+export interface ValidationWarnings {
+  errors: ValidationError[];
+}
+
+/**
  * The module's load_flags_since output: success or the rejection's error, and
  * one entry per flag in index order (a flag's index is its position).
  * Internal: not exported from the package.

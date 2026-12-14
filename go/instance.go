@@ -3,6 +3,8 @@ package evaluator
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/tetratelabs/wazero/api"
 )
@@ -99,6 +101,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
+		validateFn:       mod.ExportedFunction("validate_flags"),
 		// The compile cache: UpdateState in compile-cache mode, and prepared
 		// flags (PrepareFlags) in both modes.
 		prepareFn:        mod.ExportedFunction("prepare_flags_since"),
@@ -113,15 +116,9 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		// Its cache is empty: nothing of the forget log applies to it.
 		forgotEpoch: e.forgets.epoch.Load(),
 	}
-	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn, inst.takeTokensFn, inst.possibleFn,
-		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn,
-		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn,
-		inst.evalCachedBatchFn, inst.evalIndexBatchFn}
-	for _, fn := range required {
-		if fn == nil {
-			mod.Close(e.ctx)
-			return nil, fmt.Errorf("WASM module missing required exports")
-		}
+	if err := inst.checkExports(e.validationMode); err != nil {
+		mod.Close(e.ctx)
+		return nil, err
 	}
 	// cache_bytes (#344) only with a byte budget: a module built before it
 	// still works without one.
@@ -132,6 +129,35 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		}
 	}
 	return inst, nil
+}
+
+// checkExports fails when inst lacks an export the evaluator calls in mode:
+// validate_flags is required only in ValidationPermissive, whose background
+// validation calls it.
+func (inst *wasmInstance) checkExports(mode ValidationMode) error {
+	required := map[string]api.Function{
+		"alloc": inst.allocFn, "dealloc": inst.deallocFn, "load_flags_since": inst.loadFlagsFn,
+		"take_load_tokens": inst.takeTokensFn, "load_flags_since_possible": inst.possibleFn,
+		"evaluate_by_index_bin": inst.evalByIndexBinFn, "binary_result_message": inst.binMessageFn,
+		"set_validation_mode": inst.setValidationFn, "prepare_flags_since": inst.prepareFn,
+		"eval_cached_bin": inst.evalCachedBinFn, "eval_compile_bin": inst.evalCompileBinFn,
+		"clear_cache": inst.clearCacheFn, "forget_cached": inst.forgetCachedFn,
+		"eval_cached_batch_bin": inst.evalCachedBatchFn, "evaluate_by_index_batch_bin": inst.evalIndexBatchFn,
+	}
+	if mode == ValidationPermissive {
+		required["validate_flags"] = inst.validateFn
+	}
+	var missing []string
+	for name, fn := range required {
+		if fn == nil {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return fmt.Errorf("WASM module missing required exports for validation mode %v: %s", mode, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // setupInstance creates the first instance: it allocates the context buffer
@@ -149,11 +175,8 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 	}
 	inst.contextBufPtr, inst.contextBufSize = uint32(results[0]), contextBufSize
 
-	mode := uint64(0) // strict
-	if e.permissiveValidation {
-		mode = 1
-	}
-	if err := setValidationMode(e.ctx, inst.setValidationFn, mode); err != nil {
+	// The export takes the mode's value: 0 strict, 1 permissive, 2 off.
+	if err := setValidationMode(e.ctx, inst.setValidationFn, uint64(e.validationMode)); err != nil {
 		inst.module.Close(e.ctx)
 		return nil, err
 	}

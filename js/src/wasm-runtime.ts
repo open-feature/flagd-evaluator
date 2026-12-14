@@ -21,6 +21,12 @@ export interface WasmExports {
   load_flags_since_possible: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => number;
   /** Status: 0 when the mode is set, 1 when the mode is invalid. */
   set_validation_mode: (mode: number) => number;
+  /**
+   * Validates a configuration against the flagd schema without loading it:
+   * packed ptr/len to `{"valid":bool,"errors":[{"path","message"}]}`, which
+   * the host frees. Touches no instance state.
+   */
+  validate_flags: (configPtr: number, configLen: number) => bigint;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */
   evaluate_by_index_bin: (
     flagIndex: number,
@@ -109,7 +115,7 @@ export class WasmBuffer {
   }
 }
 
-/** Set the validation mode (0 strict, 1 permissive); throws if the module rejects it. */
+/** Set the validation mode (0 strict, 1 permissive, 2 off); throws if the module rejects it. */
 export function setValidationMode(wasm: WasmExports, mode: number): void {
   const status = wasm.set_validation_mode(mode);
   if (status !== 0) {

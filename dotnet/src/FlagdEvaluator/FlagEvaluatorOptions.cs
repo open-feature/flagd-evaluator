@@ -27,9 +27,38 @@ public sealed class FlagEvaluatorOptions
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
-    /// When true, accept invalid flag configurations with warnings instead of rejecting them.
+    /// How configurations are checked against the flag schema. Defaults to
+    /// <see cref="FlagdEvaluator.ValidationMode.Strict"/>, or to
+    /// <see cref="FlagdEvaluator.ValidationMode.Permissive"/> when only
+    /// <see cref="PermissiveValidation"/> is set: a mode set here wins over it.
     /// </summary>
-    public bool PermissiveValidation { get; set; }
+    public ValidationMode ValidationMode
+    {
+        get => _validationMode ?? (_permissiveValidation ? ValidationMode.Permissive : ValidationMode.Strict);
+        set => _validationMode = value;
+    }
+
+    private ValidationMode? _validationMode;
+    private bool _permissiveValidation;
+
+    /// <summary>
+    /// Alias of <see cref="ValidationMode"/> = <see cref="FlagdEvaluator.ValidationMode.Permissive"/>:
+    /// true selects it unless <see cref="ValidationMode"/> is set; reads true when it is the mode.
+    /// </summary>
+    public bool PermissiveValidation
+    {
+        get => ValidationMode == ValidationMode.Permissive;
+        set => _permissiveValidation = value;
+    }
+
+    /// <summary>
+    /// With <see cref="FlagdEvaluator.ValidationMode.Permissive"/>: called on a background thread
+    /// when the background validation of the configuration serving found schema errors. Not
+    /// called for a configuration a newer update replaced, nor after <see cref="FlagEvaluator.Dispose"/>.
+    /// Defaults to writing the errors to <see cref="Console.Error"/>; an exception it throws is
+    /// written there too. A configuration identical to the last one updated is not reported again.
+    /// </summary>
+    public Action<ValidationWarnings>? ValidationWarningHandler { get; set; }
 
     /// <summary>
     /// Compile-cache mode. When true (the default), <see cref="FlagEvaluator.UpdateState"/> validates

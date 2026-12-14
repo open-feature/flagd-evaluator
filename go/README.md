@@ -148,7 +148,9 @@ empty map before the first successful update, and replaced only by a successful 
 
 | Option | Effect |
 |--------|--------|
-| `WithPermissiveValidation()` | Accept invalid configurations with warnings instead of rejecting them |
+| `WithValidationMode(m)` | `ValidationStrict` (default), `ValidationPermissive` or `ValidationOff`, see [Validation](#validation) |
+| `WithPermissiveValidation()` | Same as `WithValidationMode(ValidationPermissive)`; an explicit `WithValidationMode` wins |
+| `WithValidationWarningHandler(h)` | `func(ValidationWarnings)` that `ValidationPermissive` reports schema errors to (default: a warning on `slog.Default()`), see [Validation](#validation) |
 | `WithPoolMin(n)` | Instances the pool starts with and shrinks back to (default 2) |
 | `WithPoolMax(n)` | Most instances, the limit of parallel targeting evaluations (default `runtime.GOMAXPROCS(0)` at construction, which respects container CPU limits; at least the minimum) |
 | `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
@@ -158,6 +160,55 @@ empty map before the first successful update, and replaced only by a successful 
 | `WithCompilationCache(c)` | Compile the WASM module through the wazero cache `c` (for example on disk) instead of the shared in-memory one, see [Startup](#startup) |
 | `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator, and a process-wide memory release each time, see [Memory](#memory)) |
 | `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, nor the GC after incremental stateful updates, see [Memory](#memory) |
+
+#### Validation
+
+The validation mode decides whether a configuration is checked against the flagd flag schema. Every
+mode applies the other checks: the size limit, the JSON depth limit, the parse, the `$ref` budget and
+the resolved depth. The rule depth limit (`MAX_RULE_DEPTH`) is part of the schema validation: rules
+deeper than it load and evaluate in `ValidationPermissive` and `ValidationOff`.
+
+| Mode | Load | Schema errors |
+|------|------|---------------|
+| `ValidationStrict` (default) | validates, then loads | `UpdateState` rejects the configuration (`Success: false`) |
+| `ValidationPermissive` | loads at once, without the schema | validated in the background afterwards; reported to the warning handler |
+| `ValidationOff` | loads at once, without the schema | never checked: for configurations validated upstream |
+
+In `ValidationPermissive`, each successful `UpdateState` queues its configuration for one background
+goroutine per evaluator, which validates it on a throwaway instance (`validate_flags`). The queue
+holds one entry, the latest: a newer update supersedes a pending validation and the result of one
+in flight. The handler is called only when the configuration applied last is invalid, with
+`ValidationWarnings{Errors []ValidationError}` (`Path`, a JSON pointer such as
+`/flags/my-flag/state`, and `Message`). It runs on that goroutine, one call at a time; a panic in it
+is recovered and logged. An update with the same bytes as the last one queued (compared by SHA-256)
+is not validated or reported again, so a poller re-sending an invalid configuration gets one report
+per change.
+
+`Close` drops a pending validation and waits for one in flight, and for a running handler call, so
+no handler call happens after it returns; the handler must not call `Close`. A validation cannot be
+interrupted: `Close` can block for up to one validation, seconds for a very large configuration.
+Each in-flight validation holds a copy of the configuration and a throwaway instance spawned from
+the validator image, outside the pool's accounting (not counted against `WithPoolMax`); for a very
+large configuration that instance can take several times its size.
+
+The module's `validate_flags` export is required only in `ValidationPermissive`: a module without it
+still works in `ValidationStrict` and `ValidationOff`, and `NewFlagEvaluator` fails with an error
+naming the missing export in `ValidationPermissive`.
+
+```go
+e, err := evaluator.NewFlagEvaluator(
+	evaluator.WithValidationMode(evaluator.ValidationPermissive),
+	evaluator.WithValidationWarningHandler(func(w evaluator.ValidationWarnings) {
+		for _, ve := range w.Errors {
+			log.Printf("flag config: %s: %s", ve.Path, ve.Message)
+		}
+	}),
+)
+```
+
+A flag the schema would reject still evaluates in `ValidationPermissive` and `ValidationOff`: for
+example an unknown `state` is treated as enabled. `PrepareFlags` loads in the evaluator's mode too,
+without a background validation.
 
 #### Startup
 
