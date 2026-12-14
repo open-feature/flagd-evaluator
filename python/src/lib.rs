@@ -580,16 +580,35 @@ impl FlagEvaluator {
     }
 
     /// Updates the host-side caches from an `UpdateStateResponse`.
-    fn update_caches_from_response(&mut self, response: &::flagd_evaluator::UpdateStateResponse) {
-        self.pre_evaluated_cache = response.pre_evaluated.as_ref().cloned().unwrap_or_default();
-        self.required_context_keys = match &response.required_context_keys {
-            Some(keys_map) => keys_map
-                .iter()
-                .map(|(k, v)| (k.clone(), v.iter().cloned().collect::<HashSet<String>>()))
-                .collect(),
-            None => HashMap::new(),
+    /// Takes the response's caches: all of them, or after an incremental
+    /// update (#330) only those of the flags it loaded or removed.
+    fn update_caches_from_response(
+        &mut self,
+        response: &mut ::flagd_evaluator::UpdateStateResponse,
+        delta: Option<&::flagd_evaluator::StateDelta>,
+    ) {
+        let pre_evaluated = response.pre_evaluated.take().unwrap_or_default();
+        let required = response
+            .required_context_keys
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect::<HashSet<String>>()));
+        let Some(delta) = delta else {
+            self.pre_evaluated_cache = pre_evaluated;
+            self.required_context_keys = required.collect();
+            self.flag_indices = response.flag_indices.take().unwrap_or_default();
+            return;
         };
-        self.flag_indices = response.flag_indices.as_ref().cloned().unwrap_or_default();
+        for key in delta.loaded.iter().chain(&delta.removed) {
+            self.pre_evaluated_cache.remove(key);
+            self.required_context_keys.remove(key);
+        }
+        self.pre_evaluated_cache.extend(pre_evaluated);
+        self.required_context_keys.extend(required);
+        if delta.keys_changed {
+            self.flag_indices = response.flag_indices.take().unwrap_or_default();
+        }
     }
 }
 
@@ -660,11 +679,9 @@ impl FlagEvaluator {
             Err(e) => return rejected(e.to_string()),
         };
         // Auto-detect format: JSON starts with '{', everything else is treated as YAML.
-        let mut response = if config.trim_start().starts_with('{') {
-            self.inner.update_state(config)
-        } else {
-            self.inner.update_state_from_yaml(config)
-        };
+        // With an incremental load, the response holds the caches of the
+        // flags it loaded only (#330).
+        let (mut response, delta) = self.inner.update_state_delta(config);
         // YAML that does not parse is a rejected update; the core kept its
         // state, and so do we. The error keeps the text it always had.
         if let Some(error) = response.error.as_mut() {
@@ -684,7 +701,7 @@ impl FlagEvaluator {
                         .collect(),
                 );
             }
-            self.update_caches_from_response(&response);
+            self.update_caches_from_response(&mut response, delta.as_ref());
             // The flag-set metadata without `$`-prefixed keys.
             self.flag_set_metadata = response
                 .flag_set_metadata
