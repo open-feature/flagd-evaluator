@@ -1,14 +1,18 @@
 package dev.openfeature.flagd.evaluator;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 
 /**
- * An elastic, blocking last-in-first-out pool of WASM instances, built from two operations:
+ * An elastic, blocking pool of WASM instances with per-thread affinity, built from two operations:
  * {@link Lifecycle#spawn() spawn} (create an instance at the current generation) and
  * {@link Lifecycle#retire(Object) retire} (close and drop one).
  *
@@ -19,11 +23,12 @@ import java.util.function.LongSupplier;
  *       instances exist, it spawns one for itself. A single collision costs about one evaluation
  *       (under 1 µs), so only sustained contention grows the pool. Below {@code min} (a
  *       replacement spawn failed) a caller spawns at once.
- *   <li><b>Shrink:</b> on every take and return, free instances idle longer than
- *       {@code idleTimeout} are retired, oldest first, down to {@code min}. No background thread.
+ *   <li><b>Shrink:</b> on a take or return once a free instance may have expired, free instances
+ *       idle longer than {@code idleTimeout} are retired, oldest first, down to {@code min}. No
+ *       background thread.
  *   <li><b>Recycle and update:</b> an instance that is no longer {@link Lifecycle#reusable
- *       reusable} (an older generation, or memory grown too far) is retired when it is returned,
- *       and when it is found free after an update.
+ *       reusable} (an older generation, trapped, or memory grown too far) is retired when it is
+ *       returned, and one of an older generation also when it is found free after an update.
  *   <li><b>Recovery:</b> an instance that trapped is {@link #retire(Object) retired} by its caller
  *       instead of being returned.
  *   <li><b>Refill:</b> whichever thread retires an instance and leaves fewer than {@code min}
@@ -33,12 +38,35 @@ import java.util.function.LongSupplier;
  * </ul>
  *
  * <p>So {@link #size()} stays between {@code min} and {@code max}, except while a replacement
- * is being spawned and after a replacement failed to spawn.
+ * is being spawned, after a replacement failed to spawn, and between an update's
+ * {@link #retireStale()} and its {@link #fill()}.
  *
- * <p>Last-in-first-out: a thread that evaluates repeatedly keeps getting the same instance back,
- * with its native code and linear memory still hot in the CPU caches. With the Redline backend each
- * instance maps its own copy of the compiled native code, so rotating through instances costs far
- * more than the pool itself.
+ * <p><b>Fast path without a lock.</b> Free instances sit in {@code max} slots, each on its own
+ * cache line; a take claims one with a compare-and-set, a return reserves an empty slot with a
+ * compare-and-set, stamps the time and publishes the instance. Each thread remembers the slot it
+ * last used and tries it first, so a thread that evaluates repeatedly usually gets back the
+ * instance it returned (unless another thread used that slot meanwhile), with its native code and
+ * linear memory still hot in the CPU caches, and threads with their own instances share no
+ * written cache line. (With the Redline backend each instance maps its own copy of the compiled
+ * native code, so rotating through instances costs far more than the pool itself.) A single lock
+ * was the old design: under 16 threads its convoy cost more than the evaluations it guarded
+ * (#321).
+ *
+ * <p><b>Slow path under the lock.</b> A take that finds no free slot announces itself in
+ * {@code waiters}, scans again and waits; while anyone waits, returns go to a handoff queue under
+ * the lock, and the waiters are signalled. The queue is not served in order: a newcomer that
+ * misses the slots can take from it before a signalled waiter wakes, and a waiter that keeps
+ * missing out grows the pool once it has waited {@code growAfter}. No lost wake-up: a taker
+ * announces itself and then scans, a returner publishes the instance and then reads
+ * {@code waiters}; one of them sees the other.
+ *
+ * <p><b>Who checks what.</b> {@link Lifecycle#reusable} reads state that a call on the instance
+ * changes (its trap flag, its memory size), so only the instance's owner calls it: a returner
+ * before it publishes the instance, a taker after it claimed one. After publishing, the returner
+ * re-checks only what another thread changes, {@link Lifecycle#current} and {@code closed}; the
+ * updater publishes the generation and then scans the slots with {@link Lifecycle#current}
+ * ({@link #retireStale()}), and {@link #close()} sets {@code closed} and then scans. Whichever of
+ * the two finds the instance stale takes it back and retires it.
  *
  * <p>Spawning and retiring happen outside the lock. All methods are thread-safe.
  */
@@ -49,8 +77,17 @@ final class InstancePool<T> {
         /** Creates an instance at the current generation. */
         T spawn();
 
-        /** Whether a free instance may serve again (current generation, memory not oversized). */
+        /**
+         * Whether an instance may serve again (current generation, not trapped, memory not
+         * oversized). Called only by the instance's owner: no call runs on it meanwhile.
+         */
         boolean reusable(T item);
+
+        /**
+         * Whether an instance is of the current generation. Called on instances that another
+         * thread may be using: it must read only what is safe to read concurrently.
+         */
+        boolean current(T item);
 
         /** Closes an instance. */
         void retire(T item);
@@ -59,6 +96,20 @@ final class InstancePool<T> {
     /** Default wait before a caller grows the pool: sustained contention, not one collision. */
     static final long DEFAULT_GROW_AFTER_NANOS = TimeUnit.MICROSECONDS.toNanos(50);
 
+    // Slot i lives at index i * stride: 64 bytes apart, so threads on their own slots never write
+    // the same cache line.
+    private static final int REF_STRIDE = 16;
+    private static final int LONG_STRIDE = 8;
+
+    /** A slot held by a returner between reserving it and publishing its instance. */
+    private static final Object RESERVED = new Object();
+
+    /**
+     * Scans of all slots before {@link #offer} gives up. One scan always finds an empty slot
+     * unless others move instances at the same moment; giving up means the invariant broke.
+     */
+    private static final int OFFER_SCANS = 1024;
+
     private final Lifecycle<T> lifecycle;
     private final int min;
     private final int max;
@@ -66,14 +117,33 @@ final class InstancePool<T> {
     private final long growAfterNanos;
     private final LongSupplier clock;
 
-    // Free instances, oldest at index 0, most recently returned at the top; and when each was
-    // returned (clock nanos).
-    private final Object[] free;
-    private final long[] freeSince;
-    private int freeCount;
+    /** Free instances: one slot per possible instance; null when empty, or {@link #RESERVED}. */
+    private final AtomicReferenceArray<Object> slots;
+    /** When the instance in each slot was returned (clock nanos); written by the slot's reserver. */
+    private final AtomicLongArray since;
+    /** The slot each thread last took from or returned to. */
+    private final ThreadLocal<int[]> hint;
+    /** Spreads the threads' first slots. */
+    private final AtomicInteger nextHint = new AtomicInteger();
+
+    /**
+     * When to look for expired free instances: the earliest expiry among the free instances at
+     * the last sweep. An instance returned while a sweep ran may expire before it; it is then
+     * evicted at a later sweep, at most one idle timeout late.
+     */
+    private volatile long nextSweep;
+
+    // Written under the lock; read without it on the fast path.
     /** Live instances: free, checked out, or being spawned. */
-    private int size;
-    private boolean closed;
+    private volatile int size;
+    /** Takers in the slow path (and a drainer): while any, returns go to {@link #handoff}. */
+    private volatile int waiters;
+    private volatile boolean closed;
+
+    // Under the lock.
+    /** Returned instances for the blocked takers (or the drainer). */
+    private final ArrayDeque<T> handoff = new ArrayDeque<>();
+    private boolean draining;
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition available = lock.newCondition();
@@ -99,8 +169,12 @@ final class InstancePool<T> {
         this.idleTimeoutNanos = idleTimeoutNanos;
         this.growAfterNanos = growAfterNanos;
         this.clock = clock;
-        this.free = new Object[max];
-        this.freeSince = new long[max];
+        this.slots = new AtomicReferenceArray<>(max * REF_STRIDE);
+        this.since = new AtomicLongArray(max * LONG_STRIDE);
+        // Round-robin first slots (Thread.threadId() is not in the Java 11 target, and getId()
+        // is deprecated); afterwards each thread follows its own instance.
+        this.hint = ThreadLocal.withInitial(() -> new int[] {Math.floorMod(nextHint.getAndIncrement(), max)});
+        this.nextSweep = clock.getAsLong() + idleTimeoutNanos;
     }
 
     /**
@@ -133,65 +207,123 @@ final class InstancePool<T> {
             // The slot is given back; the next take() below min spawns, where a persistent
             // failure surfaces.
         }
+        // Deliberately not Error (out of memory, stack overflow): spawnReserved gives the spawn's
+        // slot back, but a caller that already holds an instance (takeSlow) then throws without
+        // returning it, so that one stays counted in size and is never closed. Catching Error
+        // here would keep the books straight but swallow a failure the process is unlikely to
+        // survive; one stranded instance is the lesser cost.
     }
 
     /**
-     * Takes the most recently returned instance; waits while none is free and the pool is at its
-     * maximum, and spawns one when the pool is below its minimum or the wait lasted
-     * {@code growAfter} while below its maximum.
+     * Takes a free instance, preferring the one this thread returned last; waits while none is
+     * free and the pool is at its maximum, and spawns one when the pool is below its minimum or
+     * the wait lasted {@code growAfter} while below its maximum.
      */
-    @SuppressWarnings("unchecked")
     T take() throws InterruptedException {
+        if (Thread.interrupted()) {
+            throw new InterruptedException();
+        }
+        if (closed) {
+            throw new IllegalStateException("Instance pool is closed");
+        }
+        sweepIfDue(clock.getAsLong());
+        while (true) {
+            T item = poll();
+            if (item == null) {
+                return takeSlow();
+            }
+            if (lifecycle.reusable(item)) { // claimed: this thread owns it
+                return item;
+            }
+            retire(item);
+        }
+    }
+
+    /** {@link #take()} when no slot holds a free instance: under the lock, as a waiter. */
+    private T takeSlow() throws InterruptedException {
         List<T> retired = null;
-        boolean spawn = false;
-        T item = null;
-        lock.lockInterruptibly();
         try {
-            long waitedSince = -1;
-            while (true) {
-                if (closed) {
-                    throw new IllegalStateException("Instance pool is closed");
-                }
-                retired = evictIdle(retired);
-                while (freeCount > 0) {
-                    T candidate = (T) free[--freeCount];
-                    free[freeCount] = null;
-                    if (lifecycle.reusable(candidate)) {
-                        item = candidate;
-                        break;
+            boolean spawn = false;
+            T item = null;
+            lock.lockInterruptibly();
+            // Announced before the scans below: a return after them sees the waiter.
+            waiters++;
+            try {
+                long waitedSince = -1;
+                while (true) {
+                    if (closed) {
+                        throw new IllegalStateException("Instance pool is closed");
                     }
+                    retired = evictIdle(retired, clock.getAsLong());
+                    if (!draining) {
+                        while (item == null) {
+                            T candidate = handoff.poll();
+                            if (candidate == null) {
+                                candidate = poll();
+                            }
+                            if (candidate == null) {
+                                break;
+                            }
+                            if (lifecycle.reusable(candidate)) {
+                                item = candidate;
+                            } else {
+                                size--;
+                                retired = add(retired, candidate);
+                            }
+                        }
+                        if (item != null) {
+                            break;
+                        }
+                        if (size < min
+                                || (size < max && waitedSince >= 0
+                                        && clock.getAsLong() - waitedSince >= growAfterNanos)) {
+                            size++;
+                            spawn = true;
+                            break;
+                        }
+                    }
+                    if (waitedSince < 0) {
+                        waitedSince = clock.getAsLong();
+                    }
+                    if (size < max && !draining) {
+                        available.awaitNanos(growAfterNanos);
+                    } else {
+                        available.await();
+                    }
+                }
+            } finally {
+                retired = leaveWaiting(retired);
+                lock.unlock();
+                retireAll(retired);
+            }
+            return spawn ? spawnReserved() : item;
+        } finally {
+            // Also when the spawn or the wait failed: retirements are refilled before returning.
+            if (retired != null) {
+                refill();
+            }
+        }
+    }
+
+    /**
+     * Ends a wait (lock held): the last waiter out moves what is left in the handoff queue back
+     * to the slots, where takes without the lock find it; after close, it retires it instead.
+     */
+    private List<T> leaveWaiting(List<T> retired) {
+        waiters--;
+        if (waiters == 0 && !handoff.isEmpty()) {
+            long now = clock.getAsLong();
+            T item;
+            while ((item = handoff.poll()) != null) {
+                // closed: defensive. close() empties the handoff under the lock and nothing adds to
+                // it afterwards (returns and drains retire after close), so it is not reached today.
+                if (closed || offer(item, now, null) < 0) {
                     size--;
-                    retired = add(retired, candidate);
-                }
-                if (item != null) {
-                    break;
-                }
-                if (size < min
-                        || (size < max && waitedSince >= 0 && clock.getAsLong() - waitedSince >= growAfterNanos)) {
-                    size++;
-                    spawn = true;
-                    break;
-                }
-                if (waitedSince < 0) {
-                    waitedSince = clock.getAsLong();
-                }
-                if (size < max) {
-                    available.awaitNanos(growAfterNanos);
-                } else {
-                    available.await();
+                    retired = add(retired, item);
                 }
             }
-        } finally {
-            lock.unlock();
-            retireAll(retired);
         }
-        if (spawn) {
-            return spawnReserved();
-        }
-        if (retired != null) {
-            refill();
-        }
-        return item;
+        return retired;
     }
 
     /**
@@ -228,20 +360,53 @@ final class InstancePool<T> {
 
     /** {@link #put(Object)} without the refill; whether an instance was retired. */
     private boolean putInternal(T item) {
+        if (waiters > 0 || closed) {
+            return putLocked(item);
+        }
+        // The full check while this thread still owns the instance.
+        if (!lifecycle.reusable(item)) {
+            return retireOwned(item);
+        }
+        long now = clock.getAsLong();
+        int index = offer(item, now, hint.get());
+        if (index < 0) {
+            return retireOwned(item);
+        }
+        // Published first, checked after: an update or close that the check misses scans the
+        // slots after publishing, and finds it there. Only the generation and closed: another
+        // thread may already be running a call on it.
+        if (closed || !lifecycle.current(item)) {
+            if (slots.compareAndSet(index, item, null)) {
+                return retireOwned(item);
+            }
+            return false; // a taker or the scan has it, and checks it
+        }
+        // A taker may have announced its wait after the check on entry and scanned before the
+        // instance was published: hand it over if it is still free.
+        if (waiters > 0 && slots.compareAndSet(index, item, null)) {
+            return putLocked(item);
+        }
+        sweepIfDue(now);
+        return false;
+    }
+
+    /** Returns an owned instance under the lock: to the waiters, a slot, or retirement. */
+    private boolean putLocked(T item) {
         List<T> retired = null;
         lock.lock();
         try {
             if (closed || !lifecycle.reusable(item)) {
                 size--;
                 retired = add(retired, item);
-                available.signal(); // a waiter may now spawn below min or max
-            } else {
-                free[freeCount] = item;
-                freeSince[freeCount] = clock.getAsLong();
-                freeCount++;
-                available.signal();
+                wake(); // a waiter may now spawn below min or max
+            } else if (waiters > 0) {
+                handoff.add(item);
+                wake();
+            } else if (offer(item, clock.getAsLong(), hint.get()) < 0) {
+                size--;
+                retired = add(retired, item);
             }
-            retired = evictIdle(retired);
+            retired = evictIdle(retired, clock.getAsLong());
         } finally {
             lock.unlock();
             retireAll(retired);
@@ -254,42 +419,49 @@ final class InstancePool<T> {
      * {@code min} on this thread.
      */
     void retire(T item) {
+        retireOwned(item);
+        refill();
+    }
+
+    /** Retires an owned instance without the refill; always true (an instance was retired). */
+    private boolean retireOwned(T item) {
         lock.lock();
         try {
             size--;
-            available.signal();
+            wake();
         } finally {
             lock.unlock();
         }
         lifecycle.retire(item);
-        refill();
+        return true;
     }
 
     /**
-     * Retires every free instance that is no longer reusable (called after an update). It does
-     * not refill: the updater adopts its loader instance and then calls {@link #fill()}.
+     * Retires every free instance of an older generation (called after an update). It does not
+     * refill: the updater adopts its loader instance and then calls {@link #fill()}.
      */
-    @SuppressWarnings("unchecked")
     void retireStale() {
         List<T> retired = null;
         lock.lock();
         try {
-            int kept = 0;
-            for (int i = 0; i < freeCount; i++) {
-                T candidate = (T) free[i];
-                if (lifecycle.reusable(candidate)) {
-                    free[kept] = candidate;
-                    freeSince[kept] = freeSince[i];
-                    kept++;
-                } else {
+            for (int i = 0; i < max; i++) {
+                int index = i * REF_STRIDE;
+                T candidate = itemAt(index);
+                // current() only: until the CAS succeeds, a taker may be using it.
+                if (candidate != null && !lifecycle.current(candidate)
+                        && slots.compareAndSet(index, candidate, null)) {
                     size--;
                     retired = add(retired, candidate);
                 }
             }
-            for (int i = kept; i < freeCount; i++) {
-                free[i] = null;
+            for (var it = handoff.iterator(); it.hasNext(); ) {
+                T candidate = it.next();
+                if (!lifecycle.current(candidate)) {
+                    it.remove();
+                    size--;
+                    retired = add(retired, candidate);
+                }
             }
-            freeCount = kept;
             available.signalAll();
         } finally {
             lock.unlock();
@@ -298,37 +470,68 @@ final class InstancePool<T> {
     }
 
     /**
-     * Takes every live instance, waiting until all are free (diagnostics; blocks evaluations).
-     * Give them back with {@link #putAll(List)}.
+     * Takes every live instance, waiting until all are free (diagnostics). Takes wait while it
+     * runs, but an instance in the middle of a return can still be claimed by a take; drain then
+     * waits for it as well. Give them back with {@link #putAll(List)}.
      */
-    @SuppressWarnings("unchecked")
     List<T> drain() throws InterruptedException {
         List<T> retired = null;
         List<T> all = new ArrayList<>();
+        boolean done = false;
         lock.lockInterruptibly();
+        // As a waiter, returns come to the handoff queue; while draining, takers wait for it.
+        draining = true;
+        waiters++;
         try {
-            while (freeCount < size) {
+            while (true) {
+                T candidate;
+                while ((candidate = handoff.poll()) != null) {
+                    retired = collect(candidate, all, retired);
+                }
+                for (int i = 0; i < max; i++) {
+                    int index = i * REF_STRIDE;
+                    candidate = itemAt(index);
+                    if (candidate != null && slots.compareAndSet(index, candidate, null)) {
+                        retired = collect(candidate, all, retired);
+                    }
+                }
+                if (all.size() >= size) {
+                    done = true;
+                    return all;
+                }
                 available.await();
             }
-            for (int i = freeCount - 1; i >= 0; i--) {
-                T candidate = (T) free[i];
-                free[i] = null;
-                if (lifecycle.reusable(candidate)) {
-                    all.add(candidate);
+        } finally {
+            if (!done) {
+                if (closed) {
+                    // close() could not see them: retire them here.
+                    for (T item : all) {
+                        size--;
+                        retired = add(retired, item);
+                    }
                 } else {
-                    size--;
-                    retired = add(retired, candidate);
+                    handoff.addAll(all); // interrupted: give them back
                 }
             }
-            freeCount = 0;
-        } finally {
+            draining = false;
+            retired = leaveWaiting(retired);
+            available.signalAll();
             lock.unlock();
             retireAll(retired);
+            if (retired != null) {
+                refill();
+            }
         }
-        if (retired != null) {
-            refill();
+    }
+
+    /** Adds a drained instance to {@code all}, or retires it when it is not reusable (lock held). */
+    private List<T> collect(T candidate, List<T> all, List<T> retired) {
+        if (lifecycle.reusable(candidate)) { // claimed: owned
+            all.add(candidate);
+            return retired;
         }
-        return all;
+        size--;
+        return add(retired, candidate);
     }
 
     /** Returns instances taken with {@link #drain()}. */
@@ -339,23 +542,39 @@ final class InstancePool<T> {
     }
 
     /**
-     * Number of live instances: free, checked out, or being spawned. Between {@code min} and
-     * {@code max}, except while a replacement is being spawned and after one failed to spawn.
+     * Number of live instances: free, checked out, or being spawned (see the class comment for
+     * when it can be outside {@code min} to {@code max}).
      */
     int size() {
+        return size;
+    }
+
+    /** Number of free instances (exact only while no take or return runs). */
+    int freeCount() {
         lock.lock();
         try {
-            return size;
+            int free = handoff.size();
+            for (int i = 0; i < max; i++) {
+                if (itemAt(i * REF_STRIDE) != null) {
+                    free++;
+                }
+            }
+            return free;
         } finally {
             lock.unlock();
         }
     }
 
-    /** Number of free instances. */
-    int freeCount() {
+    /** Takers in the slow path, plus a drainer (tests). */
+    int waiters() {
+        return waiters;
+    }
+
+    /** Whether a taker or drainer is parked waiting for an instance (tests). */
+    boolean hasParkedWaiter() {
         lock.lock();
         try {
-            return freeCount;
+            return lock.hasWaiters(available);
         } finally {
             lock.unlock();
         }
@@ -366,22 +585,114 @@ final class InstancePool<T> {
     }
 
     /** Retires the free instances; checked-out ones are retired when they are returned. */
-    @SuppressWarnings("unchecked")
     void close() {
         List<T> retired = null;
         lock.lock();
         try {
             closed = true;
-            for (int i = 0; i < freeCount; i++) {
-                retired = add(retired, (T) free[i]);
-                free[i] = null;
+            T item;
+            while ((item = handoff.poll()) != null) {
+                size--;
+                retired = add(retired, item);
             }
-            size -= freeCount;
-            freeCount = 0;
+            for (int i = 0; i < max; i++) {
+                int index = i * REF_STRIDE;
+                item = itemAt(index);
+                if (item != null && slots.compareAndSet(index, item, null)) {
+                    size--;
+                    retired = add(retired, item);
+                }
+            }
             available.signalAll();
         } finally {
             lock.unlock();
             retireAll(retired);
+        }
+    }
+
+    /** The instance published at an array index, or null (empty or reserved). */
+    @SuppressWarnings("unchecked")
+    private T itemAt(int index) {
+        Object o = slots.get(index);
+        return o == RESERVED ? null : (T) o;
+    }
+
+    /**
+     * Claims a free instance, trying this thread's last slot first; null when no slot holds one.
+     */
+    private T poll() {
+        int[] last = hint.get();
+        int start = last[0];
+        for (int k = 0; k < max; k++) {
+            int slot = start + k;
+            if (slot >= max) {
+                slot -= max;
+            }
+            int index = slot * REF_STRIDE;
+            T item = itemAt(index);
+            if (item != null && slots.compareAndSet(index, item, null)) {
+                last[0] = slot;
+                return item;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Publishes a free instance in an empty slot, stamped {@code stamp}, starting at
+     * {@code last[0]} (and recording the slot there) or at slot 0 when {@code last} is null;
+     * returns its array index, or -1 when no slot was found.
+     *
+     * <p>There is always an empty slot: at most {@code max} instances live, and this one is not
+     * in a slot. A scan can miss one while others move, so it scans again, but only
+     * {@link #OFFER_SCANS} times: a caller that gets -1 retires the instance rather than spin.
+     *
+     * <p>The slot is reserved first, so only its reserver writes its timestamp, and a reader
+     * that sees the instance sees the timestamp written with it.
+     */
+    private int offer(T item, long stamp, int[] last) {
+        for (int scan = 0; scan < OFFER_SCANS; scan++) {
+            int start = last != null ? last[0] : 0;
+            for (int k = 0; k < max; k++) {
+                int slot = start + k;
+                if (slot >= max) {
+                    slot -= max;
+                }
+                int index = slot * REF_STRIDE;
+                if (slots.get(index) == null && slots.compareAndSet(index, null, RESERVED)) {
+                    since.setOpaque(slot * LONG_STRIDE, stamp);
+                    slots.set(index, item);
+                    if (last != null) {
+                        last[0] = slot;
+                    }
+                    return index;
+                }
+            }
+            Thread.onSpinWait();
+        }
+        return -1;
+    }
+
+    /** Runs {@link #evictIdle} when a free instance may have expired and the lock is free. */
+    private void sweepIfDue(long now) {
+        if (now - nextSweep < 0 || size <= min || !lock.tryLock()) {
+            return;
+        }
+        List<T> retired;
+        try {
+            retired = evictIdle(null, now);
+        } finally {
+            lock.unlock();
+        }
+        retireAll(retired);
+    }
+
+    /** Wakes the takers: one, or all while a drainer waits among them (lock held). */
+    private void wake() {
+        if (draining) {
+            available.signalAll();
+        } else {
+            available.signal();
         }
     }
 
@@ -393,7 +704,7 @@ final class InstancePool<T> {
             lock.lock();
             try {
                 size--;
-                available.signal();
+                wake();
             } finally {
                 lock.unlock();
             }
@@ -401,27 +712,70 @@ final class InstancePool<T> {
         }
     }
 
-    /** Removes free instances idle past the timeout, oldest first, down to {@code min}. Lock held. */
-    @SuppressWarnings("unchecked")
-    private List<T> evictIdle(List<T> retired) {
-        if (freeCount == 0 || size <= min) {
+    /**
+     * Removes free instances idle past the timeout, oldest first, down to {@code min}, and moves
+     * {@link #nextSweep} to the earliest expiry left. Lock held.
+     *
+     * <p>The scan's timestamps are only a guide: an instance can be taken and returned to the
+     * same slot between the scan and the claim. So the instance is claimed first and its
+     * timestamp read again; one that was returned meanwhile is published again (if it is still
+     * current and the pool open), not retired.
+     */
+    private List<T> evictIdle(List<T> retired, long now) {
+        if (now - nextSweep < 0) {
             return retired;
         }
-        long now = clock.getAsLong();
-        int evict = 0;
-        while (evict < freeCount && size - evict > min && now - freeSince[evict] > idleTimeoutNanos) {
-            retired = add(retired, (T) free[evict]);
-            evict++;
-        }
-        if (evict > 0) {
-            System.arraycopy(free, evict, free, 0, freeCount - evict);
-            System.arraycopy(freeSince, evict, freeSince, 0, freeCount - evict);
-            for (int i = freeCount - evict; i < freeCount; i++) {
-                free[i] = null;
+        for (int attempt = 0; size > min && attempt < 4 * max; attempt++) {
+            // The oldest free instance; if it has not expired, none has.
+            int oldest = -1;
+            long oldestSince = 0;
+            T item = null;
+            for (int i = 0; i < max; i++) {
+                T candidate = itemAt(i * REF_STRIDE);
+                if (candidate != null) {
+                    long s = since.getOpaque(i * LONG_STRIDE);
+                    if (oldest < 0 || s - oldestSince < 0) {
+                        oldest = i;
+                        oldestSince = s;
+                        item = candidate;
+                    }
+                }
             }
-            freeCount -= evict;
-            size -= evict;
+            if (oldest < 0) {
+                break;
+            }
+            now = clock.getAsLong();
+            if (now - oldestSince <= idleTimeoutNanos) {
+                break;
+            }
+            // Between the scan and this claim it may have been taken and returned to the same slot.
+            if (!slots.compareAndSet(oldest * REF_STRIDE, item, null)) {
+                continue; // taken meanwhile: scan again
+            }
+            // Claimed: read its stamp again. A returner that reserved the now-empty slot since may
+            // have stamped it, which only makes this look younger (kept): never older than its own
+            // return.
+            long stamped = since.getOpaque(oldest * LONG_STRIDE);
+            if (now - stamped > idleTimeoutNanos) {
+                size--;
+                retired = add(retired, item);
+            } else if (closed || !lifecycle.current(item) || offer(item, stamped, null) < 0) {
+                // Returned meanwhile; like every claimer, do not publish a stale instance or one
+                // of a closed pool.
+                size--;
+                retired = add(retired, item);
+            }
         }
+        long next = now + idleTimeoutNanos;
+        for (int i = 0; i < max; i++) {
+            if (itemAt(i * REF_STRIDE) != null) {
+                long expires = since.getOpaque(i * LONG_STRIDE) + idleTimeoutNanos;
+                if (expires - next < 0) {
+                    next = expires;
+                }
+            }
+        }
+        nextSweep = next;
         return retired;
     }
 

@@ -188,8 +188,10 @@ only by a successful one.
 
 - **Instance pool.** A `FlagEvaluator` holds `poolMin` to `poolMax` WASM instances, each with its
   own linear memory and a pre-allocated context buffer. An evaluation of a targeting flag takes an
-  instance, evaluates and returns it. The pool is last-in-first-out, so a thread that evaluates
-  repeatedly gets the same instance back, with its code and memory still hot in the CPU caches.
+  instance, evaluates and returns it. Takes and returns are lock-free: each thread tries the slot
+  it last used first, so a thread that evaluates repeatedly gets the same instance back, with its
+  code and memory still hot in the CPU caches, and threads with their own instances do not contend.
+  Only a thread that finds no free instance takes a lock and waits (or grows the pool).
   - **Generations and spawn.** A generation is a loaded configuration plus the linear memory new
     instances start from: the memory after setup with the compile cache, a copy of the memory of
     the idle instance that loaded it in stateful mode. A new instance is *spawned* from it: the module is
