@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -285,3 +286,33 @@ func TestStatefulIncrementalConcurrent(t *testing.T) {
 	t.Logf("%d evaluations during 40 syncs", evals.Load())
 }
 
+// collectRetired forces a GC once incremental updates retired the share of
+// the live heap since the last one it forced; WithoutMemoryRelease turns it
+// off.
+func TestCollectRetired(t *testing.T) {
+	defer func(old uint64) { retiredGCShare = old }(retiredGCShare)
+	retiredGCShare = 50 // the test's share: half the live heap
+	runtime.GC()
+	half := liveHeap() / 2
+	if half == 0 {
+		t.Skip("no live heap reported")
+	}
+	e := &FlagEvaluator{}
+	e.collectRetired(half / 3)
+	e.collectRetired(half / 3)
+	if n := e.forcedGCs.Load(); n != 0 {
+		t.Fatalf("forced %d GCs below the share", n)
+	}
+	e.collectRetired(half/3 + half/10)
+	if n := e.forcedGCs.Load(); n != 1 {
+		t.Fatalf("forced %d GCs at the share, want 1", n)
+	}
+	if e.retiredSinceGC != 0 {
+		t.Fatalf("count not reset: %d", e.retiredSinceGC)
+	}
+	off := &FlagEvaluator{noMemoryRelease: true}
+	off.collectRetired(1 << 40)
+	if n := off.forcedGCs.Load(); n != 0 {
+		t.Fatalf("WithoutMemoryRelease: forced %d GCs", n)
+	}
+}

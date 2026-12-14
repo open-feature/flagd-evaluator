@@ -127,6 +127,33 @@ func TestSyncCost(t *testing.T) {
 		{"100pct", func(int) int { return 1 }},
 	}
 	only := os.Getenv("FLAGD_SYNC_CASE")
+	// FLAGD_SYNC_HOST_HEAP (MiB): a live heap of the host's own, kept for
+	// the whole run (pointer-free, touched so it is resident).
+	var hostHeap [][]byte
+	if v := os.Getenv("FLAGD_SYNC_HOST_HEAP"); v != "" {
+		mb, err := strconv.Atoi(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < mb; i++ {
+			b := make([]byte, 1<<20)
+			for j := range b {
+				b[j] = byte(j)
+			}
+			hostHeap = append(hostHeap, b)
+		}
+	}
+	defer runtime.KeepAlive(hostHeap)
+	// FLAGD_SYNC_GC_SHARE (percent of the live heap) overrides
+	// collectRetired's share.
+	if v := os.Getenv("FLAGD_SYNC_GC_SHARE"); v != "" {
+		pct, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func(old uint64) { retiredGCShare = old }(retiredGCShare)
+		retiredGCShare = pct
+	}
 	fmt.Printf("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | sync_peak_MiB | recycle | inst_MiB |\n|---:|---|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, n := range []int{1000, 20000} {
 		for _, c := range changes {
@@ -189,6 +216,7 @@ func TestSyncCost(t *testing.T) {
 				float64(median(update).Microseconds())/1000, float64(median(recompile).Microseconds())/1000,
 				mib(int64(ms.HeapInuse)), mib(rssBytes()), mib(peakRSS()), e.RecyclePages(),
 				mib(int64(e.MaxInstanceMemoryBytes())))
+			t.Logf("%s: %d incremental updates, %d forced GCs", name, e.incrementalLoads.Load(), e.forcedGCs.Load())
 			e.Close()
 		}
 	}

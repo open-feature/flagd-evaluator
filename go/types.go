@@ -292,11 +292,13 @@ func WithoutCompilationCache() Option {
 // never releases. The release also happens through an evaluator that moves
 // to the shared cache when its own cache fails and the shared one is cold.
 //
-// In stateful mode (WithCompileCache(false)) an update that loads only the
-// changed flags (#330) also runs a GC (runtime.GC, without returning memory
-// to the OS): such updates take milliseconds, and the generations they
-// retire would otherwise pile up between GC cycles. This option turns that
-// off too.
+// In stateful mode (WithCompileCache(false)), updates that load only the
+// changed flags (#330) run a GC (runtime.GC, without returning memory to
+// the OS) once the images and instances they retired since the last one
+// reach a quarter of the live heap: such updates take milliseconds, and
+// back-to-back the generations they retire raised the process peak. A host
+// with a large heap of its own reaches that share only every many updates.
+// This option turns that off too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true

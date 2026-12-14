@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"runtime"
+	"runtime/metrics"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -165,6 +166,10 @@ type FlagEvaluator struct {
 
 	// Stateful updates that loaded only the changed flags (#330).
 	incrementalLoads atomic.Uint64
+	// Memory retired by incremental updates since the last GC
+	// collectRetired forced (under updateMu), and the GCs it forced.
+	retiredSinceGC uint64
+	forcedGCs      atomic.Uint64
 
 	// Config retained for creating new instances
 	permissiveValidation bool
@@ -489,16 +494,57 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	snap.wholePages = cur.wholePages
 	snap.wholeFlags = cur.wholeFlags
 	changed := changedFlags(cur.hashes, snap.hashes)
+	// What the update retires: the old image and the pool's instances of it
+	// (each at least the image's size).
+	retired := uint64(cur.image.pages) * wasmPageSize * uint64(1+e.pool.len())
 	e.serve(snap, loader)
-	// An incremental update takes milliseconds, where a whole load took
-	// seconds: back-to-back, the retired images and instance memories (one
-	// image's size each) outpace the GC pacer, and the process peak rose by
-	// half (20k flags: 629 -> 1,030 MiB over 7 syncs; 663 with this GC).
-	if !e.noMemoryRelease {
-		runtime.GC()
-	}
+	e.collectRetired(retired)
 	e.incrementalLoads.Add(1)
 	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+}
+
+// retiredGCShare is the share of the live heap (in percent) incremental
+// updates may retire before one forces a GC cycle (collectRetired).
+var retiredGCShare uint64 = 25
+
+// collectRetired runs a GC (runtime.GC, without returning memory to the OS)
+// once incremental updates (#330) have retired, since the last GC it
+// forced, images and instances of retiredGCShare percent of the live heap,
+// unless WithoutMemoryRelease. An incremental update takes milliseconds
+// where a whole load took seconds: back-to-back, the runtime's own cycles
+// fell mid-update, with two or three generations alive, and set the heap
+// goal from that, so the process peak rose by half (20,000 flags, 7 syncs:
+// 719 -> 946 MiB). A GC right after the old generation is retired finds
+// it unreachable. Its cost grows with the live heap, and so does the
+// memory retired before the next one: a host with a large heap of its own
+// forces one only every many updates, so the GC work stays in proportion
+// to what the updates retire. With 25%, a small process forces one about
+// every update (20,000 flags, 7 syncs: peak 714 MiB, 720 before #330), a
+// host with 2 GiB live forces one in 7 updates at 20,000 flags and none at
+// 1,000, and its peak stays at or below what whole loads gave. Called
+// under updateMu.
+func (e *FlagEvaluator) collectRetired(retired uint64) {
+	if e.noMemoryRelease {
+		return
+	}
+	e.retiredSinceGC += retired
+	if e.retiredSinceGC*100 < liveHeap()*retiredGCShare {
+		return
+	}
+	runtime.GC()
+	e.forcedGCs.Add(1)
+	e.retiredSinceGC = 0
+}
+
+// liveHeap is the heap the last GC cycle marked live (read without
+// stopping the world, unlike runtime.ReadMemStats).
+func liveHeap() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return sample[0].Value.Uint64()
 }
 
 // pageLimit is the most pages an incremental load from cur to count flags
