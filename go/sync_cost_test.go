@@ -63,18 +63,21 @@ func median(d []time.Duration) time.Duration {
 	return s[len(s)/2]
 }
 
-// TestSyncCost measures what a sync costs in compile-cache mode (#274):
-// UpdateState, and then evaluating every flag once on every pool instance
-// (what the instances compile again after the sync), for n flags with 1,
-// 10% or 100% of them changed. Opt-in: FLAGD_SYNC_COST=1; FLAGD_SYNC_CASE
-// picks one case ("1000/1", "20000/10pct", ...), so a driver runs each in a
-// process of its own for its peak RSS.
+// TestSyncCost measures what a sync costs in compile-cache mode (#274), or
+// in stateful mode with FLAGD_SYNC_MODE=stateful (#330): UpdateState, and
+// then evaluating every flag once on every pool instance (what the
+// instances compile again after the sync, in compile-cache mode), for n
+// flags with 1, 10% or 100% of them changed. Opt-in: FLAGD_SYNC_COST=1;
+// FLAGD_SYNC_CASE picks one case ("1000/1", "20000/10pct", ...), so a
+// driver runs each in a process of its own for its peak RSS.
 //
 // Columns: update and recompile are medians over the syncs (alternating
 // between two versions of the configuration), in ms; heap is the Go heap in
 // use and rss the resident memory after the syncs (MiB), peak the process
-// peak RSS (MiB), recycle the recycle reference (pages), inst the largest
-// instance memory (MiB).
+// peak RSS during the syncs (MiB; VmHWM, reset after the first load),
+// recycle the recycle reference (pages), inst the largest
+// instance memory (MiB). In stateful mode the recycle reference is the
+// generation image's pages.
 func TestSyncCost(t *testing.T) {
 	if os.Getenv("FLAGD_SYNC_COST") == "" {
 		t.Skip("set FLAGD_SYNC_COST=1 to measure the cost of a sync")
@@ -90,7 +93,7 @@ func TestSyncCost(t *testing.T) {
 		{"100pct", func(int) int { return 1 }},
 	}
 	only := os.Getenv("FLAGD_SYNC_CASE")
-	fmt.Printf("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | peak_MiB | recycle | inst_MiB |\n|---:|---|---:|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Printf("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | sync_peak_MiB | recycle | inst_MiB |\n|---:|---|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, n := range []int{1000, 20000} {
 		for _, c := range changes {
 			name := fmt.Sprintf("%d/%s", n, c.name)
@@ -105,7 +108,11 @@ func TestSyncCost(t *testing.T) {
 			}
 			ctx := map[string]interface{}{"targetingKey": "u-1", "tier": "premium", "email": "a1@x.io", "version": "2.1.0"}
 
-			e, err := NewFlagEvaluator(WithPoolMin(pool), WithPoolMax(pool))
+			opts := []Option{WithPoolMin(pool), WithPoolMax(pool)}
+			if os.Getenv("FLAGD_SYNC_MODE") == "stateful" {
+				opts = append(opts, WithCompileCache(false))
+			}
+			e, err := NewFlagEvaluator(opts...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,6 +121,10 @@ func TestSyncCost(t *testing.T) {
 			}
 			if err := e.EvaluateOnEveryInstance(keys, ctx); err != nil {
 				t.Fatal(err)
+			}
+			runtime.GC()
+			if err := os.WriteFile("/proc/self/clear_refs", []byte("5"), 0); err != nil { // resets VmHWM
+				t.Log(err)
 			}
 			syncs := 21
 			if n > 1000 {
