@@ -185,6 +185,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
 | `forget_cached` | `(hashes_ptr, hashes_len) -> u32` | Compile cache: drop the compiled flags of the given hashes (little-endian `u64`s), return how many were cached |
 | `cache_len` | `() -> u32` | Compile cache: number of compiled flags |
+| `cache_bytes` | `() -> u32` | Compile cache: estimated compiled size in bytes (each flag, plus each distinct rule once; saturates) |
 | `eval_cached_batch_bin` | `(hashes_ptr, hashes_len, ctx_ptr, ctx_len, timestamp: i64) -> u64` | Compile cache: evaluate the cached flags of the given hashes (little-endian `u64`s) against one context; batch output (module-owned buffer, no `dealloc`) |
 | `evaluate_by_index_batch_bin` | `(indices_ptr, indices_len, ctx_ptr, ctx_len, timestamp: i64) -> u64` | Evaluate the flags of the given indices (little-endian `u32`s) against one context; batch output (module-owned buffer, no `dealloc`) |
 
@@ -440,6 +441,20 @@ targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a
 impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
 filled on first use; the wrappers clear it with `clear_cache` after a configuration change (Go
 and .NET and Java: forget the changed flags' hashes instead, see below) and bound its size.
+
+Flags whose payloads carry the same targeting text share one compiled rule in an instance
+(#344): the cache keeps the compiled rules by the 128-bit FNV-1a hash of their canonical text
+(sorted keys, `$ref`s resolved), each flag's plan holds its rule, and a rule is dropped with the
+last cached flag that holds it. A compiled rule depends on its text only (`$flagd.flagKey` and
+the context are read when it is evaluated), as in the stateful parse's sharing (#309). 64 flags
+of one 4,096-branch rule compile once, not 64 times (#336: 113 MiB of linear memory per
+instance). `cache_bytes` estimates the cache's compiled size: per flag, its payload without the
+rule plus a constant; per distinct rule, once, 8 bytes per byte of rule text (measured: about 5
+to 11 in WASM). The wrappers bound each instance's cache by a flag count, a byte budget or both
+(Go `WithCompileCacheLimit` / `WithCompileCacheBytes`, Java `compileCacheLimit` /
+`compileCacheBytes`, .NET `CompileCacheLimit` / `CompileCacheBytes`): before a compile, an
+instance at either limit clears its whole cache, so a cache exceeds the budget by at most one
+flag's rule.
 
 **Incremental prepare.** A host that already holds a configuration's results calls
 `prepare_flags_since` instead, so a sync costs what the changed flags cost (#274). It passes

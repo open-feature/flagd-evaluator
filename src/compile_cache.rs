@@ -20,6 +20,11 @@
 //!   prepared flags itself evicts the ones it no longer references).
 //!
 //! The hash covers everything evaluation reads, so a stale hit is impossible.
+//!
+//! Flags whose targeting has the same canonical text share one compiled rule
+//! in an instance (#344): [`cache_rules`] counts the distinct rules, and
+//! [`cache_bytes`] estimates the cache's compiled size (each flag plus each
+//! distinct rule once), which hosts bound with a byte budget.
 
 use crate::binary_result::BinaryResult;
 use crate::binary_result::HAS_MESSAGE;
@@ -638,15 +643,76 @@ fn fnv1a128_update(mut h: u128, bytes: &[u8]) -> u128 {
     }
     h
 }
+/// What an instance keeps per cached flag.
+struct CachedFlag {
+    /// The binary result plan evaluation runs.
+    plan: Arc<BinaryPlan>,
+    /// The key of its compiled rule in [`Cache::rules`], if it has one.
+    rule: Option<u128>,
+    /// Its share of [`Cache::bytes`] (the rule's is counted once, there).
+    bytes: usize,
+}
+
+/// A compiled rule, shared by every cached flag whose targeting has its
+/// text (#344): the payloads' targeting is canonical (sorted keys, `$ref`s
+/// resolved, see [`prepare_flags`]) and a compiled rule depends on its text
+/// only (`$flagd.flagKey` and the context are read when it is evaluated), as
+/// in the parse's rule sharing (#309).
+struct SharedRule {
+    logic: Arc<datalogic_rs::Logic>,
+    /// Cached flags that hold it; it is dropped with the last one.
+    refs: u32,
+    /// Its estimated compiled size, counted once in [`Cache::bytes`].
+    bytes: usize,
+}
+
+/// Estimated compiled bytes per byte of canonical rule text. Measured
+/// (#344): the 4,096-branch `if` chain of #336 (219,528 bytes of text)
+/// takes 1.77 MiB of WASM linear memory compiled, 8.4 per byte; natively,
+/// with 64-bit pointers, rules take 7 (a long `in` list) to 17 (rules of a
+/// few operators) per byte, the chain 12.6, so about 5 to 11 in WASM.
+pub const RULE_BYTES_PER_TEXT_BYTE: usize = 8;
+
+/// Estimated bytes of a cached flag's plan beyond its payload's non-rule
+/// text (map entry, plan, encoded outcomes).
+const FLAG_OVERHEAD_BYTES: usize = 256;
+
 struct Cache {
-    /// The binary result plan of each compiled flag, by payload hash.
-    flags: HashMap<u64, Arc<BinaryPlan>>,
+    /// The cached flags, by payload hash.
+    flags: HashMap<u64, CachedFlag>,
+    /// The compiled rules of the cached flags, by the 128-bit FNV-1a hash of
+    /// their canonical text.
+    rules: HashMap<u128, SharedRule>,
+    /// Estimated compiled size of everything cached: every flag's own bytes
+    /// plus every distinct rule's, once.
+    bytes: usize,
     evaluator: FlagEvaluator,
+}
+
+impl Cache {
+    /// Drops what `flag` holds: its bytes, and its rule if it was the last
+    /// flag holding it.
+    fn release(&mut self, flag: CachedFlag) {
+        self.bytes = self.bytes.saturating_sub(flag.bytes);
+        let Some(key) = flag.rule else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.rules.entry(key) {
+            let rule = e.get_mut();
+            rule.refs = rule.refs.saturating_sub(1);
+            if rule.refs == 0 {
+                let rule = e.remove();
+                self.bytes = self.bytes.saturating_sub(rule.bytes);
+            }
+        }
+    }
 }
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache {
         flags: HashMap::new(),
+        rules: HashMap::new(),
+        bytes: 0,
         evaluator: FlagEvaluator::new(ValidationMode::Permissive),
     });
 }
@@ -670,10 +736,10 @@ pub(crate) fn eval_cached_into(
 ) -> Option<u32> {
     CACHE.with(|c| {
         let c = c.borrow();
-        let plan = c.flags.get(&hash)?;
+        let flag = c.flags.get(&hash)?;
         Some(
             c.evaluator
-                .evaluate_plan_into(plan, context, timestamp, message),
+                .evaluate_plan_into(&flag.plan, context, timestamp, message),
         )
     })
 }
@@ -719,7 +785,7 @@ pub(crate) fn eval_cached_batch_into(
                 hashes
                     .next()
                     .and_then(|h| c.flags.get(&h))
-                    .map(|plan| &**plan)
+                    .map(|flag| &*flag.plan)
                     .ok_or(crate::binary_result::CACHE_MISS)
             },
             context,
@@ -770,8 +836,14 @@ fn with_message(code: u32, message: String) -> BinaryResult {
     }
 }
 
+/// The key of a rule text in [`Cache::rules`].
+fn rule_key(text: &str) -> u128 {
+    hash_field(FNV128_OFFSET, text.as_bytes())
+}
+
 /// Compiles the flag `payload` and caches its binary result plan under `hash`
-/// (the flag itself is not kept: the plan is all evaluation needs).
+/// (the flag itself is not kept: the plan is all evaluation needs). A rule
+/// some cached flag already holds is not compiled again: the plan shares it.
 #[allow(clippy::result_large_err)]
 fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult> {
     let mut flag: FeatureFlag = match serde_json::from_str(payload) {
@@ -785,27 +857,63 @@ fn compile(hash: u64, payload: &str) -> Result<Arc<BinaryPlan>, EvaluationResult
     };
     // A rule whose `$ref`s were over a resource limit is not compiled: the
     // plan reports `resolve_error`, as the stateful evaluator does.
+    let mut rule = None;
+    let mut text_len = 0;
     if flag.has_targeting() && flag.resolve_error.is_none() {
         if let Some(t) = flag.targeting.as_deref() {
-            match engine().compile_arc(t.get()) {
-                Ok(logic) => {
-                    flag.compiled_targeting = Some(logic);
-                    // The compiled rule is all evaluation needs; drop the JSON
-                    // text (a non-empty placeholder keeps "has targeting").
-                    flag.targeting = RawValue::from_string("true".into()).ok();
-                }
-                Err(e) => {
-                    return Err(EvaluationResult::error(
+            let text = t.get();
+            text_len = text.len();
+            let key = rule_key(text);
+            let shared = CACHE.with(|c| c.borrow().rules.get(&key).map(|r| r.logic.clone()));
+            let logic = match shared {
+                Some(logic) => logic,
+                None => engine().compile_arc(text).map_err(|e| {
+                    EvaluationResult::error(
                         ErrorCode::ParseError,
                         format!("Failed to compile targeting: {}", e),
-                    ))
-                }
-            }
+                    )
+                })?,
+            };
+            rule = Some((key, logic.clone()));
+            flag.compiled_targeting = Some(logic);
+            // The compiled rule is all evaluation needs; drop the JSON
+            // text (a non-empty placeholder keeps "has targeting").
+            flag.targeting = RawValue::from_string("true".into()).ok();
         }
     }
     let key = flag.key.as_deref().unwrap_or("");
     let plan = Arc::new(BinaryPlan::new(engine(), &flag, key));
-    CACHE.with(|c| c.borrow_mut().flags.insert(hash, plan.clone()));
+    let cached = CachedFlag {
+        plan: plan.clone(),
+        rule: rule.as_ref().map(|(key, _)| *key),
+        bytes: payload.len().saturating_sub(text_len) + FLAG_OVERHEAD_BYTES,
+    };
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.bytes = c.bytes.saturating_add(cached.bytes);
+        // The new flag takes its rule before a flag it replaces releases it.
+        if let Some((key, logic)) = rule {
+            let added = match c.rules.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().refs = e.get().refs.saturating_add(1);
+                    0
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let bytes = text_len.saturating_mul(RULE_BYTES_PER_TEXT_BYTE);
+                    e.insert(SharedRule {
+                        logic,
+                        refs: 1,
+                        bytes,
+                    });
+                    bytes
+                }
+            };
+            c.bytes = c.bytes.saturating_add(added);
+        }
+        if let Some(old) = c.flags.insert(hash, cached) {
+            c.release(old);
+        }
+    });
     Ok(plan)
 }
 
@@ -815,25 +923,45 @@ pub fn clear_cache() -> usize {
         let mut c = c.borrow_mut();
         let n = c.flags.len();
         c.flags = HashMap::new();
+        c.rules = HashMap::new();
+        c.bytes = 0;
         n
     })
 }
 
-/// Drops the cached flags of `hashes` (hashes not cached are ignored);
-/// returns how many were dropped.
+/// Drops the cached flags of `hashes` (hashes not cached are ignored), and
+/// the rules no cached flag holds any more; returns how many flags were
+/// dropped.
 pub fn forget(hashes: impl IntoIterator<Item = u64>) -> usize {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        hashes
-            .into_iter()
-            .filter(|h| c.flags.remove(h).is_some())
-            .count()
+        let mut n = 0;
+        for h in hashes {
+            if let Some(flag) = c.flags.remove(&h) {
+                c.release(flag);
+                n += 1;
+            }
+        }
+        n
     })
 }
 
 /// Number of cached flags.
 pub fn cache_len() -> usize {
     CACHE.with(|c| c.borrow().flags.len())
+}
+
+/// Number of distinct compiled rules the cached flags hold.
+pub fn cache_rules() -> usize {
+    CACHE.with(|c| c.borrow().rules.len())
+}
+
+/// Estimated compiled size of the cache in bytes: each cached flag's plan
+/// plus each distinct rule once (an estimate from text lengths, see
+/// [`RULE_BYTES_PER_TEXT_BYTE`], not an accounting of allocations). A host
+/// bounds an instance's cache with it.
+pub fn cache_bytes() -> usize {
+    CACHE.with(|c| c.borrow().bytes)
 }
 
 #[cfg(test)]
