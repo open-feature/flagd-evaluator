@@ -680,8 +680,8 @@ const FLAG_OVERHEAD_BYTES: usize = 256;
 struct Cache {
     /// The cached flags, by payload hash.
     flags: HashMap<u64, CachedFlag>,
-    /// The compiled rules of the cached flags, by the 128-bit FNV-1a hash of
-    /// their canonical text.
+    /// The compiled rules of the cached flags, by the 128-bit hash of their
+    /// canonical text ([`rule_key`]).
     rules: HashMap<u128, SharedRule>,
     /// Estimated compiled size of everything cached: every flag's own bytes
     /// plus every distinct rule's, once.
@@ -836,9 +836,20 @@ fn with_message(code: u32, message: String) -> BinaryResult {
     }
 }
 
-/// The key of a rule text in [`Cache::rules`].
+/// The key of a rule text in [`Cache::rules`]: two SipHash passes with
+/// different seeds, 128 bits. Rule texts are hundreds of KiB (#336) and
+/// hashed on every miss; SipHash is several times faster than FNV-1a, whose
+/// 128-bit multiply is emulated in WASM. The key never leaves the instance,
+/// so `DefaultHasher` changing between Rust releases does not matter.
 fn rule_key(text: &str) -> u128 {
-    hash_field(FNV128_OFFSET, text.as_bytes())
+    use std::hash::{Hash, Hasher};
+    let pass = |seed: u8| {
+        let mut h = std::hash::DefaultHasher::new();
+        h.write_u8(seed);
+        text.hash(&mut h);
+        h.finish()
+    };
+    (u128::from(pass(0)) << 64) | u128::from(pass(1))
 }
 
 /// Compiles the flag `payload` and caches its binary result plan under `hash`
