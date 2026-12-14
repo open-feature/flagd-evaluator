@@ -452,8 +452,9 @@ class TestFlagdEnrichment:
         inst = flagd_evaluator_wasm._Instance(engine, module)
         flagd_evaluator_wasm._set_validation_mode(inst, 0)
         flagd_evaluator_wasm._set_validation_mode(inst, 1)
+        flagd_evaluator_wasm._set_validation_mode(inst, 2)
         with pytest.raises(RuntimeError, match="invalid mode"):
-            flagd_evaluator_wasm._set_validation_mode(inst, 2)
+            flagd_evaluator_wasm._set_validation_mode(inst, 3)
 
     def test_replaces_a_callers_flagd_on_the_filtered_path(self):
         evaluator = WasmFlagEvaluator()

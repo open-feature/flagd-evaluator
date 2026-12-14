@@ -16,7 +16,7 @@ It is not part of the package: it exists for the WASM tests and the benchmark co
 import json
 from flagd_evaluator import FlagEvaluator
 
-evaluator = FlagEvaluator()              # FlagEvaluator(permissive=True) accepts invalid configs
+evaluator = FlagEvaluator()              # strict: rejects configs that fail the flagd schema
 evaluator.update_state(json.dumps({
     "flags": {
         "myFlag": {
@@ -38,8 +38,31 @@ evaluator.evaluate("myFlag", {"targetingKey": "user-1"})
 
 The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api-contract): typed methods, coercion, error signalling, update result, metadata getter, disabled flags and lifecycle.
 
-`FlagEvaluator(permissive=False)`: strict validation rejects configurations that fail the flagd
-schema; permissive validation accepts them.
+### Validation modes
+
+`FlagEvaluator(permissive=False, *, validation_mode=None, on_validation_warnings=None)` (and
+`WasmFlagEvaluator` with the same keyword arguments):
+
+| `validation_mode` | Behavior |
+|-------------------|----------|
+| `"strict"` (default) | `update_state` validates against the flagd schema and rejects an invalid configuration (`success: False`). |
+| `"permissive"` | `update_state` loads at once, without the schema, and the configuration is validated in the background. Schema errors arrive later through `on_validation_warnings`. |
+| `"off"` | No schema validation, for configurations validated upstream. |
+
+Every mode still rejects what cannot be loaded: over the size or depth limits, or text that does
+not parse. `permissive=True` is an alias for `validation_mode="permissive"`; combined with
+another `validation_mode` it raises `ValueError`.
+
+`on_validation_warnings(errors)` is called in Permissive mode only, from a background thread,
+with a list of `{"path": ..., "message": ...}` dicts when the latest successful update failed the
+schema. A newer update supersedes a pending or running validation, so only the latest
+configuration is reported. The default handler logs a warning on the `flagd_evaluator` logger; a
+handler that raises is logged there too. Each evaluator has at most one validation thread
+(started on the first update); `close()` drops a pending validation, waits for one in flight,
+and no handler is called after it returns.
+
+**Breaking (#341):** in Permissive mode `update_state` no longer validates synchronously; the
+warnings arrive later through the handler.
 
 | Method | Returns |
 |--------|---------|

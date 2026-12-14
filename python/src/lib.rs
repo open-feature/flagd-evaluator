@@ -10,6 +10,8 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 /// The binding reports the core's FALLBACK (no variant, no value: the
 /// caller's default applies) as DEFAULT, the reason flagd providers report.
@@ -164,6 +166,217 @@ fn closed_error() -> PyErr {
     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("evaluator is closed")
 }
 
+/// The logger of the default warnings handler and of a failing handler.
+fn logger(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("logging")?
+        .getattr("getLogger")?
+        .call1(("flagd_evaluator",))
+}
+
+/// The state the background validator (#341) shares with its worker thread.
+#[derive(Default)]
+struct ValidatorState {
+    /// The latest successful update not taken by the worker yet: latest wins.
+    pending: Option<(u64, String)>,
+    /// The sequence number of the latest successful update.
+    latest: u64,
+    /// The worker is validating (or reporting) an update.
+    busy: bool,
+    /// Set by close() or drop: the worker exits, nothing is reported.
+    stop: bool,
+}
+
+struct ValidatorShared {
+    state: Mutex<ValidatorState>,
+    changed: Condvar,
+    /// The `on_validation_warnings` callable; None logs a warning.
+    handler: Option<Py<PyAny>>,
+}
+
+impl ValidatorShared {
+    /// The state, also after a panic elsewhere poisoned the lock.
+    fn lock(&self) -> MutexGuard<'_, ValidatorState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The worker: takes the pending update, validates it with the GIL
+    /// released, and reports errors only if the update is still the latest
+    /// and the evaluator is open. One thread per evaluator, kept until close,
+    /// so the schema compiled into its thread-local cache is reused.
+    fn run(&self) {
+        loop {
+            let (seq, config) = {
+                let mut state = self.lock();
+                loop {
+                    if state.stop {
+                        return;
+                    }
+                    if let Some(job) = state.pending.take() {
+                        state.busy = true;
+                        break job;
+                    }
+                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let result = ::flagd_evaluator::validate_config(&config);
+            drop(config);
+            if !result.valid && !self.lock().stop {
+                // The GIL is taken without holding the lock, and the check is
+                // repeated under it: close() sets stop with the GIL held.
+                Python::try_attach(|py| {
+                    let current = {
+                        let state = self.lock();
+                        !state.stop && state.latest == seq
+                    };
+                    if current {
+                        self.report(py, &result.errors);
+                    }
+                });
+            }
+            self.lock().busy = false;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Calls the handler (or logs) with the errors; a handler that raises is
+    /// logged, never propagated.
+    fn report(&self, py: Python<'_>, errors: &[::flagd_evaluator::ValidationError]) {
+        let outcome = (|| -> PyResult<()> {
+            let list = PyList::empty(py);
+            for error in errors {
+                let item = PyDict::new(py);
+                item.set_item("path", &error.path)?;
+                item.set_item("message", &error.message)?;
+                list.append(item)?;
+            }
+            match &self.handler {
+                Some(handler) => {
+                    handler.call1(py, (list,))?;
+                }
+                None => {
+                    let text = errors
+                        .iter()
+                        .map(|e| format!("{}: {}", e.path, e.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    logger(py)?.call_method1(
+                        "warning",
+                        (
+                            "flag configuration is invalid (loaded in permissive mode): %s",
+                            text,
+                        ),
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            let logged = logger(py).and_then(|logger| {
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("exc_info", error.value(py))?;
+                logger.call_method(
+                    "error",
+                    ("on_validation_warnings handler failed",),
+                    Some(&kwargs),
+                )
+            });
+            if let Err(e) = logged {
+                e.write_unraisable(py, None);
+            }
+        }
+    }
+}
+
+/// Background schema validation of Permissive mode (#341): one worker
+/// thread, started on the first update, and one latest-wins pending slot.
+struct Validator {
+    shared: Arc<ValidatorShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Validator {
+    fn new(handler: Option<Py<PyAny>>) -> Self {
+        Validator {
+            shared: Arc::new(ValidatorShared {
+                state: Mutex::new(ValidatorState::default()),
+                changed: Condvar::new(),
+                handler,
+            }),
+            worker: None,
+        }
+    }
+
+    /// Queues the configuration of a successful update, replacing a pending
+    /// one; a validation in flight becomes stale.
+    fn submit(&mut self, config: &str) {
+        {
+            let mut state = self.shared.lock();
+            if state.stop {
+                return;
+            }
+            state.latest += 1;
+            state.pending = Some((state.latest, config.to_owned()));
+        }
+        self.shared.changed.notify_all();
+        if self.worker.is_none() {
+            let shared = Arc::clone(&self.shared);
+            // A thread that cannot start leaves the update unvalidated.
+            self.worker = std::thread::Builder::new()
+                .name("flagd-validator".into())
+                .spawn(move || shared.run())
+                .ok();
+        }
+    }
+
+    /// Drops the pending update and tells the worker to exit.
+    fn signal_stop(&self) {
+        {
+            let mut state = self.shared.lock();
+            state.stop = true;
+            state.pending = None;
+        }
+        self.shared.changed.notify_all();
+    }
+
+    /// Stops the worker and waits for it with the GIL released (it may be
+    /// waiting for the GIL to report). From the worker itself (a handler
+    /// that closes the evaluator) it only signals.
+    fn stop(&mut self, py: Python<'_>) {
+        self.signal_stop();
+        if let Some(worker) = self.worker.take() {
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = py.detach(|| worker.join());
+            }
+        }
+    }
+
+    /// Waits until nothing is pending or validating (test hook).
+    fn wait_idle(&self, py: Python<'_>) {
+        if self.worker.is_none() {
+            return;
+        }
+        py.detach(|| {
+            let mut state = self.shared.lock();
+            while !state.stop && (state.pending.is_some() || state.busy) {
+                state = self
+                    .shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        });
+    }
+}
+
+impl Drop for Validator {
+    /// Joining here could deadlock (drop runs with the GIL held and the
+    /// worker may be waiting for it), so the worker is only told to exit; it
+    /// holds its own reference to the shared state.
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
 /// FlagEvaluator - Stateful feature flag evaluator with host-side optimizations
 ///
 /// This class maintains an internal state of feature flag configurations
@@ -204,6 +417,8 @@ struct FlagEvaluator {
 
     /// Set by close(): every later call raises RuntimeError.
     closed: bool,
+    /// The background validator; Permissive mode only.
+    validator: Option<Validator>,
     /// Batches redone per flag because the context was rejected (a test hook).
     batch_fallbacks: AtomicU64,
 }
@@ -578,27 +793,68 @@ impl FlagEvaluator {
     /// Create a new FlagEvaluator instance
     ///
     /// Args:
-    ///     permissive (bool, optional): If True, use permissive validation mode (accept invalid configs).
-    ///                                   If False, use strict mode (reject invalid configs).
-    ///                                   Defaults to False (strict mode).
+    ///     permissive (bool, optional): An alias for validation_mode="permissive".
+    ///     validation_mode (str, optional): "strict" (the default) validates
+    ///         against the flagd schema and rejects invalid configurations;
+    ///         "permissive" loads without the schema and validates in the
+    ///         background, reporting errors to on_validation_warnings; "off"
+    ///         does not validate against the schema.
+    ///     on_validation_warnings (callable, optional): Called (Permissive
+    ///         only, from a background thread) with a list of
+    ///         {"path", "message"} dicts when the latest successful update
+    ///         failed the schema. Defaults to a warning on the
+    ///         "flagd_evaluator" logger.
+    ///
+    /// Raises:
+    ///     ValueError: An unknown mode, or permissive=True with another mode
+    ///     TypeError: on_validation_warnings is not callable
     #[new]
-    #[pyo3(signature = (permissive=false))]
-    fn new(permissive: bool) -> Self {
-        let mode = if permissive {
-            ValidationMode::Permissive
-        } else {
-            ValidationMode::Strict
+    #[pyo3(signature = (permissive=false, *, validation_mode=None, on_validation_warnings=None))]
+    fn new(
+        permissive: bool,
+        validation_mode: Option<&str>,
+        on_validation_warnings: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let value_error =
+            |message: String| PyErr::new::<pyo3::exceptions::PyValueError, _>(message);
+        let mode = match validation_mode {
+            None if permissive => ValidationMode::Permissive,
+            None | Some("strict") => ValidationMode::Strict,
+            Some("permissive") => ValidationMode::Permissive,
+            Some("off") => ValidationMode::Off,
+            Some(other) => {
+                return Err(value_error(format!(
+                    "validation_mode must be \"strict\", \"permissive\" or \"off\", not {:?}",
+                    other
+                )))
+            }
         };
+        if permissive && mode != ValidationMode::Permissive {
+            return Err(value_error(format!(
+                "permissive=True conflicts with validation_mode={:?}",
+                validation_mode.unwrap_or_default()
+            )));
+        }
+        if let Some(handler) = &on_validation_warnings {
+            if !handler.is_callable() {
+                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                    "on_validation_warnings must be callable",
+                ));
+            }
+        }
+        let validator = (mode == ValidationMode::Permissive)
+            .then(|| Validator::new(on_validation_warnings.map(Bound::unbind)));
 
-        FlagEvaluator {
+        Ok(FlagEvaluator {
             inner: ::flagd_evaluator::FlagEvaluator::new(mode),
             pre_evaluated_cache: HashMap::new(),
             required_context_keys: HashMap::new(),
             flag_indices: HashMap::new(),
             flag_set_metadata: HashMap::new(),
             closed: false,
+            validator,
             batch_fallbacks: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Update the flag configuration state.
@@ -671,6 +927,10 @@ impl FlagEvaluator {
                 .into_iter()
                 .filter(|(key, _)| !key.starts_with('$'))
                 .collect();
+            // Permissive: validate in the background, as given (#341).
+            if let Some(validator) = self.validator.as_mut() {
+                validator.submit(config);
+            }
         }
 
         // The public result: success, error and changedFlags.
@@ -826,16 +1086,28 @@ impl FlagEvaluator {
     /// Release the configuration, the host-side caches and the flag-set
     /// metadata. Afterwards every evaluation, update_state() and
     /// get_flag_set_metadata() raise RuntimeError. Closing again is a no-op.
-    fn close(&mut self) {
+    /// A pending background validation is dropped and one in flight is
+    /// waited for; no warnings are reported after close.
+    fn close(&mut self, py: Python) {
         if self.closed {
             return;
         }
         self.closed = true;
+        if let Some(mut validator) = self.validator.take() {
+            validator.stop(py);
+        }
         self.inner = ::flagd_evaluator::FlagEvaluator::new(ValidationMode::Strict);
         self.pre_evaluated_cache = HashMap::new();
         self.required_context_keys = HashMap::new();
         self.flag_indices = HashMap::new();
         self.flag_set_metadata = HashMap::new();
+    }
+
+    /// Waits until the background validation is idle (test hook).
+    fn _wait_validation(&self, py: Python) {
+        if let Some(validator) = &self.validator {
+            validator.wait_idle(py);
+        }
     }
 
     /// How many `evaluate_all` batches were redone per flag (test hook).
