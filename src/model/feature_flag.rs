@@ -413,7 +413,7 @@ impl ParsingResult {
                 // the document-based parser.
                 let config: serde_json::Value = serde_json::from_str(json_str)
                     .map_err(|e| format!("Failed to parse JSON: {}", e))?;
-                Self::from_value_with_budget(config, resolve_budget(json_str.len()))
+                Self::from_value_with_budget(config, resolve_scope::budget(json_str.len()))
             }
         }
     }
@@ -446,7 +446,7 @@ impl ParsingResult {
             _ => HashMap::new(),
         };
 
-        let mut budget = resolve_budget(json_str.len());
+        let mut budget = resolve_scope::budget(json_str.len());
         let mut flags = HashMap::with_capacity(raw_flags.len());
         let mut rules = Rules::default();
         for (flag_name, flag_raw) in raw_flags {
@@ -489,7 +489,8 @@ impl ParsingResult {
         }
         let config: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("Failed to parse JSON: {}", e))?;
-        let mut parsed = Self::from_value_with_budget(config, resolve_budget(json_str.len()))?;
+        let mut parsed =
+            Self::from_value_with_budget(config, resolve_scope::budget(json_str.len()))?;
         let mut keys: Vec<String> = parsed.flags.keys().cloned().collect();
         keys.sort();
         sink.start(keys.len());
@@ -532,7 +533,7 @@ impl ParsingResult {
         };
 
         sink.start(raw_flags.len());
-        let mut budget = resolve_budget(json_str.len());
+        let mut budget = resolve_scope::budget(json_str.len());
         let mut rules = TextRules::default();
         for (flag_name, flag_raw) in raw_flags {
             let flag: FeatureFlag = serde_json::from_str(flag_raw.get()).ok()?;
@@ -598,6 +599,15 @@ impl ParsingResult {
             let result =
                 Self::resolve_refs(&targeting, evaluators, &mut visited, 0, 0, &mut flag_budget);
             *budget -= flag_cap - flag_budget;
+            resolve_scope::record(
+                flag_name,
+                flag_cap - flag_budget,
+                matches!(
+                    result,
+                    Err(ResolveError::TooDeep | ResolveError::OverBudget)
+                ),
+                matches!(result, Err(ResolveError::OverBudget)),
+            );
             let message = match result {
                 Ok(resolved) => {
                     targeting = resolved;
@@ -882,6 +892,79 @@ enum ResolveError {
     /// Resolving spent the budget it was given (the flag's own cap or what
     /// is left of the configuration's): the caller says which.
     OverBudget,
+}
+
+/// What an incremental prepare (`compile_cache::prepare_flags_since`) needs
+/// from a parse: a `$ref` budget other than the configuration's own (what
+/// the flags it does not parse again left over), and what each flag took
+/// from it. Off unless [`resolve_scope::scoped`] runs the parse.
+pub(crate) mod resolve_scope {
+    use crate::limits::resolve_budget;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    /// What a scoped parse recorded.
+    #[derive(Debug, Default)]
+    pub(crate) struct Recorded {
+        /// `$ref` budget each flag took (flags without `$ref` resolution are
+        /// absent: they took nothing).
+        pub costs: HashMap<String, usize>,
+        /// Flags whose resolution stopped at a resource limit (depth, budget):
+        /// their result depends on what the other flags left, so they are
+        /// never reused.
+        pub limited: HashSet<String>,
+        /// Some flag ran out of the configuration's budget.
+        pub exhausted: bool,
+    }
+
+    struct Scope {
+        budget: Option<usize>,
+        recorded: Recorded,
+    }
+
+    thread_local! {
+        static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` (a parse) with the `$ref` budget `budget` (the configuration's
+    /// own when `None`) and returns what it recorded.
+    pub(crate) fn scoped<R>(budget: Option<usize>, f: impl FnOnce() -> R) -> (R, Recorded) {
+        SCOPE.with(|s| {
+            *s.borrow_mut() = Some(Scope {
+                budget,
+                recorded: Recorded::default(),
+            })
+        });
+        let r = f();
+        let scope = SCOPE.with(|s| s.borrow_mut().take());
+        (r, scope.map(|s| s.recorded).unwrap_or_default())
+    }
+
+    /// The `$ref` budget of a configuration of `config_len` bytes.
+    pub(super) fn budget(config_len: usize) -> usize {
+        SCOPE
+            .with(|s| s.borrow().as_ref().and_then(|s| s.budget))
+            .unwrap_or_else(|| resolve_budget(config_len))
+    }
+
+    /// Records that flag `key` took `cost` of the budget; `limited` when a
+    /// limit stopped its resolution, `exhausted` when the budget did.
+    pub(super) fn record(key: &str, cost: usize, limited: bool, exhausted: bool) {
+        SCOPE.with(|s| {
+            if let Some(s) = s.borrow_mut().as_mut() {
+                let r = &mut s.recorded;
+                // A parse that falls back to the document parser prepares
+                // the flags again: the later record replaces the earlier.
+                r.costs.insert(key.to_string(), cost);
+                if limited {
+                    r.limited.insert(key.to_string());
+                } else {
+                    r.limited.remove(key);
+                }
+                r.exhausted |= exhausted;
+            }
+        })
+    }
 }
 
 #[cfg(test)]

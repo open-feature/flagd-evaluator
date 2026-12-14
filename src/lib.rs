@@ -24,8 +24,8 @@
 //! - `update_state`, `set_validation_mode`: load the flag configuration
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
-//! - `prepare_flags`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`, `forget_cached`,
-//!   `cache_len`: the per-instance compile cache
+//! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
+//!   `forget_cached`, `cache_len`: the per-instance compile cache
 //!
 //! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
 //!
@@ -453,6 +453,85 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     let packed = prepare_flags_to(ToMemory, config_ptr, config_len);
     alloc_stats::phase("export");
     packed
+}
+
+/// [`prepare_flags`] for a host that holds earlier results (#274): only the
+/// flags that changed are prepared again. `known_ptr` holds `known_len`
+/// bytes of 16-byte records, one per flag the host holds: the `reuse` token
+/// an earlier response gave it, as a little-endian u64 `hash` and a
+/// little-endian u64 `cost` (trailing bytes short of a record are ignored).
+///
+/// Returns the [`prepare_flags`] response plus `incremental` (the response
+/// holds only the changed and new flags), `stale` (indices of the records
+/// that matched no flag: drop those flags) and `reuse` (`{flagKey: {hash,
+/// cost}}` for the flags in the response). See
+/// [`compile_cache::prepare_flags_since`]. Keeps no state in this instance.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
+/// to `known_len` (or be null with a length of 0).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn prepare_flags_since(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> u64 {
+    alloc_stats::phase("entry");
+    let packed = prepare_flags_since_to(ToMemory, config_ptr, config_len, known_ptr, known_len);
+    alloc_stats::phase("export");
+    packed
+}
+
+/// Internal implementation of prepare_flags_since, writing its JSON to `sink`.
+fn prepare_flags_since_to<S: JsonSink>(
+    sink: S,
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> S::Out {
+    if let Err(error) = limits::check_config_size("Config", config_len as usize) {
+        return sink.text(&rejected_json(error));
+    }
+    // SAFETY: The caller guarantees known_len readable bytes at known_ptr
+    // (or a null pointer).
+    let known: Vec<compile_cache::ReuseToken> =
+        unsafe { words_from_memory(known_ptr, known_len, 16) }
+            .map(|r| compile_cache::ReuseToken {
+                hash: le_u64(&r[..8]),
+                cost: le_u64(&r[8..]),
+            })
+            .collect();
+    // SAFETY: The caller guarantees valid memory regions
+    match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => {
+            let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
+            let response = compile_cache::prepare_flags_since(config, mode, &known);
+            drop(known);
+            alloc_stats::phase("prep_payloads");
+            sink.json(&response)
+                .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string())))
+        }
+        Err(e) => sink.text(&rejected_json(e)),
+    }
+}
+
+/// [`prepare_flags_since`] as text (tests).
+#[cfg(test)]
+fn prepare_flags_since_internal(config: &str, known: &[compile_cache::ReuseToken]) -> String {
+    let bytes: Vec<u8> = known
+        .iter()
+        .flat_map(|t| [t.hash.to_le_bytes(), t.cost.to_le_bytes()].concat())
+        .collect();
+    prepare_flags_since_to(
+        ToText,
+        config.as_ptr(),
+        config.len() as u32,
+        bytes.as_ptr(),
+        bytes.len() as u32,
+    )
 }
 
 /// [`prepare_flags`] as text (tests).
@@ -2674,6 +2753,53 @@ mod adversarial_wasm_tests {
             .as_str()
             .unwrap()
             .contains("Failed to parse YAML"));
+    }
+
+    /// `prepare_flags_since` reads the host's tokens as 16-byte records and
+    /// answers with the indices of the stale ones; a rejection has the shape
+    /// of `prepare_flags`'.
+    #[test]
+    fn test_prepare_flags_since_export() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = |k: &str, v: &str| {
+            format!(
+                r#""{k}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":{v},"off":0}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}"#
+            )
+        };
+        let config = |b: &str| {
+            format!(
+                r#"{{"flags":{{{},{},{}}}}}"#,
+                flag("a", "1"),
+                flag("b", b),
+                flag("c", "3")
+            )
+        };
+        let first: serde_json::Value =
+            serde_json::from_str(&prepare_flags_since_internal(&config("2"), &[])).unwrap();
+        assert!(first.get("incremental").is_none(), "{first}");
+        assert_eq!(
+            first["cacheFlags"].as_object().map(|m| m.len()),
+            Some(3),
+            "{first}"
+        );
+        let token = |k: &str| compile_cache::ReuseToken {
+            hash: first["reuse"][k]["hash"].as_u64().unwrap(),
+            cost: first["reuse"][k]["cost"].as_u64().unwrap(),
+        };
+        let known = [token("c"), token("b"), token("a")];
+        let next: serde_json::Value =
+            serde_json::from_str(&prepare_flags_since_internal(&config("9"), &known)).unwrap();
+        assert_eq!(next["incremental"], true, "{next}");
+        assert_eq!(next["stale"], serde_json::json!([1]));
+        let prepared: Vec<&String> = next["cacheFlags"].as_object().unwrap().keys().collect();
+        assert_eq!(prepared, ["b"]);
+        assert!(next["reuse"]["b"]["hash"].as_u64().is_some());
+
+        // A rejection: the shape of prepare_flags', no stale tokens.
+        let bad_yaml = "flags:\n  bad: [unclosed";
+        let since = prepare_flags_since_internal(bad_yaml, &known);
+        let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
+        assert_eq!(since, prepare);
     }
 
     /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding

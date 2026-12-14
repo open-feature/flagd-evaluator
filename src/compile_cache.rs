@@ -14,6 +14,8 @@
 //! - [`eval_cached_batch_bin`]: evaluates many cached flags against one
 //!   context, parsed once (misses are reported, the host compiles them).
 //! - [`clear_cache`]: drops every cached flag (on configuration change).
+//! - [`prepare_flags_since`]: [`prepare_flags`] for a host that holds the
+//!   result of an earlier one: prepares only the flags that changed (#274).
 //! - [`forget`]: drops the cached flags of the given hashes (a host that keeps
 //!   prepared flags itself evicts the ones it no longer references).
 //!
@@ -34,7 +36,13 @@ use std::sync::Arc;
 
 /// FNV-1a, 64 bit.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a64_update(FNV_OFFSET, bytes)
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, continuing from `h`.
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -228,6 +236,276 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
         cache_flags: Some(out),
         hashes: Some(hashes),
     }
+}
+
+/// What a host keeps per prepared flag to have [`prepare_flags_since`] reuse
+/// it: the flag's reuse hash (its key and source text, the rest of the
+/// configuration and the validation mode) and the `$ref` budget it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReuseToken {
+    pub hash: u64,
+    pub cost: u64,
+}
+
+/// [`prepare_flags_since`] response: a [`PrepareResponse`] plus what the
+/// host needs to merge it with the result it holds.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareSinceResponse {
+    #[serde(flatten)]
+    pub prepare: PrepareResponse,
+    /// The response holds only the flags that changed: every other flag is
+    /// one the host holds (a known token that is not `stale`). When false,
+    /// the response holds every flag and replaces what the host holds
+    /// (absent when false).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incremental: bool,
+    /// Indices of the known tokens that matched no flag (changed or
+    /// removed); the host drops those flags. Every index when not
+    /// incremental; none for a rejected configuration.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale: Vec<u32>,
+    /// The token of each flag in the response that a later call can reuse
+    /// (flags whose `$ref` resolution stopped at a limit have none).
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub reuse: HashMap<String, ReuseToken>,
+}
+
+/// [`prepare_flags`] for a host that holds the result of earlier calls:
+/// `known` are the tokens of the flags it holds. A flag whose token is known
+/// is not prepared again; the others (changed or new) are prepared from a
+/// configuration holding only them and the rest of the configuration as
+/// is, so validation, `$ref` resolution and payloads are those of the whole
+/// configuration (validation is flag by flag, see
+/// `validation::validate_flag_by_flag`; the `$ref` budget is the whole
+/// configuration's, less what the known flags took).
+///
+/// Falls back to a whole [`prepare_flags`] (`incremental: false`) when no
+/// token matches (the first call, a changed `$evaluators`, flag-set
+/// metadata or other top-level member), for a configuration it does not
+/// split (not an object, a duplicate top-level key, `flags` not an object,
+/// over a limit), when the changed flags run out of the `$ref` budget, and
+/// for a rejected configuration (for the whole configuration's error).
+pub fn prepare_flags_since(
+    config: &str,
+    mode: ValidationMode,
+    known: &[ReuseToken],
+) -> PrepareSinceResponse {
+    let json: std::borrow::Cow<str> = if crate::yaml::is_json(config) {
+        config.into()
+    } else {
+        match crate::limits::check_config_size("Config", config.len())
+            .and_then(|()| crate::yaml::yaml_to_json(config))
+        {
+            Ok(json) => json.into(),
+            Err(_) => return prepare_whole(config, mode, known.len(), None),
+        }
+    };
+    let Some(split) = Split::of(&json, mode) else {
+        return prepare_whole(config, mode, known.len(), None);
+    };
+
+    let known_cost: HashMap<u64, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
+    let mut matched = std::collections::HashSet::new();
+    let mut reused_cost: u64 = 0;
+    let mut changed = Vec::new();
+    for (key, raw) in &split.flags {
+        let hash = split.flag_hash(key, raw);
+        match known_cost.get(&hash) {
+            Some(cost) => {
+                matched.insert(hash);
+                reused_cost = reused_cost.saturating_add(*cost);
+            }
+            None => changed.push((key.as_str(), *raw, hash)),
+        }
+    }
+    let budget = crate::limits::resolve_budget(json.len()) as u64;
+    if matched.is_empty() || reused_cost > budget {
+        return prepare_whole(config, mode, known.len(), Some(&split));
+    }
+
+    let reduced = split.reduced(changed.iter().map(|(k, raw, _)| (*k, *raw)));
+    let (prepare, recorded) =
+        crate::model::resolve_scope::scoped(Some((budget - reused_cost) as usize), || {
+            prepare_flags(&reduced, mode)
+        });
+    drop(reduced);
+    if !prepare.update.success || recorded.exhausted {
+        return prepare_whole(config, mode, known.len(), Some(&split));
+    }
+    let reuse = changed
+        .iter()
+        .filter(|(key, _, _)| !recorded.limited.contains(*key))
+        .map(|(key, _, hash)| {
+            let cost = recorded.costs.get(*key).copied().unwrap_or(0) as u64;
+            (key.to_string(), ReuseToken { hash: *hash, cost })
+        })
+        .collect();
+    let stale = known
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matched.contains(&t.hash))
+        .map(|(i, _)| i as u32)
+        .collect();
+    PrepareSinceResponse {
+        prepare,
+        incremental: true,
+        stale,
+        reuse,
+    }
+}
+
+/// [`prepare_flags_since`] preparing the whole configuration: every known
+/// token is stale, and every flag of `split` gets a token.
+fn prepare_whole(
+    config: &str,
+    mode: ValidationMode,
+    known: usize,
+    split: Option<&Split>,
+) -> PrepareSinceResponse {
+    let (prepare, recorded) =
+        crate::model::resolve_scope::scoped(None, || prepare_flags(config, mode));
+    if !prepare.update.success {
+        return PrepareSinceResponse {
+            prepare,
+            incremental: false,
+            stale: Vec::new(),
+            reuse: HashMap::new(),
+        };
+    }
+    let mut reuse = HashMap::new();
+    if let (Some(split), Some(hashes)) = (split, prepare.hashes.as_ref()) {
+        for (key, raw) in &split.flags {
+            if hashes.contains_key(key) && !recorded.limited.contains(key) {
+                let cost = recorded.costs.get(key).copied().unwrap_or(0) as u64;
+                let hash = split.flag_hash(key, raw);
+                reuse.insert(key.clone(), ReuseToken { hash, cost });
+            }
+        }
+    }
+    PrepareSinceResponse {
+        prepare,
+        incremental: false,
+        stale: (0..known as u32).collect(),
+        reuse,
+    }
+}
+
+/// A JSON configuration split into its top-level members and its flags,
+/// without parsing any value.
+struct Split<'a> {
+    /// Top-level members in order; `flags` is at `flags_at`.
+    members: Vec<(String, &'a RawValue)>,
+    flags_at: usize,
+    /// The flags, the last of a repeated key winning (as the parser).
+    flags: std::collections::BTreeMap<String, &'a RawValue>,
+    /// Hash of everything but the flags: the crate version, the validation
+    /// mode and the other top-level members.
+    base: u64,
+}
+
+/// The members of a JSON object, in order, values as source text.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> serde::Deserialize<'de> for Members<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Members<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members<'de>, A::Error> {
+                let mut members = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value: &'de RawValue = map.next_value()?;
+                    members.push((key, value));
+                }
+                Ok(Members(members))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+impl<'a> Split<'a> {
+    /// `None` for a configuration it does not split: over a limit, not an
+    /// object, a repeated top-level key, `flags` missing or not an object.
+    fn of(json: &'a str, mode: ValidationMode) -> Option<Self> {
+        crate::limits::check_config_size("Config", json.len()).ok()?;
+        crate::limits::check_json_depth(json).ok()?;
+        let Members(members) = serde_json::from_str(json).ok()?;
+        let mut seen = std::collections::HashSet::with_capacity(members.len());
+        if !members.iter().all(|(k, _)| seen.insert(k.as_str())) {
+            return None;
+        }
+        let flags_at = members.iter().position(|(k, _)| k == "flags")?;
+        let Members(flags) = serde_json::from_str(members[flags_at].1.get()).ok()?;
+        let mut base = fnv1a64_update(FNV_OFFSET, env!("CARGO_PKG_VERSION").as_bytes());
+        base = fnv1a64_update(base, &[0, mode as u8]);
+        for (i, (k, v)) in members.iter().enumerate() {
+            if i != flags_at {
+                base = hash_field(base, k.as_bytes());
+                base = hash_field(base, v.get().as_bytes());
+            }
+        }
+        Some(Split {
+            members,
+            flags_at,
+            flags: flags.into_iter().collect(),
+            base,
+        })
+    }
+
+    /// The reuse hash of a flag.
+    fn flag_hash(&self, key: &str, raw: &RawValue) -> u64 {
+        hash_field(hash_field(self.base, key.as_bytes()), raw.get().as_bytes())
+    }
+
+    /// The configuration with only `flags` as its flags.
+    fn reduced<'f>(&self, flags: impl Iterator<Item = (&'f str, &'f RawValue)>) -> String {
+        let mut flags = Some(flags);
+        let mut out = String::from("{");
+        for (i, (k, v)) in self.members.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_key(&mut out, k);
+            match flags.take_if(|_| i == self.flags_at) {
+                Some(flags) => {
+                    out.push('{');
+                    for (j, (key, raw)) in flags.enumerate() {
+                        if j > 0 {
+                            out.push(',');
+                        }
+                        push_key(&mut out, key);
+                        out.push_str(raw.get());
+                    }
+                    out.push('}');
+                }
+                None => out.push_str(v.get()),
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// `"key":` (JSON-escaped).
+fn push_key(out: &mut String, key: &str) {
+    out.push_str(&serde_json::to_string(key).unwrap_or_default());
+    out.push(':');
+}
+
+/// FNV-1a over a length-prefixed field, so fields cannot run together.
+fn hash_field(h: u64, bytes: &[u8]) -> u64 {
+    fnv1a64_update(
+        fnv1a64_update(h, &(bytes.len() as u64).to_le_bytes()),
+        bytes,
+    )
 }
 
 struct Cache {
@@ -426,4 +704,300 @@ pub fn forget(hashes: impl IntoIterator<Item = u64>) -> usize {
 /// Number of cached flags.
 pub fn cache_len() -> usize {
     CACHE.with(|c| c.borrow().flags.len())
+}
+
+#[cfg(test)]
+mod prepare_since_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// What a host holds after merging responses: per flag everything the
+    /// response says about it, and its reuse token.
+    #[derive(Debug, Default)]
+    struct Held {
+        flags: BTreeMap<String, Value>,
+        tokens: BTreeMap<String, ReuseToken>,
+        metadata: Value,
+    }
+
+    /// Everything a response says about one flag.
+    fn bundle(r: &PrepareResponse, key: &str) -> Value {
+        let mut keys = r
+            .update
+            .required_context_keys
+            .as_ref()
+            .and_then(|m| m.get(key).cloned());
+        if let Some(k) = keys.as_mut() {
+            k.sort();
+        }
+        json!({
+            "cache": r.cache_flags.as_ref().and_then(|m| m.get(key)).map(|f| (f.hash, &f.payload)),
+            "pre": r.update.pre_evaluated.as_ref().and_then(|m| m.get(key)).map(|p| serde_json::to_value(p).unwrap()),
+            "keys": keys,
+            "hash": r.hashes.as_ref().and_then(|m| m.get(key)),
+        })
+    }
+
+    fn metadata(r: &PrepareResponse) -> Value {
+        serde_json::to_value(&r.update.flag_set_metadata).unwrap()
+    }
+
+    /// The whole prepare of `config`, as a host would hold it.
+    fn whole(config: &str, mode: ValidationMode) -> Held {
+        let r = prepare_flags(config, mode);
+        assert!(r.update.success, "{:?}", r.update.error);
+        Held {
+            flags: r
+                .hashes
+                .as_ref()
+                .unwrap()
+                .keys()
+                .map(|k| (k.clone(), bundle(&r, k)))
+                .collect(),
+            tokens: BTreeMap::new(),
+            metadata: metadata(&r),
+        }
+    }
+
+    /// Syncs `held` to `config` with prepare_flags_since, as a host would;
+    /// returns whether the response was incremental and how many flags it
+    /// prepared.
+    fn sync(held: &mut Held, config: &str, mode: ValidationMode) -> (bool, usize) {
+        let order: Vec<String> = held.tokens.keys().cloned().collect();
+        let known: Vec<ReuseToken> = order.iter().map(|k| held.tokens[k]).collect();
+        let r = prepare_flags_since(config, mode, &known);
+        assert!(r.prepare.update.success, "{:?}", r.prepare.update.error);
+        if !r.incremental {
+            held.flags.clear();
+            held.tokens.clear();
+        }
+        for i in &r.stale {
+            let key = &order[*i as usize];
+            held.flags.remove(key);
+            held.tokens.remove(key);
+        }
+        let prepared: Vec<String> = r.prepare.hashes.as_ref().unwrap().keys().cloned().collect();
+        for key in &prepared {
+            held.flags.insert(key.clone(), bundle(&r.prepare, key));
+            match r.reuse.get(key) {
+                Some(t) => held.tokens.insert(key.clone(), *t),
+                None => held.tokens.remove(key),
+            };
+        }
+        held.metadata = metadata(&r.prepare);
+        (r.incremental, prepared.len())
+    }
+
+    /// Syncs `held` to `config` and checks it then holds what a whole
+    /// prepare gives.
+    fn check(held: &mut Held, config: &str, mode: ValidationMode) -> (bool, usize) {
+        let out = sync(held, config, mode);
+        let want = whole(config, mode);
+        assert_eq!(held.flags, want.flags, "flags after {config}");
+        assert_eq!(held.metadata, want.metadata);
+        out
+    }
+
+    fn flag(i: usize, variant: &str) -> String {
+        match i % 4 {
+            0 => format!(
+                r#""f{i}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}}}}"#
+            ),
+            1 => format!(
+                r#""f{i}":{{"state":"ENABLED","defaultVariant":"{variant}","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"$ref":"premium"}},"on",null]}},"metadata":{{"n":{i}}}}}"#
+            ),
+            2 => format!(
+                r#""f{i}":{{"state":"ENABLED","defaultVariant":"{variant}","variants":{{"on":"a","off":"b"}},"targeting":{{"fractional":[["on",50],["off",50]]}}}}"#
+            ),
+            _ => format!(
+                r#""f{i}":{{"state":"DISABLED","defaultVariant":"{variant}","variants":{{"on":1,"off":0}}}}"#
+            ),
+        }
+    }
+
+    fn config(n: usize, changed: &[usize], evaluator: &str, set: &str) -> String {
+        let flags: Vec<String> = (0..n)
+            .map(|i| flag(i, if changed.contains(&i) { "off" } else { "on" }))
+            .collect();
+        format!(
+            r#"{{"$evaluators":{{"premium":{{"==":[{{"var":"tier"}},"{evaluator}"]}}}},"flags":{{{}}},"metadata":{{"flagSetId":"{set}"}}}}"#,
+            flags.join(",")
+        )
+    }
+
+    #[test]
+    fn incremental_equals_whole() {
+        for mode in [ValidationMode::Strict, ValidationMode::Permissive] {
+            let mut held = Held::default();
+            // First call: whole, every flag gets a token.
+            assert_eq!(
+                check(&mut held, &config(20, &[], "p", "s"), mode),
+                (false, 20)
+            );
+            assert_eq!(held.tokens.len(), 20);
+            // Nothing changed: nothing prepared.
+            assert_eq!(
+                check(&mut held, &config(20, &[], "p", "s"), mode),
+                (true, 0)
+            );
+            // One flag changed, then three.
+            assert_eq!(
+                check(&mut held, &config(20, &[5], "p", "s"), mode),
+                (true, 1)
+            );
+            assert_eq!(
+                check(&mut held, &config(20, &[1, 2, 3], "p", "s"), mode),
+                (true, 4)
+            );
+            // Removed and added flags.
+            assert_eq!(
+                check(&mut held, &config(15, &[1, 2, 3], "p", "s"), mode),
+                (true, 0)
+            );
+            assert_eq!(held.flags.len(), 15);
+            assert_eq!(
+                check(&mut held, &config(18, &[1, 2, 3], "p", "s"), mode),
+                (true, 3)
+            );
+            // $evaluators or flag-set metadata changed: whole again.
+            assert_eq!(
+                check(&mut held, &config(18, &[], "q", "s"), mode),
+                (false, 18)
+            );
+            assert_eq!(
+                check(&mut held, &config(18, &[], "q", "t"), mode),
+                (false, 18)
+            );
+            // Every flag that reads its variant changed (f0, f4, ... do not).
+            assert_eq!(
+                check(
+                    &mut held,
+                    &config(18, &(0..18).collect::<Vec<_>>(), "q", "t"),
+                    mode
+                ),
+                (true, 13)
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_and_odd_configurations() {
+        let mode = ValidationMode::Strict;
+        let mut held = Held::default();
+        check(&mut held, &config(8, &[], "p", "s"), mode);
+        // The same flags as YAML (converted to compact JSON).
+        let value: Value = serde_json::from_str(&config(8, &[2], "p", "s")).unwrap();
+        let yaml = serde_yaml::to_string(&value).unwrap();
+        check(&mut held, &yaml, mode);
+        let (incremental, n) = check(
+            &mut held,
+            &serde_yaml::to_string(
+                &serde_json::from_str::<Value>(&config(8, &[2, 3], "p", "s")).unwrap(),
+            )
+            .unwrap(),
+            mode,
+        );
+        assert_eq!((incremental, n), (true, 1));
+        // A repeated flag key: the last wins, as in the parser.
+        let dup = config(8, &[], "p", "s").replacen(
+            r#""f1":{"#,
+            r#""f1":{"state":"ENABLED","defaultVariant":"x","variants":{"x":1}},"f1":{"#,
+            1,
+        );
+        check(&mut held, &dup, mode);
+        // A repeated top-level key is not split: whole.
+        let top = config(8, &[], "p", "s").replacen(
+            r#"{"$evaluators""#,
+            r#"{"metadata":{},"$evaluators""#,
+            1,
+        );
+        let r = prepare_flags_since(&top, mode, &[]);
+        assert!(!r.incremental);
+        assert_eq!(
+            r.prepare.update.success,
+            prepare_flags(&top, mode).update.success
+        );
+    }
+
+    #[test]
+    fn rejection_is_the_whole_configurations() {
+        let mode = ValidationMode::Strict;
+        let mut held = Held::default();
+        check(&mut held, &config(8, &[], "p", "s"), mode);
+        let known: Vec<ReuseToken> = held.tokens.values().copied().collect();
+        for bad in [
+            config(8, &[], "p", "s").replacen(
+                r#""f0":{"state":"ENABLED""#,
+                r#""f0":{"state":"BOGUS""#,
+                1,
+            ),
+            config(8, &[], "p", "s").replacen(
+                r#""f0":{"state":"ENABLED","defaultVariant":"on""#,
+                r#""f0":{"state":"ENABLED","defaultVariant":"nope""#,
+                1,
+            ),
+        ] {
+            let r = prepare_flags_since(&bad, mode, &known);
+            let want = prepare_flags(&bad, mode);
+            assert!(!r.prepare.update.success);
+            assert_eq!(r.prepare.update.error, want.update.error);
+            assert!(r.stale.is_empty());
+        }
+    }
+
+    /// Flags whose `$ref`s fan out over the configuration's budget: an
+    /// incremental prepare gives what the whole one does, whichever flags
+    /// change.
+    #[test]
+    fn ref_budget_is_the_whole_configurations() {
+        let refs = |m: usize| vec![r#"{"$ref":"e"}"#; m].join(",");
+        let items: Vec<String> = (0..60).map(|i| format!(r#""v{i}""#)).collect();
+        let build = |costs: &[usize]| {
+            let flags: Vec<String> = costs
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!(r#""b{i}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"or":[{}]}},"on","off"]}}}}"#, refs(*m)))
+                .collect();
+            format!(
+                r#"{{"$evaluators":{{"e":{{"in":[{{"var":"x"}},[{}]]}}}},"flags":{{{}}}}}"#,
+                items.join(","),
+                flags.join(",")
+            )
+        };
+        let mode = ValidationMode::Strict;
+        // Under the budget, then over it in different places: the path each
+        // sync takes (incremental, flags prepared). Flags a limit stopped
+        // have no token, so a configuration over the budget is prepared whole.
+        type Step = (&'static [usize], (bool, usize));
+        let sequences: &[&[Step]] = &[
+            &[
+                (&[2, 2, 2, 2], (false, 4)),
+                (&[2, 3, 2, 2], (true, 1)),
+                (&[2, 3, 40, 2], (true, 1)),
+                (&[2, 3, 40, 3], (true, 1)),
+                (&[2, 3, 2, 3], (true, 1)),
+            ],
+            &[
+                (&[60, 60, 60, 60], (false, 4)),
+                (&[60, 61, 60, 60], (false, 4)),
+                (&[1, 61, 60, 60], (false, 4)),
+                (&[1, 1, 1, 1], (true, 3)),
+                (&[1, 1, 1, 90], (true, 1)),
+            ],
+        ];
+        for seq in sequences {
+            let mut held = Held::default();
+            for (costs, path) in *seq {
+                assert_eq!(check(&mut held, &build(costs), mode), *path, "{costs:?}");
+            }
+        }
+        // The fan-out does run out of budget in the second sequence.
+        let r = prepare_flags(&build(&[60, 60, 60, 60]), mode);
+        assert!(r
+            .cache_flags
+            .unwrap()
+            .values()
+            .any(|f| f.payload.contains("resolveError")));
+    }
 }
