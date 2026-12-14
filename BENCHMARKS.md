@@ -1,5 +1,7 @@
 # Benchmarks
 
+Results: [PERFORMANCE.md](PERFORMANCE.md). This file: scenarios, method and how to run.
+
 There are two kinds of benchmarks:
 
 - **Unified cross-language suite** ([benchmarks/shared/SPEC.md](benchmarks/shared/SPEC.md)): the
@@ -12,14 +14,11 @@ There are two kinds of benchmarks:
 
 ## Results
 
-The latest cross-language results are posted on
-[issue #61](https://github.com/open-feature/flagd-evaluator/issues/61), with the hardware, run
-conditions and harness settings of each run: the quiet re-runs of main @ `09d3a26` (2026-12-08,
-Java 2026-12-09) on an Intel Core Ultra X9 388H laptop (16 cores, 62 GiB, Arch Linux). They
-predate the binary-only exports (#150), `BinaryPlan` (#151), the cache-hot Go pool (#152), the
-core-side `$flagd` injection (#153), the compile-cache default in Go, Java and .NET (#177), and the
-default pool maximums of Go (`GOMAXPROCS`, #179) and .NET (processor count, #180); a fresh
-measurement of the current main is pending.
+The results (per language, evaluator against the native JSON Logic implementation) are in
+[PERFORMANCE.md](PERFORMANCE.md), with the hardware, commit and run conditions of the run. The raw
+unified-suite runs are posted on
+[issue #61](https://github.com/open-feature/flagd-evaluator/issues/61). This file keeps the scenarios,
+the method and how to run the benchmarks.
 
 ## Evaluation Scenarios
 
