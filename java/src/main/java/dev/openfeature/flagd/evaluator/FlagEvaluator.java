@@ -492,6 +492,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
 
             @Override
+            public boolean current(WasmInstance inst) {
+                return inst.generation == current;
+            }
+
+            @Override
             public void retire(WasmInstance inst) {
                 inst.instance.close();
             }
@@ -719,7 +724,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * not grown past {@value #RECYCLE_FACTOR} times its generation's recycle reference plus
      * {@link #VALIDATION_ALLOWANCE_PAGES} (WASM memory never shrinks; retiring is the only way to
      * give it back). The reference is the generation's page count; in compile-cache mode, the
-     * larger of that and the pages {@code prepare_flags} needed for the generation.
+     * larger of that and the pages {@code prepare_flags} needed for the generation. Only the
+     * instance's owner calls it: it reads the trap flag and the memory size, which a call on
+     * another thread could change.
      */
     private boolean reusable(WasmInstance inst) {
         return !inst.trapped
