@@ -343,7 +343,7 @@ func TestFootprintReloads(t *testing.T) {
 		}},
 		{"distinct", func(i int) string { return footprintConfigDistinct(10000, 100*(i%2)) }},
 	}
-	fmt.Printf("| mode | config | load | reload 1 | reload 2 | reload 5 | rss_MiB | validator |\n|---|---|---:|---:|---:|---:|---:|---:|\n")
+	fmt.Printf("| mode | config | load | reload 1 | reload 2 | reload 5 | rss_MiB | loader |\n|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, cc := range []bool{false, true} {
 		for _, c := range configs {
 			e, err := NewFlagEvaluator(WithPermissiveValidation(), WithCompileCache(cc), WithPoolMin(1), WithPoolMax(4))
@@ -375,7 +375,7 @@ func TestFootprintReloads(t *testing.T) {
 			}
 			after := rssBytes()
 			closeAll()
-			fmt.Printf("| %s | %s | %d | %d | %d | %d | %s | %d |\n", mode, c.name, row[0], row[1], row[2], row[5], mib((after-before)/spawn), e.ValidatorPages())
+			fmt.Printf("| %s | %s | %d | %d | %d | %d | %s | %d |\n", mode, c.name, row[0], row[1], row[2], row[5], mib((after-before)/spawn), e.LoaderPages())
 			e.Close()
 		}
 	}

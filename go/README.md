@@ -168,11 +168,24 @@ mode applies the other checks: the size limit, the JSON depth limit, the parse, 
 the resolved depth. The rule depth limit (`MAX_RULE_DEPTH`) is part of the schema validation: rules
 deeper than it load and evaluate in `ValidationPermissive` and `ValidationOff`.
 
-| Mode | Load | Schema errors |
-|------|------|---------------|
-| `ValidationStrict` (default) | validates, then loads | `UpdateState` rejects the configuration (`Success: false`) |
-| `ValidationPermissive` | loads at once, without the schema | validated in the background afterwards; reported to the warning handler |
-| `ValidationOff` | loads at once, without the schema | never checked: for configurations validated upstream |
+The package embeds two WASM modules (#348): `flagd_evaluator.wasm` loads and evaluates and never
+validates; `flagd_validator.wasm` holds the flag schema (`validate_flags`, `validate_flags_since`).
+Which mode loads the validator module, and when:
+
+| Mode | Load | Schema errors | Validator module |
+|------|------|---------------|------------------|
+| `ValidationStrict` (default) | validates, then loads | `UpdateState` rejects the configuration (`Success: false`, `Error` the validator's `{"valid":false,"errors":[...]}`); `PrepareFlags` returns an error with it | compiled by `NewFlagEvaluator`, at the same time as the evaluator module; a compile failure fails `NewFlagEvaluator` |
+| `ValidationPermissive` | loads at once, without the schema | validated in the background afterwards; reported to the warning handler | compiled by the background goroutine on its first validation, off the update path |
+| `ValidationOff` | loads at once, without the schema | never checked: for configurations validated upstream | never compiled |
+
+On the shared compilation cache the validator module is compiled once per process and kept, like
+the evaluator module; a cold compilation releases its garbage to the OS (see [Memory](#memory)).
+Each validation runs in a throwaway validator instance spawned from the validator image (an
+instance that has validated an empty configuration, so the schema is compiled in it). In
+`ValidationStrict`, `UpdateState` and `PrepareFlagsFrom` pass the reuse tokens of the flags they
+already hold (`validate_flags_since`): those flags passed the same validation when they were
+loaded, so only the changed flags, and everything that is not a flag, are validated again.
+`PrepareFlagsFrom` reuses only values prepared in its own validation mode.
 
 In `ValidationPermissive`, each successful `UpdateState` queues its configuration for one background
 goroutine per evaluator, which validates it on a throwaway instance (`validate_flags`). The queue
@@ -187,13 +200,14 @@ per change.
 `Close` drops a pending validation and waits for one in flight, and for a running handler call, so
 no handler call happens after it returns; the handler must not call `Close`. A validation cannot be
 interrupted: `Close` can block for up to one validation, seconds for a very large configuration.
-Each in-flight validation holds a copy of the configuration and a throwaway instance spawned from
-the validator image, outside the pool's accounting (not counted against `WithPoolMax`); for a very
+Each in-flight validation holds a copy of the configuration and a throwaway validator instance,
+outside the pool's accounting (not counted against `WithPoolMax`); for a very
 large configuration that instance can take several times its size.
 
-The module's `validate_flags` export is required only in `ValidationPermissive`: a module without it
-still works in `ValidationStrict` and `ValidationOff`, and `NewFlagEvaluator` fails with an error
-naming the missing export in `ValidationPermissive`.
+The validator module must export `memory`, `alloc`, `dealloc`, `validate_flags` and
+`validate_flags_since` and import nothing; a missing export fails where the module is first
+compiled, with an error naming `flagd_validator.wasm`. The evaluator module exports neither
+`validate_flags` nor `set_validation_mode`.
 
 ```go
 e, err := evaluator.NewFlagEvaluator(
@@ -207,8 +221,8 @@ e, err := evaluator.NewFlagEvaluator(
 ```
 
 A flag the schema would reject still evaluates in `ValidationPermissive` and `ValidationOff`: for
-example an unknown `state` is treated as enabled. `PrepareFlags` loads in the evaluator's mode too,
-without a background validation.
+example an unknown `state` is treated as enabled. `PrepareFlags` validates in the evaluator's mode too
+(`ValidationStrict` only), without a background validation.
 
 #### Startup
 
@@ -392,13 +406,13 @@ whole configuration.
 ## How it works
 
 - **Instance pool.** The module is compiled once per compilation cache, by default once per process
-  (see [Startup](#startup)). The first instance is set up (context buffer, validation mode); every
+  (see [Startup](#startup)). The first instance is set up (context buffer); every
   other instance is *spawned*: instantiated, its memory grown to the snapshot's size, and the
   snapshot copied in, with no parsing or validation. The snapshot of a generation is the linear
   memory of an idle instance after a successful `UpdateState` (stateful mode) or after setup
-  (compile-cache mode). A whole load runs in an instance spawned from the validator image (an
-  instance after setup that has loaded an empty configuration: the flag schema is compiled in it,
-  no configuration is), so a generation's snapshot holds its own load only. In stateful mode an
+  (compile-cache mode). A whole load runs in an instance spawned from the loader image (an
+  instance after setup that has loaded an empty configuration), so a generation's snapshot holds
+  its own load only. Validation runs before, in the validator module (see [Validation](#validation)). In stateful mode an
   update after the first loads only the flags that changed (`load_flags_since`, #330), in an
   instance spawned from the current generation's image, which holds the others; it falls back
   to a whole load when most flags or a top-level member (`$evaluators`, flag-set metadata)
@@ -407,7 +421,7 @@ whole configuration.
   image (scaled up for flags added; checked before the image is copied). WASM memory never
   shrinks, so a generation's image is so at most a whole load's of 4/3 of its flags. Whether
   the module would load incrementally is asked first in a throwaway instance spawned from the
-  validator image (`load_flags_since_possible`), so an update that loads whole copies no
+  loader image (`load_flags_since_possible`), so an update that loads whole copies no
   image. After incremental updates have retired a quarter of the live heap, one runs
   `runtime.GC()` (see [Memory](#memory); not with `WithoutMemoryRelease`).
   `ChangedFlags` is
@@ -470,8 +484,8 @@ whole configuration.
   20,000 flags). Memory stays proportional to the flags actually evaluated, and update time
   does not grow with the pool size. Any change to `$evaluators`, the flag-set metadata or another
   top-level member (even whitespace) prepares every flag again.
-- **Stateful (`WithCompileCache(false)`).** `UpdateState` loads and validates the configuration
-  in one instance, spawned for it, while the pool keeps serving. On success the loading
+- **Stateful (`WithCompileCache(false)`).** `UpdateState` loads the configuration (validated
+  first, see [Validation](#validation)) in one instance, spawned for it, while the pool keeps serving. On success the loading
   instance's memory becomes the new generation's snapshot and the pool serves only the new
   generation from then on: instances of the old one are retired when idle or when they are
   returned, so no instance ever mixes generations. Update time does not grow with the pool size.

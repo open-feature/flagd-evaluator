@@ -887,26 +887,6 @@ func TestFlagSetMetadataAbsent(t *testing.T) {
 	}
 }
 
-// set_validation_mode returns a status: 0 for a valid mode, 1 for an invalid
-// one, which setValidationMode reports as an error.
-func TestSetValidationModeStatus(t *testing.T) {
-	e := newTestEvaluator(t)
-	inst, err := e.instantiate()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer inst.module.Close(e.ctx)
-	fn := inst.module.ExportedFunction("set_validation_mode")
-	for _, mode := range []uint64{0, 1, 2} {
-		if err := setValidationMode(e.ctx, fn, mode); err != nil {
-			t.Errorf("mode %d: %v", mode, err)
-		}
-	}
-	if err := setValidationMode(e.ctx, fn, 3); err == nil {
-		t.Error("mode 3: no error, want an invalid mode error")
-	}
-}
-
 // Close is idempotent; afterwards every evaluation, also of flags answered on
 // the host, is an ERROR/GENERAL result and every update a rejected one, in
 // both modes (wrapper API contract, Lifecycle).
