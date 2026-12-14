@@ -175,7 +175,8 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `load_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `load_flags` with reuse tokens: loads only the changed flags (see [Incremental load](#incremental-load)) |
 | `load_flags_since_possible` | `(config_ptr, config_len, known_ptr, known_len) -> i32` | Whether `load_flags_since` with these tokens would load rather than refuse at once (see [Incremental load](#incremental-load)) |
 | `take_load_tokens` | `() -> u64` | The reuse token records of the last successful `load_flags_since` (24 bytes per flag), packed ptr/len for the host to free; 0 when none |
-| `set_validation_mode` | `(mode) -> u32` | Strict (0, default) or permissive (1) validation; returns status 0, or 1 for an invalid mode |
+| `set_validation_mode` | `(mode) -> u32` | Strict (0, default), permissive (1) or off (2); only strict validates during a load (see [Validation](#validation)); returns status 0, or 1 for an invalid mode |
+| `validate_flags` | `(config_ptr, config_len) -> u64` | Validate a configuration (JSON or YAML) against the schema without loading it: `{"valid", "errors": [{"path", "message"}]}`, packed ptr/len for the host to free; a load limit is one error with an empty path. Leaves the instance's state alone |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
@@ -970,8 +971,27 @@ never folds a literal call into an owned copy, which would lose the marker's add
 
 `boon` validates configurations against the [flagd schemas](https://github.com/open-feature/flagd-schemas):
 
-- **Strict** (default): reject an invalid configuration
-- **Permissive**: accept it with warnings
+| Mode | During the load | Invalid configuration |
+|---|---|---|
+| **Strict** (0, default) | schema validation | rejected |
+| **Permissive** (1) | none | loaded at once; the host validates it afterwards and reports the errors as warnings |
+| **Off** (2) | none | loaded; for configurations validated upstream |
+
+Schema validation dominates the load of large rules (#336: 3.5 s of a 3.5 s native load of a
+13.5 MiB configuration), so only Strict pays it on the load path (#341). Permissive and Off load
+alike: every other check stays (the size limit, `MAX_JSON_DEPTH`, the parse, the `$ref` budget,
+`MAX_RESOLVED_DEPTH`), so a configuration still cannot exhaust memory or the stack, and a flag the
+schema would reject but that parses surfaces at evaluation (pinned in
+`tests/validation_mode_tests.rs`: an unknown `state` evaluates as enabled, an unknown operator is a
+`PARSE_ERROR`).
+
+A Permissive host validates after the swap, off the load path: each successful update puts its
+configuration into one latest-wins slot; at most one worker per evaluator (Go, Java, .NET and
+Python: one goroutine, thread or task; JS: one deferred `setTimeout`) calls `validate_flags` with
+the bytes as given, in a throwaway instance spawned from the validator image (Python native:
+`validation::validate_config`), and reports the errors through the wrapper's warnings handler only
+if that update is still the latest and the evaluator is open. A newer update supersedes a pending
+or in-flight validation; close/dispose drops it. The host never parses the configuration.
 
 Strict mode validates against the schema's `flagdConfig` definition, not its root
 (`providerConfig`), so `flags` may be an object keyed by flag key or an array of flags that each

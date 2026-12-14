@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Validation modes (#341, all languages)
+
+- New validation mode **Off** (2) in the core and every wrapper: the load skips schema validation; every other check (size, JSON depth, parse, `$ref` budget, resolved depth) stays. For configurations validated upstream.
+- **Permissive** no longer validates during the load: the new generation serves at once, and the wrapper validates in the background (at most one worker per evaluator, latest update wins, close drops it) and reports the errors through a new warnings handler. Breaking: Permissive's warnings arrive asynchronously, through the handler, never from `UpdateState`. (They used to go to stderr only, which WASM hosts never saw.) Native Rust users of `ValidationMode::Permissive` get no warnings from the load; call `validate_config` themselves.
+- New WASM export `validate_flags` and Rust `validate_config`: validate without loading.
+- Options: Go `WithValidationMode` and `WithValidationWarningHandler`; Java `ValidationMode.OFF` and `Builder.validationWarningHandler`; .NET `ValidationMode` enum, `FlagEvaluatorOptions.ValidationMode` and `ValidationWarningHandler`; JS `validationMode` and `onValidationWarnings`; Python `validation_mode` and `on_validation_warnings`. The boolean options (`WithPermissiveValidation`, `PermissiveValidation`, `permissiveValidation`, `permissive=`) stay as aliases of Permissive.
+
 ### Core (breaking)
 
 - `$ref` resolution is bounded by depth and size, so a configuration within every other limit can no longer trap the WASM stack or exhaust memory (#297). A rule that resolves deeper than `MAX_RESOLVED_DEPTH` (256 levels), or whose `$ref`s copy more than 1 MiB out of `$evaluators` (fan-out: an evaluator referring to the next one twice), fails only its flag; all flags together may copy at most 16× the configuration's size (at most 100 MB). Such a flag is a `PARSE_ERROR` at evaluation, with the limit as the message, in both validation and both evaluation modes. Before, a deep chain overflowed the stack in `update_state` / `prepare_flags`, failing the whole load, and fan-out ran out of memory.
