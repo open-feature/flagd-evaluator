@@ -193,6 +193,9 @@ type Option func(*evaluatorConfig)
 
 type evaluatorConfig struct {
 	permissiveValidation bool
+	validationMode       ValidationMode // WithValidationMode, when validationModeSet
+	validationModeSet    bool
+	warningHandler       func(ValidationWarnings)
 	poolMin              int
 	poolMax              int
 	idleTimeout          time.Duration
@@ -205,8 +208,9 @@ type evaluatorConfig struct {
 	noMemoryRelease      bool
 }
 
-// WithPermissiveValidation configures the evaluator to accept invalid flag
-// configurations with warnings instead of rejecting them.
+// WithPermissiveValidation selects ValidationPermissive: invalid flag
+// configurations load, and their schema errors are reported as warnings
+// afterwards (see WithValidationMode, which takes precedence).
 func WithPermissiveValidation() Option {
 	return func(c *evaluatorConfig) {
 		c.permissiveValidation = true

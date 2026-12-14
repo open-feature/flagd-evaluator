@@ -897,13 +897,13 @@ func TestSetValidationModeStatus(t *testing.T) {
 	}
 	defer inst.module.Close(e.ctx)
 	fn := inst.module.ExportedFunction("set_validation_mode")
-	for _, mode := range []uint64{0, 1} {
+	for _, mode := range []uint64{0, 1, 2} {
 		if err := setValidationMode(e.ctx, fn, mode); err != nil {
 			t.Errorf("mode %d: %v", mode, err)
 		}
 	}
-	if err := setValidationMode(e.ctx, fn, 2); err == nil {
-		t.Error("mode 2: no error, want an invalid mode error")
+	if err := setValidationMode(e.ctx, fn, 3); err == nil {
+		t.Error("mode 3: no error, want an invalid mode error")
 	}
 }
 

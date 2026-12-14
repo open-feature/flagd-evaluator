@@ -99,6 +99,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
+		validateFn:       mod.ExportedFunction("validate_flags"),
 		// The compile cache: UpdateState in compile-cache mode, and prepared
 		// flags (PrepareFlags) in both modes.
 		prepareFn:        mod.ExportedFunction("prepare_flags_since"),
@@ -114,7 +115,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		forgotEpoch: e.forgets.epoch.Load(),
 	}
 	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn, inst.takeTokensFn, inst.possibleFn,
-		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn,
+		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn, inst.validateFn,
 		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn,
 		inst.evalCachedBatchFn, inst.evalIndexBatchFn}
 	for _, fn := range required {
@@ -149,11 +150,8 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 	}
 	inst.contextBufPtr, inst.contextBufSize = uint32(results[0]), contextBufSize
 
-	mode := uint64(0) // strict
-	if e.permissiveValidation {
-		mode = 1
-	}
-	if err := setValidationMode(e.ctx, inst.setValidationFn, mode); err != nil {
+	// The export takes the mode's value: 0 strict, 1 permissive, 2 off.
+	if err := setValidationMode(e.ctx, inst.setValidationFn, uint64(e.validationMode)); err != nil {
 		inst.module.Close(e.ctx)
 		return nil, err
 	}
