@@ -106,7 +106,8 @@ class FlagEvaluator:
             on_validation_warnings: Permissive only: called from a background
                 thread with the schema errors (`path`, `message`) of the latest
                 successful update, if it is invalid and still the latest when
-                validated. Defaults to a warning on the "flagd_evaluator"
+                validated; an update identical to the previous one is not
+                validated again. Defaults to a warning on the "flagd_evaluator"
                 logger; a handler that raises is logged.
 
         Raises:
@@ -225,7 +226,8 @@ class FlagEvaluator:
         Release the configuration and the caches. Afterwards every evaluation,
         update_state() and get_flag_set_metadata() raise RuntimeError.
         Closing again is a no-op. A pending background validation is dropped,
-        one in flight is waited for; no warnings are reported after close.
+        one in flight is waited for (by every close() call); no warnings are
+        reported after close.
         """
         ...
 

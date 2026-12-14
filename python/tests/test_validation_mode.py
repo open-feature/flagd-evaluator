@@ -2,11 +2,18 @@
 once and reports schema errors from a background validation, Off does not
 validate against the schema. Runs against both evaluators."""
 
+import gc
 import json
 import logging
+import os
 import threading
+import time
+import warnings
+import weakref
+from pathlib import Path
 
 import pytest
+from conftest import native_class, wasm_class
 
 BROKEN = {"state": "BROKEN", "variants": {"a": True}, "defaultVariant": "a"}
 VALID = {"state": "ENABLED", "variants": {"a": True}, "defaultVariant": "a"}
@@ -177,3 +184,170 @@ def test_unknown_mode_and_bad_handler_raise(make_evaluator):
         make_evaluator(validation_mode="lenient")
     with pytest.raises(TypeError):
         make_evaluator(validation_mode="permissive", on_validation_warnings=42)
+
+
+def test_identical_update_is_not_validated_again(make_evaluator):
+    handler = Recorder()
+    evaluator = make_evaluator(validation_mode="permissive", on_validation_warnings=handler)
+    invalid_a = config(BROKEN)
+    for _ in range(2):
+        assert evaluator.update_state(invalid_a)["success"]
+        evaluator._wait_validation()
+    assert len(handler.calls) == 1
+    # A change in between: the same configuration is reported again.
+    assert evaluator.update_state(config(VALID))["success"]
+    evaluator._wait_validation()
+    assert evaluator.update_state(invalid_a)["success"]
+    evaluator._wait_validation()
+    assert len(handler.calls) == 2
+
+
+def test_second_close_also_waits_for_the_worker(make_evaluator):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def handler(errors):
+        calls.append(errors)
+        started.set()
+        release.wait(10)
+
+    evaluator = make_evaluator(validation_mode="permissive", on_validation_warnings=handler)
+    assert evaluator.update_state(config(BROKEN))["success"]
+    assert started.wait(10)
+    closers = [threading.Thread(target=evaluator.close) for _ in range(2)]
+    for closer in closers:
+        closer.start()
+    time.sleep(0.2)
+    # Both wait while the handler runs.
+    assert all(closer.is_alive() for closer in closers)
+    release.set()
+    for closer in closers:
+        closer.join(10)
+        assert not closer.is_alive()
+    assert len(calls) == 1
+
+
+def validator_threads() -> int:
+    """The native worker threads of this process (Linux: thread names)."""
+    count = 0
+    for task in Path("/proc/self/task").iterdir():
+        try:
+            if (task / "comm").read_text().strip() == "flagd-validator":
+                count += 1
+        except OSError:
+            pass
+    return count
+
+
+@pytest.fixture(params=[native_class, wasm_class], ids=["native", "wasm"])
+def evaluator_class(request):
+    return request.param()
+
+
+def test_handler_referring_to_its_evaluator_does_not_leak(evaluator_class):
+    # The native worker is a Rust thread: counted by name where /proc has it.
+    native_threads = evaluator_class.__name__ == "FlagEvaluator" and Path("/proc/self/task").is_dir()
+
+    class Owner:
+        def __init__(self):
+            self.calls = []
+            self.evaluator = evaluator_class(validation_mode="permissive", on_validation_warnings=self.on_warnings)
+
+        def on_warnings(self, errors):
+            self.calls.append(errors)
+
+    before = validator_threads() if native_threads else 0
+    owner = Owner()
+    assert owner.evaluator.update_state(config(BROKEN))["success"]
+    owner.evaluator._wait_validation()
+    assert len(owner.calls) == 1
+    background = getattr(owner.evaluator, "_background", None)
+    thread = background._thread if background is not None else None
+    ref = weakref.ref(owner)
+    # Never closed: the cycle owner -> evaluator -> handler -> owner is collected.
+    del owner, background
+    gc.collect()
+    assert ref() is None
+    if thread is not None:
+        thread.join(5)
+        assert not thread.is_alive()
+    elif native_threads:
+        deadline = time.monotonic() + 5
+        while validator_threads() > before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert validator_threads() <= before
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX only")
+def test_forked_child_validates(make_evaluator):
+    calls = []
+    evaluator = make_evaluator(validation_mode="permissive", on_validation_warnings=calls.append)
+    # The worker runs in the parent before the fork.
+    assert evaluator.update_state(config(VALID))["success"]
+    evaluator._wait_validation()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork of a multi-threaded process
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            assert evaluator.update_state(json.dumps({"flags": {"child": BROKEN}}))["success"]
+            evaluator._wait_validation()
+            code = 0 if len(calls) == 1 else 2
+            evaluator.close()
+        except BaseException:
+            code = 3
+        finally:
+            os._exit(code)
+    deadline = time.monotonic() + 30
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            pytest.fail("the forked child hung")
+        time.sleep(0.01)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert calls == []
+
+
+class _Tracked(bytearray):
+    """A configuration (or snapshot) whose release a weak reference shows."""
+
+
+def test_wasm_idle_worker_holds_no_configuration():
+    cls = wasm_class()
+    handler = Recorder()
+    evaluator = cls(validation_mode="permissive", on_validation_warnings=handler)
+    try:
+        # The first update starts the worker and makes the validator snapshot.
+        assert evaluator.update_state(config(VALID))["success"]
+        evaluator._wait_validation()
+        config_bytes = _Tracked(config(BROKEN).encode())
+        snapshot = _Tracked(evaluator._validator)
+        refs = [weakref.ref(config_bytes), weakref.ref(snapshot)]
+        evaluator._background.submit(config_bytes, snapshot)
+        del config_bytes, snapshot
+        evaluator._wait_validation()
+        assert len(handler.calls) == 1
+        gc.collect()
+        assert evaluator._background._thread.is_alive()
+        assert all(ref() is None for ref in refs)
+    finally:
+        evaluator.close()
+
+
+def test_wasm_validate_flags_is_required_in_permissive_only():
+    wasm_class()
+    from flagd_evaluator_wasm import _check_exports
+
+    class Lacking:
+        validate_flags = None
+
+    for mode in (0, 2):  # strict, off
+        _check_exports(Lacking(), mode)
+    with pytest.raises(RuntimeError, match="validate_flags"):
+        _check_exports(Lacking(), 1)

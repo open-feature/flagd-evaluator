@@ -5,8 +5,10 @@ on the host side, serialize only needed keys as JSON, call into the shared
 flagd-evaluator WASM binary.
 """
 
+import hashlib
 import json
 import logging
+import os
 import struct
 import time
 import threading
@@ -344,7 +346,6 @@ class _Instance:
             self.dealloc = exports["dealloc"]
             self.load_flags = exports["load_flags"]
             self.set_validation_mode = exports["set_validation_mode"]
-            self.validate_flags = exports["validate_flags"]
             # Binary evaluation result (see ARCHITECTURE.md)
             self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
             self.evaluate_by_index_batch_bin = exports["evaluate_by_index_batch_bin"]
@@ -354,6 +355,11 @@ class _Instance:
                 f"WASM module {_WASM_PATH} lacks the export {e}: "
                 "use the flagd_evaluator.wasm of this package version"
             ) from None
+        # Needed by Permissive mode only (see _check_exports).
+        try:
+            self.validate_flags = exports["validate_flags"]
+        except KeyError:
+            self.validate_flags = None
         # The batch ids buffer, allocated on first use and grown on demand.
         self.batch_ptr = 0
         self.batch_cap = 0
@@ -467,12 +473,34 @@ _PERMISSIVE = 1
 _logger = logging.getLogger("flagd_evaluator")
 
 
+def _check_exports(inst: "_Instance", mode: int) -> None:
+    """Refuse a module that lacks an export the mode needs: ``validate_flags``
+    is required in Permissive mode only."""
+    if mode == _PERMISSIVE and inst.validate_flags is None:
+        raise RuntimeError(
+            f"WASM module {_WASM_PATH} lacks the export 'validate_flags', which "
+            'validation_mode="permissive" needs: use the flagd_evaluator.wasm of '
+            "this package version"
+        )
+
+
 def _log_warnings(errors: list) -> None:
     """The default ``on_validation_warnings`` handler: one logged warning."""
     _logger.warning(
         "flag configuration is invalid (loaded in permissive mode): %s",
         "; ".join(f"{e.get('path')}: {e.get('message')}" for e in errors),
     )
+
+
+class _HandlerHolder:
+    """The ``on_validation_warnings`` handler, owned by the evaluator. The
+    validation thread reaches it through a weak reference only, so a handler
+    that refers to its evaluator does not keep the evaluator alive."""
+
+    __slots__ = ("handler", "__weakref__")
+
+    def __init__(self, handler):
+        self.handler = handler
 
 
 class _BackgroundValidator:
@@ -482,26 +510,42 @@ class _BackgroundValidator:
     pending slot. The thread validates in its own instance, spawned from the
     validator snapshot (wasmtime stores are not shared across threads), and
     reports errors only if the update is still the latest and the evaluator
-    is open. It holds no reference to the evaluator.
+    is open. It holds no reference to the evaluator, reaches the handler
+    weakly, and holds no configuration while idle.
     """
 
-    def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module, handler):
+    def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module, holder: _HandlerHolder):
         self._engine = engine
         self._module = module
-        self._handler = handler or _log_warnings
+        self._holder = weakref.ref(holder)
+        self._init_state()
+        self._stop = False
+        _forkable.add(self)
+
+    def _init_state(self) -> None:
         self._cond = threading.Condition()
         self._pending = None  # (seq, config bytes, validator snapshot)
         self._latest = 0  # the seq of the latest successful update
+        self._last_hash = None  # the hash of the latest submitted configuration
         self._busy = False
-        self._stop = False
         self._thread = None
+
+    def _after_fork_in_child(self) -> None:
+        """The parent's thread does not exist in a forked child, and the lock
+        may have been held at the fork: start afresh (never join it). A
+        stopped validator stays stopped."""
+        self._init_state()
 
     def submit(self, config_bytes: bytes, snapshot: bytes) -> None:
         """Queue a successful update's configuration, replacing a pending one;
-        a validation in flight becomes stale."""
+        a validation in flight becomes stale. An update identical to the
+        latest one is skipped: a pending or running validation of the same
+        bytes still reports."""
+        digest = hashlib.sha256(config_bytes).digest()
         with self._cond:
-            if self._stop:
+            if self._stop or digest == self._last_hash:
                 return
+            self._last_hash = digest
             self._latest += 1
             self._pending = (self._latest, config_bytes, snapshot)
             self._cond.notify_all()
@@ -517,8 +561,8 @@ class _BackgroundValidator:
             self._cond.notify_all()
 
     def stop(self) -> None:
-        """Stop the thread and wait for it; from the thread itself (a handler
-        that closes the evaluator) only signal."""
+        """Stop the thread and wait for it, also on a second call; from the
+        thread itself (a handler that closes the evaluator) only signal."""
         self.signal_stop()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -537,14 +581,16 @@ class _BackgroundValidator:
                     self._cond.wait()
                 if self._stop:
                     return
-                seq, config_bytes, snapshot = self._pending
+                job = self._pending
                 self._pending = None
                 self._busy = True
             try:
-                self._validate(seq, config_bytes, snapshot)
+                self._validate(*job)
             except Exception:  # noqa: BLE001 - the thread must survive
                 _logger.exception("background validation failed")
             finally:
+                # Hold no configuration (or snapshot) while idle.
+                job = None
                 with self._cond:
                     self._busy = False
                     self._cond.notify_all()
@@ -552,18 +598,36 @@ class _BackgroundValidator:
     def _validate(self, seq: int, config_bytes: bytes, snapshot: bytes) -> None:
         inst = _Instance(self._engine, self._module)
         inst.restore(snapshot)
+        del snapshot
         result = inst.validate(config_bytes)
-        del inst
+        del inst, config_bytes
         if result.get("valid"):
             return
         with self._cond:
             if self._stop or seq != self._latest:
                 return
+        holder = self._holder()
+        if holder is None:  # the evaluator is gone
+            self.signal_stop()
+            return
         errors = [{"path": e.get("path"), "message": e.get("message")} for e in result.get("errors") or []]
         try:
-            self._handler(errors)
+            holder.handler(errors)
         except Exception:  # noqa: BLE001 - a handler never kills the thread
             _logger.exception("on_validation_warnings handler failed")
+
+
+# The background validators of this process, reset in a forked child.
+_forkable: "weakref.WeakSet[_BackgroundValidator]" = weakref.WeakSet()
+
+
+def _reset_after_fork() -> None:
+    for validator in list(_forkable):
+        validator._after_fork_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 class WasmFlagEvaluator:
@@ -645,6 +709,7 @@ class WasmFlagEvaluator:
         # Pre-allocate the context buffer before the first snapshot: it has the
         # same address in every instance spawned from it.
         self._context_buf_ptr = inst.alloc(inst.store, _MAX_CONTEXT_SIZE)
+        _check_exports(inst, self._mode)
         _set_validation_mode(inst, self._mode)
 
         # The setup is done: the first generation, without a configuration.
@@ -673,10 +738,13 @@ class WasmFlagEvaluator:
         self._closed = False
 
         # Permissive: the background validation; its thread exits on close()
-        # or when the evaluator is collected.
+        # or when the evaluator is collected. The evaluator holds the handler;
+        # the thread reaches it weakly (a handler may refer to the evaluator).
         self._background = None
+        self._handler_holder = None
         if self._mode == _PERMISSIVE:
-            self._background = _BackgroundValidator(self._engine, self._module, on_validation_warnings)
+            self._handler_holder = _HandlerHolder(on_validation_warnings or _log_warnings)
+            self._background = _BackgroundValidator(self._engine, self._module, self._handler_holder)
             weakref.finalize(self, self._background.signal_stop)
 
     # ------------------------------------------------------------------
@@ -1023,14 +1091,14 @@ class WasmFlagEvaluator:
         Waits for a running update and evaluation. Afterwards, evaluations and
         ``update_state`` raise ``RuntimeError``. Closing again is a no-op. A
         pending background validation is dropped and one in flight is waited
-        for; no warnings are reported after close.
+        for (by every close() call); no warnings are reported after close.
         """
+        # Idempotent: a second close() also waits for the thread below.
         with self._update_lock, self._lock:
-            if self._closed:
-                return
             if self._background is not None:
                 self._background.signal_stop()
             self._closed = True
+            self._handler_holder = None
             self._inst = None
             self._snapshot = None
             self._pre_evaluated = {}
