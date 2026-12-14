@@ -1282,3 +1282,29 @@ def test_a_failed_validator_warm_up_is_a_failed_update(monkeypatch):
         assert ev.update_state(_EXACT_A)["success"] is True
     finally:
         ev.close()
+
+
+def test_context_walk_writes_the_plan_walks_bytes():
+    """A context smaller than a large plan is walked instead of the plan
+    (#343) and sends the same bytes: the plan's order, without $flagd."""
+    plan = flagd_evaluator_wasm._ContextPlan(
+        [f"k{i}" for i in range(64)] + ["$flagd", "$flagd.flagKey", "$flagdUser"]
+    )
+    assert plan.index is not None and "$flagd" not in plan and "$flagdUser" in plan
+    assert flagd_evaluator_wasm._ContextPlan([f"k{i}" for i in range(8)]).index is None
+    reference = flagd_evaluator_wasm._ContextPlan([])
+    reference.keys, reference.index = plan.keys, None  # the plan walk
+
+    class Mapping(dict):
+        pass
+
+    serialize = WasmFlagEvaluator._serialize_context
+    for ctx in [
+        {},
+        {"k0": "v", "targetingKey": "u"},
+        {"k1": 1, "k50": "x", "k7": True, "k63": None, 3: "int key", "$flagd": {}},
+        {"$flagdUser": "me", "$flagd.flagKey": "no"},
+        Mapping({"k2": 2}),
+        {f"k{i}": i for i in range(100)},
+    ]:
+        assert serialize(ctx, plan) == serialize(ctx, reference), ctx

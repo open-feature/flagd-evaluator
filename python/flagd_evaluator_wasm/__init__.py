@@ -302,6 +302,51 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
+# The most keys a plan walks without an index: a smaller context costs as
+# much to walk.
+_SMALL_PLAN = 8
+
+
+class _ContextPlan:
+    """A flag's required context keys, in the order they are sent, without
+    the evaluator's own ``$flagd`` (a user key like ``$flagdUser`` is sent).
+    Plans of more than ``_SMALL_PLAN`` keys also map each key to its position,
+    so a context with fewer keys than the plan is walked instead (#343)."""
+
+    __slots__ = ("keys", "index")
+
+    def __init__(self, required_keys):
+        self.keys = tuple(
+            key
+            for key in set(required_keys)
+            if key != "$flagd" and not key.startswith("$flagd.")
+        )
+        self.index = (
+            {key: i for i, key in enumerate(self.keys)}
+            if len(self.keys) > _SMALL_PLAN
+            else None
+        )
+
+    def __contains__(self, key):
+        return key in self.keys
+
+    def __iter__(self):
+        return iter(self.keys)
+
+    def __len__(self):
+        return len(self.keys)
+
+    def __eq__(self, other):
+        if not isinstance(other, _ContextPlan):
+            return NotImplemented
+        return set(self.keys) == set(other.keys)
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"_ContextPlan({sorted(self.keys)!r})"
+
+
 class _BatchAllocError(wasmtime.WasmtimeError):
     """The module could not allocate the batch ids buffer (handled like a trap)."""
 
@@ -809,11 +854,18 @@ class WasmFlagEvaluator:
         rule (see :func:`_check_context_value`).
         """
         if required_keys is not None:
-            sent = {
-                key: context[key]
-                for key in required_keys
-                if key != "$flagd" and not key.startswith("$flagd.") and key in context
-            }
+            keys = required_keys.keys
+            index = required_keys.index
+            if index is not None and type(context) is dict and len(context) < len(keys):
+                # Walk the smaller side (#343): a rule may read thousands of
+                # keys of a context that has two. The plan positions of the
+                # context's keys, sorted, build the same dict as the plan
+                # walk. Only for a plain dict, whose iteration and lookup
+                # agree on its keys.
+                found = sorted(index[key] for key in context if key in index)
+                sent = {keys[i]: context[keys[i]] for i in found}
+            else:
+                sent = {key: context[key] for key in keys if key in context}
         else:
             sent = {}
             for key, value in context.items():
@@ -890,7 +942,7 @@ class WasmFlagEvaluator:
                     if "preEvaluated" in flag:
                         pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
                     if "requiredContextKeys" in flag:
-                        required_context_keys[key] = set(flag["requiredContextKeys"])
+                        required_context_keys[key] = _ContextPlan(flag["requiredContextKeys"])
                 old = self._hashes
                 # Sorted by code point: the byte order of the UTF-8 keys, as
                 # every wrapper sorts them.
