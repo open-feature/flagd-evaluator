@@ -401,19 +401,20 @@
       }
     },
     "unaryOp": {
-      "anyOf": [
-        {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 1,
-          "items": {
-            "$ref": "#/definitions/args"
-          }
-        },
-        {
+      "$comment": "if/then/else, not anyOf: a one-item array is the shorthand and its item is checked as args; anything else is args. an anyOf took the whole array as a literal args when its item failed, so {\"!\":[{\"bogus\":1}]} was accepted (#316).",
+      "if": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1
+      },
+      "then": {
+        "items": {
           "$ref": "#/definitions/args"
         }
-      ]
+      },
+      "else": {
+        "$ref": "#/definitions/args"
+      }
     },
     "unaryRule": {
       "title": "Unary Operation",

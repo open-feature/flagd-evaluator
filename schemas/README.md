@@ -39,6 +39,15 @@ merges. After it merges, re-vendor `targeting.json` from `main` and drop the loc
   exponential time and memory to validate. Keep this change when re-vendoring until upstream
   adopts it; `validation::tests::nested_branching_rules_validate_in_polynomial_time` fails without
   it.
+- `unaryOp` (the operand of `!` and `!!`) chooses between its two forms with `if`/`then`/`else`
+  instead of `anyOf` (flagd-evaluator #316): a one-item array is the shorthand and its item is
+  checked as `args`; anything else is `args`. With the `anyOf`, a one-item array whose item was
+  invalid fell through to the second branch, which took the whole array as a literal, so strict
+  mode accepted `{"!":[{"bogus":1}]}`. This changes the verdict: those rules are now rejected, as
+  `{"!":{"bogus":1}}` always was (`{"!":[{}]}` too). Literal arrays elsewhere (`primitive`'s
+  `array` type, e.g. `{"cat":[[{"bogus":1}]]}`) are still not looked into: descending costs stack
+  per array level, which `MAX_RULE_DEPTH` does not count. Keep this change when re-vendoring until
+  upstream adopts it; `validation::tests::dispatch_keeps_the_results` covers it.
 
 ## Updating
 

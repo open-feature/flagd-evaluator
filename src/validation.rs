@@ -281,6 +281,18 @@ fn reported_errors(e: &boon::ValidationError) -> Vec<ValidationError> {
 /// let result = validate_flags_config(config);
 /// assert!(result.is_ok());
 /// ```
+///
+/// # Stack
+///
+/// The validator (boon) recurses on the calling thread. A native release
+/// build costs about 35 KiB of stack per nested rule operation, so a rule at
+/// [`MAX_RULE_DEPTH`] needs up to ~700 KiB (measured: 704 KiB passes, 640 KiB
+/// overflows) on top of what the caller already uses. A stack overflow aborts
+/// the process; it cannot be caught. Call this on a thread with at least
+/// 1 MiB of stack: Python's main thread (8 MiB) and Rust's spawned threads
+/// (2 MiB) have it, a 512 KiB thread or musl's 128 KiB default thread stack
+/// do not. Unoptimized builds use several times more (#313). The WASM build
+/// is not affected: its shadow stack is sized for this limit.
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     // Valid configurations are checked flag by flag; anything else is
     // validated as one document below, which also reports the errors.
@@ -827,7 +839,20 @@ mod tests {
             ),
             (r#"{"resolve":["on","why",[["details","d"]]]}"#, true),
             (r#"{"resolve":["on",null,[["version","1"]]]}"#, false),
-            (r#"{"!":[{}]}"#, true),
+            // #316: a rule inside an array is checked, so the shorthand
+            // {"!":[x]} judges x like {"!":x} does (it used to be taken as
+            // a literal array whenever x failed).
+            (r#"{"!":[{}]}"#, false),
+            (r#"{"!":[{"bogus":1}]}"#, false),
+            (r#"{"!!":[{"bogus":1}]}"#, false),
+            (r#"{"if":[{"var":"x"},{"!":[{"bogus":1}]},"off"]}"#, false),
+            (r#"{"!":[{"var":"x"}]}"#, true),
+            (r#"{"!":[[1,"a",[null]]]}"#, true),
+            // A literal array is still not looked into (descending costs
+            // stack per array level, and arrays do not count at
+            // MAX_RULE_DEPTH): only the unary shorthand is checked.
+            (r#"{"!":[true,{"bogus":1}]}"#, true),
+            (r#"{"cat":[[{"bogus":1}]]}"#, true),
             (r#"{"!":{}}"#, false),
             (r#"{"if":[]}"#, false),
             (r#"{"if":[{"resolve":["on"]}]}"#, true),
@@ -1461,7 +1486,7 @@ mod tests {
             compile_schemas(&show("schemas/flags.json"), &show("schemas/targeting.json")).unwrap();
         big_stack(move || {
             let mut configs = RandomConfigs(seed.max(1), false);
-            let (mut valid, mut differences) = (0, Vec::new());
+            let (mut valid, mut tightened, mut differences) = (0, 0, Vec::new());
             for _ in 0..n {
                 let config = configs.config();
                 let doc: Value = serde_json::from_str(&config).unwrap();
@@ -1471,17 +1496,59 @@ mod tests {
                     .map_err(|e| reported_errors(&e));
                 let got = validate_flags_config(&config).map_err(|r| r.errors);
                 valid += usize::from(want.is_ok());
+                // #316 tightened the verdict on purpose: the pinned schemas
+                // accept some invalid rules inside arrays. Only that direction
+                // (pinned valid, now invalid) is allowed to differ, and a
+                // document both reject may list more errors now (the rules in
+                // its arrays). Re-pin to a ref that has #316 to drop this.
+                if want.is_ok() && got.is_err() {
+                    tightened += 1;
+                    continue;
+                }
+                if want.is_err() && got.is_err() {
+                    continue;
+                }
                 if got != want && differences.len() < 10 {
                     differences.push(format!("{config}\n  pinned: {want:?}\n  now:    {got:?}"));
                 }
             }
             assert!(differences.is_empty(), "{}", differences.join("\n"));
-            eprintln!("{valid} of {n} configurations valid under {git_ref}");
+            eprintln!(
+                "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316)"
+            );
             assert!(
                 valid * 100 >= n * 10,
                 "only {valid} of {n} configurations valid (want 10%): the generator needs more valid ones"
             );
         });
+    }
+
+    /// The native stack a rule at MAX_RULE_DEPTH needs, as documented on
+    /// `validate_flags_config` (#313): validation fits a 1 MiB thread. Frames
+    /// are several times larger unoptimized and a stack overflow aborts the
+    /// test process, so it only runs in release: `cargo test --release --lib
+    /// validates_within_one_mib_of_stack`.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "needs optimized frames; run with --release"
+    )]
+    fn validates_within_one_mib_of_stack() {
+        for rule in [
+            not_chain(crate::limits::MAX_RULE_DEPTH),
+            format!(
+                r#"{{"if":[{{"var":"x"}},{},"off"]}}"#,
+                not_chain(crate::limits::MAX_RULE_DEPTH - 1)
+            ),
+        ] {
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&rule));
+            std::thread::Builder::new()
+                .stack_size(1 << 20)
+                .spawn(move || assert!(validate_flags_config(&config).is_ok()))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
     }
 
     #[test]

@@ -151,6 +151,15 @@ hide a change, which assumes trusted configuration sources. An evaluation that t
 instance is replaced from the snapshot, as is an instance whose memory grows past twice the
 snapshot.
 
+## Stack size
+
+Validating a flag configuration (`update_state`) recurses on the calling thread: about 35 KiB of
+native stack per nested rule operation, up to ~700 KiB for a rule at the maximum depth (20
+operations). Call it on a thread with at least 1 MiB of stack. The main thread (8 MiB) and
+`threading` threads (8 MiB on Linux and macOS, 1 MiB on Windows) are fine; a thread started with a
+smaller `threading.stack_size()`, or musl's 128 KiB default thread stack, can overflow, and a stack
+overflow aborts the interpreter (#313).
+
 ## Development
 
 ```bash
