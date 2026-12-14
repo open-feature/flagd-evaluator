@@ -160,7 +160,7 @@ every instance holds the whole configuration.
   image (`validate_flags`) and calls the `validationWarningHandler` with `ValidationWarnings`
   (`errors()`: `ValidationError` with `path()`, a JSON pointer such as `/flags/my-flag/state`, and
   `message()`) only if the configuration is invalid and no later update has succeeded since. A
-  handler that throws is logged. An update whose configuration is byte-for-byte the same as the
+  handler that throws is logged (a fatal `VirtualMachineError` other than `StackOverflowError`, such as `OutOfMemoryError`, ends the worker; the next update starts a new one). An update whose configuration is byte-for-byte the same as the
   latest queued one (SHA-256) is neither validated nor reported again; a pending or running
   validation of it still reports. `close()` drops the pending validation and joins the thread: no
   handler call after `close()` returns.

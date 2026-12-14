@@ -1218,8 +1218,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         try {
             warningHandler.accept(new ValidationWarnings(errors));
+        } catch (StackOverflowError e) {
+            // The handler's own stack overflowed; this frame is fine again.
+            LOGGER.log(System.Logger.Level.WARNING, "The validation warning handler failed", e);
         } catch (VirtualMachineError e) {
-            throw e; // the finally of runValidations frees the slot; the next update starts a worker
+            // Fatal (OutOfMemoryError, InternalError): ends the worker. The finally of
+            // runValidations frees the slot; the next update starts a new worker.
+            throw e;
         } catch (Throwable e) {
             LOGGER.log(System.Logger.Level.WARNING, "The validation warning handler failed", e);
         }
