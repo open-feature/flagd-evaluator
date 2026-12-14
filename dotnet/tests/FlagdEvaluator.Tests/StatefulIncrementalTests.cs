@@ -63,6 +63,27 @@ public class StatefulIncrementalTests
     }
 
     /// <summary>
+    /// A pool housekeeping failure after the update is published (a spawn for a retired instance)
+    /// does not fail the update: it is recorded, and the pool refills the slot on demand.
+    /// </summary>
+    [Fact]
+    public void HousekeepingFailureAfterPublishIsRecorded()
+    {
+        using var e = New(2, 2);
+        var f = new IncFlags(50);
+        Update(e, f.Config());
+        e.PoolSpawnFault = () => throw new InvalidOperationException("injected");
+        f.Ver[12]++;
+        Update(e, f.Config()).ChangedFlags.Should().Equal("flag-12");
+        e.PublishStats.Errors.Should().Be(1);
+        e.PublishStats.LastError.Should().Be("injected");
+        e.IncrementalStats.Loads.Should().Be(1);
+        e.PoolSpawnFault = null;
+        Canonical(e.EvaluateFlag("flag-12", Contexts[0]).Value).Should().Be("2");
+        Canonical(e.EvaluateFlag("flag-1", Contexts[1])).Should().NotContain("ERROR");
+    }
+
+    /// <summary>
     /// An evaluator updated incrementally reports the changed flags a whole load reports and answers
     /// every flag as a fresh evaluator loaded with the same configuration; a rejected update keeps
     /// the generation serving.

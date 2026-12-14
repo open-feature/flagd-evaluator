@@ -1109,9 +1109,12 @@ class WasmFlagEvaluator:
                 return None
             merged = self._merge_load(result, records)
             snapshot = inst.snapshot()
-        except _TRAPS + (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
-            # Not a refusal: a failure the whole load recovers from, but which
-            # would otherwise only show as slower updates.
+        except MemoryError:
+            raise
+        except Exception as e:  # noqa: BLE001 - every failure falls back to the whole load
+            # Not a refusal: a failure the whole load recovers from (a trap, a
+            # response that does not decode or merge, whatever its exception),
+            # but which would otherwise only show as slower updates.
             self._incremental_errors += 1
             self._last_incremental_error = f"{type(e).__name__}: {e}"
             return None
