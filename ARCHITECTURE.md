@@ -137,10 +137,11 @@ cost. The two sorted flag lists are then merged.
     instance. A host that doesn't know `reload` reads a rejection.
   - `load_flags_since_possible(config, known) -> i32` answers, in any instance, whether the
     load would load (1) or refuse at once (0: nothing reused, most of the configuration
-    changed). The hosts ask it in a throwaway instance spawned from the validator image
-    before they copy the current generation, so an update that loads whole copies nothing for
-    nothing. (Not in the whole load's own instance: the question's garbage would raise its
-    image, by 41 pages for 20,000 flags shrinking to 2,000.)
+    changed). The hosts ask it before they copy the current generation, so an update that
+    loads whole copies nothing for nothing: Go in a throwaway instance spawned from the
+    validator image, JS (single-threaded) in the serving instance, which the update replaces.
+    Not in the whole load's own instance: the question's garbage would raise its image, by 41
+    pages for 20,000 flags shrinking to 2,000.
   - WASM memory never shrinks, so a copy keeps the size of the generation it was made from.
     The hosts (Go stateful mode, JS) bound it, before they copy the memory: below 3/4 of the
     last whole load's flag count the update loads the whole configuration, and otherwise the

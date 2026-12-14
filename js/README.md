@@ -160,9 +160,9 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
   and swaps it in (with a new snapshot and host-side cache) only on success:
   - after the first load, only the flags that changed are loaded (#330), in an instance spawned
     from the current snapshot, which holds the others; the host keeps a 24-byte reuse token per
-    flag for it, and asks first (`load_flags_since_possible`, in a throwaway instance spawned from the
-    validator snapshot) whether the module would load them, so an update that loads whole
-    copies no snapshot;
+    flag for it, and asks first (`load_flags_since_possible`, in the serving instance, which the update
+    replaces) whether the module would load them, so an update that loads whole copies no
+    snapshot;
   - the first load, and any update where that is not possible (most flags or a top-level member
     changed, a rejection, the flag count fell below 3/4 of the last whole load's, or that
     instance's memory is over the last whole load's snapshot, scaled up for flags added), loads

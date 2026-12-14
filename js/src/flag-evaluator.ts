@@ -235,12 +235,14 @@ export class FlagEvaluator {
       validator = this.validatorSnapshot();
       wasm = spawn(this.module, validator);
       // Only the changed flags, in an instance spawned from the current
-      // snapshot (#330), when the module would load them: asked first in
-      // another small instance (not `wasm`: the question's garbage would raise
-      // the whole load's snapshot, for a set that shrinks a lot), so an update
-      // that loads whole (most flags or a top-level member changed) copies no
-      // snapshot for nothing.
-      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(spawn(this.module, validator), configBytes, this.tokens)) {
+      // snapshot (#330), when the module would load them, so an update that
+      // loads whole (most flags or a top-level member changed) copies no
+      // snapshot for nothing. Asked in the serving instance (no evaluation
+      // runs meanwhile): a successful update replaces it anyway, so the
+      // question leaves no instance for V8 to free (a throwaway instance per
+      // update raised the sync peak by up to a fifth at 20,000 flags), and
+      // not in `wasm`, whose memory would keep the question's garbage.
+      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(this.wasm, configBytes, this.tokens)) {
         const incremental = this.updateIncremental(configBytes);
         if (incremental) return incremental;
       }
