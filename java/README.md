@@ -84,7 +84,7 @@ answered on the host).
 
 | Situation | Signal |
 |---|---|
-| Rejected configuration (invalid JSON/YAML, schema, limits, over 100 MB, a trap) | `updateState` returns `success: false` with `error`; the previous state keeps serving. `setFlags` throws `FlagStoreException`, as the flagd-api requires |
+| Rejected configuration (invalid JSON/YAML, schema in `STRICT`, limits, over 100 MB, a trap) | `updateState` returns `success: false` with `error`; the previous state keeps serving. `setFlags` throws `FlagStoreException`, as the flagd-api requires |
 | No configuration loaded, unknown or empty key | `ERROR` / `FLAG_NOT_FOUND` (the evaluator has no readiness state) |
 | Context over 1 MB (after filtering) or not serializable | `ERROR` / `INVALID_CONTEXT` |
 | A trap during an evaluation | `ERROR` / `GENERAL`; the instance is retired and the pool refills |
@@ -108,7 +108,8 @@ Through the flagd-api `Evaluator` interface, use `setFlags`,
 
 ```java
 FlagEvaluator evaluator = FlagEvaluator.builder()
-    .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE) // default STRICT
+    .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE) // default STRICT; also OFF
+    .validationWarningHandler(w -> log.warn("{}", w.errors())) // PERMISSIVE only; default: System.Logger WARNING
     .poolMin(2)                                              // instances created up front and kept; default 2
     .poolMax(8)                                              // most instances under contention; default: CPU count, at least poolMin
     .idleTimeout(Duration.ofSeconds(60))                     // instances beyond poolMin retire after this; default 60 s
@@ -143,11 +144,28 @@ Starting at full size costs that memory all the time: every instance stays resid
 instance holds only the flags it has evaluated, so the extra memory is small; in stateful mode
 every instance holds the whole configuration.
 
-- **Strict** validation rejects configurations that fail the flagd schema; **permissive** accepts
-  them (as flagd's in-process providers do).
-- **Compile cache** (the default): `updateState` validates and parses the configuration once, on
-  one instance, and the host keeps each targeting flag's definition (a content hash and a
-  self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
+- **Validation mode** (`validationMode`):
+
+  | Mode | `updateState` | Schema errors |
+  |---|---|---|
+  | `STRICT` (default) | validates during the load | reject the configuration (`success: false`) |
+  | `PERMISSIVE` | loads at once, validates afterwards on a background thread | go to the warning handler; the configuration keeps serving |
+  | `OFF` | loads without schema validation, for configurations validated upstream | not looked for |
+
+  Every other check (size, JSON depth, parse, `$ref` budget, resolved depth) applies in every
+  mode. An unknown `state` loaded in `PERMISSIVE` or `OFF` is treated as enabled.
+- **Background validation** (`PERMISSIVE`): every successful `updateState` queues its
+  configuration in one latest-wins slot. One daemon thread per evaluator (started on demand,
+  exiting when nothing is pending) validates it on a throwaway instance spawned from the validator
+  image (`validate_flags`) and calls the `validationWarningHandler` with `ValidationWarnings`
+  (`errors()`: `ValidationError` with `path()`, a JSON pointer such as `/flags/my-flag/state`, and
+  `message()`) only if the configuration is invalid and no later update has succeeded since. A
+  handler that throws is logged. `close()` drops the pending validation and joins the thread: no
+  handler call after `close()` returns. Breaking: `PERMISSIVE` no longer validates in
+  `updateState`; the warnings arrive later, through the handler.
+- **Compile cache** (the default): `updateState` parses (in `STRICT` also validates) the
+  configuration once, on one instance, and the host keeps each targeting flag's definition (a
+  content hash and a self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
   incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
   instances keep their compiled flags across updates, forgetting only those of flags that changed
@@ -244,9 +262,9 @@ only by a successful one.
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
-- **Updates** load and validate the configuration on one new instance, spawned from the validator
-  image (an instance after setup that has loaded an empty configuration: the flag schema is
-  compiled in it, no configuration is). The changed flags are computed on the host from each
+- **Updates** load (and in `STRICT` validate) the configuration on one new instance, spawned from
+  the validator image (an instance after setup that has loaded an empty configuration, and in
+  `PERMISSIVE` validated it: the flag schema is compiled in it, no configuration is). The changed flags are computed on the host from each
   flag's 64-bit definition hash: the flags added, removed or changed since the configuration that
   was serving (every flag on the first load), sorted by Unicode code point (UTF-8 byte order, the
   same in every wrapper). The hash is not collision-resistant; a collision would hide a change,

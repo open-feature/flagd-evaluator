@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Thread-safe flag evaluator using a pool of flagd-evaluator WASM instances.
@@ -91,6 +92,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final EvaluationContext EMPTY_CONTEXT = new ImmutableContext();
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final byte[] EMPTY_CONFIG = "{\"flags\":{}}".getBytes(StandardCharsets.UTF_8);
+    private static final System.Logger LOGGER = System.getLogger(FlagEvaluator.class.getName());
 
     // Pre-allocated buffer sizes for WASM memory
     private static final int MAX_CONTEXT_SIZE = 1024 * 1024;        // 1MB
@@ -536,6 +539,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // Serializes updateState calls
     private final ReentrantLock updateLock = new ReentrantLock();
 
+    // Permissive mode: the background validation (see scheduleValidation)
+    private final ValidationMode validationMode;
+    private final Consumer<ValidationWarnings> warningHandler;
+    // Guards pendingValidation and validationWorker
+    private final Object validationLock = new Object();
+    // The latest successful update not yet validated (latest wins)
+    private PendingValidation pendingValidation;
+    // The one worker thread, while it runs; it exits when nothing is pending
+    private Thread validationWorker;
+    // Counts successful updates (written under the update lock): a validation reports only
+    // while its update is still the latest
+    private volatile long updateSeq;
+
     // Compile-cache mode (see Builder#compileCache)
     private final boolean compileCache;
     private final int compileCacheLimit;
@@ -558,13 +574,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * @param validationMode the validation mode to use
      */
     public FlagEvaluator(ValidationMode validationMode) {
-        this(validationMode, DEFAULT_POOL_MIN, Math.max(defaultPoolMax(), DEFAULT_POOL_MIN), DEFAULT_IDLE_TIMEOUT,
-                DEFAULT_COMPILE_CACHE, 0, 0L, false);
+        this(validationMode, null, DEFAULT_POOL_MIN, Math.max(defaultPoolMax(), DEFAULT_POOL_MIN),
+                DEFAULT_IDLE_TIMEOUT, DEFAULT_COMPILE_CACHE, 0, 0L, false);
     }
 
-    private FlagEvaluator(ValidationMode validationMode, int poolMin, int poolMax, Duration idleTimeout,
-                          boolean compileCache, int compileCacheLimit, long compileCacheBytes,
-                          boolean bytecode) {
+    private FlagEvaluator(ValidationMode validationMode, Consumer<ValidationWarnings> warningHandler, int poolMin,
+                          int poolMax, Duration idleTimeout, boolean compileCache, int compileCacheLimit,
+                          long compileCacheBytes, boolean bytecode) {
+        if (validationMode == null) {
+            throw new IllegalArgumentException("validationMode must not be null");
+        }
         if (compileCacheLimit < 0) {
             throw new IllegalArgumentException("Compile cache limit must be >= 0, got " + compileCacheLimit);
         }
@@ -574,6 +593,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         if (idleTimeout == null || idleTimeout.isNegative()) {
             throw new IllegalArgumentException("idleTimeout must be >= 0, got " + idleTimeout);
         }
+        this.validationMode = validationMode;
+        this.warningHandler = warningHandler != null ? warningHandler : FlagEvaluator::logWarnings;
         this.compileCache = compileCache;
         this.compileCacheLimit = compileCacheLimit;
         this.compileCacheBytes = compileCacheBytes;
@@ -665,6 +686,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     public static final class Builder {
         private ValidationMode validationMode = ValidationMode.STRICT;
+        private Consumer<ValidationWarnings> validationWarningHandler;
         private int poolMin = DEFAULT_POOL_MIN;
         private Integer poolMax;
         private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
@@ -687,6 +709,25 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 throw new IllegalArgumentException("validationMode must not be null");
             }
             this.validationMode = validationMode;
+            return this;
+        }
+
+        /**
+         * Sets the handler of the schema errors that the background validation of
+         * {@link ValidationMode#PERMISSIVE} finds (default: logged at {@code WARNING} to the
+         * {@link System.Logger} named after {@link FlagEvaluator}). It is called on the evaluator's
+         * validation thread, only when a configuration that was loaded is invalid and no later
+         * update has succeeded since, and never after {@link FlagEvaluator#close()} returned. An
+         * exception it throws is logged. Unused in the other modes.
+         *
+         * @param handler the handler
+         * @return this builder
+         */
+        public Builder validationWarningHandler(Consumer<ValidationWarnings> handler) {
+            if (handler == null) {
+                throw new IllegalArgumentException("validationWarningHandler must not be null");
+            }
+            this.validationWarningHandler = handler;
             return this;
         }
 
@@ -790,8 +831,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          */
         public FlagEvaluator build() {
             int max = poolMax != null ? poolMax : Math.max(defaultPoolMax(), poolMin);
-            return new FlagEvaluator(validationMode, poolMin, max, idleTimeout, compileCache, compileCacheLimit,
-                    compileCacheBytes, bytecode);
+            return new FlagEvaluator(validationMode, validationWarningHandler, poolMin, max, idleTimeout,
+                    compileCache, compileCacheLimit, compileCacheBytes, bytecode);
         }
     }
 
@@ -892,8 +933,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * format detection and any necessary conversion internally. Both JSON and YAML
      * flag configurations are accepted.
      *
-     * <p>The configuration is loaded and validated on one new instance, spawned from the
-     * validator memory (set up, with the flag schema compiled, and no configuration), so the new
+     * <p>The configuration is loaded on one new instance, spawned from the validator memory (set
+     * up, with the flag schema compiled, and no configuration), so the new
      * generation's memory holds this load and nothing of earlier ones (#309). The changed flags
      * are computed on the host: added, removed, or a different definition hash than in the
      * current generation. On failure the instance is retired and the current generation keeps
@@ -902,6 +943,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * retired when they are returned. Compile-cache mode: only the flags that changed are
      * prepared, the instances keep the compiled flags that did not change, and an update that
      * changes nothing keeps the current generation.
+     *
+     * <p>Validation: {@link ValidationMode#STRICT} validates the configuration against the flag
+     * schema during the load and rejects it on a schema error. {@link ValidationMode#PERMISSIVE}
+     * loads it without the schema and validates it afterwards on the evaluator's validation
+     * thread; schema errors go to the {@link Builder#validationWarningHandler(Consumer) warning
+     * handler}. {@link ValidationMode#OFF} does not validate against the schema. Every other check
+     * applies in every mode.
      *
      * @param config the flag configuration as either a JSON or YAML string
      * @return the update result: {@code success} with the changed flag keys, or {@code success:false}
@@ -917,7 +965,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         ensureOpen();
         updateLock.lock();
         try {
-            return applyUpdate(config);
+            byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
+            UpdateStateResult result = applyUpdate(configBytes);
+            updateSeq++;
+            if (validationMode == ValidationMode.PERMISSIVE) {
+                scheduleValidation(updateSeq, configBytes);
+            }
+            return result;
         } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
             if (e instanceof IllegalStateException && closed) {
                 throw (IllegalStateException) e;
@@ -935,9 +989,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
-    private UpdateStateResult applyUpdate(String config) throws EvaluatorException {
+    private UpdateStateResult applyUpdate(byte[] configBytes) throws EvaluatorException {
         {
-            byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
             }
@@ -1014,9 +1067,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * The memory every update's loader is spawned from: a set-up instance that has loaded an
-     * empty configuration, so the flag schema is compiled in it and no loader compiles it again.
-     * Made on the first update (under the update lock) from the current generation, which is then
-     * the setup memory.
+     * empty configuration, so the flag schema is compiled in it and no loader compiles it again
+     * (in permissive mode, which loads without the schema, a {@code validate_flags} call compiles
+     * it for the background validations instead). Made on the first update (under the update
+     * lock) from the current generation, which is then the setup memory.
      */
     private Generation validator() throws EvaluatorException {
         if (validator == null) {
@@ -1027,7 +1081,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 throw new EvaluatorException("Failed to create a WASM instance", e);
             }
             try {
-                loadInstance(inst, "{\"flags\":{}}".getBytes(StandardCharsets.UTF_8));
+                loadInstance(inst, EMPTY_CONFIG);
+                if (validationMode == ValidationMode.PERMISSIVE) {
+                    // Permissive loads without the schema: compile it for the background
+                    // validations, which spawn from this memory.
+                    validateOn(inst.instance, EMPTY_CONFIG);
+                }
                 validator = snapshot(inst.memory, inst.contextBufferPtr, inst.contextBufferSize, -1,
                         CacheSnapshot.EMPTY);
             } finally {
@@ -1035,6 +1094,171 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
         }
         return validator;
+    }
+
+    /** A successful update awaiting its background validation. */
+    private static final class PendingValidation {
+        final long seq;
+        final byte[] config;
+        /** The validator memory the validation instance is spawned from. */
+        final Generation image;
+
+        PendingValidation(long seq, byte[] config, Generation image) {
+            this.seq = seq;
+            this.config = config;
+            this.image = image;
+        }
+    }
+
+    /**
+     * Permissive mode: queues the background validation of the update {@code seq}, replacing one
+     * that has not started, and starts the worker unless it runs. Under the update lock, after
+     * {@link #validator()} made the validator memory.
+     */
+    private void scheduleValidation(long seq, byte[] configBytes) {
+        synchronized (validationLock) {
+            if (closed) {
+                return;
+            }
+            pendingValidation = new PendingValidation(seq, configBytes, validator);
+            if (validationWorker == null) {
+                Thread worker = new Thread(this::runValidations, "flagd-evaluator-validation");
+                worker.setDaemon(true);
+                validationWorker = worker;
+                worker.start();
+            }
+        }
+    }
+
+    /**
+     * The worker: validates the pending update until none is left, then exits. Each validation
+     * runs on a throwaway instance spawned from the validator memory; its errors are reported
+     * only while its update is still the latest successful one and the evaluator is open.
+     */
+    private void runValidations() {
+        try {
+            while (validateNext()) {
+                // until nothing is pending
+            }
+        } finally {
+            synchronized (validationLock) {
+                if (validationWorker == Thread.currentThread()) {
+                    validationWorker = null; // an Error ended the thread
+                    validationLock.notifyAll();
+                }
+            }
+        }
+    }
+
+    /** Takes the pending validation and runs it; false when none is pending or the evaluator closed. */
+    private boolean validateNext() {
+        PendingValidation next;
+        synchronized (validationLock) {
+            next = pendingValidation;
+            pendingValidation = null;
+            if (next == null || closed) {
+                // In the same critical section as the empty check: a validation scheduled after
+                // it starts a new worker.
+                validationWorker = null;
+                validationLock.notifyAll();
+                return false;
+            }
+        }
+        List<ValidationError> errors;
+        try {
+            errors = validate(next);
+        } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
+            LOGGER.log(System.Logger.Level.WARNING, "Background validation of the flag configuration failed", e);
+            return true;
+        }
+        if (errors.isEmpty() || next.seq != updateSeq || closed) {
+            return true;
+        }
+        try {
+            warningHandler.accept(new ValidationWarnings(errors));
+        } catch (RuntimeException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "The validation warning handler failed", e);
+        }
+        return true;
+    }
+
+    /** Validates one update on an instance spawned from its validator memory; the schema errors. */
+    private List<ValidationError> validate(PendingValidation pending) throws EvaluatorException {
+        WasmInstance inst = spawn(pending.image);
+        try {
+            return validateOn(inst.instance, pending.config);
+        } finally {
+            inst.instance.close();
+        }
+    }
+
+    /**
+     * Calls {@code validate_flags} on an instance: the schema errors of the configuration, empty
+     * when it is valid. Touches no flag state.
+     */
+    private static List<ValidationError> validateOn(Instance instance, byte[] configBytes)
+            throws EvaluatorException {
+        ExportFunction alloc = instance.export("alloc");
+        ExportFunction dealloc = instance.export("dealloc");
+        Memory memory = instance.memory();
+        long configPtr = alloc.apply(configBytes.length)[0];
+        try {
+            memory.write((int) configPtr, configBytes);
+            long packed = instance.export("validate_flags").apply(configPtr, configBytes.length)[0];
+            byte[] resultBytes = memory.readBytes(ptr(packed), len(packed));
+            dealloc.apply(ptr(packed), len(packed));
+            JsonNode result = OBJECT_MAPPER.readTree(resultBytes);
+            if (result.path("valid").asBoolean(false)) {
+                return Collections.emptyList();
+            }
+            List<ValidationError> errors = new ArrayList<>();
+            for (JsonNode error : result.path("errors")) {
+                errors.add(new ValidationError(error.path("path").asText(""), error.path("message").asText("")));
+            }
+            if (errors.isEmpty()) {
+                errors.add(new ValidationError("", "validate_flags reported the configuration invalid"));
+            }
+            return errors;
+        } catch (Exception e) {
+            throw new EvaluatorException("Failed to validate the flag configuration", e);
+        } finally {
+            dealloc.apply(configPtr, configBytes.length);
+        }
+    }
+
+    /** The default warning handler: one {@code WARNING} record with every error. */
+    private static void logWarnings(ValidationWarnings warnings) {
+        LOGGER.log(System.Logger.Level.WARNING, "The flag configuration does not match the flagd schema (loaded in"
+                + " permissive mode): " + warnings.errors());
+    }
+
+    /**
+     * Runs {@code action} while the worker cannot take the pending validation, so updates made in
+     * it replace one another in the slot (tests).
+     */
+    void withValidationHeld(Runnable action) {
+        synchronized (validationLock) {
+            action.run();
+        }
+    }
+
+    /**
+     * Waits until no background validation is pending or running (tests).
+     *
+     * @return false if it did not get idle within {@code timeout}
+     */
+    boolean awaitValidation(Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (validationLock) {
+            while (validationWorker != null || pendingValidation != null) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    return false;
+                }
+                validationLock.wait(Math.max(1, left / 1_000_000));
+            }
+            return true;
+        }
     }
 
     /** Stateful update on the loader instance; returns the new generation. */
@@ -2615,6 +2839,26 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     public void close() {
         closed = true;
         pool.close();
+        // Drop the pending validation and wait for the one in flight: no handler call after close
+        // returns, and no worker outlives the evaluator.
+        Thread worker;
+        synchronized (validationLock) {
+            pendingValidation = null;
+            worker = validationWorker;
+        }
+        if (worker != null && worker != Thread.currentThread()) {
+            boolean interrupted = false;
+            while (worker.isAlive()) {
+                try {
+                    worker.join();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
         updateLock.lock();
         try {
             validator = null; // a closed evaluator that is still referenced holds no validator memory
@@ -2895,13 +3139,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     public enum ValidationMode {
         /**
-         * Reject invalid flag configurations (strict mode)
+         * Validate flag configurations during the load and reject invalid ones (strict mode, the
+         * default)
          */
         STRICT(0),
         /**
-         * Accept invalid flag configurations with warnings (permissive mode)
+         * Load flag configurations without schema validation and validate them in the background
+         * (permissive mode): the update succeeds at once, schema errors go to the
+         * {@link Builder#validationWarningHandler(Consumer) warning handler}
          */
-        PERMISSIVE(1);
+        PERMISSIVE(1),
+        /**
+         * Do not validate flag configurations against the schema, for configurations validated
+         * upstream (off mode)
+         */
+        OFF(2);
 
         private final int value;
 
