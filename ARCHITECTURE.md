@@ -144,11 +144,12 @@ cost. The two sorted flag lists are then merged.
     Not in the whole load's own instance: the question's garbage would raise its image, by 41
     pages for 20,000 flags shrinking to 2,000.
   - WASM memory never shrinks, so a copy keeps the size of the generation it was made from.
-    The hosts (the stateful mode of Go, Java and .NET, JS, Python WASM) bound it, before they copy the memory: below 3/4 of the
-    last whole load's flag count the update loads the whole configuration, and otherwise the
-    copy's memory may not exceed the last whole load's image, scaled up above the validator
-    image for flags added since. A generation's image is so at most a whole load's of 4/3 of
-    its flags; in the sync-cost benchmark it stays at the whole load's size.
+    The hosts (the stateful mode of Go, Java and .NET, JS, Python WASM) bound it, before they
+    copy the memory: below 3/4 of the last whole load's flag count the update loads the whole
+    configuration, and otherwise the copy's memory may not exceed the last whole load's image,
+    scaled up above the validator image for flags added since. A generation's image is so at
+    most a whole load's of 4/3 of its flags; in the sync-cost benchmark it stays at the whole
+    load's size.
 
 The tokens hash source text: a flag whose text changes in whitespace or key order only is loaded
 again, with the same result, and so is a flag whose `$ref` resolution stopped at a limit (it has
