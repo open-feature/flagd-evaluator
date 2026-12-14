@@ -3,6 +3,7 @@ package evaluator
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,6 +31,11 @@ import (
 //   - update: one UpdateState of the whole configuration, the only path
 //     that builds the validator image and a loader (the relay never calls it).
 //
+// A third field, as in 10:idle:norelease, creates the evaluator with
+// WithoutMemoryRelease: the picture before #324. Pick cases with
+// FLAGD_IDLE_FOOTPRINT_CASES=10:idle,10:idle:norelease. Each phase checks
+// that the classes sum to the rollup RSS within 2%.
+//
 // Phases: base (before anything), compiled (the module compiled into the
 // shared cache), ready (NewFlagEvaluator returned), warm/update (after the
 // mode's work), +2s (the relay samples idle RSS 2 s after /readyz), gc
@@ -55,15 +61,20 @@ func TestIdleFootprint(t *testing.T) {
 	if os.Getenv("FLAGD_IDLE_FOOTPRINT") == "" {
 		t.Skip("set FLAGD_IDLE_FOOTPRINT=1 to run")
 	}
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc/self/smaps: Linux only")
+	}
 	cases := []string{"10:idle", "10000:idle", "10:warm", "10000:warm", "10000:update"}
 	if c := os.Getenv("FLAGD_IDLE_FOOTPRINT_CASES"); c != "" {
 		cases = strings.Split(c, ",")
 	}
 	fmt.Println(idleHeader)
 	for _, c := range cases {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestIdleFootprintChild$", "-test.count=1")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIdleFootprintChild$", "-test.count=1", "-test.v")
 		cmd.Env = append(os.Environ(), "GOMAXPROCS=4", "FLAGD_IDLE_FOOTPRINT_CHILD="+c)
 		out, err := cmd.CombinedOutput()
+		cancel()
 		if err != nil {
 			t.Fatalf("case %s: %v\n%s", c, err, out)
 		}
@@ -84,22 +95,38 @@ func TestIdleFootprintChild(t *testing.T) {
 	if c == "" {
 		t.Skip("run by TestIdleFootprint")
 	}
-	nStr, mode, _ := strings.Cut(c, ":")
-	n, err := strconv.Atoi(nStr)
-	if err != nil {
-		t.Fatalf("case %q: %v", c, err)
+	parts := strings.Split(c, ":")
+	n, err := strconv.Atoi(parts[0])
+	if err != nil || len(parts) < 2 {
+		t.Fatalf("case %q: want <flags>:<mode>[:norelease]", c)
+	}
+	mode := parts[1]
+	opts := []Option{WithPermissiveValidation()}
+	if len(parts) > 2 && parts[2] == "norelease" {
+		opts = append(opts, WithoutMemoryRelease()) // the picture before #324
 	}
 	var e *FlagEvaluator
 	report := func(phase string) {
-		fmt.Printf("IDLEFP | %s | %s | %s\n", c, phase, sampleIdle(e))
+		row, sm := sampleIdle(e)
+		if sm.heapMappings == 0 {
+			t.Fatal("no [anon: Go: heap] mapping in /proc/self/smaps: the heap class needs Go 1.27 or later")
+		}
+		// smaps and smaps_rollup are read at different instants, with GC
+		// threads running: allow 2% around the rollups read before and
+		// after (see readSmaps).
+		sum := sm.file + sm.code + sm.arena + sm.goRT + sm.anon
+		if float64(sum) < 0.98*float64(sm.rssLo) || float64(sum) > 1.02*float64(sm.rssHi) {
+			t.Errorf("%s: the classes sum to %d KiB, the rollup RSS was %d..%d KiB", phase, sum>>10, sm.rssLo>>10, sm.rssHi>>10)
+		}
+		fmt.Printf("IDLEFP | %s | %s | %s\n", c, phase, row)
 	}
 
 	report("base")
-	if err := pinShared(); err != nil {
+	if _, err := pinShared(); err != nil {
 		t.Fatal(err)
 	}
 	report("compiled")
-	e, err = NewFlagEvaluator(WithPermissiveValidation())
+	e, err = NewFlagEvaluator(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,14 +185,35 @@ func relayFlagDefs(n int) []string {
 type smapsClasses struct {
 	rss, pss                                int64 // smaps_rollup totals
 	file, code, codeSize, arena, goRT, anon int64 // Rss, except codeSize
+	heapMappings                            int   // [anon: Go: heap] mappings seen
+	rssLo, rssHi                            int64 // the rollup RSS before and after the smaps read
 }
 
+// readSmaps reads the per-mapping classes between two reads of
+// smaps_rollup, again (up to 5 times) while the two differ by more than 1%:
+// a GC or the scavenger running meanwhile moves the memory under the read.
+// rss and pss are the second rollup's; rssLo and rssHi bracket the reads.
 func readSmaps() smapsClasses {
 	var s smapsClasses
-	if b, err := os.ReadFile("/proc/self/smaps_rollup"); err == nil {
-		s.rss = smapsField(b, "Rss:")
-		s.pss = smapsField(b, "Pss:")
+	for try := 0; try < 5; try++ {
+		before := rollupRss()
+		s = readSmapsOnce()
+		lo, hi := min(before, s.rss), max(before, s.rss)
+		s.rssLo, s.rssHi = lo, hi
+		if float64(hi-lo) <= 0.01*float64(hi) {
+			break
+		}
 	}
+	return s
+}
+
+func rollupRss() int64 {
+	b, _ := os.ReadFile("/proc/self/smaps_rollup")
+	return smapsField(b, "Rss:")
+}
+
+func readSmapsOnce() smapsClasses {
+	var s smapsClasses
 	f, err := os.Open("/proc/self/smaps")
 	if err != nil {
 		return s
@@ -192,6 +240,7 @@ func readSmaps() smapsClasses {
 			switch {
 			case path == "[anon: Go: heap]":
 				class = &s.arena
+				s.heapMappings++
 			case strings.HasPrefix(path, "[anon: Go:"):
 				class = &s.goRT // runtime metadata, os stacks
 			case path != "" && !strings.HasPrefix(path, "["):
@@ -208,6 +257,10 @@ func readSmaps() smapsClasses {
 			v, _ := strconv.ParseInt(fields[1], 10, 64)
 			*class += v << 10
 		}
+	}
+	if b, err := os.ReadFile("/proc/self/smaps_rollup"); err == nil {
+		s.rss = smapsField(b, "Rss:")
+		s.pss = smapsField(b, "Pss:")
 	}
 	return s
 }
@@ -239,7 +292,7 @@ var idleMetrics = []string{
 	"/gc/heap/allocs:bytes",
 }
 
-func sampleIdle(e *FlagEvaluator) string {
+func sampleIdle(e *FlagEvaluator) (string, smapsClasses) {
 	sm := readSmaps()
 	s := make([]metrics.Sample, len(idleMetrics))
 	for i, n := range idleMetrics {
@@ -265,5 +318,5 @@ func sampleIdle(e *FlagEvaluator) string {
 		m(sm.rss), m(sm.pss), m(sm.file), m(sm.code) + "/" + m(sm.codeSize), m(sm.arena), m(sm.goRT), m(sm.anon),
 		m(v(0)), m(v(1)), m(v(2)), m(v(3)), m(rt), m(v(10)),
 		strconv.Itoa(inst), m(lin), m(img), m(val),
-	}, " | ") + " |"
+	}, " | ") + " |", sm
 }
