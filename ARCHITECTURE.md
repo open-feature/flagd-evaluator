@@ -259,7 +259,11 @@ flowchart TD
     P -->|no| K{"key in snapshot?"}
     K -->|no| H2["host answer: FLAG_NOT_FOUND"]
     K -->|yes| G["pool.get"]
-    G --> X["serializeContext"]
+    G -->|fails| ER3["ERROR GENERAL"]
+    G --> IM{"stateful and image differs?"}
+    IM -->|yes| RG["pool.put, reload snapshot"]
+    RG --> G
+    IM -->|no| X["serializeContext"]
     X -->|not serializable or over 1 MB| ER2["ERROR INVALID_CONTEXT"]
     X --> M{"mode"}
     M -->|stateful| I["evaluate_by_index_bin"]
@@ -269,8 +273,12 @@ flowchart TD
     Q -->|yes| EP["eval_compile_bin"]
     Q -->|no| D
     I --> D["decodeBinaryOrError"]
+    I -->|trap| ER3
+    EC -->|trap| ER3
+    EP -->|trap| ER3
     EP --> D
-    D --> R["EvaluationResult"]
+    D --> PT["pool.put"]
+    PT --> R["EvaluationResult"]
 ```
 
 - **Host answers** read the current snapshot (`e.cache.Load`, one atomic load) and never take an
@@ -278,6 +286,10 @@ flowchart TD
   compile-cache mode), and a key the snapshot does not know (`cacheFlags` in compile-cache mode,
   `flagIndex` in stateful mode) is `FLAG_NOT_FOUND`, also before the first configuration.
   A closed evaluator answers `ERROR`/`GENERAL` first, also for those flags.
+- **The generation check** is stateful mode's: if an update completed between the snapshot load and
+  the `pool.get`, the instance is of another image than the snapshot. The instance goes back, the
+  snapshot is loaded again, and the host answers and the flag index are looked up in it again. In
+  compile-cache mode every generation has the same image, so the check never fires.
 - **`serializeContext`** writes the context into the instance's scratch buffer, filtered to the
   flag's `requiredContextKeys` when it has them (the full context otherwise), without `$flagd`;
   an empty context is sent as none.
@@ -285,44 +297,32 @@ flowchart TD
   instance before it is used. `eval_compile_bin` gets the flag's payload and the same context;
   `noteCompiled` then records a hash compiled from a snapshot an update has replaced meanwhile.
 - **`decodeBinaryOrError`** rebuilds the result from the `i32` code and the flag's variant table,
-  and reads `binary_result_message` only when bit `M` is set ([Rebuilding the result](#rebuilding-the-result)).
-  The instance goes back with `pool.put`, which retires it when it trapped.
-- **Stateful mode** also checks that the instance and the snapshot are of the same generation
-  (`inst.image == snap.image`): an instance of another generation goes back and another is taken,
-  and the answer is looked up in the matching snapshot again. In compile-cache mode every
-  generation has the same image, so the check never fires.
+  and reads `binary_result_message` only when bit `M` is set
+  ([Rebuilding the result](#rebuilding-the-result)).
+- **`pool.put`** runs on every exit after `pool.get` and retires an instance that trapped. A trap
+  or a failed write is an `ERROR`/`GENERAL` result, never a thrown error.
 
-Inside the module, an evaluation export runs the same steps in either mode (`src/lib.rs`,
-`src/compile_cache.rs`, `src/evaluator.rs`):
+Inside the module, the evaluation exports (`src/lib.rs`, `src/compile_cache.rs`,
+`src/evaluator.rs`) run these steps in this order:
 
-```mermaid
-flowchart TD
-    E["evaluation export"] --> NS{"loaded?"}
-    NS -->|no| N1["FLAG_NOT_FOUND no state"]
-    NS -->|yes| CX["context_from_memory"]
-    CX -->|too large or not UTF-8| N3["INVALID_CONTEXT or PARSE_ERROR"]
-    CX --> LK{"plan found?"}
-    LK -->|no index| N4["FLAG_NOT_FOUND"]
-    LK -->|no hash| N2["CACHE_MISS"]
-    LK -->|yes| PC["parse_context"]
-    PC --> PL{"plan"}
-    PL -->|Fixed| F["emit the stored code"]
-    PL -->|Targeting| EN["enrich_data adds $flagd"]
-    EN --> RU["evaluate the rule"]
-    RU --> SEL["variant, null or error to code"]
-    F --> OUT["i32 code"]
-    SEL --> OUT
-```
+1. **Loaded check, `evaluate_by_index_bin` only.** With no configuration loaded (`is_loaded`) the
+   code is `FLAG_NOT_FOUND` with the no-state message. `eval_cached_bin` has no such check: it
+   reads the instance's compile cache, which `load_flags` does not touch.
+2. **`context_from_memory`.** A context over 1 MB is `INVALID_CONTEXT`, and one that is not UTF-8
+   is `PARSE_ERROR`. This runs before the flag is looked up, so such a context is reported even
+   for an unknown flag. (`eval_compile_bin` first checks its payload's size and UTF-8.)
+3. **The plan.** `evaluate_by_index_bin` takes `binary_plans[index]`, and `FLAG_NOT_FOUND` when
+   there is none. `eval_cached_bin` takes the plan of the hash, and returns `CACHE_MISS` (a code
+   that is not a result) on a miss. `eval_compile_bin` compiles its payload, caches the plan under
+   the hash and evaluates it, so it has no lookup.
+4. **`parse_context`**, for every plan: invalid JSON is `PARSE_ERROR`. This comes after the lookup,
+   so an unknown index with malformed JSON is `FLAG_NOT_FOUND`.
+5. **The rule.** A `Fixed` plan (disabled, static, or an error found at load) answers with its
+   stored code. For a `Targeting` plan `enrich_data` adds `$flagd.flagKey` and `$flagd.timestamp`
+   (the `timestamp` argument), the rule runs, and its result becomes the code: `null` is the
+   default outcome, a variant name is its index in the sorted names, and a name that is not one is
+   a `GENERAL` error.
 
-The order of the checks is the same in the three single-flag exports, so a bad context is reported even
-for a flag that turns out to be unknown. `evaluate_by_index_bin` first checks that a configuration
-is loaded (`is_loaded`) and then takes the plan at the index (`binary_plans`). `eval_cached_bin`
-has no loaded check: it takes the plan of the hash from the instance's compile cache (a miss is
-`CACHE_MISS`, a code that is not a result). `eval_compile_bin` checks the payload's size and
-UTF-8, reads the context, then compiles the payload, caches it and evaluates it, so it has no
-lookup. The core parses the context only for the plans that need it: a `Fixed` plan (disabled,
-static, or an error found at load) answers with its stored code, and `enrich_data` adds
-`$flagd.flagKey` and `$flagd.timestamp` (the `timestamp` argument) only for a `Targeting` plan.
 A message, if the code has one, is written to the `binary_result_message` buffer.
 
 **Where the wrappers differ.**
@@ -507,12 +507,14 @@ flowchart TD
     OK -->|no| RJ["retire loader, old generation serves"]
     OK -->|yes| NO{"incremental and nothing changed?"}
     NO -->|yes| KEEP["retire loader, keep snapshot"]
-    NO -->|no| INC{"incremental?"}
+    NO -->|no| BF["binaryFlagFromPayload per flag"]
+    BF -->|payload does not parse| RJ2["retire loader, error, old generation serves"]
+    BF --> INC{"incremental?"}
     INC -->|yes| MG["mergeSnapshot into a copy of old"]
     INC -->|no| WH["snapshot of the response alone"]
     MG --> SW["generation.Add, cache.Store"]
     WH --> SW
-    SW --> FG{"over half of old flags gone?"}
+    SW --> FG{"forget list over half of old flags?"}
     FG -->|yes| RS["forgets.reset"]
     FG -->|no| AD["forgets.add hashes"]
     RS --> FIN["retire loader, pool.fill"]
@@ -528,7 +530,7 @@ flowchart TD
   token, the flags prepared again) and adds the response's flags. `cache.Store` is the atomic swap:
   evaluations that loaded the old snapshot finish on it.
 - The forget list is the payload hashes of the `gone` flags whose entry is absent or has another
-  hash in the new snapshot. A payload that does not parse, or a trap, fails the update before the
+  hash in the new snapshot. A trap, or a payload that does not parse, fails the update before the
   swap: the old generation keeps serving.
 
 What `prepare_flags_since` does inside the module (`src/compile_cache.rs`). Every `prepare_whole`
@@ -571,9 +573,10 @@ flowchart TD
 
 The log is bounded (`maxForgetLog`, 65,536 hashes): an instance that is further behind clears its
 cache. Java and .NET follow the same steps with the same limits (`ForgetLog.java`,
-`ForgetLog.cs` and `WasmInstance.TidyCache`). They differ only in details: .NET disposes the loader before it reads the response, and
-neither has `PrepareFlags`. JS and Python have no compile-cache mode, so none of this applies to
-them; Python's native binding has no instances at all.
+`ForgetLog.cs` and `WasmInstance.TidyCache`). They differ only in details: .NET disposes the
+loader before it reads the response, and neither offers `PrepareFlags` in its public API (both
+call `prepare_flags_since` internally for `updateState`). JS and Python have no compile-cache
+mode, so none of this applies to them; Python's native binding has no instances at all.
 
 **Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
 selectors) uses the same exports without `load_flags`: `PrepareFlags` runs `prepare_flags` and
@@ -737,6 +740,7 @@ flowchart TD
     LD --> T{"current has tokens?"}
     T -->|no| LF
     T -->|yes| LP["loadPossible"]
+    LP -->|error| ERR["discard loader, error, old generation serves"]
     LP --> PO{"possible?"}
     PO -->|no| LF
     PO -->|yes| UI["updateIncremental"]
@@ -771,30 +775,34 @@ flowchart TD
   kept. The whole load runs in a copy of it, so the new image holds this load and nothing of
   earlier ones.
 - `loadPossible` calls `load_flags_since_possible` in a throwaway instance spawned from the
-  validator image, so an update that loads whole copies no image for nothing. The loader of the
-  whole load is spawned before that question and discarded when the incremental load serves.
+  validator image, so an update that loads whole copies no image for nothing. Its answer `false`
+  loads whole; an error from it fails the update. The whole load's loader is spawned before the
+  question and discarded when the incremental load serves.
 - The incremental load runs in a copy of the current generation's image, holding its flags. The
-  module refuses (`reload`) when it cannot be incremental, and `pageLimit` bounds the copy's memory
-  (below 3/4 of the last whole load's flag count, or a copy larger than that load's image, loads
-  whole). Any failure returns `nil` with the current generation serving, and the whole load runs.
+  module refuses it, loading nothing, with `{"success": false, "reload": true}` when it cannot be
+  incremental, and `pageLimit` bounds the copy's memory. Any failure returns `nil` with the
+  current generation serving, and the whole load runs.
 - `mergeLoad` keeps the current flags that are not stale, in their order, and puts the loaded flags
   at the indices the response gives (`at`). `collectRetired` forces a GC when enough old images
   and instances have been retired.
 - A rejected configuration, a trap or an output that does not decode retires the loader before
   anything is stored: the old generation, with its host-side caches, keeps serving.
 - `retireStale` retires the idle instances and those waiting in handoff that are of an older
-  generation; busy ones are retired when they are returned (`put`). The loader is of the new
-  generation, so it joins the pool if the pool is below its maximum.
+  generation; busy ones are retired when they are returned (`put`).
 
-**Where the wrappers differ.** JS has the same two paths in one instance: `loadPossible` asks the
-serving instance, `updateIncremental` spawns a copy of the current snapshot, and the swap
-(`attach`) replaces the serving instance, with no pool to retire. Java, .NET and Python (WASM)
-always load the whole configuration with `load_flags` (`FlagEvaluator.load` and `InstancePool.adopt`
-and `retireStale` in Java; `Publish` in .NET, which retires the stale free instances and refills,
-the loader first, and only then stores the snapshot, where Go stores it first; the Python
-wrapper swaps its instance under a lock). Java's housekeeping after the swap cannot turn the update
-into a rejection. Python's native binding has no loader or generation: `update_state_delta` of the
-core loads incrementally in place and the binding replaces the changed host caches.
+**Where the wrappers differ.**
+
+- **JS** has the same two paths in one instance: `loadPossible` asks the serving instance,
+  `updateIncremental` spawns a copy of the current snapshot, and the swap (`attach`) replaces the
+  serving instance, with no pool to retire.
+- **Java** always loads the whole configuration with `load_flags` (`FlagEvaluator.load`, then
+  `InstancePool.adopt` and `retireStale`). Its housekeeping after the swap cannot turn the update
+  into a rejection.
+- **.NET** also loads whole. `Publish` retires the stale free instances and refills, the loader
+  first, and only then stores the snapshot, where Go stores it first.
+- **Python (WASM)** loads whole and swaps its instance under a lock.
+- **Python (native)** has no loader or generation: `update_state_delta` of the core loads
+  incrementally in place and the binding replaces the changed host caches.
 
 ### Instance pool lifecycle
 
@@ -806,6 +814,7 @@ their own locking) between a minimum and a maximum number of instances (defaults
 stateDiagram-v2
     [*] --> Idle: fill, spawnFrom image
     [*] --> InUse: spawn in get, below min or grow rule
+    [*] --> InUse: adopt, the stateful loader
     Idle --> InUse: get
     InUse --> Idle: put when reusable
     InUse --> Retired: put when trapped, stale or oversized
