@@ -27,6 +27,9 @@ const VALIDATION_RESULT_FALLBACK: &str =
 struct CompiledSchema {
     schemas: Schemas,
     schema_index: SchemaIndex,
+    /// `targeting.json` on its own: a flag's `targeting` (see
+    /// [`validate_flag_by_flag`]).
+    targeting_index: SchemaIndex,
 }
 
 thread_local! {
@@ -134,10 +137,14 @@ fn get_compiled_schema() -> Result<(), String> {
                 &mut schemas,
             )
             .map_err(|e| format!("Failed to compile flags schema: {}", e))?;
+        let targeting_index = compiler
+            .compile("http://example.com/targeting.json", &mut schemas)
+            .map_err(|e| format!("Failed to compile targeting schema: {}", e))?;
 
         *schema_ref = Some(CompiledSchema {
             schemas,
             schema_index,
+            targeting_index,
         });
         Ok(())
     })
@@ -163,7 +170,7 @@ fn validate_with_schema(mut config: Value) -> Result<(), Vec<ValidationError>> {
             ));
         }
     });
-    if let Err(more) = run_schema(&config) {
+    if let Err(more) = run_schema(&config, |c| c.schema_index) {
         errors.extend(more);
     }
     if errors.is_empty() {
@@ -204,8 +211,17 @@ fn for_each_rule(config: &mut Value, f: &mut impl FnMut(String, &mut Value)) {
     }
 }
 
-/// Runs the cached schema on `config`.
-fn run_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
+/// Whether `rule` is a valid targeting rule: within [`MAX_RULE_DEPTH`]
+/// (see [`validate_with_schema`]) and valid against `targeting.json`.
+fn rule_is_valid(rule: &Value) -> bool {
+    !rule_depth_exceeds(rule, MAX_RULE_DEPTH) && run_schema(rule, |c| c.targeting_index).is_ok()
+}
+
+/// Runs the cached schema (the one `index` picks) on `config`.
+fn run_schema(
+    config: &Value,
+    index: impl Fn(&CompiledSchema) -> SchemaIndex,
+) -> Result<(), Vec<ValidationError>> {
     COMPILED_SCHEMA.with(|schema| {
         let schema_ref = schema.borrow();
         let compiled = schema_ref
@@ -214,7 +230,7 @@ fn run_schema(config: &Value) -> Result<(), Vec<ValidationError>> {
 
         // Validate the instance against the compiled schema
         // Note: boon's API is schemas.validate(instance, schema_index)
-        match compiled.schemas.validate(config, compiled.schema_index) {
+        match compiled.schemas.validate(config, index(compiled)) {
             Ok(_) => Ok(()),
             Err(e) => {
                 // Convert boon ValidationError to our ValidationError format
@@ -329,6 +345,13 @@ fn validate_parsed(config: Value) -> Result<(), ValidationResult> {
 /// for serde_json to parse), `Err(None)` means the configuration does not
 /// parse or is not of this shape (e.g. `flags` as an array).
 ///
+/// A flag's `targeting` is an independent `$ref` to `targeting.json`, so
+/// the flag is valid when the flag without it is valid and the rule is
+/// valid on its own. Rules are checked once per distinct text: flags often
+/// repeat a rule byte for byte (#342), and the text is borrowed from
+/// `json_str`, so remembering it costs nothing. A flag that fails this is
+/// validated whole, as one document, for the errors the schema reports.
+///
 /// One difference from validating the whole document: a configuration
 /// nested exactly 128 levels deep (the `MAX_JSON_DEPTH` limit, checked
 /// before) is accepted, where parsing it as one `Value` hit serde_json's
@@ -337,7 +360,7 @@ fn validate_parsed(config: Value) -> Result<(), ValidationResult> {
 fn validate_flag_by_flag(json_str: &str) -> Result<(), Option<Vec<ValidationError>>> {
     use serde_json::value::RawValue;
     use serde_json::Map;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     get_compiled_schema().map_err(|_| None)?;
     crate::alloc_stats::phase("schema");
@@ -358,7 +381,11 @@ fn validate_flag_by_flag(json_str: &str) -> Result<(), Option<Vec<ValidationErro
     validate_with_schema(Value::Object(skeleton)).map_err(Some)?;
 
     let flags: BTreeMap<String, &RawValue> = serde_json::from_str(flags.get()).map_err(|_| None)?;
+    let mut valid_rules: HashSet<&str> = HashSet::new();
     for (key, raw) in flags {
+        if flag_is_valid(&key, raw, &mut valid_rules) {
+            continue;
+        }
         let mut one = Map::new();
         one.insert(key, serde_json::from_str(raw.get()).map_err(|_| None)?);
         let mut doc = Map::new();
@@ -366,6 +393,55 @@ fn validate_flag_by_flag(json_str: &str) -> Result<(), Option<Vec<ValidationErro
         validate_with_schema(Value::Object(doc)).map_err(Some)?;
     }
     Ok(())
+}
+
+/// Whether the flag `key` (the JSON text `raw`) is valid: without its
+/// `targeting` in `{"flags": {key: flag}}`, and its rule on its own unless
+/// its text is in `valid_rules`, the rules found valid so far, which a
+/// valid rule joins. `false` means invalid or not an object: the caller
+/// validates the flag whole for the errors.
+fn flag_is_valid<'a>(
+    key: &str,
+    raw: &'a serde_json::value::RawValue,
+    valid_rules: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    use serde_json::value::RawValue;
+    use serde_json::Map;
+    use std::collections::BTreeMap;
+
+    // Duplicate keys: the last one wins, as in a `serde_json::Value`.
+    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &'a RawValue>>(raw.get()) else {
+        return false;
+    };
+    let mut flag = Map::new();
+    let mut rule = None;
+    for (name, value) in fields {
+        if name == "targeting" {
+            rule = Some(value.get());
+        } else {
+            let Ok(value) = serde_json::from_str(value.get()) else {
+                return false;
+            };
+            flag.insert(name, value);
+        }
+    }
+    let mut one = Map::new();
+    one.insert(key.to_string(), Value::Object(flag));
+    let mut doc = Map::new();
+    doc.insert("flags".into(), Value::Object(one));
+    if validate_with_schema(Value::Object(doc)).is_err() {
+        return false;
+    }
+    match rule {
+        Some(text) if !valid_rules.contains(text) => {
+            let valid = serde_json::from_str::<Value>(text).is_ok_and(|rule| rule_is_valid(&rule));
+            if valid {
+                valid_rules.insert(text);
+            }
+            valid
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -661,24 +737,203 @@ mod tests {
         }
     }
 
-    /// `fractional`'s forms are told apart by whether the first item is an
-    /// array (see the `$comment` on `fractionalRule.fractional`): equivalent
-    /// to the `oneOf` it replaced only while `fractionalOp`'s bucketing value,
-    /// an `anyRule`, can never be an array. A re-vendored schema that adds an
-    /// `anyRule` branch accepting arrays must revisit that `if`.
+    /// The `if`/`then`/`else` dispatch of `targeting.json` (#342) on a fixed
+    /// table of edge cases, each with the result the `anyOf`/`oneOf` it
+    /// replaced gave (checked with the schema before #342). Random rules
+    /// were compared the same way, hundreds of thousands of them.
     #[test]
-    fn every_any_rule_branch_is_an_object() {
+    fn dispatch_keeps_the_results() {
+        let cases = [
+            (r#"{}"#, true),
+            (r#"{"==":[{},1]}"#, false),
+            (r#"{"==":[1,1],"!=":[1,2]}"#, true),
+            (r#"{"==":[1,1],"and":[true]}"#, false),
+            (r#"{"==":[{"$ref":5},1]}"#, false),
+            (r#"{"==":[{"$ref":"r"},1]}"#, true),
+            (r#"{"==":[{"$ref":"r","var":"x"},1]}"#, false),
+            (r#"{"var":5}"#, true),
+            (r#"{"var":{"var":"x"}}"#, true),
+            (r#"{"var":["x",1]}"#, true),
+            (r#"{"var":"$flagd.timestamp"}"#, true),
+            (r#"{"var":"$flagd.other"}"#, false),
+            (r#"{"if":[{"var":"x"},"on","off"],"==":[1,1]}"#, true),
+            (
+                r#"{"if":[{"var":"x"},{"resolve":["on"]}],"==":[1,1]}"#,
+                false,
+            ),
+            (r#"{"resolve":["on"],"==":[1,1]}"#, false),
+            (r#"{"fractional":[["on",1]],"==":[1,1]}"#, false),
+            (
+                r#"{"==":[{"if":[{"var":"x"},{"resolve":["on"]}]},"on"]}"#,
+                false,
+            ),
+            (r#"{"cat":[null,true,1,"s",[1]]}"#, true),
+            (r#"{"cat":[{"a":1}]}"#, false),
+            (r#"{"substr":[{"var":"s"},1.5]}"#, false),
+            (r#"{"substr":["abc",{"var":"i"},2]}"#, true),
+            (r#"{">":[[1],2]}"#, false),
+            (r#"{">":[null,2]}"#, true),
+            (r#"{"in":["a",{"var":"xs"}]}"#, true),
+            (r#"{"some":[{"var":"xs"},true]}"#, true),
+            (r#"{"some":[{"var":"xs"},"x"]}"#, false),
+            (r#"{"missing_some":[1,["a"]]}"#, true),
+            (r#""on""#, false),
+            (
+                r#"{"if":[{"var":"x"},{"if":[{"var":"y"},{"resolve":["on"]},"off"]},"off"]}"#,
+                true,
+            ),
+            (
+                r#"{"fractional":[{"var":"k"},[{"if":[{"var":"x"},{"resolve":["on"]}]},1]]}"#,
+                true,
+            ),
+            (r#"{"resolve":["on","why",[["details","d"]]]}"#, true),
+            (r#"{"resolve":["on",null,[["version","1"]]]}"#, false),
+            (r#"{"!":[{}]}"#, true),
+            (r#"{"!":{}}"#, false),
+            (r#"{"if":[]}"#, false),
+            (r#"{"if":[{"resolve":["on"]}]}"#, true),
+            (
+                r#"{"if":[{"var":"x"},"on",{"fractional":[["on",1],[{"resolve":["off"]},1]]}]}"#,
+                true,
+            ),
+            (
+                r#"{"==":[{"fractional":[[{"resolve":["on"]},1]]},"on"]}"#,
+                false,
+            ),
+            (
+                r#"{"starts_with":[{"var":"e"},"a"],"ends_with":[{"var":"e"},"b"]}"#,
+                true,
+            ),
+            (r#"{"sem_ver":[{"var":"v"},"^","1.2.3"]}"#, true),
+            (r#"{"sem_ver":["1.2","^","1.2.3"]}"#, false),
+            (
+                r#"{"reduce":[{"var":"xs"},{"+":[{"var":"current"},{"var":"accumulator"}]},0]}"#,
+                true,
+            ),
+            (r#"{"$ref":"r"}"#, false),
+            (r#"{"if":[{"$ref":"r"},"on","off"]}"#, true),
+            (r#"{"if":[{}]}"#, true),
+            (r#"{"if":[{"var":"x"},{},"off"]}"#, true),
+            (r#"{"==":[{"if":[{}]},1]}"#, false),
+            (r#"{"fractional":[[{},1]]}"#, true),
+        ];
+        for (rule, valid) in cases {
+            let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(rule));
+            assert_eq!(validate_flags_config(&config).is_ok(), valid, "{rule}");
+        }
+        // Each flag type with a valid and an invalid rule: the variants
+        // pick the type, the rule is validated once.
+        let variants = [
+            (r#"{"a":true}"#, true),
+            (r#"{"a":1,"b":2.5}"#, true),
+            (r#"{"a":"x"}"#, true),
+            (r#"{"a":{"o":1}}"#, true),
+            (r#"{"a":1,"b":"x"}"#, false),
+        ];
+        for (variants, typed) in variants {
+            for (rule, valid) in [
+                (r#"{"var":"x"}"#, true),
+                (r#"{"bogus":1}"#, false),
+                (r#"{"if":[{"var":"x"},{"resolve":["a"]},"a"]}"#, true),
+            ] {
+                let config = format!(
+                    r#"{{"flags":{{"f":{{"state":"ENABLED","variants":{variants},"defaultVariant":"a","targeting":{rule}}}}}}}"#
+                );
+                assert_eq!(
+                    validate_flags_config(&config).is_ok(),
+                    typed && valid,
+                    "{variants} {rule}"
+                );
+            }
+        }
+    }
+
+    /// `anyRule` picks its operation by operator key (#342): a dependency
+    /// per key. That is the `anyOf` of the operations it replaced only while
+    /// every operation is an object without additional properties or
+    /// required keys, no two operations share a key, each key's dependency
+    /// validates the operation's schema for that key and allows only the
+    /// operation's keys, and `propertyNames` lists exactly all keys. A
+    /// re-vendored schema that breaks one of these must revisit `anyRule`.
+    ///
+    /// `anyRule` is also never an array: `fractional`'s forms are told apart
+    /// by whether the first item is an array (see the `$comment` on
+    /// `fractionalRule.fractional`), as is `args` from the literals by
+    /// whether it is an object.
+    #[test]
+    fn any_rule_dispatch_is_exact() {
+        use std::collections::{BTreeMap, BTreeSet};
         let schema: Value = serde_json::from_str(TARGETING_SCHEMA).unwrap();
         let defs = &schema["definitions"];
-        let branches = defs["anyRule"]["anyOf"].as_array().unwrap();
-        assert!(!branches.is_empty());
-        for branch in branches {
-            let name = branch["$ref"]
-                .as_str()
-                .and_then(|r| r.strip_prefix("#/definitions/"))
-                .unwrap_or_else(|| panic!("anyRule branch is not a local $ref: {branch}"));
-            assert_eq!(defs[name]["type"], "object", "anyRule branch {name}");
+        let any_rule = &defs["anyRule"];
+        assert_eq!(any_rule["type"], "object");
+        let deps = any_rule["dependencies"].as_object().unwrap();
+        // The operation (a definition) of every key, from the dependencies'
+        // `$ref`s, which are `#/definitions/<operation>/properties/<key>`.
+        let mut operations: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (key, dep) in deps {
+            let props = dep["properties"].as_object().unwrap();
+            assert_eq!(props.len(), 1, "{key}");
+            let target = props[key.as_str()]["$ref"].as_str().unwrap();
+            let name = target
+                .strip_prefix("#/definitions/")
+                .and_then(|r| r.split('/').next())
+                .unwrap();
+            let def = &defs[name];
+            assert_eq!(def["type"], "object", "{name}");
+            assert_eq!(def["additionalProperties"], false, "{name}");
+            assert!(def.get("required").is_none(), "{name}");
+            assert!(def["properties"].get(key).is_some(), "{name} has no {key}");
+            // The `$ref` names this key: its last segment, percent-decoded,
+            // is the key as a JSON pointer token.
+            let segment = target.rsplit('/').next().unwrap();
+            let mut decoded = Vec::new();
+            let mut bytes = segment.bytes();
+            while let Some(b) = bytes.next() {
+                if b == b'%' {
+                    let hex: String = bytes.by_ref().take(2).map(char::from).collect();
+                    decoded.push(u8::from_str_radix(&hex, 16).unwrap());
+                } else {
+                    decoded.push(b);
+                }
+            }
+            let token = key.replace('~', "~0").replace('/', "~1");
+            assert_eq!(String::from_utf8(decoded).unwrap(), token, "{target}");
+            operations.entry(name).or_default().insert(key);
         }
+        let mut all = BTreeSet::new();
+        for (name, keys) in &operations {
+            let props: BTreeSet<&str> = defs[name]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(&props, keys, "{name}: every key has a dependency");
+            for key in keys {
+                assert!(all.insert(*key), "{key} in two operations");
+                let dep = &deps[*key];
+                if keys.len() == 1 {
+                    assert_eq!(dep["maxProperties"], 1, "{key}");
+                } else {
+                    let names: BTreeSet<&str> = dep["propertyNames"]["enum"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|k| k.as_str().unwrap())
+                        .collect();
+                    assert_eq!(&names, keys, "{key}");
+                }
+            }
+        }
+        assert_eq!(operations.len(), 11);
+        let names: BTreeSet<&str> = any_rule["propertyNames"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(names, all);
     }
 
     #[test]
@@ -725,6 +980,32 @@ mod tests {
                 format!(
                     r#"{{"flags":{{"a":{flag}}},"$evaluators":{{"r":{}}}}}"#,
                     not_chain(crate::limits::MAX_RULE_DEPTH + 1)
+                ),
+                // One rule text in several flags is validated once (#342):
+                // valid, invalid, in an invalid flag, formatted differently
+                // and as the rule of another flag type.
+                format!(
+                    r#"{{"flags":{{"a":{},"b":{},"c":{}}}}}"#,
+                    flag_with(r#"{"if":[{"var":"x"},"on","off"]}"#),
+                    flag_with(r#"{"if":[{"var":"x"},"on","off"]}"#),
+                    flag_with(r#"{"if": [{"var": "x"}, "on", "off"]}"#)
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{},"b":{}}}}}"#,
+                    flag_with(r#"{"bogus":[1]}"#),
+                    flag_with(r#"{"bogus":[1]}"#)
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{},"b":{{"state":"ON","defaultVariant":"on","variants":{{"on":true}},"targeting":{{"var":"x"}}}}}}}}"#,
+                    flag_with(r#"{"var":"x"}"#)
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{},"b":{{"state":"ENABLED","defaultVariant":"a","variants":{{"a":1}},"targeting":{{"var":"x"}}}},"c":{{"state":"ENABLED","variants":{{"a":1,"b":"x"}},"targeting":{{"var":"x"}}}}}}}}"#,
+                    flag_with(r#"{"var":"x"}"#)
+                ),
+                format!(
+                    r#"{{"flags":{{"a":{},"b":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true}},"targeting":{{"var":"x"}},"targeting":{{"bogus":1}}}}}}}}"#,
+                    flag_with(r#"{"var":"x"}"#)
                 ),
                 r#"{"flags":{}}"#.to_string(),
                 r#"{"flags":null}"#.to_string(),
