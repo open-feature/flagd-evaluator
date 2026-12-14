@@ -195,6 +195,16 @@ impl FlagEvaluator {
     /// The incremental case of [`load_lean_since`](Self::load_lean_since):
     /// the response, or why it is not incremental (nothing is changed).
     #[allow(clippy::result_large_err)] // once per load
+    /// Whether [`load_lean_since`](Self::load_lean_since) with `known` (in
+    /// an instance holding their flags) would load rather than refuse at
+    /// once: a flag is reused, and the changed flags are at most
+    /// `1 / MAX_SHARE` of the configuration. Changes nothing.
+    pub(crate) fn load_since_possible(&self, json: &str, known: &[ReuseToken]) -> bool {
+        !known.is_empty()
+            && Incremental::plan(json, self.validation_mode, known)
+                .is_some_and(|plan| plan.reduced.len().saturating_mul(MAX_SHARE) <= json.len())
+    }
+
     fn load_lean_incremental(
         &mut self,
         json: &str,
@@ -208,6 +218,28 @@ impl FlagEvaluator {
         if plan.reduced.len().saturating_mul(MAX_SHARE) > json.len() {
             return Err("most of the configuration changed");
         }
+        // The plans of the flags not kept go before the changed flags load,
+        // so their memory is reused rather than the instance growing by the
+        // changed flags' state (the copy is the host's to discard: from here
+        // a refusal leaves it with nothing loaded).
+        let stale = stale_mask(self.binary_plans.len(), &plan.stale);
+        let mut i = 0;
+        self.binary_plans.retain(|_| {
+            i += 1;
+            !stale[i - 1]
+        });
+        self.loaded = false;
+        let loaded = self.load_changed(&plan);
+        if loaded.is_err() {
+            self.binary_plans = Vec::new();
+        }
+        loaded
+    }
+
+    /// The rest of [`load_lean_incremental`](Self::load_lean_incremental),
+    /// once the stale plans are gone: loads the changed flags and merges.
+    #[allow(clippy::result_large_err)]
+    fn load_changed(&mut self, plan: &Incremental) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
         let (parts, recorded) =
             resolve_scope::scoped(Some(plan.budget), || self.lean_visit(&plan.reduced));
         // A rejection is reported for the whole configuration, as its whole
@@ -216,13 +248,8 @@ impl FlagEvaluator {
         if recorded.exhausted {
             return Err("the changed flags ran out of the $ref budget");
         }
-        let stale = stale_mask(self.binary_plans.len(), &plan.stale);
         let order = merge_order(
-            self.binary_plans
-                .iter()
-                .zip(&stale)
-                .filter(|(_, s)| !**s)
-                .map(|(p, _)| &*p.key),
+            self.binary_plans.iter().map(|p| &*p.key),
             parts.plans.iter().map(|p| &*p.key),
         )
         .ok_or("a loaded flag is also kept")?;
@@ -248,17 +275,16 @@ impl FlagEvaluator {
                 let _ = write!(out, r#","count":{count}"#);
             })
             .map_err(|_| "the response does not serialize")?;
-        drop(plan);
         let LeanParts { out, plans, .. } = parts;
-        let old = std::mem::take(&mut self.binary_plans);
-        self.binary_plans = merged(
-            &order,
-            old.into_iter()
-                .zip(stale)
-                .filter(|(_, s)| !*s)
-                .map(|(p, _)| p),
-            plans.into_iter(),
-        );
+        // Merged in the kept plans' allocation (it held the stale ones
+        // too, so it grows only for added flags): a new vector of every plan
+        // would take a large block of the free memory the next load's
+        // configuration needs, and the instance would grow. The keys are
+        // distinct (merge_order), so the unstable in-place sort is the merge.
+        drop(order);
+        self.binary_plans.extend(plans);
+        self.binary_plans.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        self.loaded = true;
         crate::alloc_stats::phase("store");
         Ok((out, tokens))
     }

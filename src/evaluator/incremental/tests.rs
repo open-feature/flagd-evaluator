@@ -267,6 +267,8 @@ struct Host {
     entries: Vec<Value>,
     tokens: Vec<ReuseToken>,
     metadata: Value,
+    /// The configuration the host serves.
+    config: String,
 }
 
 fn decode_tokens(bytes: &[u8]) -> Vec<ReuseToken> {
@@ -297,6 +299,7 @@ fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
                 entries,
                 tokens,
                 metadata: r["flagSetMetadata"].clone(),
+                config: config.to_string(),
             })
         }
         LoadSince::Rejected(rejected) => Err(serde_json::to_value(rejected).unwrap()),
@@ -308,7 +311,14 @@ fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
 /// current instance, or else a whole load in a fresh one. Whether it was
 /// incremental, or the rejection (the host is unchanged).
 fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Value> {
-    match host.instance.load_lean_since(config, &host.tokens) {
+    // The probe, in another instance (as the hosts ask it in the one a whole
+    // load runs in): when it says no, the load refuses.
+    let possible = FlagEvaluator::new(mode).load_since_possible(config, &host.tokens);
+    let outcome = host.instance.load_lean_since(config, &host.tokens);
+    if !possible {
+        assert!(matches!(outcome, LoadSince::Reload(_)), "probe said no");
+    }
+    match outcome {
         LoadSince::Loaded {
             response: bytes,
             tokens,
@@ -351,9 +361,25 @@ fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Val
             host.entries = entries.into_iter().map(Option::unwrap).collect();
             host.tokens = merged;
             host.metadata = r["flagSetMetadata"].clone();
+            host.config = config.to_string();
             Ok(true)
         }
-        LoadSince::Reload(_) => {
+        LoadSince::Reload(reason) => {
+            // When the probe said yes, the load refused for a later reason.
+            if possible {
+                assert!(
+                    reason.contains("rejected") || reason.contains("budget"),
+                    "probe said yes, refused: {reason}"
+                );
+            }
+            // The hosts load in a copy of the current instance, and discard
+            // it on a refusal: a refusal after loading began leaves it with
+            // nothing loaded. The test loads in place, so it rebuilds the
+            // instance of the configuration served.
+            if !host.instance.loaded {
+                assert!(host.instance.binary_plans.is_empty());
+                host.instance = whole_load(mode, &host.config).unwrap().instance;
+            }
             *host = whole_load(mode, config)?;
             Ok(false)
         }

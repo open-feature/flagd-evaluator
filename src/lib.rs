@@ -246,20 +246,21 @@ pub extern "C" fn load_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 /// (#330): only the flags that changed are loaded.
 ///
 /// `known_ptr` holds `known_len` bytes of 24-byte records, one per flag the
-/// instance holds, in index order: the tokens the previous response gave
-/// (its `tokens`, hex-decoded; trailing bytes short of a record are
-/// ignored).
+/// instance holds, in index order: the records [`take_load_tokens`] gave
+/// after the loads (trailing bytes short of a record are ignored).
 ///
-/// - No records: [`load_flags`]' load and response, plus `"tokens"`, the
-///   hex-encoded record of each flag's token in index order (absent for a
+/// - No records: [`load_flags`]' load and response; [`take_load_tokens`]
+///   then hands over each flag's token record in index order (none for a
 ///   configuration no later load can reuse).
 /// - Records: only the flags without a known token are loaded, in this
 ///   instance, which must hold the configuration the tokens are of (a copy
 ///   of the current generation). The response holds their entries, plus
 ///   `"incremental": true`, `"stale"` (indices of the flags held that are
-///   not kept), `"at"` (the new index of each entry), `"count"` (the number
-///   of flags) and `"tokens"` (one per entry). The kept flags take the
-///   other indices, in their order; the flag-set metadata is unchanged.
+///   not kept), `"at"` (the new index of each entry) and `"count"` (the
+///   number of flags), and a token record per entry ([`take_load_tokens`]).
+///   The kept flags take the other indices, in their order; the flag-set
+///   metadata is unchanged. [`load_flags_since_possible`] tells beforehand,
+///   in any instance, whether it would load or refuse for the first reasons.
 ///   When the load cannot be incremental (no flag reused, most of the
 ///   configuration changed, the changed flags rejected, ...), nothing is
 ///   loaded and the response is
@@ -284,6 +285,49 @@ pub extern "C" fn load_flags_since(
     let packed = load_flags_since_to(ToMemory, config_ptr, config_len, known_ptr, known_len);
     alloc_stats::phase("export");
     packed
+}
+
+/// Whether [`load_flags_since`] with these records, in an instance that
+/// holds the flags they are of, would load incrementally rather than refuse
+/// at once (#330): 1 when a flag is reused and the changed flags are at most
+/// half of the configuration, 0 otherwise (or when the configuration does
+/// not read or split). It may still refuse after loading (the changed
+/// flags rejected, the `$ref` budget). Changes nothing; any instance answers
+/// it, so a host asks the small instance a whole load would run in before
+/// it copies the current generation for an incremental load, and on 0
+/// loads the whole configuration in that instance.
+///
+/// # Safety
+/// As [`load_flags_since`].
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn load_flags_since_possible(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> i32 {
+    if known_len == 0 || limits::check_config_size("Config", config_len as usize).is_err() {
+        return 0;
+    }
+    // SAFETY: The caller guarantees known_len readable bytes at known_ptr.
+    let known: Vec<compile_cache::ReuseToken> =
+        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
+            .map(compile_cache::ReuseToken::from_record)
+            .collect();
+    // SAFETY: as in load_flags: borrowed for the call only.
+    let Ok(config) = (unsafe { memory::str_from_memory(config_ptr, config_len) }) else {
+        return 0;
+    };
+    let json: std::borrow::Cow<str> = if yaml::is_json(config) {
+        config.into()
+    } else {
+        match yaml::yaml_to_json(config) {
+            Ok(json) => json.into(),
+            Err(_) => return 0,
+        }
+    };
+    wasm_evaluator::with_evaluator(|eval| eval.load_since_possible(&json, &known)) as i32
 }
 
 /// Internal implementation of [`load_flags_since`], writing its JSON to `sink`.
@@ -2984,6 +3028,16 @@ mod adversarial_wasm_tests {
             serde_json::from_str(&load_flags_since_internal(&yaml, &[])).unwrap();
         assert_eq!(from_yaml["flags"], first["flags"]);
         assert_eq!(take().len(), 12);
+
+        // The probe: k05 changed (1), no records or every flag changed (0).
+        let records: Vec<u8> = known.iter().flat_map(|t| t.record()).collect();
+        let probe = |c: &str, r: &[u8]| {
+            load_flags_since_possible(c.as_ptr(), c.len() as u32, r.as_ptr(), r.len() as u32)
+        };
+        assert_eq!(probe(&config("9"), &records), 1);
+        assert_eq!(probe(&config("9"), &[]), 0);
+        assert_eq!(probe(&config("2").replace("k", "j"), &records), 0);
+        assert_eq!(probe("{", &records), 0);
 
         // The instance holds config("2") (loaded last from YAML): k05
         // changed.
