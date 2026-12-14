@@ -342,81 +342,104 @@ pub fn prepare_flags_since(
             .and_then(|()| crate::yaml::yaml_to_json(config))
         {
             Ok(json) => json.into(),
-            Err(_) => return prepare_whole(config, mode, known.len(), None),
+            Err(_) => return prepare_whole(config, mode, known.len(), false),
         }
     };
-    let Some(split) = Split::of(&json, mode) else {
-        return prepare_whole(config, mode, known.len(), None);
-    };
-    // Each flag hashed once, in the order of split.flags.
-    let hashes: Vec<u128> = split
-        .flags
-        .iter()
-        .map(|(key, raw)| split.flag_hash(key, raw))
-        .collect();
     // The JSON from here on: the same prepare as the original text (YAML
     // is converted as update_state converts it), without converting again.
     if known.is_empty() {
-        return prepare_whole(&json, mode, 0, Some((&split, &hashes)));
+        return prepare_whole(&json, mode, 0, true);
     }
-
-    let known_cost: HashMap<u128, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
-    let mut matched = std::collections::HashSet::new();
-    let mut reused_cost: u64 = 0;
-    let mut changed = Vec::new();
-    for ((key, raw), hash) in split.flags.iter().zip(&hashes) {
-        match known_cost.get(hash) {
-            Some(cost) => {
-                matched.insert(*hash);
-                reused_cost = reused_cost.saturating_add(*cost);
-            }
-            None => changed.push((key.as_str(), *raw, *hash)),
-        }
-    }
-    let budget = crate::limits::resolve_budget(json.len()) as u64;
-    if matched.is_empty() || reused_cost > budget {
-        return prepare_whole(&json, mode, known.len(), Some((&split, &hashes)));
-    }
-
-    let reduced = split.reduced(changed.iter().map(|(k, raw, _)| (*k, *raw)));
-    let (prepare, recorded) =
-        crate::model::resolve_scope::scoped(Some((budget - reused_cost) as usize), || {
-            prepare_flags(&reduced, mode)
-        });
-    drop(reduced);
+    // Everything of the split and the matching is dropped before a prepare
+    // runs, so none of it adds to the prepare's peak memory.
+    let Some(plan) = Incremental::plan(&json, mode, known) else {
+        return prepare_whole(&json, mode, known.len(), true);
+    };
+    let (prepare, recorded) = crate::model::resolve_scope::scoped(Some(plan.budget), || {
+        prepare_flags(&plan.reduced, mode)
+    });
     if !prepare.update.success || recorded.exhausted {
-        return prepare_whole(&json, mode, known.len(), Some((&split, &hashes)));
+        drop(prepare);
+        return prepare_whole(&json, mode, known.len(), true);
     }
-    let reuse = changed
-        .iter()
-        .filter(|(key, _, _)| !recorded.limited.contains(*key))
-        .map(|(key, _, hash)| {
-            let cost = recorded.costs.get(*key).copied().unwrap_or(0) as u64;
-            (key.to_string(), ReuseToken { hash: *hash, cost })
+    let reuse = plan
+        .changed
+        .into_iter()
+        .filter(|(key, _)| !recorded.limited.contains(key))
+        .map(|(key, hash)| {
+            let cost = recorded.costs.get(&key).copied().unwrap_or(0) as u64;
+            (key, ReuseToken { hash, cost })
         })
-        .collect();
-    let stale = known
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !matched.contains(&t.hash))
-        .map(|(i, _)| i as u32)
         .collect();
     PrepareSinceResponse {
         prepare,
         incremental: true,
-        stale,
+        stale: plan.stale,
         reuse,
     }
 }
 
+/// An incremental prepare, planned: the configuration with only the changed
+/// flags, the `$ref` budget left for them, their keys and hashes, and the
+/// stale known tokens.
+struct Incremental {
+    reduced: String,
+    budget: usize,
+    changed: Vec<(String, u128)>,
+    stale: Vec<u32>,
+}
+
+impl Incremental {
+    /// `None` when the configuration does not split, no token matches, or
+    /// the known flags took more than the budget: prepare it whole.
+    fn plan(json: &str, mode: ValidationMode, known: &[ReuseToken]) -> Option<Self> {
+        let split = Split::of(json, mode)?;
+        let known_cost: HashMap<u128, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
+        let mut matched = std::collections::HashSet::new();
+        let mut reused_cost: u64 = 0;
+        let mut changed = Vec::new();
+        for (key, raw) in &split.flags {
+            let hash = split.flag_hash(key, raw);
+            match known_cost.get(&hash) {
+                Some(cost) => {
+                    matched.insert(hash);
+                    reused_cost = reused_cost.saturating_add(*cost);
+                }
+                None => changed.push((key.as_str(), *raw, hash)),
+            }
+        }
+        let budget = crate::limits::resolve_budget(json.len()) as u64;
+        if matched.is_empty() || reused_cost > budget {
+            return None;
+        }
+        let reduced = split.reduced(changed.iter().map(|(k, raw, _)| (*k, *raw)));
+        let stale = known
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !matched.contains(&t.hash))
+            .map(|(i, _)| i as u32)
+            .collect();
+        Some(Incremental {
+            reduced,
+            budget: (budget - reused_cost) as usize,
+            changed: changed
+                .into_iter()
+                .map(|(k, _, h)| (k.to_string(), h))
+                .collect(),
+            stale,
+        })
+    }
+}
+
 /// [`prepare_flags_since`] preparing the whole configuration: every known
-/// token is stale, and every flag of `split` (with its hash, in the order
-/// of `split.flags`) gets a token.
+/// token is stale. With `tokens`, `config` is JSON, and every flag of it
+/// that a later call can reuse gets a token, hashed after the prepare (so
+/// the split adds nothing to the prepare's peak memory).
 fn prepare_whole(
     config: &str,
     mode: ValidationMode,
     known: usize,
-    split: Option<(&Split, &[u128])>,
+    tokens: bool,
 ) -> PrepareSinceResponse {
     let (prepare, recorded) =
         crate::model::resolve_scope::scoped(None, || prepare_flags(config, mode));
@@ -429,11 +452,14 @@ fn prepare_whole(
         };
     }
     let mut reuse = HashMap::new();
-    if let (Some((split, hashes)), Some(prepared)) = (split, prepare.hashes.as_ref()) {
-        for ((key, _), hash) in split.flags.iter().zip(hashes) {
-            if prepared.contains_key(key) && !recorded.limited.contains(key) {
-                let cost = recorded.costs.get(key).copied().unwrap_or(0) as u64;
-                reuse.insert(key.clone(), ReuseToken { hash: *hash, cost });
+    if let (true, Some(prepared)) = (tokens, prepare.hashes.as_ref()) {
+        if let Some(split) = Split::of(config, mode) {
+            for (key, raw) in &split.flags {
+                if prepared.contains_key(key) && !recorded.limited.contains(key) {
+                    let cost = recorded.costs.get(key).copied().unwrap_or(0) as u64;
+                    let hash = split.flag_hash(key, raw);
+                    reuse.insert(key.clone(), ReuseToken { hash, cost });
+                }
             }
         }
     }
