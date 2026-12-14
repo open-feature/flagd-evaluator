@@ -283,9 +283,15 @@ whole configuration.
   other instance is *spawned*: instantiated, its memory grown to the snapshot's size, and the
   snapshot copied in, with no parsing or validation. The snapshot of a generation is the linear
   memory of an idle instance after a successful `UpdateState` (stateful mode) or after setup
-  (compile-cache mode). Every update loads in an instance spawned from the validator image (an
+  (compile-cache mode). A whole load runs in an instance spawned from the validator image (an
   instance after setup that has loaded an empty configuration: the flag schema is compiled in it,
-  no configuration is), so a generation's snapshot holds its own load only. `ChangedFlags` is
+  no configuration is), so a generation's snapshot holds its own load only. In stateful mode an
+  update after the first loads only the flags that changed (`load_flags_since`, #330), in an
+  instance spawned from the current generation's image, which holds the others; it falls back
+  to a whole load when most flags or a top-level member (`$evaluators`, flag-set metadata)
+  changed, on a rejection (for the whole configuration's error), and when that instance's
+  memory grew past the last whole load's image, so a generation never holds more than a whole
+  load gives. `ChangedFlags` is
   computed on the host from each flag's 64-bit definition hash: the flags added, removed or
   changed since the configuration that was serving (every flag on the first load), sorted by
   Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not

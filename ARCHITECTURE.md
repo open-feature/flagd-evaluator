@@ -45,8 +45,9 @@ single-threaded). `load_flags` validates and parses the configuration (JSON, or 
 doesn't start with `{`) and replaces the state. Concurrency is the host's job: the wrappers pool
 instances (see their READMEs). The compile cache, the default mode of the Go, Java and .NET
 wrappers, keeps no flag state in the instance, only compiled flags (see
-[Compile-cache path](#compile-cache-path)); their stateful mode and the JS and Python wrappers
-use `load_flags`.
+[Compile-cache path](#compile-cache-path)); Go's stateful mode and the JS wrapper use
+`load_flags_since` (see [Incremental load](#incremental-load)), Java's and .NET's stateful mode
+and the Python WASM evaluator `load_flags`.
 
 **Lean state.** The instance keeps only what evaluating by index reads: one `BinaryPlan` per flag
 (sorted variant names, the context-independent outcomes, the compiled rule) and whether a
@@ -86,6 +87,52 @@ default UTF-16 order). A rejected update keeps the hashes of the configuration s
 hash is 64-bit FNV-1a, not collision-resistant: a collision would hide a change, which assumes
 trusted configuration sources.
 
+### Incremental load
+
+An update after the first loads only the flags that changed (#330), with the result of a whole
+load. It reuses [the incremental prepare's](#compile-cache-path) reuse tokens: a 128-bit hash of a
+flag's key and source text, every other top-level member's source text, the validation mode and
+the crate version, plus the flag's `$ref` cost. A flag whose token is known is kept as it is
+loaded; the others (changed or new) are validated, parsed and compiled from the configuration
+with only them as its flags, under the whole configuration's `$ref` budget less the kept flags'
+cost. The two sorted flag lists are then merged.
+
+- **Rust API (Python native).** `FlagEvaluator::update_state` keeps a token per flag (24 bytes)
+  and loads incrementally when it can: the kept flags keep their parsed and compiled state, and
+  `changed_flags` is the loaded flags that are new or differ plus the removed ones, as a whole
+  load reports them. It loads the whole configuration when nothing is reused (the first load, a
+  changed top-level member or validation mode), the configuration does not split, the changed
+  flags are rejected (for the whole configuration's error) or run out of the shared `$ref`
+  budget.
+- **WASM (`load_flags_since`).** The instance keeps no tokens: instance memory is copied into
+  every pool instance. The host keeps them, one 24-byte record per flag in index order, as the
+  responses give them (`tokens`, hex), and sends them as `known`; a record's position is the
+  index of the plan it reuses.
+  - Without records it is `load_flags`, plus `"tokens"` (absent for a configuration no load can
+    reuse). Hosts run it in a fresh instance (the validator image), as before.
+  - With records it runs in an instance that holds those flags: a copy of the current
+    generation. The response holds the loaded flags' entries in their index order, plus
+    `"incremental": true`, `"stale"` (indices of the flags held that are not kept: changed or
+    removed), `"at"` (the new index of each entry), `"count"` (the number of flags) and
+    `"tokens"` (one per entry). The kept flags take the other indices, in their order; the
+    flag-set metadata is unchanged. The host merges its caches the same way and computes
+    `changedFlags` from the hashes, as for a whole load.
+  - It refuses, loading nothing, with `{"success": false, "reload": true, "error": …}` when the
+    load can't be incremental: the records aren't the loaded flags', nothing is reused, the
+    configuration with only the changed flags is over half of the whole (its load would need
+    most of a whole load's memory on top of the state held), the changed flags are rejected or
+    run out of the shared budget. The host then loads the whole configuration in a fresh
+    instance. A host that doesn't know `reload` reads a rejection.
+  - The hosts (Go stateful mode, JS) also load the whole configuration when the copy's memory
+    grew past the last whole load's image, so a generation never holds more than a whole load
+    gives.
+
+The tokens hash source text: a flag whose text changes in whitespace or key order only is loaded
+again, with the same result, and so is a flag whose `$ref` resolution stopped at a limit (it has
+no token). Flags that share a rule share one compiled rule within a load; a loaded flag does not
+share with a kept one, so an incremental generation can hold a rule twice until the next whole
+load.
+
 ## WASM Exports
 
 Exports returning `u64` return a packed pointer (upper 32 bits) and length (lower 32 bits) of a
@@ -98,6 +145,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `alloc` | `(len) -> ptr` | Allocate WASM memory |
 | `dealloc` | `(ptr, len)` | Free WASM memory |
 | `load_flags` | `(config_ptr, config_len) -> u64` | Load a configuration, return the response above |
+| `load_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `load_flags` with reuse tokens: loads only the changed flags (see [Incremental load](#incremental-load)) |
 | `set_validation_mode` | `(mode) -> u32` | Strict (0, default) or permissive (1) validation; returns status 0, or 1 for an invalid mode |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |

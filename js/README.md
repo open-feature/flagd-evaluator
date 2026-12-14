@@ -156,10 +156,16 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
 
 ## How It Works
 
-- `updateState` spawns a fresh instance from the validator snapshot (an instance after setup that
-  has loaded an empty configuration: the flag schema is compiled in it, no configuration is),
-  loads and validates the configuration there (`load_flags`), and swaps it in (with a new snapshot
-  and host-side cache) only on success. A generation's memory holds its own load only.
+- `updateState` loads and validates the configuration (`load_flags_since`) in a spawned instance,
+  and swaps it in (with a new snapshot and host-side cache) only on success:
+  - after the first load, only the flags that changed are loaded (#330), in an instance spawned
+    from the current snapshot, which holds the others; the host keeps a 24-byte reuse token per
+    flag for it;
+  - the first load, and any update where that is not possible (most flags or a top-level member
+    changed, a rejection, or that instance's memory grew past the last whole load's snapshot),
+    loads the whole configuration in an instance spawned from the validator snapshot (an
+    instance after setup that has loaded an empty configuration: the flag schema is compiled in
+    it, no configuration is). A generation's memory never holds more than a whole load gives.
 - Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
 - The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`).
 - An evaluation is one WASM call (`evaluate_by_index_bin`) returning an `i32` code that the host rebuilds with the variant table.
