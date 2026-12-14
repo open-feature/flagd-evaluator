@@ -107,7 +107,7 @@ class InstancePoolTest {
     }
 
     @Test
-    void isLastInFirstOut() throws Exception {
+    void aThreadGetsBackTheInstanceItReturned() throws Exception {
         Life life = new Life();
         InstancePool<Item> pool = pool(life, 3, 3, new FakeClock());
         Item a = pool.take();
@@ -117,7 +117,113 @@ class InstancePoolTest {
         pool.put(a);
         pool.put(b);
         assertThat(pool.take()).isSameAs(b);
-        assertThat(pool.take()).isSameAs(a);
+    }
+
+    @Test
+    void eachThreadKeepsItsOwnInstance() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 2, 2, new FakeClock());
+        ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+            Item mine = pool.take();
+            Item theirs = other.submit(pool::take).get(5, TimeUnit.SECONDS);
+            other.submit(() -> pool.put(theirs)).get(5, TimeUnit.SECONDS);
+            pool.put(mine);
+            for (int i = 0; i < 10; i++) {
+                Item again = pool.take();
+                assertThat(again).isSameAs(mine);
+                pool.put(again);
+                Item theirsAgain = other.submit(pool::take).get(5, TimeUnit.SECONDS);
+                assertThat(theirsAgain).isSameAs(theirs);
+                other.submit(() -> pool.put(theirsAgain)).get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            other.shutdownNow();
+        }
+    }
+
+    @Test
+    void aBlockedTakerGetsTheReturnedInstance() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = pool(life, 1, 1, new FakeClock());
+        Item held = pool.take();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Item> waiting = executor.submit(pool::take);
+            Thread.sleep(50);
+            assertThat(waiting.isDone()).isFalse();
+            pool.put(held);
+            assertThat(waiting.get(5, TimeUnit.SECONDS)).isSameAs(held);
+            assertThat(pool.size()).isEqualTo(1);
+            assertThat(life.spawned).hasValue(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void neverHandsOneInstanceToTwoThreadsUnderUpdatesAndRetirements() throws Exception {
+        Life life = new Life();
+        InstancePool<Item> pool = new InstancePool<>(life, 2, 4, IDLE);
+        pool.fill();
+        int threads = 12;
+        ExecutorService executor = Executors.newFixedThreadPool(threads + 1);
+        CountDownLatch start = new CountDownLatch(1);
+        CopyOnWriteArrayList<Throwable> errors = new CopyOnWriteArrayList<>();
+        java.util.Set<Item> held = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        List<Future<?>> futures = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            int seed = t;
+            futures.add(executor.submit(() -> {
+                try {
+                    start.await();
+                    java.util.Random random = new java.util.Random(seed);
+                    for (int i = 0; i < 20_000; i++) {
+                        Item item = pool.take();
+                        if (!held.add(item)) {
+                            throw new AssertionError(item + " handed out twice");
+                        }
+                        if (pool.size() > 4) {
+                            throw new AssertionError("pool size " + pool.size() + " above max");
+                        }
+                        held.remove(item);
+                        if (random.nextInt(500) == 0) {
+                            pool.retire(item); // a trap
+                        } else {
+                            pool.put(item);
+                        }
+                    }
+                } catch (Throwable e) {
+                    errors.add(e);
+                }
+            }));
+        }
+        Future<?> updater = executor.submit(() -> {
+            try {
+                start.await();
+                for (int i = 0; i < 50; i++) {
+                    Thread.sleep(2);
+                    life.generation++;
+                    pool.retireStale();
+                    pool.fill();
+                }
+            } catch (Throwable e) {
+                errors.add(e);
+            }
+        });
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get(120, TimeUnit.SECONDS);
+        }
+        updater.get(120, TimeUnit.SECONDS);
+        executor.shutdown();
+        assertThat(errors).isEmpty();
+        assertThat(pool.size()).isBetween(2, 4);
+        assertThat(pool.freeCount()).isEqualTo(pool.size());
+        assertThat(life.live.get()).isEqualTo(pool.size());
+        List<Item> all = pool.drain();
+        assertThat(all).allMatch(item -> item.generation == life.generation);
+        pool.putAll(all);
     }
 
     @Test

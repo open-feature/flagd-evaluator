@@ -428,7 +428,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      */
     static final int VALIDATION_ALLOWANCE_PAGES = (2 * 1024 * 1024) / (64 * 1024);
 
-    // Elastic pool of WASM instances, last-in-first-out (see InstancePool)
+    // Elastic pool of WASM instances, lock-free with per-thread affinity (see InstancePool)
     private final InstancePool<WasmInstance> pool;
 
     // The generation new instances are spawned at; its CacheSnapshot is what evaluations read

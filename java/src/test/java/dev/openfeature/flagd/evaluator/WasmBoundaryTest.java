@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The host side of the WASM boundary: the hand-written context writer, the reusable per-instance
- * buffers, the string-caching result decoder and the LIFO instance pool.
+ * buffers, the string-caching result decoder and the instance pool.
  */
 class WasmBoundaryTest {
 
