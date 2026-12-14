@@ -164,7 +164,9 @@ empty map before the first successful update, and replaced only by a successful 
 #### Validation
 
 The validation mode decides whether a configuration is checked against the flagd flag schema. Every
-mode applies the other checks: the size limit, the JSON depth, the parse and the `$ref` limits.
+mode applies the other checks: the size limit, the JSON depth limit, the parse, the `$ref` budget and
+the resolved depth. The rule depth limit (`MAX_RULE_DEPTH`) is part of the schema validation: rules
+deeper than it load and evaluate in `ValidationPermissive` and `ValidationOff`.
 
 | Mode | Load | Schema errors |
 |------|------|---------------|
@@ -178,8 +180,20 @@ holds one entry, the latest: a newer update supersedes a pending validation and 
 in flight. The handler is called only when the configuration applied last is invalid, with
 `ValidationWarnings{Errors []ValidationError}` (`Path`, a JSON pointer such as
 `/flags/my-flag/state`, and `Message`). It runs on that goroutine, one call at a time; a panic in it
-is recovered and logged. `Close` drops a pending validation and waits for one in flight, so no
-handler call happens after it returns; the handler must not call `Close`.
+is recovered and logged. An update with the same bytes as the last one queued (compared by SHA-256)
+is not validated or reported again, so a poller re-sending an invalid configuration gets one report
+per change.
+
+`Close` drops a pending validation and waits for one in flight, and for a running handler call, so
+no handler call happens after it returns; the handler must not call `Close`. A validation cannot be
+interrupted: `Close` can block for up to one validation, seconds for a very large configuration.
+Each in-flight validation holds a copy of the configuration and a throwaway instance spawned from
+the validator image, outside the pool's accounting (not counted against `WithPoolMax`); for a very
+large configuration that instance can take several times its size.
+
+The module's `validate_flags` export is required only in `ValidationPermissive`: a module without it
+still works in `ValidationStrict` and `ValidationOff`, and `NewFlagEvaluator` fails with an error
+naming the missing export in `ValidationPermissive`.
 
 ```go
 e, err := evaluator.NewFlagEvaluator(

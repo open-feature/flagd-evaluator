@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -10,7 +11,7 @@ import (
 
 // ValidationMode selects whether a configuration is checked against the
 // flagd flag schema. Every mode applies the other checks: the size limit,
-// the JSON depth, the parse and the $ref limits.
+// the JSON depth limit, the parse, the $ref budget and the resolved depth.
 type ValidationMode int
 
 const (
@@ -66,7 +67,8 @@ func WithValidationMode(m ValidationMode) Option {
 // reports schema errors to (default: a warning on slog.Default()). It is
 // called on a background goroutine, one call at a time, only when the
 // configuration UpdateState applied last is invalid; a newer update
-// supersedes the validation of an older one. A panic in it is recovered and
+// supersedes the validation of an older one. An update with the same bytes
+// as the last validated one is not validated or reported again. A panic in it is recovered and
 // logged. It must not call Close, which waits for it.
 func WithValidationWarningHandler(h func(ValidationWarnings)) Option {
 	return func(c *evaluatorConfig) {
@@ -112,6 +114,10 @@ type backgroundValidator struct {
 	idle    *sync.Cond // broadcast when the worker exits
 	pending *validationJob
 	latest  uint64 // seq of the last posted job: the last successful update
+	// hash is the SHA-256 of the last posted job's configuration: an update
+	// with the same bytes posts nothing.
+	hash    [sha256.Size]byte
+	hashed  bool
 	running bool
 	stopped bool
 
@@ -130,13 +136,17 @@ func newBackgroundValidator(e *FlagEvaluator, handler func(ValidationWarnings)) 
 }
 
 // post queues config, which a successful update applied, replacing any
-// pending job, and starts the worker if it is not running.
+// pending job, and starts the worker if it is not running. The same bytes as
+// the last posted job post nothing and supersede nothing: that job (pending,
+// in flight or done) already validates and reports them.
 func (v *backgroundValidator) post(config []byte, img *image) {
+	sum := sha256.Sum256(config)
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.stopped {
+	if v.stopped || v.hashed && sum == v.hash {
 		return
 	}
+	v.hash, v.hashed = sum, true
 	v.latest++
 	v.pending = &validationJob{seq: v.latest, config: config, img: img}
 	if !v.running {

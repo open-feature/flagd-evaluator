@@ -33,8 +33,8 @@ type wasmInstance struct {
 	binMessageFn     api.Function
 	evalCachedBinFn  api.Function // compile cache (see prepareFn)
 	evalCompileBinFn api.Function // compile cache (see prepareFn)
-	setValidationFn  api.Function // set_validation_mode, required in both modes
-	validateFn       api.Function // validate_flags (background validation)
+	setValidationFn  api.Function // set_validation_mode, required in every mode
+	validateFn       api.Function // validate_flags (background validation), required only in ValidationPermissive
 	contextBufPtr    uint32       // the context buffer (see writeContext)
 	contextBufSize   uint32
 	image            *image      // the generation's snapshot this instance was spawned from

@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,60 +114,131 @@ func TestPermissiveNewerUpdateSupersedesValidation(t *testing.T) {
 	})
 }
 
-// largeBrokenConfig has n flags with an invalid state, so validating it
-// takes a while.
-func largeBrokenConfig(n int) string {
-	var b strings.Builder
-	b.WriteString(`{"flags":{`)
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `"f%d":{"state":"BROKEN","variants":{"a":true,"b":false},"defaultVariant":"a","targeting":{"if":[{"==":[{"var":"k"},"%d"]},"b","a"]}}`, i, i)
-	}
-	b.WriteString(`}}`)
-	return b.String()
-}
-
 func TestPermissiveCloseStopsValidation(t *testing.T) {
 	forEachMode(t, func(t *testing.T, opts ...Option) {
-		var closed atomic.Bool
-		var afterClose atomic.Int32
-		handler := func(ValidationWarnings) {
-			if closed.Load() {
-				afterClose.Add(1)
-			}
-		}
-		e, err := NewFlagEvaluator(append(opts, WithValidationMode(ValidationPermissive), WithValidationWarningHandler(handler))...)
+		var calls atomic.Int32
+		e, err := NewFlagEvaluator(append(opts, WithValidationMode(ValidationPermissive),
+			WithValidationWarningHandler(func(ValidationWarnings) { calls.Add(1) }))...)
 		if err != nil {
 			t.Fatalf("NewFlagEvaluator: %v", err)
 		}
-		config := largeBrokenConfig(2000)
-		for i := 0; i < 3; i++ {
-			if res := e.UpdateState(config); !res.Success {
-				t.Fatalf("UpdateState: %s", res.Error)
-			}
+		v := e.validation
+		// The worker holds the invalid configuration's validation in flight
+		// until released.
+		taken, release := make(chan struct{}, 1), make(chan struct{})
+		v.beforeValidate = func() {
+			taken <- struct{}{}
+			<-release
 		}
-		if err := e.Close(); err != nil {
+		if res := e.UpdateState(brokenFlagConfig); !res.Success {
+			t.Fatalf("UpdateState: %s", res.Error)
+		}
+		<-taken // in flight
+		// A newer update waits in the slot; Close drops it.
+		if res := e.UpdateState(validFlagConfig); !res.Success {
+			t.Fatalf("UpdateState: %s", res.Error)
+		}
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- e.Close() }()
+		// Close has stopped the validator and waits for the worker, which
+		// cannot finish before the release.
+		for {
+			v.mu.Lock()
+			stopped, running, pending := v.stopped, v.running, v.pending
+			v.mu.Unlock()
+			if stopped {
+				if !running || pending != nil {
+					t.Fatalf("after stop: worker running=%v, pending=%v; want the in-flight validation running and none pending", running, pending != nil)
+				}
+				break
+			}
+			runtime.Gosched()
+		}
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned (%v) while a validation was in flight", err)
+		default:
+		}
+		close(release)
+		if err := <-closeDone; err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		closed.Store(true)
-		v := e.validation
 		v.mu.Lock()
-		running, pending := v.running, v.pending
+		running := v.running
 		v.mu.Unlock()
-		if running || pending != nil {
-			t.Fatalf("after Close: worker running=%v, pending=%v", running, pending != nil)
+		if running {
+			t.Fatal("worker running after Close returned")
+		}
+		// The in-flight invalid configuration finished after Close began:
+		// not reported, also not after Close returned.
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("handler calls = %d, want 0", n)
 		}
 		// An update after Close fails and queues nothing.
 		if res := e.UpdateState(validFlagConfig); res.Success {
 			t.Fatal("UpdateState after Close succeeded")
 		}
 		e.waitValidation()
-		if n := afterClose.Load(); n != 0 {
-			t.Fatalf("handler called %d times after Close", n)
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("handler calls after Close = %d, want 0", n)
 		}
 	})
+}
+
+func TestPermissiveSkipsIdenticalConfiguration(t *testing.T) {
+	forEachMode(t, func(t *testing.T, opts ...Option) {
+		var rec warningRecorder
+		e := newValidationEvaluator(t, append(opts, WithValidationMode(ValidationPermissive), WithValidationWarningHandler(rec.handle))...)
+		update := func(config string) {
+			t.Helper()
+			if res := e.UpdateState(config); !res.Success {
+				t.Fatalf("UpdateState: %s", res.Error)
+			}
+		}
+		// Twice back to back (the second does not supersede the first),
+		// then once more after it was reported: one call.
+		update(brokenFlagConfig)
+		update(brokenFlagConfig)
+		e.waitValidation()
+		update(brokenFlagConfig)
+		e.waitValidation()
+		if n := len(rec.calls()); n != 1 {
+			t.Fatalf("handler calls for one configuration sent three times = %d, want 1", n)
+		}
+		// A change and back: each change is validated and reported.
+		update(validFlagConfig)
+		e.waitValidation()
+		update(brokenFlagConfig)
+		e.waitValidation()
+		if n := len(rec.calls()); n != 2 {
+			t.Fatalf("handler calls for invalid, valid, invalid = %d, want 2", n)
+		}
+	})
+}
+
+func TestValidateFlagsRequiredOnlyInPermissive(t *testing.T) {
+	e := newValidationEvaluator(t)
+	inst, err := e.spawnFrom(e.cache.Load().image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.closeInstance(inst)
+	for _, mode := range []ValidationMode{ValidationStrict, ValidationPermissive, ValidationOff} {
+		if err := inst.checkExports(mode); err != nil {
+			t.Fatalf("%v: %v", mode, err)
+		}
+	}
+	// A module without validate_flags (the throwaway instance stands in).
+	inst.validateFn = nil
+	for _, mode := range []ValidationMode{ValidationStrict, ValidationOff} {
+		if err := inst.checkExports(mode); err != nil {
+			t.Fatalf("%v without validate_flags: %v", mode, err)
+		}
+	}
+	err = inst.checkExports(ValidationPermissive)
+	if err == nil || !strings.Contains(err.Error(), "validate_flags") {
+		t.Fatalf("permissive without validate_flags: err = %v, want one naming validate_flags", err)
+	}
 }
 
 func TestValidationOffLoadsWithoutValidation(t *testing.T) {
