@@ -11,6 +11,7 @@ public class Program
     ///   --m1 &lt;impl&gt;        M1 retained-memory measurement (impl = evaluator | evaluator-cache |
     ///                       evaluator-cache-worst | flagd-core); JSON on stdout
     ///   --miss              compile-cache miss vs hit latency; JSON on stdout
+    ///   --sync-cost [case]  what a compile-cache sync costs (see SyncCost); markdown table
     ///   --versions          print impl/runtime versions as JSON
     /// </summary>
     public static int Main(string[] args)
@@ -25,6 +26,8 @@ public class Program
                     return UnifiedFixture.RunM1(args.Length > 1 ? args[1] : throw new ArgumentException("--m1 <impl>"));
                 case "--miss":
                     return UnifiedFixture.RunMiss();
+                case "--sync-cost":
+                    return SyncCost.Run(args.Length > 1 ? args[1] : null);
                 case "--versions":
                     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
                     {

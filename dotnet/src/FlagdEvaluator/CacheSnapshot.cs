@@ -31,6 +31,20 @@ internal sealed class CacheSnapshot
     internal IReadOnlyDictionary<string, CompiledFlagEntry>? CacheFlags { get; init; }
     /// <summary>Flag-set metadata without internal <c>$</c> keys, returned with FLAG_NOT_FOUND.</summary>
     internal IReadOnlyDictionary<string, JsonElement>? NotFoundMetadata { get; init; }
+    /// <summary>
+    /// Compile-cache mode: the reuse token (a 24-byte record, opaque) of each flag that
+    /// <c>prepare_flags_since</c> can reuse; the next update sends them as <c>known</c>.
+    /// </summary>
+    internal IReadOnlyDictionary<string, byte[]> Reuse { get; init; } = EmptyReuse;
+    /// <summary>Compile-cache mode: the flags held without a token (prepared again on every update).</summary>
+    internal IReadOnlyList<string> Untokened { get; init; } = Array.Empty<string>();
+    /// <summary>
+    /// Compile-cache mode: the memory per flag the last whole prepare needed (pages), which scales
+    /// the recycle reference to the set an incremental update leaves.
+    /// </summary>
+    internal double PrepPagesPerFlag { get; init; }
+
+    private static readonly IReadOnlyDictionary<string, byte[]> EmptyReuse = new Dictionary<string, byte[]>();
 
     private BatchList? _batch;
 

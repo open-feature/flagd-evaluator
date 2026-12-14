@@ -8,7 +8,9 @@ WASM instances; static and disabled flags are answered on the host without WASM.
 
 - .NET 8.0 SDK
 - Rust toolchain with the `wasm32-unknown-unknown` target: the `.wasm` is not checked in under
-  `dotnet/`, `make wasm` builds and copies it
+  `dotnet/`, `make wasm` builds and copies it. Compile-cache mode needs a module with the
+  `prepare_flags_since` and `forget_cached` exports (#328 or later); an older module fails in the
+  constructor with "missing compile-cache export 'prepare_flags_since'"
 
 ## Quick Start
 
@@ -161,9 +163,10 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
     those were not needed all window, and the first return after it retires them, down to
     `PoolMin`. Checked lazily, without a timer.
   - *recycle*: an instance whose memory grew past twice the recycle reference is retired when
-    returned. The reference is the larger of the setup snapshot's pages and the pages
-    `prepare_flags` needed for the configuration (compile-cache mode), or the snapshot's pages
-    (stateful mode).
+    returned. The reference is the larger of the setup snapshot's pages and the pages a whole
+    prepare of the configuration needs (compile-cache mode: measured by the last whole prepare
+    and scaled to the flag count after an incremental update), or the snapshot's pages (stateful
+    mode).
   - *recovery*: an instance whose call traps is retired, never pooled again; the call returns
     reason `ERROR`, error code `GENERAL`.
   - *refill*: the thread that retires an instance (recycle, update, recovery) spawns its
@@ -193,11 +196,19 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
 ### Modes
 
 - **Compile cache (default).** `UpdateState` validates and parses the configuration once, on one
-  instance (`prepare_flags`), and the host keeps each targeting flag as a self-contained payload
-  plus a content hash. Instances hold no flag state: each compiles a flag on its first evaluation
-  (`eval_compile_bin`) and serves later ones from its own cache (`eval_cached_bin`), so memory
-  follows the flags actually evaluated. `ChangedFlags` is computed on the host from per-flag
-  hashes.
+  instance (`prepare_flags_since`), and the host keeps each targeting flag as a self-contained
+  payload plus a content hash. Instances hold no flag state: each compiles a flag on its first
+  evaluation (`eval_compile_bin`) and serves later ones from its own cache (`eval_cached_bin`), so
+  memory follows the flags actually evaluated. `ChangedFlags` is computed on the host from
+  per-flag hashes. An update is incremental: it sends the reuse token of each flag it holds (an
+  opaque record from the module, valid for the module build that issued it), and only the flags
+  that changed are prepared again. A sync then costs a small amount per flag held (sending the
+  tokens, hashing each flag's text, copying the snapshot) plus the preparing of the changed flags,
+  instead of preparing every flag (see "Incremental prepare" in
+  [ARCHITECTURE.md](../ARCHITECTURE.md)). Any change to a top-level member other than `flags`
+  (`$evaluators`, the flag-set `metadata`, even in whitespace) prepares the whole configuration,
+  so a flag set whose metadata carries a changing value (a version, a timestamp) never syncs
+  incrementally.
 - **Stateful.** Every pool instance holds a full copy of the flag state, so memory grows with the
   pool size:
 
@@ -224,12 +235,15 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
   the old generation are replaced, checked-out ones are retired when returned. An evaluation uses
   the host state of its instance's generation, so it sees the old or the new configuration, never
   a mix.
-- In compile-cache mode that instance runs `prepare_flags`, and the instances hold no flag state,
-  so they stay across updates. Each clears
-  its compile cache lazily the next time it is used with a newer snapshot; entries are keyed by
-  content hash, so an evaluation racing with an update sees the old or the new flag, never a mix.
-  Recycling compares with twice the memory `prepare_flags` needed, so a cache holding every flag
-  is kept.
+- In compile-cache mode that instance runs `prepare_flags_since`, the new snapshot is the current
+  one with the changed flags replaced, and the instances hold no flag state, so they stay across
+  updates, and so do their compiled flags. An update logs the content hashes of the flags that
+  changed or went away; each instance drops them the next time it is used (it clears its whole
+  cache when most compiled flags are gone). Entries are keyed by content hash, so an evaluation
+  racing with an update sees the old or the new flag, never a mix; one that compiled a flag from
+  the replaced snapshot drops it on its instance's next use, unless the flag is unchanged. An
+  update that changes nothing keeps the snapshot. Recycling compares with twice the memory a
+  whole prepare needs, so a cache holding every flag is kept.
 - `EvaluateFlag()` runs concurrently up to `PoolMax` targeting evaluations; host-side answers
   never wait for an instance.
 
