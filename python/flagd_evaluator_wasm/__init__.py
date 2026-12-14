@@ -983,11 +983,12 @@ class WasmFlagEvaluator:
         from the validator snapshot. Both give the same result. On success,
         that instance, its snapshot and the host-side caches (pre-evaluated
         flags, required context keys, flag indices, variant table, definition
-        hashes) replace the current ones together. On failure (a rejected configuration, or a trap while
-        loading), the current instance keeps serving. The changed flags are
-        those added, removed, or with a different definition hash than in the
-        configuration that was serving; a rejected update changes nothing, so
-        the next one is compared with the configuration still serving.
+        hashes) replace the current ones together. On failure (a rejected
+        configuration, or a trap while loading), the current instance keeps
+        serving. The changed flags are those added, removed, or with a
+        different definition hash than in the configuration that was serving;
+        a rejected update changes nothing, so the next one is compared with
+        the configuration still serving.
         """
         if not isinstance(config, str):
             raise TypeError(f"config must be a str, not {type(config).__name__}")
