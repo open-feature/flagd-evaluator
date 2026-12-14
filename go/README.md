@@ -154,7 +154,8 @@ empty map before the first successful update, and replaced only by a successful 
 | `WithCompileCache(enabled)` | Compile-cache mode (default `true`); `false` selects stateful mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Drop an instance's compile cache when it would exceed `n` flags (compile-cache mode and prepared flags; 0 = unbounded) |
 | `WithCompilationCache(c)` | Compile the WASM module through the wazero cache `c` (for example on disk) instead of the shared in-memory one, see [Startup](#startup) |
-| `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator) |
+| `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator, and a process-wide memory release each time, see [Memory](#memory)) |
+| `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, see [Memory](#memory) |
 
 #### Startup
 
@@ -205,30 +206,45 @@ e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
 
 #### Memory
 
-An idle evaluator adds about 35 MB to a process (Linux, Go 1.27, `GOMAXPROCS=4`, default pool,
-measured per mapping with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`):
+An idle evaluator adds about 40 MiB to a process: 48.5 MiB in all against 8.4 MiB before it,
+in the test binary. Measured on Linux with Go 1.27, `GOMAXPROCS=4` and the default pool, per
+mapping, with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`:
 
-| part | MB | where |
+| part | MiB | where |
 |---|---:|---|
 | machine code | 15.5 | off the Go heap (executable mmap), shared by every evaluator on a cache |
-| decoded module | ~4.5 | Go heap, one per evaluator, plus one held by the shared in-memory cache |
-| pool instances' linear memory | 1.25 each | Go heap; two at idle by default |
+| decoded module | 2 × ~4.5 | Go heap: one per evaluator, plus one held by the shared in-memory cache[^pin] |
+| pool instances' linear memory | 2 × 1.25 | Go heap; two at idle by default |
 | generation snapshot | 1.2 | Go heap |
-| Go runtime growth | ~4 | runtime metadata and stacks |
+| other heap (call stacks, exports) | ~1.5 | Go heap |
+| Go runtime growth | ~4.6 | runtime metadata and stacks |
+| binary pages touched | ~5 | the program's own file: wazero's code and the embedded module |
+| **total** | **~40** | |
 
-Compiling the module allocates about 120 MB of short-lived garbage on the Go heap. A compilation
-that allocates more than 32 MB (a cold one; a cache hit allocates about 5 MB) runs
-`debug.FreeOSMemory()` once when it finishes: one GC and a return of the free heap to the OS.
-That takes a few milliseconds of the compilation's second. Without it, the garbage stays
-resident until the next GC, which an idle process runs only every two minutes. An idle process
-then showed about 140 MB instead of 50 MB, or either one depending on when the last GC ran during
-the compilation.
+[^pin]: With `WithCompilationCache` the evaluator holds the only decoded copy: the
+    shared cache isn't used.
+
+Compiling the module allocates about 120 MiB of short-lived garbage on the Go heap. When
+`NewFlagEvaluator` compiled the module, rather than hitting a cache, it calls
+`debug.FreeOSMemory()` once before it returns. That's the first evaluator on a compilation
+cache, or every evaluator with `WithoutCompilationCache()`. An on-disk cache hit, which
+allocates under 32 MiB, doesn't call it. Without the call, the garbage stays resident until the
+next GC, which an idle process runs only every two minutes. An idle process then showed about
+135–140 MiB instead of 48.5 MiB, or either one, depending on when the last GC ran during the
+compilation.
+
+`debug.FreeOSMemory()` is **process-wide**. It runs a full GC of the host's heap too, then returns
+all free heap to the OS. Its cost grows with the host's live heap: 3–7 ms right after the
+compilation in a small process, longer in a host that already holds a large heap. The relay
+reached `/readyz` in the same time with and without it, though it ran 1–3 more GC cycles
+before getting there. A host that manages the GC itself (`debug.SetGCPercent(-1)`) or creates
+evaluators while serving can turn it off with `WithoutMemoryRelease()`.
 
 To keep the memory down further:
 
 - An on-disk cache (above) skips the compilation and its garbage in every later process. A
-  restart then takes about 50 ms and about 40 MB, and the shared in-memory cache holds no second
-  decoded module.
+  restart then takes about 50 ms and about 40 MiB (RSS), and the shared in-memory cache holds
+  no second decoded module.
 - In a container, set `GOMEMLIMIT` below the memory limit, so the GC runs before the limit
   rather than only at twice the live heap.
 
