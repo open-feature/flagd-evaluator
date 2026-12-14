@@ -277,18 +277,27 @@ forgets the changed flags' hashes instead, see below) and bound its size.
 
 **Incremental prepare.** A host that already holds a configuration's results calls
 `prepare_flags_since` instead, so a sync costs what the changed flags cost (#274). It passes
-`known`: one 16-byte record per flag it holds, the `reuse` token (`hash`, `cost`, little-endian
-u64s) an earlier response gave it. The module splits the configuration into its top-level members
-and its flags without parsing values, and computes each flag's reuse hash: FNV-1a over the crate
-version, the validation mode, every top-level member but `flags` (`$evaluators`, `metadata`, ...)
-and the flag's key and source text. Flags whose hash is known are not prepared again. The others
+`known`: one 24-byte record per flag it holds, the `reuse` token an earlier response gave it,
+hex-decoded. A token is opaque to the host: a string of 48 hex digits (a 128-bit hash and the
+flag's `$ref` cost, little-endian), so no JSON number loses precision in Java or JS. The module
+splits the configuration into its top-level members and its flags without parsing values, and
+computes each flag's reuse hash: 128-bit FNV-1a over the crate version, the validation mode,
+the source text of every top-level member but `flags` (`$evaluators`, `metadata`, ...) and the
+flag's key and source text. Flags whose hash is known are not prepared again. The others
 (changed or new) are prepared as `prepare_flags` does, from the configuration with only them as
 its flags, so the results are the whole configuration's:
 - validation is flag by flag already (the document without its flags, then each
   `{"flags": {key: flag}}`);
 - the `$ref` budget is the whole configuration's, less the `cost` of the reused flags. A flag
-  whose resolution stopped at a limit gets no token and is always prepared again. When the
-  changed flags run out of budget, the whole configuration is prepared.
+  whose resolution stopped at a limit (depth, its own cap, the budget) gets no token and is
+  prepared on every call. When the changed flags run out of the shared budget, the whole
+  configuration is prepared.
+
+The hashes are over source text, not parsed values. A flag whose text changes only in
+whitespace or key order is prepared again (with the same result). **Any change to a top-level
+member other than `flags`** (`$evaluators`, flag-set `metadata`, even in whitespace) changes
+every token, so the whole configuration is prepared: a flag set whose metadata carries a
+changing value (a version, a timestamp) gets no incremental syncs.
 
 The response is `prepare_flags`' for the changed flags only, plus `incremental: true`, `stale`
 (indices of the records that matched no flag: changed or removed) and `reuse` (`{flagKey:

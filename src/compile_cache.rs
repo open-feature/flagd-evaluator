@@ -239,12 +239,49 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
 }
 
 /// What a host keeps per prepared flag to have [`prepare_flags_since`] reuse
-/// it: the flag's reuse hash (its key and source text, the rest of the
-/// configuration and the validation mode) and the `$ref` budget it took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// it: the flag's 128-bit reuse hash (FNV-1a over its key and source text,
+/// the rest of the configuration's source text, the validation mode and the
+/// crate version) and the `$ref` budget it took.
+///
+/// A token is opaque to the host. It travels as a string of 48 hex digits,
+/// the [`ReuseToken::RECORD`]-byte record `known` takes (the hash and the
+/// cost, little-endian), so no JSON number loses precision on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReuseToken {
-    pub hash: u64,
+    pub hash: u128,
     pub cost: u64,
+}
+
+impl ReuseToken {
+    /// Bytes of a token's record in `known`.
+    pub const RECORD: usize = 24;
+
+    /// The token of a record (`bytes` is [`Self::RECORD`] long).
+    pub fn from_record(bytes: &[u8]) -> Self {
+        Self {
+            hash: u128::from_le_bytes(bytes[..16].try_into().unwrap_or_default()),
+            cost: u64::from_le_bytes(bytes[16..24].try_into().unwrap_or_default()),
+        }
+    }
+
+    /// The token's record.
+    pub fn record(&self) -> [u8; Self::RECORD] {
+        let mut r = [0u8; Self::RECORD];
+        r[..16].copy_from_slice(&self.hash.to_le_bytes());
+        r[16..].copy_from_slice(&self.cost.to_le_bytes());
+        r
+    }
+}
+
+impl Serialize for ReuseToken {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(2 * Self::RECORD);
+        for b in self.record() {
+            let _ = write!(hex, "{:02x}", b);
+        }
+        s.serialize_str(&hex)
+    }
 }
 
 /// [`prepare_flags_since`] response: a [`PrepareResponse`] plus what the
@@ -280,11 +317,18 @@ pub struct PrepareSinceResponse {
 /// `validation::validate_flag_by_flag`; the `$ref` budget is the whole
 /// configuration's, less what the known flags took).
 ///
+/// Tokens hash source text, not parsed values: a flag whose text changes
+/// in whitespace or key order only is prepared again (with the same
+/// result), and a change of any top-level member other than `flags`
+/// (`$evaluators`, flag-set `metadata`, ...), even in whitespace, changes
+/// every flag's token, so the whole configuration is prepared. A flag set
+/// whose metadata carries a changing value (a version, a timestamp) is
+/// therefore prepared whole on every call.
+///
 /// Falls back to a whole [`prepare_flags`] (`incremental: false`) when no
-/// token matches (the first call, a changed `$evaluators`, flag-set
-/// metadata or other top-level member), for a configuration it does not
-/// split (not an object, a duplicate top-level key, `flags` not an object,
-/// over a limit), when the changed flags run out of the `$ref` budget, and
+/// token is known or matches, for a configuration it does not split (not
+/// an object, a duplicate top-level key, `flags` not an object, over a
+/// limit), when the changed flags run out of the shared `$ref` budget, and
 /// for a rejected configuration (for the whole configuration's error).
 pub fn prepare_flags_since(
     config: &str,
@@ -304,24 +348,34 @@ pub fn prepare_flags_since(
     let Some(split) = Split::of(&json, mode) else {
         return prepare_whole(config, mode, known.len(), None);
     };
+    // Each flag hashed once, in the order of split.flags.
+    let hashes: Vec<u128> = split
+        .flags
+        .iter()
+        .map(|(key, raw)| split.flag_hash(key, raw))
+        .collect();
+    // The JSON from here on: the same prepare as the original text (YAML
+    // is converted as update_state converts it), without converting again.
+    if known.is_empty() {
+        return prepare_whole(&json, mode, 0, Some((&split, &hashes)));
+    }
 
-    let known_cost: HashMap<u64, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
+    let known_cost: HashMap<u128, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
     let mut matched = std::collections::HashSet::new();
     let mut reused_cost: u64 = 0;
     let mut changed = Vec::new();
-    for (key, raw) in &split.flags {
-        let hash = split.flag_hash(key, raw);
-        match known_cost.get(&hash) {
+    for ((key, raw), hash) in split.flags.iter().zip(&hashes) {
+        match known_cost.get(hash) {
             Some(cost) => {
-                matched.insert(hash);
+                matched.insert(*hash);
                 reused_cost = reused_cost.saturating_add(*cost);
             }
-            None => changed.push((key.as_str(), *raw, hash)),
+            None => changed.push((key.as_str(), *raw, *hash)),
         }
     }
     let budget = crate::limits::resolve_budget(json.len()) as u64;
     if matched.is_empty() || reused_cost > budget {
-        return prepare_whole(config, mode, known.len(), Some(&split));
+        return prepare_whole(&json, mode, known.len(), Some((&split, &hashes)));
     }
 
     let reduced = split.reduced(changed.iter().map(|(k, raw, _)| (*k, *raw)));
@@ -331,7 +385,7 @@ pub fn prepare_flags_since(
         });
     drop(reduced);
     if !prepare.update.success || recorded.exhausted {
-        return prepare_whole(config, mode, known.len(), Some(&split));
+        return prepare_whole(&json, mode, known.len(), Some((&split, &hashes)));
     }
     let reuse = changed
         .iter()
@@ -356,12 +410,13 @@ pub fn prepare_flags_since(
 }
 
 /// [`prepare_flags_since`] preparing the whole configuration: every known
-/// token is stale, and every flag of `split` gets a token.
+/// token is stale, and every flag of `split` (with its hash, in the order
+/// of `split.flags`) gets a token.
 fn prepare_whole(
     config: &str,
     mode: ValidationMode,
     known: usize,
-    split: Option<&Split>,
+    split: Option<(&Split, &[u128])>,
 ) -> PrepareSinceResponse {
     let (prepare, recorded) =
         crate::model::resolve_scope::scoped(None, || prepare_flags(config, mode));
@@ -374,12 +429,11 @@ fn prepare_whole(
         };
     }
     let mut reuse = HashMap::new();
-    if let (Some(split), Some(hashes)) = (split, prepare.hashes.as_ref()) {
-        for (key, raw) in &split.flags {
-            if hashes.contains_key(key) && !recorded.limited.contains(key) {
+    if let (Some((split, hashes)), Some(prepared)) = (split, prepare.hashes.as_ref()) {
+        for ((key, _), hash) in split.flags.iter().zip(hashes) {
+            if prepared.contains_key(key) && !recorded.limited.contains(key) {
                 let cost = recorded.costs.get(key).copied().unwrap_or(0) as u64;
-                let hash = split.flag_hash(key, raw);
-                reuse.insert(key.clone(), ReuseToken { hash, cost });
+                reuse.insert(key.clone(), ReuseToken { hash: *hash, cost });
             }
         }
     }
@@ -401,7 +455,7 @@ struct Split<'a> {
     flags: std::collections::BTreeMap<String, &'a RawValue>,
     /// Hash of everything but the flags: the crate version, the validation
     /// mode and the other top-level members.
-    base: u64,
+    base: u128,
 }
 
 /// The members of a JSON object, in order, values as source text.
@@ -444,8 +498,8 @@ impl<'a> Split<'a> {
         }
         let flags_at = members.iter().position(|(k, _)| k == "flags")?;
         let Members(flags) = serde_json::from_str(members[flags_at].1.get()).ok()?;
-        let mut base = fnv1a64_update(FNV_OFFSET, env!("CARGO_PKG_VERSION").as_bytes());
-        base = fnv1a64_update(base, &[0, mode as u8]);
+        let mut base = fnv1a128_update(FNV128_OFFSET, env!("CARGO_PKG_VERSION").as_bytes());
+        base = fnv1a128_update(base, &[0, mode as u8]);
         for (i, (k, v)) in members.iter().enumerate() {
             if i != flags_at {
                 base = hash_field(base, k.as_bytes());
@@ -461,7 +515,7 @@ impl<'a> Split<'a> {
     }
 
     /// The reuse hash of a flag.
-    fn flag_hash(&self, key: &str, raw: &RawValue) -> u64 {
+    fn flag_hash(&self, key: &str, raw: &RawValue) -> u128 {
         hash_field(hash_field(self.base, key.as_bytes()), raw.get().as_bytes())
     }
 
@@ -500,14 +554,26 @@ fn push_key(out: &mut String, key: &str) {
     out.push(':');
 }
 
-/// FNV-1a over a length-prefixed field, so fields cannot run together.
-fn hash_field(h: u64, bytes: &[u8]) -> u64 {
-    fnv1a64_update(
-        fnv1a64_update(h, &(bytes.len() as u64).to_le_bytes()),
+/// FNV-1a (128 bit) over a length-prefixed field, so fields cannot run
+/// together.
+fn hash_field(h: u128, bytes: &[u8]) -> u128 {
+    fnv1a128_update(
+        fnv1a128_update(h, &(bytes.len() as u64).to_le_bytes()),
         bytes,
     )
 }
 
+const FNV128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+/// FNV-1a, 128 bit, over `bytes`, continuing from `h`.
+fn fnv1a128_update(mut h: u128, bytes: &[u8]) -> u128 {
+    for b in bytes {
+        h ^= u128::from(*b);
+        h = h.wrapping_mul(FNV128_PRIME);
+    }
+    h
+}
 struct Cache {
     /// The binary result plan of each compiled flag, by payload hash.
     flags: HashMap<u64, Arc<BinaryPlan>>,
@@ -999,5 +1065,172 @@ mod prepare_since_tests {
             .unwrap()
             .values()
             .any(|f| f.payload.contains("resolveError")));
+    }
+
+    /// The `$ref` cost of every flag of a prepare of `config` with no
+    /// shared budget limit (each flag's own cap still applies).
+    fn total_cost(config: &str, mode: ValidationMode) -> usize {
+        let (r, rec) =
+            crate::model::resolve_scope::scoped(Some(usize::MAX), || prepare_flags(config, mode));
+        assert!(r.update.success);
+        rec.costs.values().sum()
+    }
+
+    /// A configuration whose flags fan out `$ref`s: flag i refers `refs[i]`
+    /// times to an evaluator of `items` strings; `pad` trailing spaces.
+    fn fan_out(refs: &[usize], items: usize, pad: usize) -> String {
+        let list: Vec<String> = (0..items).map(|i| format!(r#""v{i}""#)).collect();
+        let flags: Vec<String> = refs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    r#""b{i}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"or":[{}]}},"on","off"]}}}}"#,
+                    vec![r#"{"$ref":"e"}"#; *m].join(",")
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"$evaluators":{{"e":{{"in":[{{"var":"x"}},[{}]]}}}},"flags":{{{}}}}}{}"#,
+            list.join(","),
+            flags.join(","),
+            " ".repeat(pad)
+        )
+    }
+
+    /// Reused and changed flags that take exactly the whole budget: the
+    /// incremental prepare is used and equals the whole one; one byte less
+    /// of budget (16 bytes) and the whole prepare runs out, and so does the
+    /// incremental one (it falls back).
+    #[test]
+    fn exact_budget_boundary() {
+        let mode = ValidationMode::Strict;
+        // Find a fan-out whose total cost is a multiple of MAX_REF_EXPANSION
+        // and over 16x the configuration, then pad it to exactly that.
+        let expansion = crate::limits::MAX_REF_EXPANSION;
+        let (refs, items, cost) = (95..140)
+            .flat_map(|items| (15..40).map(move |m| (vec![m, m, m + 1], items)))
+            .map(|(r, items)| {
+                let cost = total_cost(&fan_out(&r, items, 0), mode);
+                (r, items, cost)
+            })
+            .find(|(r, items, c)| c % expansion == 0 && c / expansion > fan_out(r, *items, 0).len())
+            .expect("a fan-out at an exact multiple");
+        let exact = |r: &[usize], extra: isize| {
+            let len = fan_out(r, items, 0).len() as isize;
+            fan_out(
+                r,
+                items,
+                (cost as isize / expansion as isize - len + extra) as usize,
+            )
+        };
+        let mut previous = refs.clone();
+        previous[2] -= 1;
+        for (extra, fits) in [(0, true), (-1, false)] {
+            let config = exact(&refs, extra);
+            assert_eq!(crate::limits::resolve_budget(config.len()) >= cost, fits);
+            let whole = prepare_flags(&config, mode);
+            let over = whole
+                .cache_flags
+                .unwrap()
+                .values()
+                .any(|f| f.payload.contains("resolveError"));
+            assert_eq!(over, !fits, "extra {extra}");
+            let mut held = Held::default();
+            // Same padding as `config`: only b2 differs, so its base matches.
+            check(&mut held, &exact(&previous, extra), mode);
+            let path = check(&mut held, &config, mode);
+            if fits {
+                assert_eq!(path, (true, 1), "at the exact budget");
+            }
+        }
+    }
+
+    /// A flag whose resolved rule is too deep (no token, prepared on every
+    /// call) next to flags that are reused.
+    #[test]
+    fn too_deep_flag_next_to_reused_flags() {
+        // Permissive: strict validation rejects rules this deep.
+        let mode = ValidationMode::Permissive;
+        let nest =
+            |n: usize, leaf: &str| format!("{}{}{}", r#"{"!":"#.repeat(n), leaf, "}".repeat(n));
+        let config = |v: &str| {
+            format!(
+                r#"{{"$evaluators":{{"e0":{},"e1":{},"e2":{}}},"flags":{{"deep":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{{"if":[{{"$ref":"e0"}},"on","off"]}}}},{},{}}}}}"#,
+                nest(100, r#"{"$ref":"e1"}"#),
+                nest(100, r#"{"$ref":"e2"}"#),
+                nest(100, r#"{"var":"x"}"#),
+                flag(1, v),
+                flag(2, "on")
+            )
+        };
+        let whole = prepare_flags(&config("on"), mode);
+        assert!(whole.cache_flags.as_ref().unwrap()["deep"]
+            .payload
+            .contains("nests deeper"));
+        let mut held = Held::default();
+        check(&mut held, &config("on"), mode);
+        assert!(!held.tokens.contains_key("deep"));
+        // Unchanged: only the deep flag is prepared again.
+        assert_eq!(check(&mut held, &config("on"), mode), (true, 1));
+        assert_eq!(check(&mut held, &config("off"), mode), (true, 2));
+    }
+
+    /// YAML whose flags are all known: nothing is prepared.
+    #[test]
+    fn yaml_with_nothing_changed() {
+        let mode = ValidationMode::Strict;
+        let yaml = serde_yaml::to_string(
+            &serde_json::from_str::<Value>(&config(8, &[], "p", "s")).unwrap(),
+        )
+        .unwrap();
+        let mut held = Held::default();
+        assert_eq!(check(&mut held, &yaml, mode), (false, 8));
+        assert_eq!(check(&mut held, &yaml, mode), (true, 0));
+    }
+
+    /// A flag over its own `$ref` cap (not the shared budget) has no token
+    /// and is prepared on every call, without making the others whole.
+    #[test]
+    fn flag_over_its_own_cap_keeps_others_incremental() {
+        let mode = ValidationMode::Strict;
+        // Over 1 MiB for one flag, in a configuration whose budget is over
+        // 2 MiB (padding: a long string variant).
+        let pad = "p".repeat(160 * 1024);
+        let build = |v: &str| {
+            fan_out(&[1, 1], 30, 0).replacen(
+                r#""flags":{"#,
+                &format!(
+                    r#""flags":{{"big":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":"{pad}","off":"x"}},"targeting":{{"if":[{{"or":[{}]}},"on","off"]}}}},{},"#,
+                    vec![r#"{"$ref":"e"}"#; 9000].join(","),
+                    flag(1, v)
+                ),
+                1,
+            )
+        };
+        let whole = prepare_flags(&build("on"), mode);
+        assert!(whole.cache_flags.as_ref().unwrap()["big"]
+            .payload
+            .contains("for this flag"));
+        let mut held = Held::default();
+        check(&mut held, &build("on"), mode);
+        assert_eq!(check(&mut held, &build("on"), mode), (true, 1));
+        assert_eq!(check(&mut held, &build("off"), mode), (true, 2));
+    }
+
+    #[test]
+    fn token_is_an_opaque_string() {
+        let t = ReuseToken {
+            hash: u128::MAX - 5,
+            cost: u64::MAX - 7,
+        };
+        let s = serde_json::to_value(t).unwrap();
+        let hex = s.as_str().unwrap();
+        assert_eq!(hex.len(), 48);
+        let bytes: Vec<u8> = (0..48)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(ReuseToken::from_record(&bytes), t);
     }
 }

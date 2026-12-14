@@ -606,7 +606,10 @@ impl ParsingResult {
                     result,
                     Err(ResolveError::TooDeep | ResolveError::OverBudget)
                 ),
-                matches!(result, Err(ResolveError::OverBudget)),
+                // Only the shared budget running out depends on the other
+                // flags; a flag over its own cap fails alike in any prepare.
+                matches!(result, Err(ResolveError::OverBudget))
+                    && flag_cap < MAX_FLAG_RESOLVED_BYTES,
             );
             let message = match result {
                 Ok(resolved) => {
@@ -913,7 +916,8 @@ pub(crate) mod resolve_scope {
         /// their result depends on what the other flags left, so they are
         /// never reused.
         pub limited: HashSet<String>,
-        /// Some flag ran out of the configuration's budget.
+        /// Some flag ran out of the configuration's shared budget (not of its
+        /// own `MAX_FLAG_RESOLVED_BYTES` cap).
         pub exhausted: bool,
     }
 
@@ -948,7 +952,7 @@ pub(crate) mod resolve_scope {
     }
 
     /// Records that flag `key` took `cost` of the budget; `limited` when a
-    /// limit stopped its resolution, `exhausted` when the budget did.
+    /// limit stopped its resolution, `exhausted` when the shared budget did.
     pub(super) fn record(key: &str, cost: usize, limited: bool, exhausted: bool) {
         SCOPE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {

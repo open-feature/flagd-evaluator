@@ -457,14 +457,14 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 
 /// [`prepare_flags`] for a host that holds earlier results (#274): only the
 /// flags that changed are prepared again. `known_ptr` holds `known_len`
-/// bytes of 16-byte records, one per flag the host holds: the `reuse` token
-/// an earlier response gave it, as a little-endian u64 `hash` and a
-/// little-endian u64 `cost` (trailing bytes short of a record are ignored).
+/// bytes of 24-byte records, one per flag the host holds: the `reuse` token
+/// an earlier response gave it, hex-decoded (tokens are opaque to the host;
+/// trailing bytes short of a record are ignored).
 ///
 /// Returns the [`prepare_flags`] response plus `incremental` (the response
 /// holds only the changed and new flags), `stale` (indices of the records
-/// that matched no flag: drop those flags) and `reuse` (`{flagKey: {hash,
-/// cost}}` for the flags in the response). See
+/// that matched no flag: drop those flags) and `reuse` (`{flagKey: token}`,
+/// each token a string of 48 hex digits, for the flags in the response). See
 /// [`compile_cache::prepare_flags_since`]. Keeps no state in this instance.
 ///
 /// # Safety
@@ -498,11 +498,8 @@ fn prepare_flags_since_to<S: JsonSink>(
     // SAFETY: The caller guarantees known_len readable bytes at known_ptr
     // (or a null pointer).
     let known: Vec<compile_cache::ReuseToken> =
-        unsafe { words_from_memory(known_ptr, known_len, 16) }
-            .map(|r| compile_cache::ReuseToken {
-                hash: le_u64(&r[..8]),
-                cost: le_u64(&r[8..]),
-            })
+        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
+            .map(compile_cache::ReuseToken::from_record)
             .collect();
     // SAFETY: The caller guarantees valid memory regions
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
@@ -521,10 +518,7 @@ fn prepare_flags_since_to<S: JsonSink>(
 /// [`prepare_flags_since`] as text (tests).
 #[cfg(test)]
 fn prepare_flags_since_internal(config: &str, known: &[compile_cache::ReuseToken]) -> String {
-    let bytes: Vec<u8> = known
-        .iter()
-        .flat_map(|t| [t.hash.to_le_bytes(), t.cost.to_le_bytes()].concat())
-        .collect();
+    let bytes: Vec<u8> = known.iter().flat_map(|t| t.record()).collect();
     prepare_flags_since_to(
         ToText,
         config.as_ptr(),
@@ -2755,7 +2749,7 @@ mod adversarial_wasm_tests {
             .contains("Failed to parse YAML"));
     }
 
-    /// `prepare_flags_since` reads the host's tokens as 16-byte records and
+    /// `prepare_flags_since` reads the host's tokens as 24-byte records and
     /// answers with the indices of the stale ones; a rejection has the shape
     /// of `prepare_flags`'.
     #[test]
@@ -2782,9 +2776,15 @@ mod adversarial_wasm_tests {
             Some(3),
             "{first}"
         );
-        let token = |k: &str| compile_cache::ReuseToken {
-            hash: first["reuse"][k]["hash"].as_u64().unwrap(),
-            cost: first["reuse"][k]["cost"].as_u64().unwrap(),
+        // A token is a string of 48 hex digits: its record, hex-encoded.
+        let token = |k: &str| {
+            let hex = first["reuse"][k].as_str().unwrap();
+            assert_eq!(hex.len(), 2 * compile_cache::ReuseToken::RECORD, "{hex}");
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            compile_cache::ReuseToken::from_record(&bytes)
         };
         let known = [token("c"), token("b"), token("a")];
         let next: serde_json::Value =
@@ -2793,7 +2793,7 @@ mod adversarial_wasm_tests {
         assert_eq!(next["stale"], serde_json::json!([1]));
         let prepared: Vec<&String> = next["cacheFlags"].as_object().unwrap().keys().collect();
         assert_eq!(prepared, ["b"]);
-        assert!(next["reuse"]["b"]["hash"].as_u64().is_some());
+        assert!(next["reuse"]["b"].is_string());
 
         // A rejection: the shape of prepare_flags', no stale tokens.
         let bad_yaml = "flags:\n  bad: [unclosed";
