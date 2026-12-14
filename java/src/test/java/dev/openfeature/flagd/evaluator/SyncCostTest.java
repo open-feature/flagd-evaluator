@@ -14,7 +14,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * What a sync costs in compile-cache mode (#274, #329), as Go's {@code TestSyncCost}:
  * {@code updateState}, then evaluating every flag once on every pool instance (what the instances
- * compile again after the sync), for n flags with 1, 10% or 100% of them changed. Opt-in:
+ * compile again after the sync), for n flags with one targeting flag, 10% of the targeting flags
+ * or every flag changed. Opt-in:
  * {@code FLAGD_SYNC_COST=1}; {@code FLAGD_SYNC_CASE} picks one case ("1000/1", "20000/10pct",
  * ...), so a driver can run each in a JVM of its own.
  *
@@ -27,10 +28,25 @@ class SyncCostTest {
 
     private static final int POOL = 4;
 
+    /** Whether flag i is of a targeting kind (1, 2, 3 of the five kinds of {@link #config}). */
+    static boolean targeting(int i) {
+        int kind = i % 5;
+        return kind >= 1 && kind <= 3;
+    }
+
     /**
-     * n flags of the #309 footprint kinds with no two rules alike; the flags i with
-     * {@code i % every == 0} are changed (their variant or rule), so a sync between version 0 and
-     * 1 changes ceil(n / every) flags.
+     * Whether a sync changes flag i: every flag when {@code every} is 1, else the targeting flags
+     * whose ordinal among the targeting flags is a multiple of {@code every}. (Picking among all
+     * flags by {@code i % every} would hit only static flags for every = n or 10, which compile
+     * nothing.)
+     */
+    static boolean changes(int i, int every) {
+        return every == 1 || targeting(i) && ((i / 5) * 3 + (i % 5 - 1)) % every == 0;
+    }
+
+    /**
+     * n flags of the #309 footprint kinds with no two rules alike; the flags {@link #changes}
+     * picks are changed (their variant or rule) between version 0 and 1.
      */
     static String config(int n, int every, int version) {
         StringBuilder b = new StringBuilder("{\"flags\":{");
@@ -38,7 +54,7 @@ class SyncCostTest {
             if (i > 0) {
                 b.append(',');
             }
-            int v = every > 0 && i % every == 0 ? version : 0;
+            int v = changes(i, every) ? version : 0;
             switch (i % 5) {
                 case 0:
                     b.append(String.format("\"flag-%d\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":%d,\"off\":0}}", i, v + 1));
@@ -84,6 +100,12 @@ class SyncCostTest {
                     continue;
                 }
                 int every = change.equals("1") ? n : change.equals("10pct") ? 10 : 1;
+                int changed = 0;
+                for (int i = 0; i < n; i++) {
+                    if (changes(i, every)) {
+                        changed++;
+                    }
+                }
                 String[] configs = {config(n, every, 0), config(n, every, 1)};
                 List<String> keys = new ArrayList<>(n);
                 for (int i = 0; i < n; i++) {
@@ -102,15 +124,15 @@ class SyncCostTest {
                         UpdateStateResult r = e.updateState(configs[i % 2]);
                         update.add(System.nanoTime() - start);
                         assertThat(r.isSuccess()).as(r.getError()).isTrue();
-                        assertThat(r.getChangedFlags()).hasSize((n + every - 1) / every);
+                        assertThat(r.getChangedFlags()).hasSize(changed);
                         start = System.nanoTime();
                         e.evaluateOnEveryInstance(keys, ctx);
                         recompile.add(System.nanoTime() - start);
                     }
                     System.gc();
                     Runtime rt = Runtime.getRuntime();
-                    System.out.printf("| %d | %s | %.1f | %.1f | %s | %d | %s |%n", n, change,
-                            medianMillis(update), medianMillis(recompile),
+                    System.out.printf("| %d | %s (%d) | %.1f | %.1f | %s | %d | %s |%n", n, change,
+                            changed, medianMillis(update), medianMillis(recompile),
                             mib(rt.totalMemory() - rt.freeMemory()), e.recyclePages(),
                             mib(e.maxInstancePages() * 65536L));
                 }

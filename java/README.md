@@ -150,7 +150,9 @@ every instance holds the whole configuration.
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
   incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
   instances keep their compiled flags across updates, forgetting only those of flags that changed
-  or went away. Updates are cheaper and memory follows the flags actually evaluated, at the cost
+  or went away. Preparing and recompiling then cost what the changed flags cost; reading the
+  configuration, hashing each flag's text, sending a reuse token per flag held and copying the
+  host-side maps still touch every flag. Memory follows the flags actually evaluated, at the cost
   of one compilation per flag and instance on first use. Any change to `$evaluators`, the
   flag-set metadata or another top-level member (even whitespace) prepares every flag again.
 - **Stateful** (`compileCache(false)`): every instance holds the parsed flag state; the instance
