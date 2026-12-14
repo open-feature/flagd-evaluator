@@ -66,10 +66,12 @@ internal static class SyncCost
         const int pool = 4;
         bool stateful = Environment.GetEnvironmentVariable("FLAGD_SYNC_MODE") == "stateful";
         // 1: flag 1 (an "if" rule). 10%: i % 30 in {1, 12, 23}, one flag of each targeting kind
-        // (i % 5 = 1, 2, 3) per 30. 90%: all but every tenth flag. 100%: every flag.
+        // (i % 5 = 1, 2, 3) per 30. 1%: one flag per 100, at offset 1 + j % 3 of block j (a
+        // targeting flag, as go/sync_cost_test.go). 90%: all but every tenth flag. 100%: every flag.
         (string Name, Func<int, bool> Changed)[] changes =
         [
             ("1", i => i == 1),
+            ("1pct", i => i % 100 == 1 + i / 100 % 3),
             ("10pct", i => i % 30 is 1 or 12 or 23),
             ("90pct", i => i % 10 != 0),
             ("100pct", _ => true),

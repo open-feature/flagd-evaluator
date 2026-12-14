@@ -126,7 +126,7 @@ def main():
         row.append(mib(status("VmHWM")))
         print("| " + " | ".join(row) + " |")
         return
-    every = n if change == "1" else 10 if change == "10pct" else -10 if change == "90pct" else 1
+    every = n if change == "1" else 100 if change == "1pct" else 10 if change == "10pct" else -10 if change == "90pct" else 1
     configs = [sync_cost_config(n, every, 0), sync_cost_config(n, every, 1)]
     want = sum(1 for i in range(n) if changed(i, every))
     ev = FlagEvaluator()

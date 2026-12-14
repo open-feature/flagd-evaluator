@@ -144,7 +144,7 @@ class SyncCostTest {
     void syncCost() throws Exception {
         String only = System.getenv("FLAGD_SYNC_CASE");
         boolean stateful = "stateful".equals(System.getenv("FLAGD_SYNC_MODE"));
-        String[] changes = {"1", "10pct", "90pct", "100pct"};
+        String[] changes = {"1", "1pct", "10pct", "90pct", "100pct"};
         System.out.println("| flags | changed | update_ms | update_net_ms | recompile_ms | heap_MiB | rss_MiB | sync_peak_MiB | recycle | inst_MiB | image | incr |");
         System.out.println("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for (int n : new int[] {1000, 20000}) {
@@ -153,7 +153,7 @@ class SyncCostTest {
                 if (only != null && !only.isEmpty() && !only.equals(name)) {
                     continue;
                 }
-                int every = change.equals("1") ? n : change.equals("10pct") ? 10 : change.equals("90pct") ? -10 : 1;
+                int every = change.equals("1") ? n : change.equals("1pct") ? 100 : change.equals("10pct") ? 10 : change.equals("90pct") ? -10 : 1;
                 int changed = 0;
                 for (int i = 0; i < n; i++) {
                     if (changes(i, every)) {
