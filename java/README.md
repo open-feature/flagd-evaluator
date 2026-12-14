@@ -210,7 +210,13 @@ only by a successful one.
     collision costs about one evaluation, so only sustained contention grows the pool.
   - **Shrink.** Instances beyond `poolMin` that stay free longer than `idleTimeout` are retired,
     oldest first. The check runs when an instance is taken or returned; there is no background
-    thread.
+    thread. With the compile cache, an update neither retires nor shrinks instances: they keep
+    their compiled flags (and their memory) across updates, so only this idle check and the
+    recycle check below retire them. A host that relied on updates to give instance memory back
+    sees that memory kept until then (measured: 200 syncs of 20,000 flags changing 1-5% each,
+    with every flag evaluated on every instance after each sync, grew the largest instance from
+    23.1 to 24.1 MiB, far below its recycle limit; `SyncCostTest`, `churn`). In stateful mode every
+    update retires the previous generation's instances.
   - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
     evaluation returns an `ERROR` / `GENERAL` result.
   - **Recycle.** An instance whose memory has grown past twice its generation's recycle reference
@@ -219,8 +225,8 @@ only by a successful one.
     current configuration (after an incremental update, the last whole prepare's memory per flag
     scaled to the current flag count), so instances that hold a large compile cache are kept; in
     stateful mode it is the generation's memory.
-  - **Refill.** The thread that retires an instance (trap, recycle, previous generation) spawns
-    its replacement from the current generation while the pool is below `poolMin`, so evaluations
+  - **Refill.** The thread that retires an instance (trap, recycle, idle, or in stateful mode a
+    previous generation) spawns its replacement from the current generation while the pool is below `poolMin`, so evaluations
     do not pay for it. A replacement that fails to spawn is left to the next caller. The pool size
     (`getPoolSize()`) stays between `poolMin` and `poolMax`, except while a replacement is being
     spawned and after one failed to spawn.
@@ -274,7 +280,10 @@ classes, compiles it with the `endive-compiler-maven-plugin` (bytecode plus Redl
 compiles the Java sources, runs the tests and packages the jar.
 
 To reuse an already built module (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`) and
-skip the cargo build, pass `-Dexec.skip=true`.
+skip the cargo build, pass `-Dexec.skip=true`. The wrapper needs a module from #328 or later
+(`prepare_flags_since`, `forget_cached`); with an older one the constructor fails. Reuse tokens are
+only valid for the module build that issued them, so a different module prepares every flag again
+on its first update.
 
 Notable tests: `GoldenResultsTest` compares every result with the core's golden results
 (`tests/fixtures/evaluation-golden.jsonl`, see

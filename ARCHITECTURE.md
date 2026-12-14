@@ -321,8 +321,11 @@ the flags that changed or went away (Go: as `Forget` does, see below), and each 
 them on its next use (`forget_cached`); when most compiled flags are gone it resets the log
 instead, and every instance clears its whole cache. An evaluation that compiled from a snapshot
 an update replaced meanwhile drops what it compiled on its next use, unless the current snapshot
-holds the flag unchanged. An update that changes nothing keeps the current snapshot. No wrapper
-calls `prepare_flags` on an update any more.
+holds the flag unchanged. An update that changes nothing keeps the current snapshot. Since an
+update no longer retires them, the Java instances shrink only through the pool's idle timeout and
+recycle check. Tokens are tied to the module build (the crate version is hashed in), so a host
+must not carry them across module versions. No wrapper calls `prepare_flags` on an update any
+more.
 
 **Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
 selectors) uses the same exports without `load_flags`: `PrepareFlags` runs `prepare_flags` and
