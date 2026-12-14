@@ -21,6 +21,8 @@ import dev.openfeature.sdk.Value;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -551,6 +553,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // Counts successful updates (written under the update lock): a validation reports only
     // while its update is still the latest
     private volatile long updateSeq;
+    // SHA-256 of the configuration of the latest update queued for validation (under the update
+    // lock): an identical configuration is neither validated nor reported again
+    private byte[] lastValidatedHash;
+    // Test hook: runs on the worker after it took a validation, before it validates
+    private volatile Runnable beforeValidate;
 
     // Compile-cache mode (see Builder#compileCache)
     private final boolean compileCache;
@@ -624,6 +631,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // Setup: one instance with the validation mode and the context buffer, whose memory is
         // generation 0. It becomes the pool's first instance.
         Instance instance = newInstance(bytecode);
+        checkExports(instance, validationMode);
         setValidationMode(instance, validationMode.getValue());
         long contextBufferPtr = instance.export("alloc").apply(CONTEXT_BUFFER_SIZE)[0];
         this.current = snapshot(instance.memory(), contextBufferPtr, CONTEXT_BUFFER_SIZE, 0, CacheSnapshot.EMPTY);
@@ -637,6 +645,30 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         pool.adopt(first);
         pool.fill();
+    }
+
+    /**
+     * The exports a mode needs beyond the ones every mode uses: {@code validate_flags} only in
+     * {@link ValidationMode#PERMISSIVE} (the background validation).
+     */
+    static List<String> modeExports(ValidationMode mode) {
+        return mode == ValidationMode.PERMISSIVE ? List.of("validate_flags") : List.of();
+    }
+
+    /** Fails construction with a clear error when the module lacks an export the mode needs. */
+    private static void checkExports(Instance instance, ValidationMode mode) {
+        for (String name : modeExports(mode)) {
+            ExportFunction export;
+            try {
+                export = instance.export(name);
+            } catch (RuntimeException e) {
+                export = null;
+            }
+            if (export == null) {
+                throw new IllegalStateException("The WASM module does not export " + name + ", which validation mode "
+                        + mode + " needs");
+            }
+        }
     }
 
     /**
@@ -967,9 +999,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
             UpdateStateResult result = applyUpdate(configBytes);
-            updateSeq++;
             if (validationMode == ValidationMode.PERMISSIVE) {
-                scheduleValidation(updateSeq, configBytes);
+                // The same configuration as the latest queued one: nothing to validate or report
+                // again, and the sequence stays, so its pending or running validation still reports.
+                byte[] hash = sha256(configBytes);
+                if (!Arrays.equals(hash, lastValidatedHash)) {
+                    lastValidatedHash = hash;
+                    updateSeq++;
+                    scheduleValidation(updateSeq, configBytes);
+                }
             }
             return result;
         } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
@@ -1164,6 +1202,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 return false;
             }
         }
+        Runnable hook = beforeValidate;
+        if (hook != null) {
+            hook.run();
+        }
         List<ValidationError> errors;
         try {
             errors = validate(next);
@@ -1176,7 +1218,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         try {
             warningHandler.accept(new ValidationWarnings(errors));
-        } catch (RuntimeException e) {
+        } catch (VirtualMachineError e) {
+            throw e; // the finally of runValidations frees the slot; the next update starts a worker
+        } catch (Throwable e) {
             LOGGER.log(System.Logger.Level.WARNING, "The validation warning handler failed", e);
         }
         return true;
@@ -1239,6 +1283,20 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     void withValidationHeld(Runnable action) {
         synchronized (validationLock) {
             action.run();
+        }
+    }
+
+    /** Sets a hook the worker runs after it took a validation, before it validates (tests). */
+    void beforeValidate(Runnable hook) {
+        this.beforeValidate = hook;
+    }
+
+    /** SHA-256 of the configuration bytes. */
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e); // required of every JVM
         }
     }
 

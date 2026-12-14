@@ -112,26 +112,119 @@ class ValidationModeTest {
     }
 
     @Test
-    void noHandlerCallAfterClose() throws Exception {
-        AtomicBoolean closeReturned = new AtomicBoolean();
-        AtomicInteger lateCalls = new AtomicInteger();
+    void aRunningValidationIsNotReportedAfterALaterUpdate() throws Exception {
+        CountDownLatch validating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.PERMISSIVE, true, warnings)) {
+            evaluator.beforeValidate(() -> {
+                validating.countDown();
+                awaitQuietly(release);
+            });
+            // The invalid update's validation is running (the worker took it) when the valid one
+            // succeeds.
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(validating.await(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(evaluator.updateState(VALID).isSuccess()).isTrue();
+            release.countDown();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(warnings).isEmpty();
+        }
+    }
+
+    @Test
+    void anIdenticalConfigurationIsNotValidatedAgain() throws Exception {
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        AtomicInteger validations = new AtomicInteger();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.PERMISSIVE, true, warnings)) {
+            evaluator.beforeValidate(validations::incrementAndGet);
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(warnings).hasSize(1);
+            assertThat(validations).hasValue(1);
+
+            // A change and back: each change is validated and reported.
+            assertThat(evaluator.updateState(VALID).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(warnings).hasSize(2);
+            assertThat(validations).hasValue(3);
+        }
+    }
+
+    @Test
+    void anIdenticalUpdateDoesNotSupersedeTheRunningValidation() throws Exception {
+        CountDownLatch validating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.PERMISSIVE, true, warnings)) {
+            evaluator.beforeValidate(() -> {
+                validating.countDown();
+                awaitQuietly(release);
+            });
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(validating.await(30, TimeUnit.SECONDS)).isTrue();
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            release.countDown();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(warnings).hasSize(1);
+        }
+    }
+
+    @Test
+    void onlyPermissiveNeedsValidateFlags() {
+        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.STRICT)).doesNotContain("validate_flags");
+        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.OFF)).doesNotContain("validate_flags");
+        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.PERMISSIVE)).contains("validate_flags");
+    }
+
+    @Test
+    void closeWaitsForTheRunningValidationAndNoHandlerCallFollows() throws Exception {
+        CountDownLatch validating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
         FlagEvaluator evaluator = FlagEvaluator.builder()
                 .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
-                .validationWarningHandler(w -> {
-                    if (closeReturned.get()) {
-                        lateCalls.incrementAndGet();
-                    }
-                })
+                .validationWarningHandler(w -> calls.incrementAndGet())
                 .build();
-        for (int i = 0; i < 5; i++) {
-            assertThat(evaluator.updateState(BROKEN.replace("broken", "broken" + i)).isSuccess()).isTrue();
-        }
-        evaluator.close();
-        closeReturned.set(true);
-        // close() joined the worker: nothing is pending or running.
+        evaluator.beforeValidate(() -> {
+            validating.countDown();
+            awaitQuietly(release);
+        });
+        assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+        assertThat(validating.await(30, TimeUnit.SECONDS)).isTrue();
+
+        AtomicBoolean released = new AtomicBoolean();
+        AtomicBoolean closedBeforeRelease = new AtomicBoolean();
+        CountDownLatch closeReturned = new CountDownLatch(1);
+        Thread closer = new Thread(() -> {
+            evaluator.close();
+            closedBeforeRelease.set(!released.get());
+            closeReturned.countDown();
+        });
+        closer.start();
+        // close() is blocked on the held validation.
+        assertThat(closeReturned.await(200, TimeUnit.MILLISECONDS)).isFalse();
+        released.set(true);
+        release.countDown();
+        assertThat(closeReturned.await(30, TimeUnit.SECONDS)).isTrue();
+        closer.join();
+        assertThat(closedBeforeRelease).isFalse();
+        // close() joined the worker: nothing is pending or running, and the validation that
+        // finished after close started did not report.
         assertThat(evaluator.awaitValidation(Duration.ZERO)).isTrue();
-        Thread.sleep(100);
-        assertThat(lateCalls).hasValue(0);
+        assertThat(calls).hasValue(0);
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test

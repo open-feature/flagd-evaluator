@@ -160,9 +160,20 @@ every instance holds the whole configuration.
   image (`validate_flags`) and calls the `validationWarningHandler` with `ValidationWarnings`
   (`errors()`: `ValidationError` with `path()`, a JSON pointer such as `/flags/my-flag/state`, and
   `message()`) only if the configuration is invalid and no later update has succeeded since. A
-  handler that throws is logged. `close()` drops the pending validation and joins the thread: no
-  handler call after `close()` returns. Breaking: `PERMISSIVE` no longer validates in
-  `updateState`; the warnings arrive later, through the handler.
+  handler that throws is logged. An update whose configuration is byte-for-byte the same as the
+  latest queued one (SHA-256) is neither validated nor reported again; a pending or running
+  validation of it still reports. `close()` drops the pending validation and joins the thread: no
+  handler call after `close()` returns.
+  - `close()` blocks while a validation or a handler call is in flight: up to one validation
+    (seconds for a very large configuration) plus the handler.
+  - Memory: an in-flight validation holds one copy of the configuration and one throwaway
+    instance spawned from the validator image, outside the pool's accounting (`poolMax`); for a
+    very large configuration that instance can take several times the configuration's size.
+  - The module must export `validate_flags` only in `PERMISSIVE`: the evaluator checks it at
+    construction (`IllegalStateException`); `STRICT` and `OFF` do not need it.
+
+  Breaking: `PERMISSIVE` no longer validates in `updateState`; the warnings arrive later, through
+  the handler, and `close()` may wait for a validation in flight.
 - **Compile cache** (the default): `updateState` parses (in `STRICT` also validates) the
   configuration once, on one instance, and the host keeps each targeting flag's definition (a
   content hash and a self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
