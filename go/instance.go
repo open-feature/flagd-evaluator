@@ -107,7 +107,6 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		clearCacheFn:     mod.ExportedFunction("clear_cache"),
 		forgetCachedFn:   mod.ExportedFunction("forget_cached"),
 		cacheLenFn:       mod.ExportedFunction("cache_len"),
-		cacheBytesFn:     mod.ExportedFunction("cache_bytes"),
 		// Batch evaluation (EvaluateAll, EvaluatePreparedFlags).
 		evalCachedBatchFn: mod.ExportedFunction("eval_cached_batch_bin"),
 		evalIndexBatchFn:  mod.ExportedFunction("evaluate_by_index_batch_bin"),
@@ -117,11 +116,19 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn, inst.takeTokensFn, inst.possibleFn,
 		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn,
 		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn,
-		inst.cacheBytesFn, inst.evalCachedBatchFn, inst.evalIndexBatchFn}
+		inst.evalCachedBatchFn, inst.evalIndexBatchFn}
 	for _, fn := range required {
 		if fn == nil {
 			mod.Close(e.ctx)
 			return nil, fmt.Errorf("WASM module missing required exports")
+		}
+	}
+	// cache_bytes (#344) only with a byte budget: a module built before it
+	// still works without one.
+	if e.compileCacheBytes > 0 {
+		if inst.cacheBytesFn = mod.ExportedFunction("cache_bytes"); inst.cacheBytesFn == nil {
+			mod.Close(e.ctx)
+			return nil, errNoCacheBytes
 		}
 	}
 	return inst, nil

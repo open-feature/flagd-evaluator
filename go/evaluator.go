@@ -52,7 +52,7 @@ type wasmInstance struct {
 	clearCacheFn   api.Function
 	forgetCachedFn api.Function
 	cacheLenFn     api.Function
-	cacheBytesFn   api.Function
+	cacheBytesFn   api.Function // only with WithCompileCacheBytes
 	// Hashes compiled from a snapshot that an update replaced meanwhile,
 	// forgotten on the next tidyCache (see noteCompiled).
 	staleCompiled []uint64

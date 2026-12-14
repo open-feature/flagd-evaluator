@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"sort"
@@ -259,6 +260,37 @@ func TestCompileCacheBytesBoundsEachInstance(t *testing.T) {
 		if got := limited.CompileCacheBytes(); got > 4*one {
 			t.Errorf("after EvaluateAll: %d bytes cached, want at most %d", got, 4*one)
 		}
+	}
+}
+
+// TestModuleWithoutCacheBytes: a module built before #344 has no
+// cache_bytes export. It works without a byte budget; with one,
+// NewFlagEvaluator fails naming the export. Not parallel: it swaps the
+// module bytes.
+func TestModuleWithoutCacheBytes(t *testing.T) {
+	old := wasmBytes
+	defer func() { wasmBytes = old }()
+	renamed := bytes.ReplaceAll(old, []byte("cache_bytes"), []byte("cache_bytez"))
+	if bytes.Equal(renamed, old) {
+		t.Fatal("the module has no cache_bytes to rename")
+	}
+	wasmBytes = renamed
+
+	e, err := NewFlagEvaluator(WithoutCompilationCache(), WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1))
+	if err != nil {
+		t.Fatalf("without a budget: %v", err)
+	}
+	defer e.Close()
+	if upd := e.UpdateState(cacheTestConfig); !upd.Success {
+		t.Fatal(upd.Error)
+	}
+	if r := e.EvaluateFlag("targeted", map[string]interface{}{"role": "admin"}); r.ErrorCode != "" {
+		t.Fatalf("targeted: %+v", r)
+	}
+
+	_, err = NewFlagEvaluator(WithoutCompilationCache(), WithPoolMin(1), WithPoolMax(1), WithCompileCacheBytes(1<<20))
+	if err == nil || !strings.Contains(err.Error(), "cache_bytes") {
+		t.Fatalf("with a budget: %v, want an error naming cache_bytes", err)
 	}
 }
 

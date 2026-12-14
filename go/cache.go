@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -105,6 +106,10 @@ func WithCompileCacheLimit(n int) Option {
 func WithCompileCacheBytes(n int64) Option {
 	return func(c *evaluatorConfig) { c.compileCacheBytes = n }
 }
+
+// errNoCacheBytes: WithCompileCacheBytes with a module that has no
+// cache_bytes export (built before #344).
+var errNoCacheBytes = errors.New("WithCompileCacheBytes needs a WASM module with the cache_bytes export (#344); this module has none")
 
 // cacheFull reports whether an instance's compile cache is at
 // WithCompileCacheLimit or WithCompileCacheBytes: it is cleared before the

@@ -27,8 +27,10 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 func (e *FlagEvaluator) CompileCacheBytes() int64 {
 	var total int64
 	for _, inst := range e.pool.takeIdle() {
-		if r, err := inst.cacheBytesFn.Call(e.ctx); err == nil {
-			total += int64(uint32(r[0]))
+		if fn := inst.module.ExportedFunction("cache_bytes"); fn != nil {
+			if r, err := fn.Call(e.ctx); err == nil {
+				total += int64(uint32(r[0]))
+			}
 		}
 		e.pool.put(inst)
 	}

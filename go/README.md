@@ -154,7 +154,7 @@ empty map before the first successful update, and replaced only by a successful 
 | `WithIdleTimeout(d)` | Idle time after which an instance above the minimum is retired (default 60 s; negative: never) |
 | `WithCompileCache(enabled)` | Compile-cache mode (default `true`); `false` selects stateful mode, see [Modes](#modes) |
 | `WithCompileCacheLimit(n)` | Drop an instance's compile cache when it would exceed `n` flags (compile-cache mode and prepared flags; 0 = unbounded) |
-| `WithCompileCacheBytes(n)` | Drop an instance's compile cache when it reaches `n` bytes, by the module's estimate of the compiled size; flags with the same rule share it (compile-cache mode and prepared flags; 0 = unbounded) |
+| `WithCompileCacheBytes(n)` | Drop an instance's compile cache when it reaches `n` bytes, by the module's estimate of the compiled size; flags with the same rule share it (compile-cache mode and prepared flags; 0 = unbounded; needs a module with `cache_bytes`, #344) |
 | `WithCompilationCache(c)` | Compile the WASM module through the wazero cache `c` (for example on disk) instead of the shared in-memory one, see [Startup](#startup) |
 | `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator, and a process-wide memory release each time, see [Memory](#memory)) |
 | `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, nor the GC after incremental stateful updates, see [Memory](#memory) |
