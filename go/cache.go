@@ -198,7 +198,13 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 			forget = append(forget, was.hash)
 		}
 	}
-	e.forgets.add(forget)
+	if len(forget) > len(old.cacheFlags)/2 {
+		// Most compiled flags are gone: every instance clears its cache, and
+		// the log keeps no hashes for it.
+		e.forgets.reset()
+	} else {
+		e.forgets.add(forget)
+	}
 	// The loader holds the compiled schema and what prepare_flags needed,
 	// none of which evaluating uses: pool instances spawn from the setup
 	// image instead (#309).
@@ -494,6 +500,16 @@ func (l *forgetLog) add(hashes []uint64) {
 		l.base += uint64(drop)
 	}
 	l.epoch.Store(l.base + uint64(len(l.hashes)))
+}
+
+// reset empties the log: every instance that has not applied it all yet
+// is behind it, and clears its whole cache on its next use.
+func (l *forgetLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.base += uint64(len(l.hashes)) + 1
+	l.hashes = nil
+	l.epoch.Store(l.base)
 }
 
 // since returns the hashes logged after epoch from, and the latest epoch;
