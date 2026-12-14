@@ -337,7 +337,22 @@ instances spawned from it. Two things keep it down:
   `WithoutMemoryRelease()`, which also turns off the release after a cold compilation and the GC
   after incremental updates.
 
-RESULTS_TABLE
+#336's configuration (13.5 MiB, 64 flags of 4096-branch chains, Strict), first `UpdateState` of a
+fresh process, median of 3 alternating rounds:
+
+| | compile cache, before | after | stateful, before | after |
+|---|---:|---:|---:|---:|
+| load time | 1,637 ms | 1,462 ms (−11%) | 1,011 ms | 981 ms (−3%) |
+| peak RSS during the load | 568 MiB | 290 MiB (−49%) | 292 MiB | 241 MiB (−17%) |
+| RSS after the load | 568 MiB | 116 MiB | 292 MiB | 204 MiB |
+| Go heap allocated by the load | 710 MiB | 255 MiB (−64%) | 248 MiB | 208 MiB (−16%) |
+| RSS after an idle GC | 104 MiB | 106 MiB | 206 MiB | 206 MiB |
+
+The release brings the RSS after the load to what one GC gives (104 and 203 MiB before this
+change); without it, an idle process gets there at the forced GC, up to two minutes later. The
+reservation alone gives the load time, peak and allocation figures. A compile-cache update after
+the first sends reuse tokens and reserves nothing (it usually prepares a few flags), so a later
+whole prepare there allocates as before.
 
 To keep the memory down further:
 

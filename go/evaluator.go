@@ -216,8 +216,9 @@ type FlagEvaluator struct {
 
 	// Loads that returned their garbage to the OS (#345), and when the
 	// last one did (under updateMu).
-	loadReleases atomic.Uint64
-	lastRelease  time.Time
+	loadReleases  atomic.Uint64
+	lastRelease   time.Time
+	releaseWanted bool // a load marked a release (releaseAfterLoad)
 	// Growths of a loader's memory past its reservation (#345).
 	loaderRegrows atomic.Uint64
 
@@ -375,6 +376,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	}
 	configBytes := []byte(configJSON)
 	res, err := e.updateState(configBytes)
+	e.releasePending()
 	if err != nil {
 		return failedUpdate(err.Error())
 	}
@@ -580,16 +582,16 @@ var releaseGrowth uint64 = 16 << 20
 // full GC at most this often. Lowered in tests.
 var releaseInterval = 10 * time.Second
 
-// releaseAfterLoad returns a whole load's garbage to the OS
-// (debug.FreeOSMemory) after it applied: a configuration of at least
-// minEstimatedConfig bytes whose loader ended with pages of memory, at
-// least releaseGrowth above the validator image, at most once per
-// releaseInterval, unless WithoutMemoryRelease. The gate is the load
-// itself, not the process's allocation meanwhile, so the host's own
-// allocation never triggers it. Incremental updates leave little garbage
-// (collectRetired covers what they retire); a rejected or failed load
-// releases nothing, so a host retrying a bad configuration pays no GC.
-// Called under updateMu (UpdateState, PrepareFlags).
+// releaseAfterLoad marks a whole load's garbage for return to the OS
+// (debug.FreeOSMemory, by releasePending) after it applied: a
+// configuration of at least minEstimatedConfig bytes whose loader ended
+// with pages of memory, at least releaseGrowth above the validator image,
+// at most once per releaseInterval, unless WithoutMemoryRelease. The gate
+// is the load itself, not the process's allocation meanwhile, so the
+// host's own allocation never triggers it. Incremental updates leave
+// little garbage (collectRetired covers what they retire); a rejected or
+// failed load releases nothing, so a host retrying a bad configuration
+// pays no GC. Called under updateMu (UpdateState, PrepareFlags).
 func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
 	if e.noMemoryRelease || configLen < minEstimatedConfig {
 		return
@@ -601,10 +603,22 @@ func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
 	if pages <= base || uint64(pages-base)*wasmPageSize < releaseGrowth {
 		return
 	}
-	now := time.Now()
-	if !e.lastRelease.IsZero() && now.Sub(e.lastRelease) < releaseInterval {
+	if !e.lastRelease.IsZero() && time.Since(e.lastRelease) < releaseInterval {
 		return
 	}
+	e.releaseWanted = true
+}
+
+// releasePending runs the release releaseAfterLoad marked. UpdateState and
+// PrepareFlags call it once the load's frames returned, so the GC also
+// finds the decoded response and the load's other locals unreachable
+// (released inside them, RSS stayed 15-30 MiB above a GC after the call).
+// Called under updateMu.
+func (e *FlagEvaluator) releasePending() {
+	if !e.releaseWanted {
+		return
+	}
+	e.releaseWanted = false
 	releaseMemory()
 	e.lastRelease = time.Now()
 	e.loadReleases.Add(1)

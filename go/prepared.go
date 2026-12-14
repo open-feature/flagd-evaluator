@@ -119,6 +119,7 @@ func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag
 func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, configJSON string) (map[string]PreparedFlag, error) {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
+	defer e.releasePending() // after the result is built, under updateMu
 
 	if e.closed.Load() {
 		return nil, fmt.Errorf("flag configuration not prepared: %s", errClosedMessage)

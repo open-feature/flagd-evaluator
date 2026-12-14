@@ -127,7 +127,7 @@ func loaderReserve(last loadEstimate, base *image, configLen int, defaultBytesPe
 // growth covers the rest; a compile-cache loader is retired after the
 // prepare, so its reservation may err a little long.
 const (
-	loadBytesPerConfigByte     = 2.5 // load_flags (stateful mode)
+	loadBytesPerConfigByte     = 3.0 // load_flags (stateful mode)
 	prepareBytesPerConfigByte  = 8.0 // prepare_flags (compile-cache mode)
 	validateBytesPerConfigByte = 1.2 // validate_flags (permissive background validation)
 )
