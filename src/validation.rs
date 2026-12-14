@@ -104,49 +104,55 @@ fn get_compiled_schema() -> Result<(), String> {
             return Ok(());
         }
 
-        // Parse the schemas
-        let schema_value: Value = serde_json::from_str(FLAGS_SCHEMA)
-            .map_err(|e| format!("Failed to parse flags schema: {}", e))?;
-
-        let targeting_schema_value: Value = serde_json::from_str(TARGETING_SCHEMA)
-            .map_err(|e| format!("Failed to parse targeting schema: {}", e))?;
-
-        // Create schemas storage and compiler
-        let mut schemas = Schemas::new();
-        let mut compiler = Compiler::new();
-
-        // Add targeting schema as a resource
-        // The flags schema references "./targeting.json", which relative to
-        // "http://example.com/schema" becomes "http://example.com/targeting.json"
-        compiler
-            .add_resource("http://example.com/targeting.json", targeting_schema_value)
-            .map_err(|e| format!("Failed to add targeting schema resource: {}", e))?;
-
-        // Add and compile the main flags schema
-        compiler
-            .add_resource("http://example.com/schema", schema_value.clone())
-            .map_err(|e| format!("Failed to add flags schema resource: {}", e))?;
-
-        // `flagdConfig`, not the document root (`providerConfig`): the same
-        // configuration with `flags` as an object or an array of flags with a
-        // `key` (flagd ADR "Support for Duplicate Flag Keys", #278). Providers
-        // behind flagd-proxy receive flagd's configurations as they are.
-        let schema_index = compiler
-            .compile(
-                "http://example.com/schema#/definitions/flagdConfig",
-                &mut schemas,
-            )
-            .map_err(|e| format!("Failed to compile flags schema: {}", e))?;
-        let targeting_index = compiler
-            .compile("http://example.com/targeting.json", &mut schemas)
-            .map_err(|e| format!("Failed to compile targeting schema: {}", e))?;
-
-        *schema_ref = Some(CompiledSchema {
-            schemas,
-            schema_index,
-            targeting_index,
-        });
+        *schema_ref = Some(compile_schemas(FLAGS_SCHEMA, TARGETING_SCHEMA)?);
         Ok(())
+    })
+}
+
+/// Compiles the flags schema `flags` (`flagdConfig`) and the targeting
+/// schema `targeting` on its own.
+fn compile_schemas(flags: &str, targeting: &str) -> Result<CompiledSchema, String> {
+    // Parse the schemas
+    let schema_value: Value =
+        serde_json::from_str(flags).map_err(|e| format!("Failed to parse flags schema: {}", e))?;
+
+    let targeting_schema_value: Value = serde_json::from_str(targeting)
+        .map_err(|e| format!("Failed to parse targeting schema: {}", e))?;
+
+    // Create schemas storage and compiler
+    let mut schemas = Schemas::new();
+    let mut compiler = Compiler::new();
+
+    // Add targeting schema as a resource
+    // The flags schema references "./targeting.json", which relative to
+    // "http://example.com/schema" becomes "http://example.com/targeting.json"
+    compiler
+        .add_resource("http://example.com/targeting.json", targeting_schema_value)
+        .map_err(|e| format!("Failed to add targeting schema resource: {}", e))?;
+
+    // Add and compile the main flags schema
+    compiler
+        .add_resource("http://example.com/schema", schema_value.clone())
+        .map_err(|e| format!("Failed to add flags schema resource: {}", e))?;
+
+    // `flagdConfig`, not the document root (`providerConfig`): the same
+    // configuration with `flags` as an object or an array of flags with a
+    // `key` (flagd ADR "Support for Duplicate Flag Keys", #278). Providers
+    // behind flagd-proxy receive flagd's configurations as they are.
+    let schema_index = compiler
+        .compile(
+            "http://example.com/schema#/definitions/flagdConfig",
+            &mut schemas,
+        )
+        .map_err(|e| format!("Failed to compile flags schema: {}", e))?;
+    let targeting_index = compiler
+        .compile("http://example.com/targeting.json", &mut schemas)
+        .map_err(|e| format!("Failed to compile targeting schema: {}", e))?;
+
+    Ok(CompiledSchema {
+        schemas,
+        schema_index,
+        targeting_index,
     })
 }
 
@@ -230,31 +236,20 @@ fn run_schema(
 
         // Validate the instance against the compiled schema
         // Note: boon's API is schemas.validate(instance, schema_index)
-        match compiled.schemas.validate(config, index(compiled)) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // Convert boon ValidationError to our ValidationError format
-                // Boon returns a single ValidationError that may contain nested causes
-                let mut errors = Vec::new();
-
-                // Add the main error
-                errors.push(ValidationError::new(
-                    e.instance_location.to_string(),
-                    format!("{}", e.kind),
-                ));
-
-                // Add any nested causes
-                for cause in &e.causes {
-                    errors.push(ValidationError::new(
-                        cause.instance_location.to_string(),
-                        format!("{}", cause.kind),
-                    ));
-                }
-
-                Err(errors)
-            }
-        }
+        compiled
+            .schemas
+            .validate(config, index(compiled))
+            .map_err(|e| reported_errors(&e))
     })
+}
+
+/// The errors reported for boon's error `e`: the error itself and its
+/// direct causes, not the causes' causes.
+fn reported_errors(e: &boon::ValidationError) -> Vec<ValidationError> {
+    std::iter::once(e)
+        .chain(&e.causes)
+        .map(|e| ValidationError::new(e.instance_location.to_string(), e.kind.to_string()))
+        .collect()
 }
 
 /// Validates a JSON configuration string against the flagd schema.
@@ -934,6 +929,476 @@ mod tests {
             .map(|k| k.as_str().unwrap())
             .collect();
         assert_eq!(names, all);
+    }
+
+    /// The root and `terminalResultArg` check a lone `if` only as a
+    /// `terminalIfRule`, a `fractional` only as a `terminalFractionalRule`
+    /// and a `resolve` only as a `resolveRule` (#342), where an `anyOf` also
+    /// tried them as `anyRule`/`args`. That is the same only while each
+    /// terminal form accepts everything the plain form does. This pins the
+    /// shapes that argument rests on:
+    /// - `anyRule` checks a lone `if` as `binaryRule.if` = `variadicOp` (an
+    ///   array of 1+ `args`), and `terminalIfRule.if` is an array of 1+ items,
+    ///   the first `args` and the rest `terminalResultArg`, or a lone
+    ///   `terminalResultArg`;
+    /// - the terminal fractional definitions are the plain ones with
+    ///   `terminalResultArg` for `args` (and the terminal definitions for the
+    ///   plain ones), with no `not` that would turn a superset around;
+    /// - `terminalResultArg` and the root dispatch as described, ending in
+    ///   `args` and `anyRule`, so `terminalResultArg` accepts all of `args`;
+    /// - `anyRule` has no `resolve`.
+    #[test]
+    fn terminal_forms_include_the_plain_ones() {
+        use serde_json::json;
+        fn strip(v: &Value) -> Value {
+            match v {
+                Value::Object(o) => Value::Object(
+                    o.iter()
+                        .filter(|(k, _)| {
+                            !matches!(k.as_str(), "title" | "description" | "$comment")
+                        })
+                        .map(|(k, v)| (k.clone(), strip(v)))
+                        .collect(),
+                ),
+                Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+                v => v.clone(),
+            }
+        }
+        fn has_not(v: &Value) -> bool {
+            match v {
+                Value::Object(o) => o.contains_key("not") || o.values().any(has_not),
+                Value::Array(a) => a.iter().any(has_not),
+                _ => false,
+            }
+        }
+        fn to_terminal(v: &Value) -> Value {
+            match v {
+                Value::Object(o) => Value::Object(
+                    o.iter()
+                        .map(|(k, v)| {
+                            let v = match (k.as_str(), v.as_str()) {
+                                ("$ref", Some(r)) => Value::String(match r {
+                                    "#/definitions/args" => {
+                                        "#/definitions/terminalResultArg".into()
+                                    }
+                                    _ => r.replace(
+                                        "#/definitions/fractional",
+                                        "#/definitions/terminalFractional",
+                                    ),
+                                }),
+                                _ => to_terminal(v),
+                            };
+                            (k.clone(), v)
+                        })
+                        .collect(),
+                ),
+                Value::Array(a) => Value::Array(a.iter().map(to_terminal).collect()),
+                v => v.clone(),
+            }
+        }
+        let schema: Value = serde_json::from_str(TARGETING_SCHEMA).unwrap();
+        let defs = &schema["definitions"];
+        let r = |name: &str| json!({ "$ref": format!("#/definitions/{name}") });
+
+        assert_eq!(
+            strip(&defs["binaryRule"]["properties"]["if"]),
+            r("variadicOp")
+        );
+        assert_eq!(
+            strip(&defs["variadicOp"]),
+            json!({"type": "array", "minItems": 1, "items": r("args")})
+        );
+        assert_eq!(
+            strip(&defs["terminalIfRule"]),
+            json!({"type": "object", "additionalProperties": false, "properties": {"if": {
+                "type": "array", "minItems": 1, "if": {"maxItems": 1},
+                "then": {"items": r("terminalResultArg")},
+                "else": {"items": [r("args")], "additionalItems": r("terminalResultArg")}
+            }}})
+        );
+        for plain in [
+            "fractionalRule",
+            "fractionalOp",
+            "fractionalShorthandOp",
+            "fractionalWeightArg",
+        ] {
+            let terminal = plain.replacen("fractional", "terminalFractional", 1);
+            assert!(!has_not(&defs[plain]), "{plain}");
+            assert_eq!(
+                strip(&defs[terminal.as_str()]),
+                to_terminal(&strip(&defs[plain])),
+                "{terminal}"
+            );
+        }
+        let dispatch = |rest: Value| {
+            json!({
+                "if": {"type": "object", "required": ["resolve"]}, "then": r("resolveRule"),
+                "else": {
+                    "if": {"type": "object", "required": ["if"], "maxProperties": 1}, "then": r("terminalIfRule"),
+                    "else": {
+                        "if": {"type": "object", "required": ["fractional"]}, "then": r("terminalFractionalRule"),
+                        "else": rest
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            strip(&defs["terminalResultArg"]),
+            dispatch(
+                json!({"if": {"type": "object", "maxProperties": 0}, "then": true, "else": r("args")})
+            )
+        );
+        let mut root = dispatch(r("anyRule"));
+        root["type"] = json!("object");
+        let schema_root: serde_json::Map<String, Value> = schema
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "type" | "if" | "then" | "else" | "anyOf" | "oneOf" | "allOf"
+                )
+            })
+            .map(|(k, v)| (k.clone(), strip(v)))
+            .collect();
+        assert_eq!(Value::Object(schema_root), root);
+        assert!(defs["anyRule"]["dependencies"].get("resolve").is_none());
+    }
+
+    /// The reported errors are the top-level error and its direct causes
+    /// (see `run_schema`): for an invalid rule they name the part of the
+    /// configuration it is in, not the schema's inside, so reshaping the
+    /// targeting schema (#342) left them as they were. Pinned for an invalid
+    /// rule in a flag and in `$evaluators`.
+    #[test]
+    fn reported_errors_for_an_invalid_rule() {
+        let errors = |config: &str| {
+            validate_flags_config(config)
+                .unwrap_err()
+                .errors
+                .into_iter()
+                .map(|e| (e.path, e.message))
+                .collect::<Vec<_>>()
+        };
+        let schema = "validation failed with http://example.com/schema#/definitions/flagdConfig";
+        let config = format!(
+            r#"{{"flags":{{"f":{}}}}}"#,
+            flag_with(r#"{"if":[{"==":[{"var":"x"},{"bogus":1}]},"on","off"]}"#)
+        );
+        assert_eq!(
+            errors(&config),
+            [
+                ("".to_string(), schema.to_string()),
+                (
+                    "/flags".to_string(),
+                    "oneOf failed, none matched".to_string()
+                ),
+            ]
+        );
+        let config = format!(
+            r#"{{"flags":{{"f":{}}},"$evaluators":{{"e":{{"bogus":1}}}}}}"#,
+            flag_with(r#"{"var":"x"}"#)
+        );
+        assert_eq!(
+            errors(&config),
+            [
+                ("".to_string(), schema.to_string()),
+                ("".to_string(), "validation failed".to_string()),
+            ]
+        );
+    }
+
+    /// Random configurations for [`schemas_match_a_pinned_ref`]: flags of
+    /// every variant type, as a map or an array, with `$evaluators`, whose
+    /// rules are random trees of every operation, literals, `$ref`s, `{}`,
+    /// unknown and mixed keys, mostly of the right shape so that some are
+    /// valid. A xorshift generator: the same seed, the same configurations.
+    struct RandomConfigs(u64);
+
+    impl RandomConfigs {
+        const OPS: [&'static str; 40] = [
+            "if",
+            "==",
+            "===",
+            "!=",
+            "!==",
+            ">",
+            ">=",
+            "<",
+            "<=",
+            "%",
+            "/",
+            "map",
+            "filter",
+            "all",
+            "none",
+            "some",
+            "in",
+            "reduce",
+            "!",
+            "!!",
+            "or",
+            "and",
+            "+",
+            "*",
+            "-",
+            "max",
+            "min",
+            "merge",
+            "cat",
+            "substr",
+            "var",
+            "missing",
+            "missing_some",
+            "starts_with",
+            "ends_with",
+            "sem_ver",
+            "fractional",
+            "resolve",
+            "$ref",
+            "bogus",
+        ];
+        const LITERALS: [&'static str; 22] = [
+            "null",
+            "true",
+            "false",
+            "0",
+            "1",
+            "-1",
+            "2.5",
+            "\"on\"",
+            "\"off\"",
+            "\"\"",
+            "\"$flagd.timestamp\"",
+            "\"$flagd.nope\"",
+            "\"1.2.3\"",
+            "\"=\"",
+            "\"^\"",
+            "\"x\"",
+            "[]",
+            "[1]",
+            "[\"a\",1]",
+            "[\"on\",50]",
+            "[[\"on\",1]]",
+            "{\"a\":1}",
+        ];
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+
+        fn value(&mut self, depth: usize) -> String {
+            if depth == 0 || self.chance(35) {
+                self.pick(&Self::LITERALS).to_string()
+            } else if self.chance(15) {
+                let n = self.below(4);
+                self.array(n, depth - 1)
+            } else {
+                self.rule(depth)
+            }
+        }
+        fn array(&mut self, n: usize, depth: usize) -> String {
+            let items: Vec<String> = (0..n).map(|_| self.value(depth)).collect();
+            format!("[{}]", items.join(","))
+        }
+        fn rule(&mut self, depth: usize) -> String {
+            if self.chance(3) {
+                return "{}".into();
+            }
+            let keys = if self.chance(6) { 2 } else { 1 };
+            let fields: Vec<String> = (0..keys)
+                .map(|_| {
+                    let op = self.pick(&Self::OPS);
+                    let arg = match op {
+                        "var" => self
+                            .pick(&[
+                                "\"x\"",
+                                "\"$flagd.flagKey\"",
+                                "\"$flagd.bad\"",
+                                "5",
+                                "[\"x\",1]",
+                                "[\"x\",{\"a\":1}]",
+                                "[]",
+                                "{\"var\":\"y\"}",
+                            ])
+                            .to_string(),
+                        "$ref" => self.pick(&["\"e\"", "5"]).to_string(),
+                        "sem_ver" => format!(
+                            "[{},{},{}]",
+                            self.pick(&["{\"var\":\"v\"}", "\"1.2.3\"", "\"1.x\"", "3"]),
+                            self.pick(&["\"=\"", "\"^\"", "\"~\"", "\"!\"", "1"]),
+                            self.pick(&["\"1.0.0\"", "{\"var\":\"w\"}", "\"bad\""])
+                        ),
+                        "fractional" => {
+                            let mut items = Vec::new();
+                            if self.chance(50) {
+                                items.push(self.value(depth - 1));
+                            }
+                            for _ in 0..self.below(4) {
+                                let variant = self.value(depth - 1);
+                                items.push(match self.below(5) {
+                                    0 => format!("[{variant}]"),
+                                    1 => format!("[{variant},{}]", self.pick(&["0", "-1", "1.5"])),
+                                    2 => format!("[{variant},{}]", self.value(depth - 1)),
+                                    _ => format!("[{variant},50]"),
+                                });
+                            }
+                            format!("[{}]", items.join(","))
+                        }
+                        "resolve" => {
+                            let mut items = vec![match self.below(4) {
+                                0 => "\"on\"".to_string(),
+                                1 => "true".to_string(),
+                                2 => "3".to_string(),
+                                _ => self.value(depth - 1),
+                            }];
+                            if self.chance(50) {
+                                items.push(self.pick(&["\"why\"", "null", "4"]).to_string());
+                                if self.chance(50) {
+                                    items.push(
+                                        self.pick(&[
+                                            "[[\"details\",\"x\"]]",
+                                            "[[\"version\",\"1\"]]",
+                                            "[[{\"var\":\"k\"},1]]",
+                                            "[1]",
+                                            "{\"var\":\"m\"}",
+                                        ])
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                            format!("[{}]", items.join(","))
+                        }
+                        _ if self.chance(15) => self.value(depth - 1),
+                        _ => {
+                            let n = 1 + self.below(3);
+                            self.array(n, depth - 1)
+                        }
+                    };
+                    format!("{}:{arg}", serde_json::to_string(op).unwrap())
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        fn config(&mut self) -> String {
+            let variants = [
+                r#"{"on":true,"off":false}"#,
+                r#"{"a":1,"b":2.5}"#,
+                r#"{"a":"x","b":"y"}"#,
+                r#"{"a":{"o":1}}"#,
+                r#"{"a":1,"b":"x"}"#,
+                "{}",
+            ];
+            let flags: Vec<(String, String)> = (0..1 + self.below(3))
+                .map(|i| {
+                    let state = self.pick(&["ENABLED", "ENABLED", "DISABLED", "BOGUS"]);
+                    let variants = self.pick(&variants);
+                    let targeting = if self.chance(90) {
+                        let depth = 1 + self.below(5);
+                        format!(r#","targeting":{}"#, self.rule(depth))
+                    } else {
+                        String::new()
+                    };
+                    (
+                        format!("f{i}"),
+                        format!(r#""state":"{state}","variants":{variants},"defaultVariant":"on"{targeting}"#),
+                    )
+                })
+                .collect();
+            let flags = if self.chance(15) {
+                let items: Vec<String> = flags
+                    .iter()
+                    .map(|(k, f)| format!(r#"{{"key":"{k}",{f}}}"#))
+                    .collect();
+                format!("[{}]", items.join(","))
+            } else {
+                let items: Vec<String> = flags
+                    .iter()
+                    .map(|(k, f)| format!(r#""{k}":{{{f}}}"#))
+                    .collect();
+                format!("{{{}}}", items.join(","))
+            };
+            let evaluators = if self.chance(20) {
+                format!(r#","$evaluators":{{"e":{}}}"#, self.rule(3))
+            } else {
+                String::new()
+            };
+            format!(r#"{{"flags":{flags}{evaluators}}}"#)
+        }
+    }
+
+    /// Differential check of the vendored schemas against the schemas at a
+    /// pinned git ref (default: before #342 reshaped them): random
+    /// configurations must get the same verdict and the same reported
+    /// errors, through `validate_flags_config` (so flag by flag, with the
+    /// rule dedupe) against the pinned schemas on the whole document. Run it
+    /// when re-vendoring or editing the schemas (needs the git history):
+    ///
+    /// ```text
+    /// FLAGD_SCHEMA_REF=8b99f4e FLAGD_DIFF_N=200000 cargo test --release --lib schemas_match_a_pinned_ref -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs git history; run when changing the vendored schemas"]
+    fn schemas_match_a_pinned_ref() {
+        let git_ref = std::env::var("FLAGD_SCHEMA_REF").unwrap_or_else(|_| "8b99f4e".into());
+        let n: usize = std::env::var("FLAGD_DIFF_N")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20_000);
+        let seed: u64 = std::env::var("FLAGD_DIFF_SEED")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(342);
+        let show = |path: &str| {
+            let out = std::process::Command::new("git")
+                .args(["show", &format!("{git_ref}:{path}")])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git show {git_ref}:{path}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let pinned =
+            compile_schemas(&show("schemas/flags.json"), &show("schemas/targeting.json")).unwrap();
+        big_stack(move || {
+            let mut configs = RandomConfigs(seed.max(1));
+            let (mut valid, mut differences) = (0, Vec::new());
+            for _ in 0..n {
+                let config = configs.config();
+                let doc: Value = serde_json::from_str(&config).unwrap();
+                let want = pinned
+                    .schemas
+                    .validate(&doc, pinned.schema_index)
+                    .map_err(|e| reported_errors(&e));
+                let got = validate_flags_config(&config).map_err(|r| r.errors);
+                valid += usize::from(want.is_ok());
+                if got != want && differences.len() < 10 {
+                    differences.push(format!("{config}\n  pinned: {want:?}\n  now:    {got:?}"));
+                }
+            }
+            assert!(differences.is_empty(), "{}", differences.join("\n"));
+            assert!(
+                valid > n / 50,
+                "only {valid} of {n} configurations valid: the generator needs more valid ones"
+            );
+        });
     }
 
     #[test]
