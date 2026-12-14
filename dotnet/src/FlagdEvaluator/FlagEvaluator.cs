@@ -19,7 +19,7 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly InstancePool _pool;
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
-    private readonly int _compileCacheLimit;
+    private readonly CacheLimits _compileCacheLimit;
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
     // The memory update loaders are spawned from (see Validator); under _updateLock.
@@ -68,7 +68,7 @@ public sealed partial class FlagEvaluator : IDisposable
         var opts = options ?? new FlagEvaluatorOptions();
         _permissiveValidation = opts.PermissiveValidation;
         _compileCache = opts.UseCompileCache;
-        _compileCacheLimit = Math.Max(0, opts.CompileCacheLimit);
+        _compileCacheLimit = new CacheLimits(Math.Max(0, opts.CompileCacheLimit), Math.Max(0, opts.CompileCacheBytes));
         _spawnedOnly = opts.SpawnedInstancesOnly;
 
         _runtime = new WasmRuntime();

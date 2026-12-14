@@ -70,6 +70,7 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 | `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting them |
 | `UseCompileCache` | `true` | Compile-cache mode: the host holds the flag state, instances compile flags on first use; `false` selects stateful mode (see below) |
 | `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; its whole cache is dropped when exceeded (0 = unbounded) |
+| `CompileCacheBytes` | `0` | With `UseCompileCache`: byte budget for one instance's compile cache, by the module's estimate of the compiled size (flags with the same rule share it); its whole cache is dropped when reached (0 = unbounded) |
 
 #### Steady high concurrency
 
