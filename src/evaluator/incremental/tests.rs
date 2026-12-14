@@ -180,8 +180,8 @@ fn native_update_state_equals_a_whole_load() {
                         serde_json::from_str(if context.is_empty() { "{}" } else { context })
                             .unwrap();
                     assert_eq!(
-                        serde_json::to_value(inc.evaluate_flag(key, ctx.clone())).unwrap(),
-                        serde_json::to_value(whole.evaluate_flag(key, ctx)).unwrap(),
+                        serde_json::to_value(inc.evaluate_flag(key, &ctx)).unwrap(),
+                        serde_json::to_value(whole.evaluate_flag(key, &ctx)).unwrap(),
                         "{what}: {key}"
                     );
                 }
