@@ -30,6 +30,10 @@ thread_local! {
 /// wrapper alike.
 pub const NO_STATE_MESSAGE: &str = "Flag state not initialized. Load a flag configuration first.";
 /// Runs `f` with this thread's evaluation arena, freshly reset.
+mod incremental;
+
+pub(crate) use incremental::LoadSince;
+
 fn with_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
     ARENA.with(|cell| match cell.try_borrow_mut() {
         Ok(mut bump) => {
@@ -300,14 +304,40 @@ struct LeanLoad<'a> {
     error: Option<serde_json::Error>,
 }
 
+/// A [`LeanLoad`] that visited every flag: the response up to the end of
+/// its flag entries, the plans in index order and the flag-set metadata.
+pub(crate) struct LeanParts {
+    pub(crate) out: Vec<u8>,
+    pub(crate) plans: Vec<BinaryPlan>,
+    pub(crate) flag_set_metadata: HashMap<String, JsonValue>,
+}
+
+impl LeanParts {
+    /// Ends the response: the flags array, the fields `extra` writes (each
+    /// starting with a comma), and the flag-set metadata. The buffer is
+    /// then exactly the text, as `dealloc(ptr, len)` frees it.
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    pub(crate) fn finish(
+        &mut self,
+        extra: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), UpdateStateResponse> {
+        LeanLoad::finish(&mut self.out, &self.flag_set_metadata, extra).map_err(|e| {
+            UpdateStateResponse::rejected(format!("Failed to serialize response: {}", e))
+        })
+    }
+}
+
 impl LeanLoad<'_> {
-    /// Ends the response: the flags array and the flag-set metadata. The
-    /// buffer is then exactly the text, as `dealloc(ptr, len)` frees it.
+    /// Ends the response: the flags array, `extra`'s fields and the flag-set
+    /// metadata. The buffer is then exactly the text, as `dealloc(ptr, len)`
+    /// frees it.
     fn finish(
         out: &mut Vec<u8>,
         flag_set_metadata: &HashMap<String, JsonValue>,
+        extra: impl FnOnce(&mut Vec<u8>),
     ) -> Result<(), serde_json::Error> {
         out.push(b']');
+        extra(out);
         if !flag_set_metadata.is_empty() {
             out.extend_from_slice(br#","flagSetMetadata":"#);
             serde_json::to_writer(&mut *out, flag_set_metadata)?;
@@ -537,6 +567,13 @@ pub struct FlagEvaluator {
     /// A configuration is loaded: by [`update_state`](Self::update_state)
     /// (with the state above) or by the WASM load (binary plans only).
     loaded: bool,
+    /// The reuse token of each flag by index, for an incremental
+    /// [`update_state`](Self::update_state) (#330); empty when the next one
+    /// loads the whole configuration. The WASM load keeps none (its host
+    /// does).
+    reuse: Vec<crate::compile_cache::ReuseToken>,
+    /// Whether `update_state` keeps reuse tokens (see `reuse`).
+    incremental: bool,
 }
 
 impl std::fmt::Debug for FlagEvaluator {
@@ -566,7 +603,17 @@ impl FlagEvaluator {
             required_context_keys: HashMap::new(),
             binary_plans: Vec::new(),
             loaded: false,
+            reuse: Vec::new(),
+            incremental: true,
         }
+    }
+
+    /// Makes every [`update_state`](Self::update_state) a whole load that
+    /// keeps no reuse tokens: for an evaluator that loads once
+    /// (`prepare_flags`), which then neither hashes the flags nor opens a
+    /// `$ref` scope of its own inside its caller's.
+    pub(crate) fn load_whole_only(&mut self) {
+        self.incremental = false;
     }
 
     /// Gets a reference to the DataLogic engine.
@@ -601,9 +648,35 @@ impl FlagEvaluator {
     /// flags, or the rejected update (the loaded state keeps serving).
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
     fn load(&mut self, json_config: &str) -> Result<Vec<String>, UpdateStateResponse> {
-        self.admit(json_config)?;
+        // Only the flags that changed since the loaded configuration, when
+        // it can (#330); the result is the whole load's.
+        if !self.incremental {
+            return self.load_whole(json_config);
+        }
+        if let Some(changed_flags) = self.load_since(json_config) {
+            return Ok(changed_flags);
+        }
+        // The whole load, recording each flag's `$ref` cost for its reuse
+        // token. The tokens are hashed after the load, so the split adds
+        // nothing to its peak memory.
+        let (loaded, recorded) =
+            crate::model::resolve_scope::scoped(None, || self.load_whole(json_config));
+        let changed_flags = loaded?;
+        self.reuse = crate::compile_cache::tokens_of(
+            json_config,
+            self.validation_mode,
+            self.flag_index_map.iter().map(String::as_str),
+            &recorded,
+        )
+        .unwrap_or_default();
+        Ok(changed_flags)
+    }
 
-        // Parse the configuration
+    /// Validates, parses and stores the whole of `json_config` (see
+    /// [`load`](Self::load)), without reuse tokens.
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    fn load_whole(&mut self, json_config: &str) -> Result<Vec<String>, UpdateStateResponse> {
+        self.admit(json_config)?;
         let new_parsing_result =
             ParsingResult::parse(json_config).map_err(UpdateStateResponse::rejected)?;
         crate::alloc_stats::phase("parse");
@@ -650,6 +723,16 @@ impl FlagEvaluator {
     /// evaluations do. On a rejection the loaded configuration keeps serving.
     #[allow(clippy::result_large_err)] // once per load; the rejection is the response
     pub(crate) fn load_lean(&mut self, json_config: &str) -> Result<Vec<u8>, UpdateStateResponse> {
+        let mut parts = self.lean_visit(json_config)?;
+        parts.finish(|_| {})?;
+        Ok(self.store_lean(parts))
+    }
+
+    /// The checks and the one pass of [`load_lean`](Self::load_lean): the
+    /// response's flag entries, the plans and the flag-set metadata. Stores
+    /// nothing.
+    #[allow(clippy::result_large_err)] // once per load; the rejection is the response
+    pub(crate) fn lean_visit(&self, json_config: &str) -> Result<LeanParts, UpdateStateResponse> {
         self.admit(json_config)?;
         let mut sink = LeanLoad {
             evaluator: self,
@@ -662,27 +745,35 @@ impl FlagEvaluator {
             .map_err(UpdateStateResponse::rejected)?;
         crate::alloc_stats::phase("flags");
         let LeanLoad {
-            mut out,
-            plans,
-            error,
-            ..
+            out, plans, error, ..
         } = sink;
-        let finished = match error {
-            Some(e) => Err(e),
-            None => LeanLoad::finish(&mut out, &flag_set_metadata),
-        };
-        if let Err(e) = finished {
+        if let Some(e) = error {
             return Err(UpdateStateResponse::rejected(format!(
                 "Failed to serialize response: {}",
                 e
             )));
         }
+        Ok(LeanParts {
+            out,
+            plans,
+            flag_set_metadata,
+        })
+    }
+
+    /// Replaces the state with the plans of a finished [`LeanParts`]; its
+    /// response.
+    pub(crate) fn store_lean(&mut self, parts: LeanParts) -> Vec<u8> {
+        let LeanParts {
+            out,
+            plans,
+            flag_set_metadata,
+        } = parts;
         drop(flag_set_metadata);
         self.clear_state();
         self.binary_plans = plans;
         self.loaded = true;
         crate::alloc_stats::phase("store");
-        Ok(out)
+        out
     }
 
     /// [`load_lean`](Self::load_lean) for JSON or YAML, as
@@ -830,6 +921,7 @@ impl FlagEvaluator {
         self.required_context_keys = HashMap::new();
         self.binary_plans = Vec::new();
         self.loaded = false;
+        self.reuse = Vec::new();
     }
 
     /// True when a configuration is loaded (the binary evaluations answer

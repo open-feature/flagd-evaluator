@@ -932,15 +932,17 @@ pub(crate) mod resolve_scope {
 
     /// Runs `f` (a parse) with the `$ref` budget `budget` (the configuration's
     /// own when `None`) and returns what it recorded.
+    /// A scope inside another one records apart: the outer one is
+    /// restored when it ends.
     pub(crate) fn scoped<R>(budget: Option<usize>, f: impl FnOnce() -> R) -> (R, Recorded) {
-        SCOPE.with(|s| {
-            *s.borrow_mut() = Some(Scope {
+        let outer = SCOPE.with(|s| {
+            s.borrow_mut().replace(Scope {
                 budget,
                 recorded: Recorded::default(),
             })
         });
         let r = f();
-        let scope = SCOPE.with(|s| s.borrow_mut().take());
+        let scope = SCOPE.with(|s| std::mem::replace(&mut *s.borrow_mut(), outer));
         (r, scope.map(|s| s.recorded).unwrap_or_default())
     }
 
