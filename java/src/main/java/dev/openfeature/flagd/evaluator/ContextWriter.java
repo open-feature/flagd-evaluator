@@ -1,16 +1,19 @@
 package dev.openfeature.flagd.evaluator;
 
 import dev.openfeature.sdk.EvaluationContext;
+import dev.openfeature.sdk.ImmutableContext;
+import dev.openfeature.sdk.LayeredEvaluationContext;
+import dev.openfeature.sdk.MutableContext;
 import dev.openfeature.sdk.Structure;
 import dev.openfeature.sdk.Value;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
  * Writes the (filtered) evaluation context as UTF-8 JSON straight into a reusable byte buffer,
@@ -33,21 +36,28 @@ final class ContextWriter {
     private static final byte[] HEX = "0123456789ABCDEF".getBytes(StandardCharsets.US_ASCII);
 
     /**
-     * The most keys a plan walks without an index: a context smaller than that costs as much to
-     * walk as the plan.
+     * The fewest plan keys for which the context is ever walked instead of the plan (#343): under
+     * it, the plan walk costs well under a microsecond.
      */
-    static final int SMALL_PLAN = 8;
+    static final int MIN_WALK_PLAN = 32;
+
+    /**
+     * The fewest plan keys for which a {@link LayeredEvaluationContext} is walked: its key set is a
+     * merge of its layers, built on the first call, so it is only worth building when the plan
+     * walk (a lookup through the layers for each plan key) costs more than any likely merge.
+     */
+    static final int MIN_WALK_PLAN_LAYERED = 256;
 
     /** The precomputed, immutable part of a flag's context document. */
     static final class Plan {
         final String[] keys;        // the flag's required context keys
         final byte[][] fieldNames;  // "key": for each of keys, UTF-8
         /**
-         * Each of keys with its position, for plans of more than {@link #SMALL_PLAN} keys: a
-         * context with fewer keys than the plan is walked instead of the plan (#343). Null for
-         * small plans.
+         * The positions of keys sorted by key, for plans of at least {@link #MIN_WALK_PLAN} keys:
+         * a context much smaller than the plan is walked instead of the plan, binary-searching
+         * keys through it (#343). Four bytes a key; null for smaller plans.
          */
-        final Map<String, Integer> index;
+        final int[] byKey;
         final int targetingKeyIndex;  // the position of "targetingKey" in keys, or -1
 
         Plan(Set<String> requiredKeys) {
@@ -61,27 +71,50 @@ final class ContextWriter {
             }
             this.keys = ks.toArray(new String[0]);
             this.fieldNames = new byte[keys.length][];
+            int tk = -1;
             for (int i = 0; i < keys.length; i++) {
                 ContextWriter w = new ContextWriter(keys[i].length() + 8);
                 w.string(keys[i]);
                 w.put((byte) ':');
                 fieldNames[i] = w.toByteArray();
-            }
-            int tk = -1;
-            Map<String, Integer> idx = null;
-            if (keys.length > SMALL_PLAN) {
-                idx = new HashMap<>(keys.length * 2);
-                for (int i = 0; i < keys.length; i++) {
-                    idx.put(keys[i], i);
-                }
-            }
-            for (int i = 0; i < keys.length; i++) {
                 if ("targetingKey".equals(keys[i])) {
                     tk = i;
                 }
             }
-            this.index = idx;
             this.targetingKeyIndex = tk;
+            this.byKey = keys.length >= MIN_WALK_PLAN
+                    ? IntStream.range(0, keys.length).boxed()
+                            .sorted(Comparator.comparing(i -> keys[i]))
+                            .mapToInt(Integer::intValue).toArray()
+                    : null;
+        }
+
+        /**
+         * Whether a context of {@code n} keys is cheaper to walk than the plan: each context key
+         * costs a binary search (about log2 plan comparisons) where each plan key costs one map
+         * lookup, so the break-even context is about plan/log2(plan) keys (see
+         * ContextWalkBenchmark).
+         */
+        boolean walkContext(int n) {
+            return byKey != null && (long) n * (32 - Integer.numberOfLeadingZeros(keys.length)) <= keys.length;
+        }
+
+        /** The position of {@code key} in keys, or -1. */
+        int indexOf(String key) {
+            int lo = 0;
+            int hi = byKey.length - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                int c = keys[byKey[mid]].compareTo(key);
+                if (c < 0) {
+                    lo = mid + 1;
+                } else if (c > 0) {
+                    hi = mid - 1;
+                } else {
+                    return byKey[mid];
+                }
+            }
+            return -1;
         }
     }
 
@@ -112,35 +145,66 @@ final class ContextWriter {
      * @return the document length in bytes (0 when no required key is set: no context)
      */
     int write(Plan plan, EvaluationContext ctx) {
+        Set<String> present = contextWalkKeys(plan, ctx);
+        return present != null ? writeContextWalk(plan, ctx, present) : writePlanWalk(plan, ctx);
+    }
+
+    /**
+     * The context's keys when walking them is cheaper than the plan walk (#343), else null. Only
+     * for contexts whose keys are cheap to get: the SDK's {@code ImmutableContext} and
+     * {@code MutableContext} (a view of their attributes), and a {@code LayeredEvaluationContext}
+     * for plans of at least {@link #MIN_WALK_PLAN_LAYERED} keys (it merges its layers' keys once).
+     * Any other context is walked through the plan, as {@code keySet()} may copy.
+     */
+    static Set<String> contextWalkKeys(Plan plan, EvaluationContext ctx) {
+        if (plan.byKey == null) {
+            return null;
+        }
+        Set<String> present;
+        if (ctx instanceof ImmutableContext || ctx instanceof MutableContext) {
+            present = ctx.asUnmodifiableMap().keySet();
+        } else if (ctx instanceof LayeredEvaluationContext && plan.keys.length >= MIN_WALK_PLAN_LAYERED) {
+            present = ctx.keySet();
+        } else {
+            return null;
+        }
+        return plan.walkContext(present.size()) ? present : null;
+    }
+
+    /** The filtered context, looking up each plan key in the context. */
+    int writePlanWalk(Plan plan, EvaluationContext ctx) {
         len = 0;
         put((byte) '{');
-        String[] keys = plan.keys;
-        Set<String> present = plan.index != null ? ctx.keySet() : null;
-        if (present != null && present.size() < keys.length) {
-            // Walk the smaller side (#343): a rule may read thousands of keys of a context that has
-            // two. The plan positions of the context's keys (and of targetingKey, which the
-            // context may hold outside its attributes), sorted, write the same document as the
-            // plan walk below.
-            int[] found = new int[present.size() + 1];
-            int n = 0;
-            for (String key : present) {
-                Integer i = plan.index.get(key);
-                if (i != null) {
-                    found[n++] = i;
-                }
-            }
-            int tk = plan.targetingKeyIndex;
-            if (tk >= 0 && !present.contains("targetingKey")) {
-                found[n++] = tk;
-            }
-            Arrays.sort(found, 0, n);
-            for (int j = 0; j < n; j++) {
-                field(plan, found[j], ctx);
-            }
-            return close();
-        }
-        for (int i = 0; i < keys.length; i++) {
+        for (int i = 0; i < plan.keys.length; i++) {
             field(plan, i, ctx);
+        }
+        return close();
+    }
+
+    /**
+     * The same document as {@link #writePlanWalk}, walking the context's keys {@code present}
+     * (#343): a rule may read thousands of keys of a context that has two. The plan positions of
+     * the context's keys (and of targetingKey, which the context may hold outside its
+     * attributes), sorted, give the plan walk's order. The plan needs {@code byKey}.
+     */
+    int writeContextWalk(Plan plan, EvaluationContext ctx, Set<String> present) {
+        len = 0;
+        put((byte) '{');
+        int[] found = new int[present.size() + 1];
+        int n = 0;
+        for (String key : present) {
+            int i = plan.indexOf(key);
+            if (i >= 0) {
+                found[n++] = i;
+            }
+        }
+        int tk = plan.targetingKeyIndex;
+        if (tk >= 0 && !present.contains("targetingKey")) {
+            found[n++] = tk;
+        }
+        Arrays.sort(found, 0, n);
+        for (int j = 0; j < n; j++) {
+            field(plan, found[j], ctx);
         }
         return close();
     }
