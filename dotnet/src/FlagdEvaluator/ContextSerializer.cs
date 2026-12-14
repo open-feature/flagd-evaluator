@@ -9,8 +9,21 @@ namespace FlagdEvaluator;
 /// </summary>
 internal sealed class ContextFilter
 {
+    /// <summary>
+    /// The most keys a filter walks without an index: a context smaller than that costs as much to
+    /// walk as the filter.
+    /// </summary>
+    internal const int SmallFilter = 8;
+
     internal string[] Keys { get; }
     internal JsonEncodedText[] Names { get; }
+
+    /// <summary>
+    /// Each of <see cref="Keys"/> with its position, for filters of more than
+    /// <see cref="SmallFilter"/> keys: a context with fewer keys than the filter is walked instead
+    /// of the filter (#343). Null for small filters.
+    /// </summary>
+    internal Dictionary<string, int>? Index { get; }
 
     internal ContextFilter(IEnumerable<string> requiredKeys)
     {
@@ -21,6 +34,12 @@ internal sealed class ContextFilter
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         Names = Keys.Select(k => JsonEncodedText.Encode(k)).ToArray();
+        if (Keys.Length > SmallFilter)
+        {
+            Index = new Dictionary<string, int>(Keys.Length, StringComparer.Ordinal);
+            for (int i = 0; i < Keys.Length; i++)
+                Index[Keys[i]] = i;
+        }
     }
 }
 
@@ -73,12 +92,40 @@ internal static class ContextSerializer
         writer.WriteStartObject();
 
         var keys = filter.Keys;
-        for (int i = 0; i < keys.Length; i++)
+        if (filter.Index is { } index && context.Count < keys.Length && IsOrdinal(context.Comparer))
         {
-            if (context.TryGetValue(keys[i], out var value))
+            // Walk the smaller side (#343): a rule may read thousands of keys of a context that has
+            // two. The filter positions of the context's keys, sorted, write the same document as
+            // the filter walk below. Only for an ordinal dictionary: another comparer (e.g. one
+            // that ignores case) finds keys the filter's own lookup would not.
+            Span<int> stack = stackalloc int[16];
+            int[]? rented = context.Count > stack.Length ? ArrayPool<int>.Shared.Rent(context.Count) : null;
+            Span<int> found = rented != null ? rented.AsSpan() : stack;
+            int n = 0;
+            foreach (var key in context.Keys)
+            {
+                if (index.TryGetValue(key, out var i))
+                    found[n++] = i;
+            }
+            found = found[..n];
+            found.Sort();
+            foreach (var i in found)
             {
                 writer.WritePropertyName(filter.Names[i]);
-                WriteValue(writer, value);
+                WriteValue(writer, context[keys[i]]);
+            }
+            if (rented != null)
+                ArrayPool<int>.Shared.Return(rented);
+        }
+        else
+        {
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (context.TryGetValue(keys[i], out var value))
+                {
+                    writer.WritePropertyName(filter.Names[i]);
+                    WriteValue(writer, value);
+                }
             }
         }
 
@@ -86,6 +133,10 @@ internal static class ContextSerializer
         writer.Flush();
         return buffer.WrittenSpan;
     }
+
+    /// <summary>Whether a dictionary with this comparer matches keys as the filter's index does.</summary>
+    private static bool IsOrdinal(IEqualityComparer<string> comparer) =>
+        ReferenceEquals(comparer, EqualityComparer<string>.Default) || ReferenceEquals(comparer, StringComparer.Ordinal);
 
     private static (ArrayBufferWriter<byte> Buffer, Utf8JsonWriter Writer) Rent()
     {
