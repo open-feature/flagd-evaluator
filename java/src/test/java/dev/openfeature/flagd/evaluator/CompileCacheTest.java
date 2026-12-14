@@ -267,7 +267,7 @@ class CompileCacheTest {
     }
 
     @Test
-    void updateStartsInstancesWithEmptyCaches() throws Exception {
+    void updateRecompilesOnlyTheChangedFlags() throws Exception {
         stateful.updateState(CONFIG);
         cached.updateState(CONFIG);
         cached.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[0]);
@@ -275,12 +275,15 @@ class CompileCacheTest {
 
         stateful.updateState(NEXT_CONFIG);
         cached.updateState(NEXT_CONFIG);
-        // The previous generation's instances are retired: the new ones have empty caches ...
-        assertThat(cached.compileCacheCount()).isZero();
+        // The instances keep their compile caches across the update (#329) ...
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
 
-        // ... and each compiles the new definition on first use.
+        // ... each forgets the old definition of the changed flag on its next use and compiles
+        // the new one; the unchanged flags stay compiled.
         cached.evaluateOnEveryInstance(List.of("targeted"), CONTEXTS[1]);
-        assertThat(cached.compileCacheCount()).isEqualTo(2);
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
+        cached.evaluateOnEveryInstance(TARGETING_KEYS, CONTEXTS[1]);
+        assertThat(cached.compileCacheCount()).isEqualTo(2 * TARGETING_KEYS.size());
         assertThat(cached.evaluateFlag(Boolean.class, "targeted", CONTEXTS[1]).getVariant()).isEqualTo("granted");
         assertAllEqual();
     }

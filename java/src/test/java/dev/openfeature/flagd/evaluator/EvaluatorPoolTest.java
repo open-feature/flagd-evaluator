@@ -344,8 +344,11 @@ class EvaluatorPoolTest {
                 evaluator.checkIn(instance);
                 assertThat(evaluator.getPoolSize()).isBetween(2, 4);
             }
-            assertThat(evaluator.getPoolSize()).isEqualTo(2);
-            assertThat(evaluator.freeInstances()).isEqualTo(2);
+            // Stateful mode retires the previous generation's instances; compile-cache instances
+            // hold no flag state and keep serving across updates (#329), shrinking only when idle.
+            int kept = compileCache ? 4 : 2;
+            assertThat(evaluator.getPoolSize()).isEqualTo(kept);
+            assertThat(evaluator.freeInstances()).isEqualTo(kept);
             assertThat(evaluator.evaluateFlag(String.class, "f", ctx()).getValue()).isEqualTo("B");
         }
     }

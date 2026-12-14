@@ -24,9 +24,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -50,9 +52,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Every successful {@link #updateState(String)} creates a new <em>generation</em>: the loaded
  * configuration plus the linear memory new instances are spawned from, without parsing or
  * validating again: in stateful mode a copy of the memory of the instance that loaded it, in
- * compile-cache mode the memory after setup. Instances of an older generation are retired when
- * they are returned, so no instance ever serves a mix of two configurations. An
- * instance whose call traps is retired, never returned to the pool. The thread that retires an
+ * compile-cache mode the memory after setup. In stateful mode instances of an older generation
+ * are retired when they are returned, so no instance ever serves a mix of two configurations. In
+ * compile-cache mode instances hold no flag state and keep serving across updates: an update
+ * prepares only the flags that changed, and the instances forget only the compiled flags that
+ * changed or went away. An instance whose call traps is retired, never returned to the pool. The thread that retires an
  * instance spawns its replacement from the current generation when the pool would otherwise drop
  * below {@code poolMin}, so evaluations do not pay for it.
  *
@@ -134,10 +138,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ExportFunction clearCacheFunction;
         final ExportFunction cacheLenFunction;
         final ExportFunction evalCachedBatchFunction;
+        final ExportFunction forgetCachedFunction;
         // Compile-cache bookkeeping, touched only by the thread that has this instance checked
-        // out: how many flags it has compiled since the last clear. The cache always belongs to
-        // the instance's generation (older generations are retired, not reused).
+        // out. The cache is keyed by payload hash (a content address), so it survives updates:
+        // cacheCount is how many flags it holds (an upper bound after a forget), forgotEpoch the
+        // forget-log epoch it has applied (see ForgetLog), and staleCompiled the hashes it
+        // compiled from a snapshot an update replaced meanwhile, forgotten on its next tidyCache
+        // (see noteCompiled).
         int cacheCount;
+        long forgotEpoch;
+        long[] staleCompiled = new long[0];
+        int staleCount;
         // The ids of a batch evaluation in WASM memory (allocated on first use, grown
         // geometrically, kept by the instance).
         long batchPtr;
@@ -161,12 +172,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.binaryMessageFunction = instance.export("binary_result_message");
             this.evaluateByIndexBatchFunction = instance.export("evaluate_by_index_batch_bin");
 
-            this.prepareFlagsFunction = compileCache ? instance.export("prepare_flags") : null;
+            this.prepareFlagsFunction = compileCache ? instance.export("prepare_flags_since") : null;
             this.evalCachedBinFunction = compileCache ? instance.export("eval_cached_bin") : null;
             this.evalCompileBinFunction = compileCache ? instance.export("eval_compile_bin") : null;
             this.clearCacheFunction = compileCache ? instance.export("clear_cache") : null;
             this.cacheLenFunction = compileCache ? instance.export("cache_len") : null;
             this.evalCachedBatchFunction = compileCache ? instance.export("eval_cached_batch_bin") : null;
+            this.forgetCachedFunction = compileCache ? instance.export("forget_cached") : null;
 
             this.contextBufferPtr = contextBufferPtr;
             this.contextBufferSize = contextBufferSize;
@@ -203,6 +215,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final CacheSnapshot cache;
         /** The update that created this generation (null for generation 0); set before publishing. */
         UpdateStateResult result;
+        /**
+         * Compile-cache mode: the memory per flag of the last whole prepare, in pages; an
+         * incremental update scales it to its merged set for the recycle reference. Set before
+         * publishing.
+         */
+        double prepPagesPerFlag = DEFAULT_PREPARE_PAGES_PER_FLAG;
+        /**
+         * Compile-cache mode: the compiled hashes this update leaves unused, which the instances
+         * forget once it is published ({@code forgetAll}: most of them, so they clear instead).
+         * Read by the updater only.
+         */
+        long[] forget;
+        boolean forgetAll;
 
         Generation(long id, byte[] memory, int pages, long contextBufferPtr, int contextBufferSize,
                    CacheSnapshot cache) {
@@ -247,6 +272,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * update's changedFlags are computed against it. Null before the first configuration.
          */
         final Map<String, String> hashes;
+        /**
+         * Compile-cache mode: the reuse token of each flag that has one, as the record
+         * {@code prepare_flags_since} takes back (empty otherwise). Set before publishing.
+         */
+        Map<String, byte[]> reuse = Collections.emptyMap();
+        /**
+         * Compile-cache mode: flags without a reuse token, prepared again on every update. Set
+         * before publishing.
+         */
+        List<String> untokened = Collections.emptyList();
 
         CacheSnapshot(long generation,
                       Map<String, EvaluationResult<Object>> preEvaluated,
@@ -427,6 +462,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * holding the schema would be retired over and over (#277).
      */
     static final int VALIDATION_ALLOWANCE_PAGES = (2 * 1024 * 1024) / (64 * 1024);
+    /**
+     * The memory per flag a prepare is assumed to need, in pages, when no whole prepare of at
+     * least {@value #MIN_FLAGS_TO_MEASURE} flags measured it: a compiled flag's allowance (4 KiB),
+     * as in Go.
+     */
+    private static final double DEFAULT_PREPARE_PAGES_PER_FLAG = 4096.0 / (64 * 1024);
+    /** Fewer flags than this do not tell a prepare's per-flag memory from its fixed part. */
+    private static final int MIN_FLAGS_TO_MEASURE = 100;
+
+    // Compile-cache mode: the hashes the instances forget after an update (see ForgetLog)
+    private final ForgetLog forgets = new ForgetLog();
 
     // Elastic pool of WASM instances, lock-free with per-thread affinity (see InstancePool)
     private final InstancePool<WasmInstance> pool;
@@ -493,7 +539,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
             @Override
             public boolean current(WasmInstance inst) {
-                return inst.generation == current;
+                return FlagEvaluator.this.isCurrent(inst, current);
             }
 
             @Override
@@ -716,23 +762,36 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             instance.close();
             throw e;
         }
-        return new WasmInstance(instance, compileCache, gen, gen.contextBufferPtr, gen.contextBufferSize);
+        WasmInstance inst = new WasmInstance(instance, compileCache, gen, gen.contextBufferPtr,
+                gen.contextBufferSize);
+        inst.forgotEpoch = forgets.epoch(); // an empty cache: nothing to forget
+        return inst;
+    }
+
+    /**
+     * Whether an instance belongs to generation {@code gen}: in stateful mode it is of that very
+     * generation; in compile-cache mode, where instances hold no flag state and their compile
+     * caches survive updates, it was spawned from the same memory. Reads only fields fixed before
+     * the instance joined the pool, so another thread may call it while the instance is in use.
+     */
+    private boolean isCurrent(WasmInstance inst, Generation gen) {
+        return compileCache ? inst.generation.memory == gen.memory : inst.generation == gen;
     }
 
     /**
      * Whether a free instance may serve again: it is at the current generation and its memory has
      * not grown past {@value #RECYCLE_FACTOR} times its generation's recycle reference plus
      * {@link #VALIDATION_ALLOWANCE_PAGES} (WASM memory never shrinks; retiring is the only way to
-     * give it back). The reference is the generation's page count; in compile-cache mode, the
-     * larger of that and the pages {@code prepare_flags} needed for the generation. Only the
+     * give it back). The reference is the current generation's page count; in compile-cache mode,
+     * the larger of that and the pages a whole prepare needs for the generation's flags. Only the
      * instance's owner calls it: it reads the trap flag and the memory size, which a call on
      * another thread could change.
      */
     private boolean reusable(WasmInstance inst) {
+        Generation gen = current;
         return !inst.trapped
-                && inst.generation == current
-                && inst.memory.pages()
-                        <= RECYCLE_FACTOR * inst.generation.recyclePages + VALIDATION_ALLOWANCE_PAGES;
+                && isCurrent(inst, gen)
+                && inst.memory.pages() <= RECYCLE_FACTOR * gen.recyclePages + VALIDATION_ALLOWANCE_PAGES;
     }
 
     /** Returns an instance to the pool, or retires it when a call on it trapped. */
@@ -756,8 +815,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * generation's memory holds this load and nothing of earlier ones (#309). The changed flags
      * are computed on the host: added, removed, or a different definition hash than in the
      * current generation. On failure the instance is retired and the current generation keeps
-     * serving. On success its memory becomes the new generation, published with one volatile
-     * write; instances of the previous generation are retired when they are returned.
+     * serving. On success the new generation is published with one volatile write. Stateful
+     * mode: the loader's memory becomes the new generation and instances of the previous one are
+     * retired when they are returned. Compile-cache mode: only the flags that changed are
+     * prepared, the instances keep the compiled flags that did not change, and an update that
+     * changes nothing keeps the current generation.
      *
      * @param config the flag configuration as either a JSON or YAML string
      * @return the update result: {@code success} with the changed flag keys, or {@code success:false}
@@ -809,9 +871,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 Generation next = compileCache
                         ? loadCached(loader, configBytes)
                         : load(loader, configBytes);
+                if (next == null) {
+                    // Compile-cache mode, nothing changed: the current generation stays (the
+                    // finally block retires the loader).
+                    return new UpdateStateResult(true, null, new ArrayList<>());
+                }
                 loader.generation = next;
                 this.current = next;
                 published = true;
+                if (next.forgetAll) {
+                    forgets.reset();
+                } else if (next.forget != null) {
+                    // After the publish: an evaluation that compiles one of these hashes from the
+                    // previous snapshot after its instance applied the log sees the newer
+                    // snapshot (see noteCompiled).
+                    forgets.add(next.forget, next.forget.length);
+                }
+                next.forget = null;
                 // The update is published: a failure of the pool housekeeping below must not
                 // report it as rejected. A missing instance is spawned on the next demand,
                 // where a persistent failure surfaces.
@@ -1143,9 +1219,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             if (inst != null) {
                 try {
-                    // The instance and the snapshot must be of the same generation (stateful
-                    // mode: the indices are its): answer from the instance's own.
-                    if (snap != inst.generation.cache) {
+                    // Stateful mode: the instance and the snapshot must be of the same generation
+                    // (the indices are its): answer from the instance's own. In compile-cache
+                    // mode any instance serves any snapshot.
+                    if (!compileCache && snap != inst.generation.cache) {
                         snap = inst.generation.cache;
                         batch = snap.batchList();
                         out = newResults(batch.keys.length);
@@ -1208,6 +1285,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final int n = batch.keys.length;
         final boolean cached = snap.cacheFlags != null;
         EvaluationContext ctx = context != null ? context : EMPTY_CONTEXT;
+        if (cached) {
+            tidyCache(inst); // before the context: it goes through the context buffer
+        }
 
         // The context, once, in full. A raw context is sent as given (never filtered).
         int contextLen;
@@ -1233,8 +1313,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         long contextPtr = contextLen > 0 ? inst.contextBufferPtr : 0;
 
         if (cached && compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
-            inst.clearCacheFunction.apply();
-            inst.cacheCount = 0;
+            clearCache(inst);
         }
         long idsPtr = writeBatchIds(inst, batch.ids);
         long now = nowSeconds();
@@ -1292,11 +1371,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             for (int i : misses) {
                 // As before a single evaluation: the limit is checked per compile.
                 if (compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
-                    inst.clearCacheFunction.apply();
-                    inst.cacheCount = 0;
+                    clearCache(inst);
                 }
                 CompiledFlagEntry entry = batch.entries[i];
                 int code = compileOn(inst, entry, contextPtr, contextLen, now);
+                noteCompiled(inst, snap, batch.keys[i], entry.hash);
                 out[i] = binaryResult(inst, code, entry.binary);
             }
         }
@@ -1314,7 +1393,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 int len = writeContext(inst, plan, ctx);
                 long ptr = len > 0 ? inst.contextBufferPtr : 0;
                 out[i] = snap.cacheFlags != null
-                        ? evaluateCachedOn(inst, batch.entries[i], ptr, len)
+                        ? evaluateCachedOn(inst, snap, batch.keys[i], batch.entries[i], ptr, len)
                         : evaluateByIndex(plan, ptr, len, inst);
             } catch (InvalidContextException e) {
                 out[i] = engineError(e);
@@ -1714,49 +1793,53 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // hash in an immutable CacheSnapshot ("cold storage"), published with one volatile write.
     // WASM instances hold no flag state: each compiles a flag on first use (eval_compile_bin) and
     // serves later calls from its own cache (eval_cached_bin). Every update makes a new generation
-    // (same instance memory, new snapshot); instances of the previous one are retired, so an
-    // instance's cache always belongs to its own generation.
+    // (same instance memory, new snapshot), incrementally (#329): it sends the reuse token of every
+    // flag it holds (prepare_flags_since), the module prepares only the flags that changed, and
+    // the next snapshot is the current one with those replaced. Payload hashes are content
+    // addresses, so the instances keep their compile caches across generations and forget only
+    // the hashes of the flags that changed or went away (ForgetLog, tidyCache).
     //
-    // Thread safety: an evaluation answers from the snapshot of the instance it took; per-instance
+    // Thread safety: an evaluation answers from the snapshot it read; per-instance
     // cache bookkeeping is touched only by the thread that has checked the instance out of the
     // pool. Updates are serialized by updateLock and run on a new instance, so evaluations keep
     // running on the pool during an update.
     // ─────────────────────────────────────────────────────────
 
     /**
-     * Compile-cache update on the loader instance; returns the new generation. Instances hold no
-     * flag state, so the new generation starts from the same memory as the current one.
+     * Compile-cache update on the loader instance (#329): sends the reuse token of every flag the
+     * current snapshot holds ({@code prepare_flags_since}), so only the flags that changed are
+     * prepared, and returns the next generation: the current snapshot with those replaced
+     * (incremental), or a snapshot of the response alone (a whole prepare). Returns null when
+     * nothing changed: the current generation stays. Instances hold no flag state, so the new
+     * generation starts from the same memory as the current one, and its pool instances keep
+     * their compile caches: the generation lists the hashes no flag uses any more, which
+     * {@link #applyUpdate} logs for them to forget once it is published.
      */
     private Generation loadCached(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
-        PrepareResult prepared;
-        {
-            long configPtr = inst.allocFunction.apply(configBytes.length)[0];
-            try {
-                inst.memory.write((int) configPtr, configBytes);
-                long packed = inst.prepareFlagsFunction.apply(configPtr, configBytes.length)[0];
-                int resultPtr = ptr(packed);
-                int resultLen = len(packed);
-                byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
-                inst.deallocFunction.apply(resultPtr, resultLen);
-                prepared = OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
-            } catch (Exception e) {
-                throw new EvaluatorException("Failed to update state", e);
-            } finally {
-                inst.deallocFunction.apply(configPtr, configBytes.length);
-            }
+        Generation oldGen = current;
+        CacheSnapshot old = oldGen.cache;
+        String[] knownKeys = old.reuse.keySet().toArray(new String[0]);
+        byte[] known = new byte[PrepareResult.TOKEN_BYTES * knownKeys.length];
+        for (int i = 0; i < knownKeys.length; i++) {
+            System.arraycopy(old.reuse.get(knownKeys[i]), 0, known, i * PrepareResult.TOKEN_BYTES,
+                    PrepareResult.TOKEN_BYTES);
         }
+        PrepareResult prepared = prepareOn(inst, configBytes, known);
         if (!prepared.isSuccess()) {
             throw new EvaluatorException(
                     prepared.getError() != null ? prepared.getError() : "prepare_flags returned success=false");
         }
 
         Map<String, String> hashes = prepared.getHashes() != null ? prepared.getHashes() : Collections.emptyMap();
-        Generation oldGen = current;
-        CacheSnapshot old = oldGen.cache;
-        List<String> changed = changedFlags(old.hashes, hashes);
+        int[] stale = prepared.getStale() != null ? prepared.getStale() : new int[0];
+        boolean incremental = prepared.isIncremental() && old.cacheFlags != null;
+        if (incremental && stale.length == 0 && hashes.isEmpty() && old.untokened.isEmpty()) {
+            // Every flag held is unchanged (and so are the flag-set metadata and $evaluators,
+            // which every token covers): nothing to publish.
+            return null;
+        }
 
-        Map<String, CompiledFlagEntry> cacheFlags = new HashMap<>();
-        Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>();
+        Map<String, CompiledFlagEntry> entries = new HashMap<>();
         if (prepared.getCacheFlags() != null) {
             for (Map.Entry<String, PrepareResult.PreparedFlag> e : prepared.getCacheFlags().entrySet()) {
                 PrepareResult.PreparedFlag f = e.getValue();
@@ -1766,9 +1849,18 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 } catch (Exception ex) {
                     throw new EvaluatorException("Failed to read the payload of flag " + e.getKey(), ex);
                 }
-                binaryFlags.put(e.getKey(), binary);
-                cacheFlags.put(e.getKey(), new CompiledFlagEntry(
+                entries.put(e.getKey(), new CompiledFlagEntry(
                         f.getHash().longValue(), f.getPayload().getBytes(StandardCharsets.UTF_8), binary));
+            }
+        }
+        Map<String, byte[]> tokens = new HashMap<>();
+        if (prepared.getReuse() != null) {
+            try {
+                for (Map.Entry<String, String> e : prepared.getReuse().entrySet()) {
+                    tokens.put(e.getKey(), PrepareResult.tokenRecord(e.getValue()));
+                }
+            } catch (IllegalArgumentException e) {
+                throw new EvaluatorException("Failed to read a reuse token", e);
             }
         }
 
@@ -1782,16 +1874,161 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         } catch (IllegalArgumentException e) {
             throw new EvaluatorException("Failed to convert flag-set metadata", e);
         }
-        CacheSnapshot cache = new CacheSnapshot(gen, base.preEvaluated, base.requiredContextKeys, base.flagIndices,
+
+        Map<String, EvaluationResult<Object>> preEvaluated;
+        Map<String, Set<String>> requiredContextKeys;
+        Map<String, CompiledFlagEntry> cacheFlags;
+        Map<String, String> allHashes;
+        Map<String, byte[]> reuse;
+        // The flags whose entries in the current snapshot no longer hold, each once.
+        Collection<String> gone;
+        List<String> changed;
+        if (incremental) {
+            // Those of stale tokens, those held without a token (always prepared again when
+            // present) and those prepared again.
+            Set<String> g = new LinkedHashSet<>();
+            for (int i : stale) {
+                if (i >= 0 && i < knownKeys.length) {
+                    g.add(knownKeys[i]);
+                }
+            }
+            g.addAll(old.untokened);
+            g.addAll(hashes.keySet());
+            gone = g;
+            preEvaluated = merged(old.preEvaluated, gone, base.preEvaluated);
+            requiredContextKeys = merged(old.requiredContextKeys, gone, base.requiredContextKeys);
+            cacheFlags = merged(old.cacheFlags, gone, entries);
+            allHashes = merged(old.hashes, gone, hashes);
+            reuse = merged(old.reuse, gone, tokens);
+            changed = changedSince(old.hashes, hashes, gone);
+        } else {
+            gone = old.cacheFlags != null ? old.cacheFlags.keySet() : Collections.emptySet();
+            preEvaluated = base.preEvaluated;
+            requiredContextKeys = base.requiredContextKeys;
+            cacheFlags = entries;
+            allHashes = new HashMap<>(hashes);
+            reuse = tokens;
+            changed = changedFlags(old.hashes, hashes);
+        }
+        List<String> untokened = new ArrayList<>();
+        for (String k : hashes.keySet()) {
+            if (!tokens.containsKey(k)) {
+                untokened.add(k);
+            }
+        }
+
+        Map<String, BinaryResult.Flag> binaryFlags = new HashMap<>(cacheFlags.size() * 2);
+        for (Map.Entry<String, CompiledFlagEntry> e : cacheFlags.entrySet()) {
+            binaryFlags.put(e.getKey(), e.getValue().binary);
+        }
+        CacheSnapshot cache = new CacheSnapshot(gen, preEvaluated, requiredContextKeys, base.flagIndices,
                 base.flagSetMetadata, Collections.unmodifiableMap(cacheFlags),
-                Collections.unmodifiableMap(new HashMap<>(hashes)), base.notFoundMetadata, binaryFlags);
-        // Recycle reference: the setup memory, or what prepare_flags needed for this configuration
-        // (measured on the loader), whichever is larger.
-        Generation next = new Generation(gen, oldGen.memory, oldGen.pages,
-                Math.max(oldGen.pages, inst.memory.pages()), oldGen.contextBufferPtr, oldGen.contextBufferSize,
-                cache);
+                Collections.unmodifiableMap(allHashes), base.notFoundMetadata, binaryFlags);
+        cache.reuse = reuse;
+        cache.untokened = untokened;
+
+        // Recycle reference: the setup memory, what this prepare needed (measured on the loader),
+        // or, after an incremental prepare, which measured only the changed flags, what the last
+        // whole prepare needed per flag scaled to the merged set, whichever is largest.
+        int preparedPages = inst.memory.pages();
+        int validatorPages = validator != null ? validator.pages : oldGen.pages;
+        double perFlag;
+        int recyclePages = Math.max(oldGen.pages, preparedPages);
+        if (incremental) {
+            perFlag = oldGen.prepPagesPerFlag;
+            recyclePages = Math.max(recyclePages,
+                    validatorPages + (int) Math.ceil(perFlag * allHashes.size()));
+        } else if (hashes.size() >= MIN_FLAGS_TO_MEASURE) {
+            perFlag = (double) Math.max(0, preparedPages - validatorPages) / hashes.size();
+        } else {
+            perFlag = DEFAULT_PREPARE_PAGES_PER_FLAG;
+        }
+        Generation next = new Generation(gen, oldGen.memory, oldGen.pages, recyclePages,
+                oldGen.contextBufferPtr, oldGen.contextBufferSize, cache);
+        next.prepPagesPerFlag = perFlag;
         next.result = new UpdateStateResult(true, null, changed);
+
+        // The compiled hashes no flag uses any more: removed, or prepared with another payload.
+        if (old.cacheFlags != null) {
+            long[] forget = new long[gone.size()];
+            int n = 0;
+            for (String k : gone) {
+                CompiledFlagEntry was = old.cacheFlags.get(k);
+                if (was == null) {
+                    continue;
+                }
+                CompiledFlagEntry now = cacheFlags.get(k);
+                if (now == null || now.hash != was.hash) {
+                    forget[n++] = was.hash;
+                }
+            }
+            if (n > old.cacheFlags.size() / 2) {
+                // Most compiled flags are gone: every instance clears its cache instead.
+                next.forgetAll = true;
+            } else {
+                next.forget = Arrays.copyOf(forget, n);
+            }
+        }
         return next;
+    }
+
+    /** A copy of {@code old} without the keys {@code gone}, with {@code changed} put in. */
+    private static <V> Map<String, V> merged(Map<String, V> old, Collection<String> gone, Map<String, V> changed) {
+        Map<String, V> m = old != null ? new HashMap<>(old) : new HashMap<>();
+        for (String k : gone) {
+            m.remove(k);
+        }
+        m.putAll(changed);
+        return m;
+    }
+
+    /**
+     * {@link #changedFlags} for an incremental update: only the flags in the response
+     * ({@code hashes}) and those gone from {@code old} can have changed.
+     */
+    private static List<String> changedSince(Map<String, String> old, Map<String, String> hashes,
+                                             Collection<String> gone) {
+        Map<String, String> before = old != null ? old : Collections.emptyMap();
+        List<String> changed = new ArrayList<>();
+        for (String k : gone) {
+            String now = hashes.get(k);
+            String was = before.get(k);
+            if (now == null ? was != null : !now.equals(was)) {
+                changed.add(k);
+            }
+        }
+        changed.sort(FlagEvaluator::compareCodePoints);
+        return changed;
+    }
+
+    /**
+     * Calls {@code prepare_flags_since} on an instance with the reuse token records
+     * {@code known} (none: a whole prepare).
+     */
+    private static PrepareResult prepareOn(WasmInstance inst, byte[] configBytes, byte[] known)
+            throws EvaluatorException {
+        long configPtr = inst.allocFunction.apply(configBytes.length)[0];
+        long knownPtr = 0;
+        try {
+            inst.memory.write((int) configPtr, configBytes);
+            if (known.length > 0) {
+                knownPtr = inst.allocFunction.apply(known.length)[0];
+                inst.memory.write((int) knownPtr, known);
+            }
+            long packed = inst.prepareFlagsFunction.apply(configPtr, configBytes.length, knownPtr, known.length)[0];
+            int resultPtr = ptr(packed);
+            int resultLen = len(packed);
+            byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
+            inst.deallocFunction.apply(resultPtr, resultLen);
+            return OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
+        } catch (Exception e) {
+            throw new EvaluatorException("Failed to update state", e);
+        } finally {
+            if (knownPtr != 0) {
+                inst.deallocFunction.apply(knownPtr, known.length);
+            }
+            inst.deallocFunction.apply(configPtr, configBytes.length);
+        }
     }
 
     /**
@@ -1838,24 +2075,117 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         WasmInstance inst = takeInstance();
         try {
-            // Generation guard: answer from the instance's own generation
-            if (snap != inst.generation.cache) {
-                snap = inst.generation.cache;
-                EvaluationResult<Object> cached = snap.preEvaluated.get(flagKey);
-                if (cached != null) {
-                    return cached;
-                }
-                entry = snap.cacheFlags != null ? snap.cacheFlags.get(flagKey) : null;
-                if (entry == null) {
-                    return flagNotFound(snap, flagKey);
-                }
-            }
+            // Any instance serves any snapshot: its compile cache is keyed by payload hash. Before
+            // the context is written: forgetting goes through the context buffer.
+            tidyCache(inst);
             int contextLen = rawContext != null
                     ? copyContextIn(inst, inst.context.copyOf(rawContext))
                     : fillContext(inst, snap, flagKey, context);
-            return evaluateCachedOn(inst, entry, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen);
+            return evaluateCachedOn(inst, snap, flagKey, entry, contextLen > 0 ? inst.contextBufferPtr : 0,
+                    contextLen);
         } finally {
             release(inst);
+        }
+    }
+
+    /**
+     * Gets an instance's compile cache ready for one more flag: clears it when it is at the limit
+     * or behind the forget log, and otherwise drops the hashes the log gained since the instance
+     * last looked and those it compiled from a replaced snapshot (see {@link #noteCompiled}).
+     * Uses the context buffer: call it before the context is written. A trap marks the instance
+     * for retirement.
+     */
+    private void tidyCache(WasmInstance inst) throws EvaluatorException {
+        try {
+            if (compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
+                clearCache(inst);
+                return;
+            }
+            long epoch = inst.forgotEpoch;
+            long[] logged = null;
+            int n = 0;
+            if (epoch != forgets.epoch()) {
+                logged = forgets.since(epoch);
+                if (logged == null) {
+                    // The log no longer reaches back to this instance.
+                    clearCache(inst);
+                    return;
+                }
+                n = logged.length - 1;
+                epoch = logged[n];
+            }
+            int total = n + inst.staleCount;
+            if (total > inst.cacheCount) {
+                // More hashes than the cache has flags: dropping everything is cheaper.
+                clearCache(inst);
+                return;
+            }
+            if (total > 0) {
+                long[] hashes = new long[total];
+                if (n > 0) {
+                    System.arraycopy(logged, 0, hashes, 0, n);
+                }
+                System.arraycopy(inst.staleCompiled, 0, hashes, n, inst.staleCount);
+                forgetOn(inst, hashes);
+            }
+            inst.staleCount = 0;
+            inst.forgotEpoch = epoch;
+        } catch (RuntimeException | StackOverflowError e) {
+            inst.trapped = true;
+            throw new EvaluatorException("Failed to tidy the compile cache (the WASM instance is retired)", e);
+        }
+    }
+
+    /**
+     * Drops {@code hashes} from the instance's compile cache ({@code forget_cached}), through the
+     * context buffer in chunks: no allocation in the instance, so catching up never grows its
+     * memory.
+     */
+    private static void forgetOn(WasmInstance inst, long[] hashes) {
+        int chunk = inst.contextBufferSize / 8;
+        ByteBuffer buf = ByteBuffer.allocate(8 * Math.min(hashes.length, chunk)).order(ByteOrder.LITTLE_ENDIAN);
+        for (int from = 0; from < hashes.length; from += chunk) {
+            int n = Math.min(chunk, hashes.length - from);
+            buf.clear();
+            for (int i = 0; i < n; i++) {
+                buf.putLong(hashes[from + i]);
+            }
+            inst.memory.write((int) inst.contextBufferPtr, buf.array(), 0, 8 * n);
+            long dropped = inst.forgetCachedFunction.apply(inst.contextBufferPtr, 8 * n)[0];
+            inst.cacheCount = (int) Math.max(0, inst.cacheCount - dropped);
+        }
+    }
+
+    /** Drops an instance's whole compile cache. */
+    private void clearCache(WasmInstance inst) {
+        long epoch = forgets.epoch(); // the cleared cache holds nothing older
+        inst.clearCacheFunction.apply();
+        inst.cacheCount = 0;
+        inst.staleCount = 0;
+        inst.forgotEpoch = epoch;
+    }
+
+    /**
+     * Records that the instance compiled {@code hash} for {@code key} from {@code snap}: when an
+     * update has replaced {@code snap} meanwhile and the current snapshot holds the key with
+     * another hash (or not at all), the hash may be one the update logged for the instances to
+     * forget, and that this instance applied before compiling it. It forgets it on its next
+     * {@link #tidyCache}. A flag the update left unchanged stays compiled.
+     */
+    private void noteCompiled(WasmInstance inst, CacheSnapshot snap, String key, long hash) {
+        if (snap == null) {
+            return;
+        }
+        CacheSnapshot cur = current.cache;
+        if (cur == snap) {
+            return;
+        }
+        CompiledFlagEntry now = cur.cacheFlags != null ? cur.cacheFlags.get(key) : null;
+        if (now == null || now.hash != hash) {
+            if (inst.staleCount == inst.staleCompiled.length) {
+                inst.staleCompiled = Arrays.copyOf(inst.staleCompiled, Math.max(4, 2 * inst.staleCount));
+            }
+            inst.staleCompiled[inst.staleCount++] = hash;
         }
     }
 
@@ -1863,20 +2193,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Evaluates a flag through this instance's compile cache ({@code eval_cached_bin}); on a miss
      * compiles the payload, caches it and evaluates ({@code eval_compile_bin}). The context, already
      * in WASM memory ({@code contextLen} bytes at {@code contextPtr}), is reused on a miss. The
-     * cache is cleared first when the limit (&gt; 0) is reached. A trap marks the instance for
-     * retirement.
+     * cache is cleared first when the limit (&gt; 0) is reached. {@code snap} and {@code key} say
+     * where the entry comes from (see {@link #noteCompiled}; null snap: not recorded). A trap
+     * marks the instance for retirement.
      */
-    private <T> EvaluationResult<T> evaluateCachedOn(
-            WasmInstance inst, CompiledFlagEntry entry, long contextPtr, int contextLen) throws EvaluatorException {
+    private <T> EvaluationResult<T> evaluateCachedOn(WasmInstance inst, CacheSnapshot snap, String key,
+            CompiledFlagEntry entry, long contextPtr, int contextLen) throws EvaluatorException {
         try {
             if (compileCacheLimit > 0 && inst.cacheCount >= compileCacheLimit) {
-                inst.clearCacheFunction.apply();
-                inst.cacheCount = 0;
+                clearCache(inst);
             }
             long now = nowSeconds();
             int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen, now)[0];
             if (code == BinaryResult.CACHE_MISS) {
                 code = compileOn(inst, entry, contextPtr, contextLen, now);
+                noteCompiled(inst, snap, key, entry.hash);
             }
             return binaryResult(inst, code, entry.binary);
         } catch (RuntimeException | StackOverflowError e) {
@@ -1908,9 +2239,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         long badPtr = 0x7FFF_0000L; // far beyond any memory these tests use
         WasmInstance inst = takeInstance();
         try {
-            CacheSnapshot snap = inst.generation.cache;
+            CacheSnapshot snap = compileCache ? current.cache : inst.generation.cache;
             if (snap.cacheFlags != null) {
-                return evaluateCachedOn(inst, snap.cacheFlags.get(flagKey), badPtr, 64);
+                return evaluateCachedOn(inst, null, flagKey, snap.cacheFlags.get(flagKey), badPtr, 64);
             }
             return evaluateByIndex(snap.plans.get(flagKey), badPtr, 64, inst);
         } finally {
@@ -1979,15 +2310,17 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         List<WasmInstance> instances = drainPool();
         try {
             for (WasmInstance inst : instances) {
-                CacheSnapshot snap = inst.generation.cache;
+                CacheSnapshot snap = current.cache;
                 if (snap.cacheFlags == null) {
                     throw new IllegalStateException("compile-cache mode with a loaded configuration required");
                 }
                 for (String key : flagKeys) {
                     CompiledFlagEntry entry = snap.cacheFlags.get(key);
                     if (entry != null) {
+                        tidyCache(inst);
                         int contextLen = fillContext(inst, snap, key, context);
-                        evaluateCachedOn(inst, entry, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen);
+                        evaluateCachedOn(inst, snap, key, entry, contextLen > 0 ? inst.contextBufferPtr : 0,
+                                contextLen);
                     }
                 }
             }
@@ -2049,6 +2382,33 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     /** The current generation's recycle reference in pages (tests). */
     int recyclePages() {
         return current.recyclePages;
+    }
+
+    /** The current generation's id (tests). */
+    long generationId() {
+        return current.id;
+    }
+
+    /** The current snapshot, for identity checks (tests). */
+    Object currentSnapshot() {
+        return current.cache;
+    }
+
+    /** The forget log's latest epoch: how many hashes it has logged, plus one per reset (tests). */
+    long forgetEpoch() {
+        return forgets.epoch();
+    }
+
+    /** The number of targeting flags the current snapshot holds in compile-cache mode (tests). */
+    int cachedFlagCount() {
+        Map<String, CompiledFlagEntry> flags = current.cache.cacheFlags;
+        return flags != null ? flags.size() : 0;
+    }
+
+    /** The keys of the targeting flags the current snapshot holds in compile-cache mode (tests). */
+    Set<String> cachedFlagKeys() {
+        Map<String, CompiledFlagEntry> flags = current.cache.cacheFlags;
+        return flags != null ? flags.keySet() : Collections.emptySet();
     }
 
     /** The largest linear memory, in pages, of the pool's instances (tests). Blocks evaluations while it runs. */
