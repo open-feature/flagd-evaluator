@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 
@@ -65,74 +67,132 @@ var sharedCache = sync.OnceValue(wazero.NewCompilationCache)
 // (about 16 MB) in the cache after the last evaluator is closed, so every
 // later evaluator is a cache hit. Concurrent first callers wait for the one
 // compilation.
-var pinShared = sync.OnceValue(func() error {
-	_, err := compileEngine(context.Background(), sharedCache(), stateOf(sharedCache()))
-	return err
+var pinShared = sync.OnceValues(func() (compileInfo, error) {
+	_, info, err := compileEngine(context.Background(), sharedCache(), stateOf(sharedCache()))
+	return info, err
 })
+
+// pinClaimed is set by the first sharedEngine caller after the pin's
+// compilation: that caller's evaluator answers for the pin's garbage (see
+// compileInfo), so a cold pin is reported once.
+var pinClaimed atomic.Bool
+
+// compileInfo describes a compilation, for the release of its garbage.
+type compileInfo struct {
+	// cold: the module was not in the cache (or there is no cache), so
+	// wazero compiled it, or read it from a caller's on-disk cache. Decided
+	// under the cache's lock: a cache hit is never cold, whatever else the
+	// process allocates meanwhile.
+	cold bool
+	// allocs is the bytes the process allocated on the Go heap during the
+	// compilation, by every goroutine.
+	allocs uint64
+}
+
+// garbage reports whether the compilation left enough garbage to return to
+// the OS: a cold compilation that allocated more than releaseAfterCompile.
+// The allocation check leaves out an on-disk cache hit (~15 MB).
+func (c compileInfo) garbage() bool { return c.cold && c.allocs > releaseAfterCompile }
 
 // newEngine compiles the module for an evaluator configured by cfg. A
 // caller's cache that fails (I/O error, corrupt entry, closed) is skipped:
 // the evaluator uses the shared cache instead, as the cache only saves time.
-func newEngine(ctx context.Context, cfg *evaluatorConfig) (*wasmEngine, error) {
+func newEngine(ctx context.Context, cfg *evaluatorConfig) (*wasmEngine, compileInfo, error) {
 	if cfg.noCompilationCache {
 		return compileEngine(ctx, nil, nil)
 	}
 	if c := cfg.compilationCache; c != nil {
-		en, err := compileEngine(ctx, c, stateOf(c))
+		en, info, err := compileEngine(ctx, c, stateOf(c))
 		if err == nil {
 			en.callerCache = true
-			return en, nil
+			return en, info, nil
 		}
-		en, sharedErr := sharedEngine(ctx)
+		en, info, sharedErr := sharedEngine(ctx)
 		if sharedErr != nil {
-			return nil, fmt.Errorf("compilation cache: %v; shared cache: %w", err, sharedErr)
+			return nil, compileInfo{}, fmt.Errorf("compilation cache: %v; shared cache: %w", err, sharedErr)
 		}
-		return en, nil
+		return en, info, nil
 	}
 	return sharedEngine(ctx)
 }
 
-// sharedEngine compiles the module through the shared cache.
-func sharedEngine(ctx context.Context) (*wasmEngine, error) {
+// sharedEngine compiles the module through the shared cache. Its compileInfo
+// is the pin's for the first caller after a cold pin, so that caller
+// releases the pin's garbage.
+func sharedEngine(ctx context.Context) (*wasmEngine, compileInfo, error) {
 	// A failed pin is not fatal: the compilation below runs under the
 	// cache's lock and reports the error again if it persists.
-	_ = pinShared()
-	return compileEngine(ctx, sharedCache(), stateOf(sharedCache()))
+	pin, pinErr := pinShared()
+	en, info, err := compileEngine(ctx, sharedCache(), stateOf(sharedCache()))
+	if err == nil && pinErr == nil && pin.cold && pinClaimed.CompareAndSwap(false, true) {
+		info.cold = true
+		info.allocs += pin.allocs
+	}
+	return en, info, err
 }
 
 // compileEngine creates a runtime on cache (nil: a private engine, freed
 // with the runtime) and compiles the module in it. While no live engine
 // holds the module in the cache, compilations into it run one at a time, so
 // the first compiles and the others hit the cache.
-func compileEngine(ctx context.Context, cache wazero.CompilationCache, st *cacheState) (*wasmEngine, error) {
+func compileEngine(ctx context.Context, cache wazero.CompilationCache, st *cacheState) (*wasmEngine, compileInfo, error) {
 	rc := wazero.NewRuntimeConfig()
 	if cache != nil {
 		rc = rc.WithCompilationCache(cache)
 	}
 	r := wazero.NewRuntimeWithConfig(ctx, rc)
-	compiled, err := compileLocked(ctx, r, st)
+	before := heapAllocs()
+	compiled, cold, err := compileLocked(ctx, r, st)
 	if err != nil {
 		r.Close(ctx)
-		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
+		return nil, compileInfo{}, fmt.Errorf("failed to compile WASM module: %w", err)
 	}
-	return &wasmEngine{rt: r, compiled: compiled, state: st}, nil
+	info := compileInfo{cold: cold, allocs: heapAllocs() - before}
+	return &wasmEngine{rt: r, compiled: compiled, state: st}, info, nil
+}
+
+// releaseAfterCompile is the heap allocation above which a cold compilation
+// returns its garbage to the OS (#324). Compiling the module allocates
+// ~120 MB on the Go heap, of which ~5 MB stays live (the decoded module).
+// The GC that last ran during the compilation leaves a heap goal of up to
+// ~160 MB, so an idle process would keep the garbage resident until the
+// forced GC two minutes later, and the scavenger returns it slowly after
+// that.
+const releaseAfterCompile = 32 << 20
+
+// releaseMemory runs a GC of the whole process and returns its free heap to
+// the OS (see WithoutMemoryRelease). Replaced in tests.
+var releaseMemory = debug.FreeOSMemory
+
+// heapAllocs is the bytes allocated on the Go heap since the process started,
+// by every goroutine.
+func heapAllocs() uint64 {
+	s := [1]metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s[:])
+	if s[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return s[0].Value.Uint64()
 }
 
 // compileLocked compiles the module, under st's lock while the cache may be
-// cold, and counts the reference on success.
-func compileLocked(ctx context.Context, r wazero.Runtime, st *cacheState) (wazero.CompiledModule, error) {
+// cold, and counts the reference on success. cold reports a compilation
+// with no live reference in the cache (or without a cache).
+func compileLocked(ctx context.Context, r wazero.Runtime, st *cacheState) (compiled wazero.CompiledModule, cold bool, err error) {
+	cold = st == nil // a private engine always compiles
 	if st != nil && st.refs.Load() == 0 {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		if st.refs.Load() == 0 {
 			st.cold.Add(1)
+			cold = true
 		}
 	}
-	compiled, err := compileSafely(ctx, r)
+	compiled, err = compileSafely(ctx, r)
 	if err == nil && st != nil {
 		st.refs.Add(1) // before the deferred unlock: waiters then hit the cache
 	}
-	return compiled, err
+	return compiled, cold, err
 }
 
 // compileSafely is Runtime.CompileModule with a panic turned into an error:
@@ -187,9 +247,12 @@ func (e *FlagEvaluator) replaceEngine(old *wasmEngine) (*wasmEngine, error) {
 	if cur := e.engine.Load(); cur != old {
 		return cur, nil
 	}
-	en, err := sharedEngine(e.ctx)
+	en, compiled, err := sharedEngine(e.ctx)
 	if err != nil {
 		return nil, err
+	}
+	if compiled.garbage() && !e.noMemoryRelease {
+		releaseMemory() // evaluations don't take engineMu
 	}
 	e.engine.Store(en)
 	e.oldEngines = append(e.oldEngines, old)

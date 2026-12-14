@@ -147,6 +147,8 @@ type FlagEvaluator struct {
 	compileCache      bool
 	compileCacheLimit int
 
+	noMemoryRelease bool // WithoutMemoryRelease (replaceEngine)
+
 	// Hashes Forget dropped, applied to each instance's compile cache on its
 	// next use.
 	forgets forgetLog
@@ -155,6 +157,12 @@ type FlagEvaluator struct {
 // NewFlagEvaluator creates a new flag evaluator with the given options.
 // The WASM module is compiled once; the pool starts with WithPoolMin
 // instances. Call Close() when done to release resources.
+//
+// When it compiled the module (the first evaluator on a compilation cache,
+// or with WithoutCompilationCache), NewFlagEvaluator then runs one
+// process-wide GC and returns the free heap to the OS (debug.FreeOSMemory),
+// so the compiler's ~120 MB of garbage does not stay resident. Its cost grows
+// with the host's live heap; WithoutMemoryRelease turns it off.
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	cfg := &evaluatorConfig{compileCache: true}
 	for _, opt := range opts {
@@ -176,7 +184,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 
 	ctx := context.Background()
 
-	en, err := newEngine(ctx, cfg)
+	en, compiled, err := newEngine(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +195,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		permissiveValidation: cfg.permissiveValidation,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
+		noMemoryRelease:      cfg.noMemoryRelease,
 	}
 	e.engine.Store(en)
 
@@ -222,6 +231,10 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	}
 	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
 
+	// After the instances are set up, so their set-up garbage goes too.
+	if compiled.garbage() && !e.noMemoryRelease {
+		releaseMemory()
+	}
 	return e, nil
 }
 
