@@ -7,7 +7,8 @@ no WASM runtime.
 
 The directory also holds `flagd_evaluator_wasm`, a `WasmFlagEvaluator` with the same methods,
 signatures and results as `FlagEvaluator` (the tests run against both). It
-runs the shared `flagd_evaluator.wasm` on [wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
+runs the shared `flagd_evaluator.wasm`, and `flagd_validator.wasm` for schema validation, on
+[wasmtime-py](https://github.com/bytecodealliance/wasmtime-py).
 It is not part of the package: it exists for the WASM tests and the benchmark comparison.
 
 ## Usage
@@ -66,19 +67,36 @@ handler that raises is logged there too. Each evaluator has at most one validati
   seconds for a very large configuration. It drops a pending validation, every `close()` call
   waits, and no handler is called after it returns.
 - **Memory:** a validation in flight holds one copy of the configuration; the WASM evaluator's
-  also holds a throwaway instance spawned from the validator snapshot, outside the serving
-  instance, which for a very large configuration can be several times its size.
+  also holds a throwaway instance of the validation module spawned from its warm snapshot,
+  outside the serving instance, which for a very large configuration can be several times its size.
 - **Collection:** the validation thread reaches the handler only weakly, so an evaluator that is
   never closed is collected (and its thread exits) even when its handler refers back to it, for
   example a bound method of the object that owns the evaluator.
 - **Fork:** after `os.fork()` (gunicorn `--preload`, `multiprocessing`), the child starts its own
   validation thread on its next update; the parent's thread is not inherited.
-- **WASM:** the module's `validate_flags` export is required in Permissive mode only; a module
-  without it still serves Strict and Off.
+- **WASM (#348):** the schema lives in a second module, `flagd_validator.wasm` (exports
+  `validate_flags` and `validate_flags_since`); `flagd_evaluator.wasm` no longer validates. Each
+  `WasmFlagEvaluator` compiles the validation module on its own engine:
+  - Strict: at construction, on a thread alongside the evaluator module (joined before the
+    constructor returns). Each `update_state` validates in a throwaway validator instance before
+    it loads: `validate_flags_since` with the reuse token records the evaluator holds for the
+    loaded configuration (only changed flags, and everything that is not a flag, are validated),
+    or `validate_flags` before the first load. An invalid configuration is rejected with the module's result as `error`, the JSON text
+    `{"valid": false, "errors": [{"path", "message"}]}`.
+  - Permissive: lazily, in the background thread on its first job; a failure there is logged and
+    retried on the next job.
+  - Off: never; the file need not exist.
+
+  A validation module with imports or without one of those exports raises `RuntimeError` naming
+  `flagd_validator.wasm` where it is compiled (construction in Strict).
 
 **Breaking (#341):** in Permissive mode `update_state` no longer validates synchronously; the
 warnings arrive later through the handler, `close()` blocks while a validation or handler call is
 in flight, and the WASM evaluator refuses a module without `validate_flags`.
+
+**Breaking (#348):** the WASM evaluator needs `flagd_validator.wasm` next to
+`flagd_evaluator.wasm` in Strict and Permissive mode, and the evaluator module no longer exports
+`set_validation_mode` or `validate_flags`.
 
 | Method | Returns |
 |--------|---------|
@@ -127,7 +145,7 @@ binary exports (`evaluate_by_index_bin`, `binary_result_message`, with the varia
 `load_flags`; see
 [Binary Evaluation Result](../ARCHITECTURE.md#binary-evaluation-result)) and passes the current
 time as the `timestamp` argument. One instance per evaluator, calls serialized by a lock;
-`close()` drops the instance, the snapshot and the host-side caches. It refuses a module that has imports or lacks an export (`validate_flags` is needed in Permissive mode only).
+`close()` drops the instance, the snapshots and the host-side caches. It refuses a module that has imports or lacks an export it calls.
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
@@ -140,13 +158,13 @@ and removed flags only; finding the changed flags still hashes the whole configu
 so an update stays O(configuration size), only with a much smaller constant. The WASM
 evaluator's `update_state` does the same (#331) with the module's `load_flags_since`: the
 wrapper keeps the reuse tokens, and loads only the changed flags in an instance spawned from the
-current snapshot, which holds the others, then merges its caches. It loads the whole
-configuration (`load_flags_since` without tokens) in a fresh instance spawned from the validator
-snapshot (an instance after setup that has loaded an empty configuration: the flag schema is
-compiled in it, no configuration is) when the module refuses (the cases above), and when the
-set shrank below 3/4 of the last whole load's flags or the instance's memory grew past the last
-whole load's (scaled up for flags added): WASM memory never shrinks, so this bound keeps a
-generation's snapshot near a whole load's size. It swaps the instance in, with its snapshot and the host caches, only on success;
+current snapshot, which holds the others, then merges its caches. In Strict mode it validates
+first (see Validation modes). It loads the whole configuration (`load_flags_since` without
+tokens) in a fresh instance spawned from the loader snapshot (an instance after setup that has
+loaded an empty configuration, and holds no configuration) when the module refuses (the cases
+above), and when the set shrank below 3/4 of the last whole load's flags or the instance's memory
+grew past the last whole load's (scaled up for flags added): WASM memory never shrinks, so this
+bound keeps a generation's snapshot near a whole load's size. It swaps the instance in, with its snapshot and the host caches, only on success;
 evaluations go on with the serving instance while it loads. `changedFlags` is computed on the host
 from each flag's 64-bit definition hash: the flags added, removed or changed since the
 configuration that was serving (every flag on the first load), sorted by Unicode code point (UTF-8
@@ -180,12 +198,13 @@ maturin develop                      # build and install the extension (release-
 pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 ```
 
-The WASM tests need `wasmtime` (`uv sync --group dev --group wasm`) and the module next to the wrapper:
+The WASM tests need `wasmtime` (`uv sync --group dev --group wasm`) and both modules next to the wrapper:
 
 ```bash
 ../scripts/build-wasm.sh
-cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm flagd_evaluator_wasm/
-pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
+cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm \
+   ../target/wasm32-unknown-unknown/release/flagd_validator.wasm flagd_evaluator_wasm/
+pytest tests/test_wasm_evaluator.py tests/test_validation_mode.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 ```
 
 `tests/test_typed_golden.py` runs both evaluators' typed methods against the typed-evaluation

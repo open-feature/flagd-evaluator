@@ -318,7 +318,7 @@ def test_forked_child_validates(make_evaluator):
 
 
 class _Tracked(bytearray):
-    """A configuration (or snapshot) whose release a weak reference shows."""
+    """A configuration whose release a weak reference shows."""
 
 
 def test_wasm_idle_worker_holds_no_configuration():
@@ -326,14 +326,13 @@ def test_wasm_idle_worker_holds_no_configuration():
     handler = Recorder()
     evaluator = cls(validation_mode="permissive", on_validation_warnings=handler)
     try:
-        # The first update starts the worker and makes the validator snapshot.
+        # The first update starts the worker, which compiles the validator.
         assert evaluator.update_state(config(VALID))["success"]
         evaluator._wait_validation()
         config_bytes = _Tracked(config(BROKEN).encode())
-        snapshot = _Tracked(evaluator._validator)
-        refs = [weakref.ref(config_bytes), weakref.ref(snapshot)]
-        evaluator._background.submit(config_bytes, snapshot)
-        del config_bytes, snapshot
+        refs = [weakref.ref(config_bytes)]
+        evaluator._background.submit(config_bytes)
+        del config_bytes
         evaluator._wait_validation()
         assert len(handler.calls) == 1
         gc.collect()
@@ -343,14 +342,112 @@ def test_wasm_idle_worker_holds_no_configuration():
         evaluator.close()
 
 
-def test_wasm_validate_flags_is_required_in_permissive_only():
-    wasm_class()
-    from flagd_evaluator_wasm import _check_exports
+def test_strict_rejection_is_the_validation_result_and_keeps_serving(make_evaluator):
+    evaluator = make_evaluator()
+    assert evaluator.update_state(config(VALID))["success"]
+    result = evaluator.update_state(config(BROKEN))
+    assert result["success"] is False
+    assert result["changedFlags"] == []
+    report = json.loads(result["error"])
+    assert report["valid"] is False
+    assert report["errors"] and all(set(e) == {"path", "message"} for e in report["errors"])
+    assert any(e["path"].startswith("/flags") for e in report["errors"]), report
+    # The previous configuration keeps serving.
+    details = evaluator.evaluate_boolean("f", {}, False)
+    assert (details["value"], details["reason"]) == (True, "STATIC")
 
-    class Lacking:
-        validate_flags = None
 
-    for mode in (0, 2):  # strict, off
-        _check_exports(Lacking(), mode)
-    with pytest.raises(RuntimeError, match="validate_flags"):
-        _check_exports(Lacking(), 1)
+def test_strict_validates_each_update_of_one_flag(make_evaluator):
+    """After a valid load, one flag changed to invalid is rejected, and the
+    same flag changed to another valid definition loads."""
+    other = {"state": "ENABLED", "variants": {"a": "x"}, "defaultVariant": "a"}
+    evaluator = make_evaluator()
+    assert evaluator.update_state(json.dumps({"flags": {"f": VALID, "g": other}}))["success"]
+    rejected = evaluator.update_state(json.dumps({"flags": {"f": VALID, "g": BROKEN}}))
+    assert rejected["success"] is False
+    assert json.loads(rejected["error"])["valid"] is False
+    assert evaluator.evaluate_string("g", {}, "")["value"] == "x"
+    changed = {"state": "ENABLED", "variants": {"a": "y"}, "defaultVariant": "a"}
+    result = evaluator.update_state(json.dumps({"flags": {"f": VALID, "g": changed}}))
+    assert result["success"], result
+    assert result["changedFlags"] == ["g"]
+    assert evaluator.evaluate_string("g", {}, "")["value"] == "y"
+
+
+def test_wasm_strict_compiles_the_validator_at_construction():
+    cls = wasm_class()
+    from flagd_evaluator_wasm import _Validator
+
+    evaluator = cls()
+    try:
+        assert isinstance(evaluator._validator, _Validator)
+        assert evaluator._background is None
+    finally:
+        evaluator.close()
+
+
+def test_wasm_off_never_creates_a_validator(monkeypatch, tmp_path):
+    cls = wasm_class()
+    import flagd_evaluator_wasm
+
+    # Off never reads the validation module: a missing file is fine.
+    monkeypatch.setattr(flagd_evaluator_wasm, "_VALIDATOR_PATH", tmp_path / "missing.wasm")
+    created = []
+    real = flagd_evaluator_wasm._Validator.__init__
+
+    def recording(self, engine):
+        created.append(self)
+        real(self, engine)
+
+    monkeypatch.setattr(flagd_evaluator_wasm._Validator, "__init__", recording)
+    evaluator = cls(validation_mode="off")
+    try:
+        assert evaluator.update_state(config(BROKEN))["success"]
+        assert evaluator._validator is None and evaluator._background is None
+        assert created == []
+    finally:
+        evaluator.close()
+
+
+def test_wasm_permissive_compiles_the_validator_on_the_first_job(monkeypatch, tmp_path, caplog):
+    cls = wasm_class()
+    import flagd_evaluator_wasm
+
+    good = flagd_evaluator_wasm._VALIDATOR_PATH
+    monkeypatch.setattr(flagd_evaluator_wasm, "_VALIDATOR_PATH", tmp_path / "missing.wasm")
+    handler = Recorder()
+    # Construction does not touch the validation module.
+    evaluator = cls(validation_mode="permissive", on_validation_warnings=handler)
+    try:
+        assert evaluator._validator is None
+        assert evaluator._background._validator is None
+        # A validation module that cannot be compiled fails the background
+        # job only: the update has loaded, the failure is logged.
+        with caplog.at_level(logging.ERROR, logger="flagd_evaluator"):
+            assert evaluator.update_state(config(BROKEN))["success"]
+            evaluator._wait_validation()
+        assert any("background validation failed" in r.getMessage() for r in caplog.records)
+        assert handler.calls == []
+        # The next job compiles it again, and warnings arrive.
+        monkeypatch.setattr(flagd_evaluator_wasm, "_VALIDATOR_PATH", good)
+        assert evaluator.update_state(json.dumps({"flags": {"g": BROKEN}}))["success"]
+        evaluator._wait_validation()
+        assert evaluator._background._validator is not None
+        assert len(handler.calls) == 1
+    finally:
+        evaluator.close()
+
+
+def test_wasm_strict_refuses_a_validator_module_without_its_exports(monkeypatch, tmp_path):
+    cls = wasm_class()
+    import flagd_evaluator_wasm
+
+    # The evaluator module under the validator's name: no validate_flags.
+    lacking = tmp_path / "flagd_validator.wasm"
+    lacking.write_bytes(flagd_evaluator_wasm._WASM_PATH.read_bytes())
+    monkeypatch.setattr(flagd_evaluator_wasm, "_VALIDATOR_PATH", lacking)
+    with pytest.raises(RuntimeError, match=r"flagd_validator\.wasm.*lacks the export 'validate_flags'"):
+        cls()
+    # Off and Permissive construct without it.
+    cls(validation_mode="off").close()
+    cls(validation_mode="permissive").close()
