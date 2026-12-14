@@ -29,6 +29,10 @@ var deepRuleShapes = []ruleShape{
 	// operation; it validated in exponential time until #308.
 	{"fractional-variant", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"var":"x"}`},
 	{"not-fractional-variant", `{"!":{"fractional":[{"var":"k"},[`, `,1]]}}`, `{"var":"x"}`},
+	// The unary shorthand mixed with the other deep paths (#316 made it an
+	// if/then/else: an array frame and a branch per level).
+	{"not-array-fractional-variant", `{"!":[{"fractional":[{"var":"k"},[`, `,1]]}]}`, `{"var":"x"}`},
+	{"if-not-array", `{"if":[{"var":"x"},{"!":[`, `]},false]}`, `{"var":"x"}`},
 	{"fractional-variant-resolve", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"resolve":["on"]}`},
 	{"fractional-variant-invalid-leaf", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"bogus":1}`},
 	{"if-else-resolve", `{"if":[{"var":"x"},"on",`, `]}`, `{"resolve":["on"]}`},

@@ -39,11 +39,15 @@ wasm-local: build-wasm
 # uncommitted Rust edit.
 
 # Every test suite.
-test: test-rust test-go test-js test-dotnet test-java test-python test-python-wasm
+test: test-rust test-rust-stack test-go test-js test-dotnet test-java test-python test-python-wasm
 
 # Rust: unit, integration, golden and doc tests (needs the testbed submodule).
 test-rust:
     cargo test -- --test-threads=1
+
+# Rust: the native stack test (release only; an overflow aborts the process, so it runs alone, #313).
+test-rust-stack:
+    cargo test --release --lib validates_within_one_mib_of_stack
 
 # Go (the latency tests are skipped, as in CI). Needs the testbed submodule for the golden tests.
 test-go:
