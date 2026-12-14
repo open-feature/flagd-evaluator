@@ -265,6 +265,41 @@ fn evaluate_flag_complex_targeting_large_ctx(c: &mut Criterion) {
     });
 }
 
+/// The number of context keys the wide flag's rule reads (#343).
+const WIDE_KEYS: usize = 4096;
+
+/// One flag whose rule reads `k0`..`k4095`: a flat `if` chain whose branch
+/// `i` matches when `k<i>` is `"v"` (as in #336).
+fn wide_config() -> String {
+    let mut chain = Vec::with_capacity(2 * WIDE_KEYS + 1);
+    for i in 0..WIDE_KEYS {
+        chain.push(json!({"==": [{"var": format!("k{i}")}, "v"]}));
+        chain.push(json!("on"));
+    }
+    chain.push(json!("off"));
+    json!({"flags": {"wide": {
+        "state": "ENABLED",
+        "variants": {"on": true, "off": false},
+        "defaultVariant": "off",
+        "targeting": {"if": chain}
+    }}})
+    .to_string()
+}
+
+/// #343: a 4,096-key rule with a 2-key context, matching the first and the
+/// last branch. Filtering the context costs the context, not the rule.
+fn evaluate_flag_wide_rule_small_ctx(c: &mut Criterion) {
+    let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+    let resp = evaluator.update_state(&wide_config());
+    assert!(resp.success, "{:?}", resp.error);
+    for (name, key) in [("first", "k0"), ("last", "k4095")] {
+        let context = json!({"targetingKey": "user-1", key: "v"});
+        c.bench_function(&format!("evaluate_flag_wide_rule_small_ctx_{name}"), |b| {
+            b.iter(|| evaluator.evaluate_flag(black_box("wide"), black_box(&context)))
+        });
+    }
+}
+
 criterion_group!(
     benches,
     evaluate_flag_simple,
@@ -282,5 +317,6 @@ criterion_group!(
     evaluate_flag_targeting_large_ctx,
     evaluate_flag_complex_targeting_small_ctx,
     evaluate_flag_complex_targeting_large_ctx,
+    evaluate_flag_wide_rule_small_ctx,
 );
 criterion_main!(benches);

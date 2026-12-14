@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -217,20 +218,61 @@ func nowSeconds() uint64 {
 // keys to b; keys come pre-escaped from the plan. The module adds $flagd.
 // It fails for a value JSON cannot represent.
 func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
+	if plan.walkContext(len(ctx)) {
+		return appendContextWalk(b, ctx, plan)
+	}
+	return appendPlanWalk(b, ctx, plan)
+}
+
+// appendPlanWalk writes the filtered context by looking up each plan key in
+// the context.
+func appendPlanWalk(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
 	b = append(b, '{')
 	for i, key := range plan.keys {
 		val, exists := ctx[key]
 		if !exists {
 			continue
 		}
-		b = append(b, plan.fields[i]...)
 		var err error
-		if b, err = appendJSONValue(b, val); err != nil {
-			return b, fmt.Errorf("key %q: %w", key, err)
+		if b, err = appendField(b, plan, i, val); err != nil {
+			return b, err
 		}
-		b = append(b, ',')
 	}
 	return closeObject(b), nil
+}
+
+// appendContextWalk writes the same document as appendPlanWalk by walking
+// the context (#343): a rule may read thousands of keys of a context that
+// has two. The plan positions of the context's keys (binary search in the
+// sorted plan), sorted, give the plan walk's order and its first error.
+// The plan must be sorted.
+func appendContextWalk(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
+	b = append(b, '{')
+	var buf [16]int32
+	found := buf[:0]
+	for key := range ctx {
+		if i, ok := slices.BinarySearch(plan.keys, key); ok {
+			found = append(found, int32(i))
+		}
+	}
+	slices.Sort(found)
+	for _, i := range found {
+		var err error
+		if b, err = appendField(b, plan, int(i), ctx[plan.keys[i]]); err != nil {
+			return b, err
+		}
+	}
+	return closeObject(b), nil
+}
+
+// appendField appends the plan's i-th key with its value and a comma.
+func appendField(b []byte, plan *contextPlan, i int, val interface{}) ([]byte, error) {
+	b = append(b, plan.fields[i]...)
+	b, err := appendJSONValue(b, val)
+	if err != nil {
+		return b, fmt.Errorf("key %q: %w", plan.keys[i], err)
+	}
+	return append(b, ','), nil
 }
 
 // appendFullContext appends the whole context but a caller's $flagd (the

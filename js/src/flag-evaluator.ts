@@ -8,7 +8,7 @@ import {
   WasmBuffer,
 } from "./wasm-runtime.js";
 import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
-import { serializeContext, serializeFilteredContext } from "./context.js";
+import { ContextPlan, serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag } from "./binary-result.js";
 import type {
@@ -1137,7 +1137,7 @@ function buildCacheSnapshot(result: LoadFlagsResponse): { cache: CacheSnapshot; 
       pre.reason = publicReason(pre.reason);
       preEvaluated.set(flag.key, pre);
     }
-    if (flag.requiredContextKeys) requiredContextKeys.set(flag.key, new Set(flag.requiredContextKeys));
+    if (flag.requiredContextKeys) requiredContextKeys.set(flag.key, new ContextPlan(flag.requiredContextKeys));
   });
   const binaryTable = buildBinaryTable(flags);
 

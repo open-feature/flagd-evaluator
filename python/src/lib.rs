@@ -690,6 +690,17 @@ fn batched_pairs(
         .collect()
 }
 
+/// The fewest required keys for which the context dict is ever walked
+/// instead of the keys (#343): under it, the key walk costs well under a
+/// microsecond.
+const MIN_WALK_PLAN: usize = 32;
+
+/// Walk the context dict when it has at most 1/CONTEXT_WALK_FACTOR of the
+/// required keys (#343): each context key costs a snapshot entry, a str
+/// extraction and a set lookup where each required key costs a Python
+/// string and a dict lookup.
+const CONTEXT_WALK_FACTOR: usize = 2;
+
 impl FlagEvaluator {
     /// Converts only the required keys of the Python dict, so the cost is
     /// independent of the total context size. The core measures the context
@@ -700,16 +711,42 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
     ) -> Result<Value, Box<EvaluationResult>> {
+        // The evaluator's own $flagd (a user key like `$flagdUser` is read).
+        fn is_flagd(key: &str) -> bool {
+            key == "$flagd" || key.starts_with("$flagd.")
+        }
+        let convert = |val: &Bound<'_, PyAny>| {
+            context_to_json(val, 2).map_err(|e| Box::new(invalid_context_result(e)))
+        };
         let mut filtered = Map::new();
-        for key in required_keys {
-            // The evaluator's own $flagd (a user key like `$flagdUser` is read).
-            if key == "$flagd" || key.starts_with("$flagd.") {
-                continue;
+        let walk_context = required_keys.len() >= MIN_WALK_PLAN
+            && context.len() * CONTEXT_WALK_FACTOR <= required_keys.len();
+        if walk_context {
+            // Walk the context instead of the keys (#343): a rule may read
+            // thousands of keys of a context that has two. The map is sorted,
+            // so the result is the same. `items()` is a snapshot (a new
+            // list), so converting a value cannot change what is walked; it
+            // and the lookup below both bypass a subclass's overrides, so
+            // they agree on the keys. A key that is not a str is not one the
+            // rule reads.
+            for item in context.items().iter() {
+                let (key, val): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                    item.extract().map_err(conversion_error)?;
+                let Ok(key) = key.extract::<&str>() else {
+                    continue;
+                };
+                if !is_flagd(key) && required_keys.contains(key) {
+                    filtered.insert(key.to_owned(), convert(&val)?);
+                }
             }
-            if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
-                let value =
-                    context_to_json(&val, 2).map_err(|e| Box::new(invalid_context_result(e)))?;
-                filtered.insert(key.clone(), value);
+        } else {
+            for key in required_keys {
+                if is_flagd(key) {
+                    continue;
+                }
+                if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
+                    filtered.insert(key.clone(), convert(&val)?);
+                }
             }
         }
         Ok(Value::Object(filtered))

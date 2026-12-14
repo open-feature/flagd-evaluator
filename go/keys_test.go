@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -274,5 +276,106 @@ func TestContextWritersRejectUnserializable(t *testing.T) {
 	}
 	if b, err := appendFullContext(nil, map[string]interface{}{"x": 1.5}); err != nil || string(b) != `{"x":1.5}` {
 		t.Errorf("valid context: %s %v", b, err)
+	}
+}
+
+// The context walk (#343) writes the plan walk's bytes, first error
+// included, for the same input; appendFilteredContext picks it only for a
+// sorted plan of at least minWalkPlan keys and a context small enough
+// (walkContext).
+func TestFilteredContextWalksTheSmallerSide(t *testing.T) {
+	keys := make([]string, 64)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("k%02d", i)
+	}
+	plan := newContextPlan(keys)
+	if !plan.sorted {
+		t.Fatal("a sorted 64-key plan cannot be searched")
+	}
+	if !plan.walkContext(9) || plan.walkContext(10) {
+		t.Fatal("a 64-key plan walks contexts of up to 9 keys (9*7 <= 64)")
+	}
+	if newContextPlan(keys[:minWalkPlan-1]).sorted {
+		t.Fatal("a plan under minWalkPlan is walked")
+	}
+	unsorted := slices.Clone(keys)
+	slices.Reverse(unsorted)
+	if newContextPlan(unsorted).sorted {
+		t.Fatal("an unsorted plan is searched")
+	}
+	large := map[string]interface{}{}
+	for i := 0; i < 100; i++ {
+		large[fmt.Sprintf("k%02d", i)] = i
+	}
+	for name, ctx := range map[string]map[string]interface{}{
+		"none":       {"other": 1, "$flagd": 2},
+		"two":        {"k00": "v", "targetingKey": "u"},
+		"order":      {"k01": 1, "k50": "x", "k07": true, "k63": nil, "z": []interface{}{1}},
+		"many":       {"k03": 3, "k02": 2, "k01": 1, "k09": 9, "k30": 30, "k31": 31, "k40": 40, "k41": 41, "k42": 42, "k43": 43, "k44": 44, "k45": 45, "k46": 46, "k47": 47, "k48": 48, "k49": 49, "k50": 50, "k51": 51},
+		"large":      large,
+		"two-errors": {"k60": math.NaN(), "k05": math.Inf(1)},
+	} {
+		want, wantErr := appendPlanWalk(nil, ctx, plan)
+		got, gotErr := appendContextWalk(nil, ctx, plan)
+		if string(got) != string(want) || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
+			t.Errorf("%s: got %s %v, want %s %v", name, got, gotErr, want, wantErr)
+		}
+		if picked, _ := appendFilteredContext(nil, ctx, plan); string(picked) != string(want) {
+			t.Errorf("%s: appendFilteredContext wrote %s, want %s", name, picked, want)
+		}
+	}
+}
+
+// The two walks over (plan keys, context keys) pairs around the gate: the
+// numbers behind minWalkPlan and walkContext. Every context key is a plan
+// key (the context walk's worst case).
+func BenchmarkFilteredContextWalks(b *testing.B) {
+	for _, c := range [][2]int{{9, 8}, {32, 2}, {32, 8}, {32, 16}, {64, 4}, {64, 8}, {64, 16}, {64, 40}, {256, 16}, {256, 32}, {256, 64}, {256, 128}, {1024, 64}, {1024, 100}, {1024, 128}, {4096, 2}, {4096, 128}, {4096, 256}, {4096, 315}, {4096, 512}, {4096, 1024}, {4096, 2048}} {
+		keys := make([]string, c[0])
+		for i := range keys {
+			keys[i] = fmt.Sprintf("key%05d", i)
+		}
+		plan := newContextPlan(keys)
+		plan.sorted = true // force the context walk for the measurement
+		ctx := map[string]interface{}{}
+		for i := 0; i < c[1]; i++ {
+			ctx[keys[i*len(keys)/c[1]]] = "value"
+		}
+		buf := make([]byte, 0, 64<<10)
+		for name, walk := range map[string]func([]byte, map[string]interface{}, *contextPlan) ([]byte, error){
+			"plan": appendPlanWalk, "context": appendContextWalk,
+		} {
+			b.Run(fmt.Sprintf("plan=%d/ctx=%d/%s", c[0], c[1], name), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					_, _ = walk(buf[:0], ctx, plan)
+				}
+			})
+		}
+	}
+}
+
+// The memory the context plans of a 20,000-flag configuration take (#343):
+// flags whose rules read 9 to 40 keys, and every 50th one 256 keys. B/op is
+// what one configuration's plans allocate.
+func BenchmarkContextPlans20kFlags(b *testing.B) {
+	lists := make([][]string, 20000)
+	for f := range lists {
+		n := 9 + f%32
+		if f%50 == 0 {
+			n = 256
+		}
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("attr%04d", i)
+		}
+		lists[f] = keys
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plans := make([]*contextPlan, len(lists))
+		for f, keys := range lists {
+			plans[f] = contextPlanFor(keys)
+		}
 	}
 }

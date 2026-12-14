@@ -302,6 +302,65 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
+# The fewest plan keys for which the context is ever walked instead of the
+# plan (#343): under it, the plan walk costs well under a microsecond.
+_MIN_WALK_PLAN = 32
+# Walk the context when it has at most 1/_CONTEXT_WALK_FACTOR of the plan's
+# keys: each context key costs a set lookup like each plan key, plus a sort
+# of the keys found (see benchmarks/context_walk.py).
+_CONTEXT_WALK_FACTOR = 4
+
+
+class _ContextPlan:
+    """A flag's required context keys, sorted (the module's order), without
+    the evaluator's own ``$flagd`` (a user key like ``$flagdUser`` is sent).
+    ``keys`` is the order they are sent in. Plans of at least
+    ``_MIN_WALK_PLAN`` keys also keep ``keyset``, the same keys for lookups:
+    a context much smaller than the plan is walked instead of the plan
+    (#343), and the keys found, sorted, are in plan order. Smaller plans
+    keep only the tuple (``keyset`` is None)."""
+
+    __slots__ = ("keys", "keyset", "walk_below")
+
+    def __init__(self, required_keys):
+        self.keys = tuple(
+            sorted(
+                {
+                    key
+                    for key in required_keys
+                    if key != "$flagd" and not key.startswith("$flagd.")
+                }
+            )
+        )
+        n = len(self.keys)
+        walkable = n >= _MIN_WALK_PLAN
+        self.keyset = frozenset(self.keys) if walkable else None
+        # The largest context walked instead of the plan, plus one.
+        self.walk_below = n // _CONTEXT_WALK_FACTOR + 1 if walkable else 0
+
+    def __contains__(self, key):
+        # A small plan's tuple scan is at most _MIN_WALK_PLAN - 1 compares.
+        return key in (self.keyset if self.keyset is not None else self.keys)
+
+    def __iter__(self):
+        return iter(self.keys)
+
+    def __len__(self):
+        return len(self.keys)
+
+    def __eq__(self, other):
+        if isinstance(other, _ContextPlan):
+            return self.keys == other.keys
+        if isinstance(other, (set, frozenset)):
+            return set(self.keys) == other
+        return NotImplemented
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"_ContextPlan({list(self.keys)!r})"
+
+
 class _BatchAllocError(wasmtime.WasmtimeError):
     """The module could not allocate the batch ids buffer (handled like a trap)."""
 
@@ -631,6 +690,21 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
+def _plan_walk(context, plan):
+    """The filtered context, looking up each plan key in the context."""
+    return {key: context[key] for key in plan.keys if key in context}
+
+
+def _context_walk(context, plan):
+    """The same dict as :func:`_plan_walk`, walking the context (#343): a
+    rule may read thousands of keys of a context that has two. The keys
+    found, sorted, are in plan order. Only for a plain dict, whose iteration
+    and lookup agree on its keys; a key that is not a str is not in the
+    plan."""
+    keyset = plan.keyset
+    return {key: context[key] for key in sorted(key for key in context if key in keyset)}
+
+
 class WasmFlagEvaluator:
     """Feature flag evaluator backed by the flagd-evaluator WASM module.
 
@@ -809,11 +883,10 @@ class WasmFlagEvaluator:
         rule (see :func:`_check_context_value`).
         """
         if required_keys is not None:
-            sent = {
-                key: context[key]
-                for key in required_keys
-                if key != "$flagd" and not key.startswith("$flagd.") and key in context
-            }
+            if type(context) is dict and len(context) < required_keys.walk_below:
+                sent = _context_walk(context, required_keys)
+            else:
+                sent = _plan_walk(context, required_keys)
         else:
             sent = {}
             for key, value in context.items():
@@ -890,7 +963,7 @@ class WasmFlagEvaluator:
                     if "preEvaluated" in flag:
                         pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
                     if "requiredContextKeys" in flag:
-                        required_context_keys[key] = set(flag["requiredContextKeys"])
+                        required_context_keys[key] = _ContextPlan(flag["requiredContextKeys"])
                 old = self._hashes
                 # Sorted by code point: the byte order of the UTF-8 keys, as
                 # every wrapper sorts them.

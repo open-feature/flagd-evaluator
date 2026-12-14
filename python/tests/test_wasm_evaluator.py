@@ -1282,3 +1282,37 @@ def test_a_failed_validator_warm_up_is_a_failed_update(monkeypatch):
         assert ev.update_state(_EXACT_A)["success"] is True
     finally:
         ev.close()
+
+
+def test_context_walk_writes_the_plan_walks_bytes():
+    """The context walk (#343) builds the plan walk's dict for the same input:
+    the plan's (sorted) order, without $flagd; the serializer picks it only
+    for a plain dict that is small enough."""
+    w = flagd_evaluator_wasm
+    plan = w._ContextPlan(
+        [f"k{i:02}" for i in range(63, -1, -1)] + ["$flagd", "$flagd.flagKey", "$flagdUser"]
+    )
+    assert plan.keys == tuple(sorted(plan.keys))
+    assert "$flagd" not in plan and "$flagd.flagKey" not in plan and "$flagdUser" in plan
+    assert plan == set(plan.keys) and plan == w._ContextPlan(reversed(plan.keys))
+    # 65 keys: contexts of up to 16 keys are walked; small plans never.
+    assert plan.walk_below == 17
+    small = w._ContextPlan([f"k{i}" for i in range(w._MIN_WALK_PLAN - 1)] + ["$flagd"])
+    assert small.walk_below == 0 and small.keyset is None
+    assert "k3" in small and "$flagd" not in small and small == {f"k{i}" for i in range(w._MIN_WALK_PLAN - 1)}
+
+    class Mapping(dict):
+        pass
+
+    for ctx in [
+        {},
+        {"k00": "v", "targetingKey": "u"},
+        {"k01": 1, "k50": "x", "k07": True, "k63": None, 3: "int key", "$flagd": {}},
+        {"$flagdUser": "me", "$flagd.flagKey": "no"},
+        Mapping({"k02": 2}),
+        {f"k{i:02}": i for i in range(100)},
+    ]:
+        want = w._plan_walk(ctx, plan)
+        assert list(w._context_walk(ctx, plan).items()) == list(want.items()), ctx
+        sent = WasmFlagEvaluator._serialize_context(ctx, plan)
+        assert sent == json.dumps(want, separators=(",", ":"), ensure_ascii=False).encode()

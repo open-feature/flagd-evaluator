@@ -328,6 +328,40 @@ func BenchmarkE9_TargetingNoMatch(b *testing.B) {
 	}
 }
 
+// wideConfig is one flag whose rule reads k0..k<n-1>: a flat if chain whose
+// branch i matches when k<i> is "v" (as in #336).
+func wideConfig(n int) string {
+	var sb strings.Builder
+	sb.WriteString(`{"flags":{"wide":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"off","targeting":{"if":[`)
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&sb, `{"==":[{"var":"k%d"},"v"]},"on",`, i)
+	}
+	sb.WriteString(`"off"]}}}}`)
+	return sb.String()
+}
+
+// E14: a 4,096-key rule with a 2-key context (#343), matching the first and
+// the last branch. Filtering the context costs the context, not the rule.
+func BenchmarkE14_WideRule_SmallContext(b *testing.B) {
+	e := newBenchEvaluator(b)
+	if res := e.UpdateState(wideConfig(4096)); !res.Success {
+		b.Fatal(res.Error)
+	}
+	for _, c := range []struct{ name, key string }{{"first", "k0"}, {"last", "k4095"}} {
+		ctx := map[string]interface{}{"targetingKey": "user-1", c.key: "v"}
+		b.Run(c.name, func(b *testing.B) {
+			if r := e.EvaluateFlag("wide", ctx); r.Value != true {
+				b.Fatalf("unexpected result %+v", r)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				e.EvaluateFlag("wide", ctx)
+			}
+		})
+	}
+}
+
 // E10: Disabled flag
 func BenchmarkE10_DisabledFlag(b *testing.B) {
 	e := newBenchEvaluator(b)

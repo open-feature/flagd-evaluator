@@ -387,3 +387,75 @@ def test_required_key_extraction_regressions(name):
     filtered, full = _filtered_and_full(*EXTRACTION_REGRESSIONS[name])
     assert filtered == full
     assert filtered["variant"] == "b"
+
+
+# A rule that reads 65 keys (k00..k63 and $flagdUser) and picks its variant
+# from two of them: contexts of up to 32 keys are walked instead of the
+# required keys (#343).
+WIDE_RULE = {
+    "if": [
+        {"or": [{"==": [{"var": f"k{i:02}"}, "__never__"]} for i in range(64)]},
+        "never",
+        {"cat": [{"var": "k05"}, {"var": "$flagdUser"}]},
+    ]
+}
+WIDE_VARIANTS = {"never": "N", "ab": "AB", "b": "B", "a": "A", "": "EMPTY"}
+
+
+class _Overriding(dict):
+    """A dict subclass whose overrides the binding does not call (it reads
+    the dict through the C API, on both walks)."""
+
+    def __getitem__(self, key):
+        return "zz"
+
+    def __iter__(self):
+        return iter(["k05"])
+
+
+def _wide_evaluators():
+    walked, full = FlagEvaluator(permissive=True), FlagEvaluator(permissive=True)
+    for evaluator, rule in ((walked, WIDE_RULE), (full, _force_full_context(WIDE_RULE))):
+        config = {"flags": {"wide": {"state": "ENABLED", "variants": WIDE_VARIANTS,
+                                     "defaultVariant": "never", "targeting": rule}}}
+        assert evaluator.update_state(json.dumps(config))["success"]
+    return walked, full
+
+
+@pytest.mark.parametrize(
+    "ctx, value",
+    [
+        ({"k05": "a", "$flagdUser": "b"}, "AB"),
+        # Non-str keys are skipped; the caller's $flagd and $flagd.* are not
+        # the rule's (the core adds its own $flagd).
+        ({"k05": "a", "$flagdUser": "b", 3: "int", ("t",): 1, "$flagd": {"flagKey": "x"},
+          "$flagd.flagKey": "no"}, "AB"),
+        ({"$flagdUser": "b"}, "B"),
+        ({"k05": "a"}, "A"),
+        (_Overriding({"k05": "a", "$flagdUser": "b"}), "AB"),
+        # Larger than the gate: the required keys are walked.
+        ({**{f"x{i}": i for i in range(40)}, "k05": "a", "$flagdUser": "b"}, "AB"),
+    ],
+)
+def test_context_walk_of_a_wide_rule(ctx, value):
+    """The context walk (#343) reads the same keys as the key walk and the
+    full conversion: non-str keys, $flagd keys and dict subclasses."""
+    walked, full = _wide_evaluators()
+    result = walked.evaluate("wide", ctx)
+    assert result["value"] == value, result
+    # The same context padded past the gate takes the key walk.
+    padded = type(ctx)()
+    dict.update(padded, dict.items(ctx))
+    dict.update(padded, {f"pad{i}": i for i in range(40)})
+    assert result == walked.evaluate("wide", padded)
+    # The full conversion agrees, but rejects a key that is not a str.
+    if all(isinstance(key, str) for key in dict.keys(ctx)):
+        assert result == full.evaluate("wide", ctx)
+
+
+def test_context_walk_reports_an_unconvertible_value():
+    walked, full = _wide_evaluators()
+    ctx = {"k05": object(), "$flagdUser": "b"}
+    result = walked.evaluate("wide", ctx)
+    assert result["errorCode"] == "INVALID_CONTEXT", result
+    assert result == full.evaluate("wide", ctx)

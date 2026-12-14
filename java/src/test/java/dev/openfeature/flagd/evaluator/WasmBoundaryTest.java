@@ -137,6 +137,73 @@ class WasmBoundaryTest {
         assertThat(new String(w.buffer(), 0, len, StandardCharsets.UTF_8)).doesNotContain("targetingKey");
     }
 
+    /**
+     * The context walk (#343) writes the plan walk's bytes for the same input, and both equal the
+     * Jackson reference: the plan's order, targetingKey from the attribute or from the context.
+     */
+    @Test
+    void contextWalkWritesThePlanWalksBytes() throws Exception {
+        Set<String> wide = new LinkedHashSet<>();
+        for (int i = 63; i >= 0; i--) {
+            wide.add("k" + i); // not sorted: the plan's order is the set's
+        }
+        wide.add("targetingKey");
+        ContextWriter.Plan plan = new ContextWriter.Plan(wide);
+        assertThat(plan.byKey).isNotNull();
+        assertThat(new ContextWriter.Plan(keys("a", "b", "c")).byKey).isNull();
+
+        MutableContext large = new MutableContext("u");
+        for (int i = 0; i < 100; i++) {
+            large.add("k" + i, i);
+        }
+        List<EvaluationContext> contexts = List.of(
+                new MutableContext(),
+                new MutableContext("u").add("k0", "v"),
+                new MutableContext().add("k1", 1).add("k50", "x").add("k7", true).add("k63", (String) null),
+                new ImmutableContext("tk", Map.of("k5", new Value(5), "other", new Value("o"))),
+                new ImmutableContext(Map.of("targetingKey", new Value("attr"), "k9", new Value(9))),
+                new LayeredEvaluationContext(
+                        new ImmutableContext(Map.of("k3", new Value("api"))), ImmutableContext.EMPTY,
+                        new ImmutableContext("user-9", Map.of("k2", new Value("inv"))), ImmutableContext.EMPTY),
+                large);
+        for (EvaluationContext ctx : contexts) {
+            ContextWriter w = new ContextWriter(16);
+            int n = w.writePlanWalk(plan, ctx); // the buffer may grow: read it after writing
+            String planWalk = new String(w.buffer(), 0, n, StandardCharsets.UTF_8);
+            n = w.writeContextWalk(plan, ctx, ctx.keySet());
+            String contextWalk = new String(w.buffer(), 0, n, StandardCharsets.UTF_8);
+            assertThat(contextWalk).as("%s", ctx.asMap()).isEqualTo(planWalk);
+            assertThat(written(ctx, wide)).as("%s", ctx.asMap()).isEqualTo(planWalk).isEqualTo(jackson(ctx, wide));
+        }
+    }
+
+    /** The gate: small SDK contexts of large plans; layered ones only for very large plans. */
+    @Test
+    void contextWalkGate() {
+        Set<String> wide = new LinkedHashSet<>();
+        for (int i = 0; i < 64; i++) {
+            wide.add("k" + i);
+        }
+        ContextWriter.Plan plan = new ContextWriter.Plan(wide);
+        // 64 keys: up to 64/16 = 4 context keys.
+        assertThat(plan.walkContext(4)).isTrue();
+        assertThat(plan.walkContext(5)).isFalse();
+        EvaluationContext small = new MutableContext("u").add("k1", 1);
+        EvaluationContext layered = new LayeredEvaluationContext(small, null, null, null);
+        assertThat(ContextWriter.contextWalkKeys(plan, small)).containsExactlyInAnyOrder("targetingKey", "k1");
+        assertThat(ContextWriter.contextWalkKeys(plan, layered)).isNull();
+        Set<String> huge = new LinkedHashSet<>();
+        for (int i = 0; i < ContextWriter.MIN_WALK_PLAN_LAYERED; i++) {
+            huge.add("k" + i);
+        }
+        assertThat(ContextWriter.contextWalkKeys(new ContextWriter.Plan(huge), layered)).isNotNull();
+        MutableContext five = new MutableContext();
+        for (int i = 0; i < 5; i++) {
+            five.add("k" + i, i);
+        }
+        assertThat(ContextWriter.contextWalkKeys(plan, five)).isNull();
+    }
+
     @Test
     void escapesKeyNames() throws Exception {
         MutableContext ctx = new MutableContext("u");
