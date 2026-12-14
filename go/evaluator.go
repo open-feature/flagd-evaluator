@@ -74,6 +74,12 @@ type cacheSnapshot struct {
 	hashes         map[string]string     // definition hash per flag: changedFlags of the next update
 	reuse          map[string]reuseToken // compile-cache mode: what the next update sends to reuse a flag
 	untokened      []string              // compile-cache mode: flags without a reuse token (prepared on every update)
+	// tokens is the reuse token record of each flag by index (stateful
+	// mode): what the next update sends to load only the changed flags.
+	tokens []byte
+	// wholePages is the image size of the last whole load (stateful mode):
+	// an incremental load's image may not be larger.
+	wholePages uint32
 	// prepPagesPerFlag is the memory per flag of the last whole prepare
 	// (compile-cache mode), in pages: an incremental update scales it to
 	// its merged set for the recycle reference.
@@ -148,6 +154,9 @@ type FlagEvaluator struct {
 
 	// Generation counter — incremented on each UpdateState
 	generation atomic.Uint64
+
+	// Stateful updates that loaded only the changed flags (#330).
+	incrementalLoads atomic.Uint64
 
 	// Config retained for creating new instances
 	permissiveValidation bool
@@ -336,6 +345,9 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// memory, the next generation's image, then holds this configuration's
 	// load and no remains of the previous ones (#309).
 	cur := e.cache.Load()
+	if res := e.updateIncremental(cur, configBytes); res != nil {
+		return res, nil
+	}
 	validator, err := e.validatorImage()
 	if err != nil {
 		return nil, err
@@ -348,7 +360,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 
 	var result *loadResponse
 	err = loaderStep(loader, func() (err error) {
-		result, err = loadInstance(e.ctx, loader, configBytes)
+		result, err = loadInstanceSince(e.ctx, loader, configBytes, nil)
 		return err
 	})
 	if err != nil {
@@ -387,18 +399,147 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	snap.hashes = hashes
 	snap.image = img
 	snap.recyclePages = img.pages
+	snap.tokens = result.tokens()
+	snap.wholePages = img.pages
+	e.serve(snap, loader)
+	return update.public(), nil
+}
 
-	// The pool serves the new generation from here: it only hands out
-	// instances of the current image and retires the others when they are
-	// returned (or now, if idle).
+// serve makes snap, whose image loader holds, the current generation (the
+// caller holds updateMu). The pool serves it from here: it only hands out
+// instances of the current image and retires the others when they are
+// returned (or now, if idle).
+func (e *FlagEvaluator) serve(snap *cacheSnapshot, loader *wasmInstance) {
 	e.cache.Store(snap)
 	e.pool.retireStale()
 	if e.pool.adopt(loader) {
 		e.pool.put(loader)
 	}
 	_ = e.pool.fill() // a failed spawn is retried on demand
+}
 
-	return update.public(), nil
+// updateIncremental loads only the flags that changed since cur (#330), in
+// a copy of cur's image, which holds cur's flags, and serves the result.
+// It returns nil, with cur serving, when it does not: no tokens, the module
+// refuses (most flags or a top-level member changed, a rejection: the whole
+// load reports it), the copy grew past the last whole load's image (so a
+// generation never holds more than a whole load does), or anything failed.
+// The caller then loads the whole configuration in a fresh loader.
+func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte) *UpdateStateResult {
+	if !cur.loaded || len(cur.tokens) == 0 || len(cur.tokens) != len(reuseToken{})*len(cur.binTable) {
+		return nil
+	}
+	loader, err := e.spawnFrom(cur.image)
+	if err != nil {
+		return nil
+	}
+	discard := func() { evaluatorSource{e}.retire(loader) }
+	var result *loadResponse
+	var img *image
+	err = loaderStep(loader, func() (err error) {
+		if result, err = loadInstanceSince(e.ctx, loader, configBytes, cur.tokens); err != nil || !result.Incremental {
+			return err
+		}
+		// The loader is idle: its memory is the new generation's image.
+		img, err = takeImage(loader, e.initialMem)
+		return err
+	})
+	if err != nil || !result.Incremental || !result.Success || img.pages > cur.wholePages {
+		discard()
+		return nil
+	}
+	loader.image = img
+	snap, err := mergeLoad(cur, result)
+	if err != nil {
+		discard()
+		return nil
+	}
+	snap.generation = e.generation.Add(1)
+	snap.image = img
+	snap.recyclePages = img.pages
+	snap.wholePages = cur.wholePages
+	changed := changedFlags(cur.hashes, snap.hashes)
+	e.serve(snap, loader)
+	e.incrementalLoads.Add(1)
+	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+}
+
+// mergeLoad builds the next generation's caches from cur and an
+// incremental load: cur's flags not at the Stale indices, in their order,
+// and the loaded flags at their At indices.
+func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
+	n, count := len(cur.binTable), r.Count
+	tokens := r.tokens()
+	if len(r.At) != len(r.Flags) || tokens == nil || count != n-len(r.Stale)+len(r.Flags) {
+		return nil, fmt.Errorf("load_flags_since: inconsistent incremental response")
+	}
+	keys := make([]string, n)
+	for k, i := range cur.flagIndex {
+		keys[i] = k
+	}
+	snap := &cacheSnapshot{
+		preEvaluated:   maps.Clone(cur.preEvaluated),
+		requiredCtxKey: maps.Clone(cur.requiredCtxKey),
+		flagIndex:      make(map[string]uint32, count),
+		binTable:       make([]*binaryFlag, count),
+		hashes:         maps.Clone(cur.hashes),
+		tokens:         make([]byte, len(reuseToken{})*count),
+		notFoundMeta:   cur.notFoundMeta,
+		notFound:       cur.notFound,
+		loaded:         true,
+	}
+	stale := make([]bool, n)
+	for _, i := range r.Stale {
+		if int(i) >= n || stale[i] {
+			return nil, fmt.Errorf("load_flags_since: stale index %d of %d", i, n)
+		}
+		stale[i] = true
+		delete(snap.preEvaluated, keys[i])
+		delete(snap.requiredCtxKey, keys[i])
+		delete(snap.hashes, keys[i])
+	}
+	const rec = len(reuseToken{})
+	for j := range r.Flags {
+		f := &r.Flags[j]
+		i := r.At[j]
+		if int(i) >= count || snap.binTable[i] != nil {
+			return nil, fmt.Errorf("load_flags_since: index %d of %d", i, count)
+		}
+		bin, err := binaryFlagFromPairs(f.Variants, f.FlagMetadata)
+		if err != nil {
+			return nil, fmt.Errorf("flag %q: %w", f.Key, err)
+		}
+		snap.binTable[i] = bin
+		copy(snap.tokens[int(i)*rec:], tokens[j*rec:(j+1)*rec])
+		snap.flagIndex[f.Key] = i
+		snap.hashes[f.Key] = f.Hash
+		if f.PreEvaluated != nil {
+			snap.preEvaluated[f.Key] = newSharedResult(&f.PreEvaluated.EvaluationResult)
+		}
+		if f.RequiredContextKeys != nil {
+			snap.requiredCtxKey[f.Key] = contextPlanFor(f.RequiredContextKeys)
+		}
+	}
+	slot := 0
+	for i := 0; i < n; i++ {
+		if stale[i] {
+			continue
+		}
+		for slot < count && snap.binTable[slot] != nil {
+			slot++
+		}
+		if slot == count {
+			return nil, fmt.Errorf("load_flags_since: more kept flags than indices")
+		}
+		snap.binTable[slot] = cur.binTable[i]
+		copy(snap.tokens[slot*rec:], cur.tokens[i*rec:(i+1)*rec])
+		snap.flagIndex[keys[i]] = uint32(slot)
+		slot++
+	}
+	if len(snap.flagIndex) != count || len(snap.hashes) != count {
+		return nil, fmt.Errorf("load_flags_since: inconsistent incremental response")
+	}
+	return snap, nil
 }
 
 // validatorImage returns the image UpdateState loaders are spawned from (the
@@ -453,15 +594,28 @@ func changedFlags(old, hashes map[string]string) []string {
 	return changed
 }
 
-// loadInstance calls load_flags on a single WASM instance.
+// loadInstance loads a whole configuration on a single WASM instance.
 func loadInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*loadResponse, error) {
+	return loadInstanceSince(ctx, inst, configBytes, nil)
+}
+
+// loadInstanceSince calls load_flags_since on a single WASM instance with
+// the reuse token records of the flags it holds (none: a whole load).
+func loadInstanceSince(ctx context.Context, inst *wasmInstance, configBytes, known []byte) (*loadResponse, error) {
 	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	var knownPtr, knownLen uint32
+	if len(known) > 0 {
+		if knownPtr, knownLen, err = inst.write(ctx, known); err != nil {
+			return nil, fmt.Errorf("failed to write reuse tokens to WASM: %w", err)
+		}
+		defer inst.deallocFn.Call(ctx, uint64(knownPtr), uint64(knownLen))
+	}
 
-	results, err := inst.loadFlagsFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	results, err := inst.loadFlagsFn.Call(ctx, uint64(configPtr), uint64(configLen), uint64(knownPtr), uint64(knownLen))
 	if err != nil {
 		inst.trapped = true
 		return nil, fmt.Errorf("load_flags call failed: %w", err)

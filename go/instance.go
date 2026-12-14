@@ -93,7 +93,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		module:           mod,
 		allocFn:          mod.ExportedFunction("alloc"),
 		deallocFn:        mod.ExportedFunction("dealloc"),
-		loadFlagsFn:      mod.ExportedFunction("load_flags"),
+		loadFlagsFn:      mod.ExportedFunction("load_flags_since"),
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
