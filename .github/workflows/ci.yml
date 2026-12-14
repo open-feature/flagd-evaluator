@@ -46,6 +46,11 @@ jobs:
       - name: Run tests
         run: cargo test --verbose -- --test-threads=1
 
+      # Release only (unoptimized frames are several times larger) and on its
+      # own: a native stack overflow aborts the whole test process (#313).
+      - name: Run the native stack test
+        run: cargo test --release --lib validates_within_one_mib_of_stack
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
