@@ -78,13 +78,30 @@ evaluator.dispose();
 | `permissive` | Loads at once, without validation; validates afterwards, deferred with `setTimeout(0)` on a throwaway instance | Reported to `onValidationWarnings`; the configuration stays loaded |
 | `off` | Loads without validation | Not checked: for configurations validated upstream |
 
-Every other check applies in every mode: the size limit, the JSON depth, the parse, and the
-`$ref` and rule depth limits. In `permissive` mode, one validation runs at a time and only the
-latest successful update is validated: an update supersedes a pending validation, and warnings
-are only reported for the configuration that is serving. `dispose()` drops a pending validation.
+Every other check applies in every mode: the size limit, the JSON depth limit, the parse, the
+`$ref` budget and the resolved depth. In `permissive` mode, one validation runs at a time and only
+the latest successful update is validated: an update supersedes a pending validation, and warnings
+are only reported for the configuration that is serving. An update with the same configuration
+as the latest validated one is not validated or reported again (a poller re-sending an invalid
+configuration gets one report per change). `dispose()` drops a pending validation.
+
+**`permissive` blocks the event loop while it validates.** The validation is deferred with
+`setTimeout(0)`, not run in parallel: it runs on the event loop, after `updateState` returns, and
+blocks it for the validation's whole duration, as long as a `strict` load's validation (seconds
+for very large configurations, about 4 s for 13.5 MiB). `permissive` moves that stall out of
+`updateState`; it does not remove it. For large configurations, use `off` and validate upstream
+(in the pipeline that produces the configuration, or in a worker thread).
+
+`dispose()` never waits for a validation: JavaScript runs one thread, so a validation in progress
+has finished before `dispose()` can run, and a scheduled one is dropped. While a validation runs,
+it holds a copy of the configuration and a throwaway instance spawned from the validator snapshot,
+on top of the serving instance; for a very large configuration that instance can be several times
+the configuration's size.
 
 > **Breaking:** in `permissive` mode, `updateState` no longer validates synchronously; schema
-> errors arrive later through `onValidationWarnings` (by default a `console.warn`).
+> errors arrive later through `onValidationWarnings` (by default a `console.warn`). The module's
+> `validate_flags` export is required only in `permissive` mode: `create` rejects a module without
+> it there, and accepts one in `strict` and `off`.
 
 ### `EvaluationResult`
 

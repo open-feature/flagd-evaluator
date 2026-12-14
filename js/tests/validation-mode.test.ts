@@ -3,6 +3,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
 import type { FlagEvaluatorOptions, ValidationWarnings } from "../src/evaluator.js";
+import { fnv1a64, missingExports } from "../src/flag-evaluator.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");
@@ -53,6 +54,63 @@ describe("validation mode", () => {
     await ev.waitForValidation();
     expect(warnings).toHaveLength(0);
     ev.dispose();
+  });
+
+  it("the same configuration again is not validated or reported again", async () => {
+    const { ev, warnings } = await withHandler({ validationMode: "permissive" });
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(warnings).toHaveLength(1);
+    ev.dispose();
+  });
+
+  it("the same configuration while its validation is pending does not supersede it", async () => {
+    const { ev, warnings } = await withHandler({ validationMode: "permissive" });
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(warnings).toHaveLength(1);
+    ev.dispose();
+  });
+
+  it("a configuration that comes back after a change is validated and reported again", async () => {
+    const { ev, warnings } = await withHandler({ validationMode: "permissive" });
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(ev.updateState(VALID).success).toBe(true);
+    await ev.waitForValidation();
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(warnings).toHaveLength(2);
+    ev.dispose();
+  });
+
+  it("fnv1a64 matches the reference vectors", () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    expect(fnv1a64(enc(""))).toBe("cbf29ce484222325");
+    expect(fnv1a64(enc("a"))).toBe("af63dc4c8601ec8c");
+    expect(fnv1a64(enc("foobar"))).toBe("85944171f73967e8");
+  });
+
+  it("requires validate_flags only in permissive mode", () => {
+    const fn = () => 0;
+    const exports: Record<string, unknown> = {
+      alloc: fn,
+      dealloc: fn,
+      load_flags_since: fn,
+      take_load_tokens: fn,
+      load_flags_since_possible: fn,
+      set_validation_mode: fn,
+      evaluate_by_index_bin: fn,
+      evaluate_by_index_batch_bin: fn,
+      binary_result_message: fn,
+    };
+    expect(missingExports(exports, "strict")).toEqual([]);
+    expect(missingExports(exports, "off")).toEqual([]);
+    expect(missingExports(exports, "permissive")).toEqual(["validate_flags"]);
+    expect(missingExports({ ...exports, validate_flags: fn }, "permissive")).toEqual([]);
   });
 
   it("validates incremental updates too", async () => {

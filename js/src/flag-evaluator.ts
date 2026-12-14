@@ -95,7 +95,7 @@ interface PendingValidation {
   configBytes: Uint8Array;
 }
 
-/** The exports the evaluator calls; a module without one of them is rejected. */
+/** The exports the evaluator calls in every mode; a module without one of them is rejected. */
 const REQUIRED_EXPORTS = [
   "alloc",
   "dealloc",
@@ -103,11 +103,47 @@ const REQUIRED_EXPORTS = [
   "take_load_tokens",
   "load_flags_since_possible",
   "set_validation_mode",
-  "validate_flags",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
   "binary_result_message",
 ] as const;
+
+/**
+ * The exports `mode` needs that `wasm` lacks: `validate_flags` is needed only
+ * in `permissive` mode, which validates in the background.
+ * @internal Exported for tests.
+ */
+export function missingExports(wasm: object, mode: ValidationMode): string[] {
+  const required: readonly string[] =
+    mode === "permissive" ? [...REQUIRED_EXPORTS, "validate_flags"] : REQUIRED_EXPORTS;
+  return required.filter((name) => typeof (wasm as Record<string, unknown>)[name] !== "function");
+}
+
+/**
+ * A 64-bit FNV-1a hash of `bytes`, as 16 hex digits: computed in four 16-bit
+ * limbs, synchronously and without `node:crypto`, so edge runtimes have it.
+ * @internal Exported for tests.
+ */
+export function fnv1a64(bytes: Uint8Array): string {
+  // Offset basis 0xcbf29ce484222325, low limb first.
+  let h0 = 0x2325, h1 = 0x8422, h2 = 0x9ce4, h3 = 0xcbf2;
+  for (let i = 0; i < bytes.length; i++) {
+    h0 ^= bytes[i];
+    // Multiply by the prime 0x100000001b3 = 2^40 + 0x1b3, modulo 2^64.
+    const t0 = h0 * 0x1b3;
+    let t1 = h1 * 0x1b3;
+    let t2 = h2 * 0x1b3 + (h0 << 8);
+    const t3 = h3 * 0x1b3 + (h1 << 8);
+    t1 += t0 >>> 16;
+    h0 = t0 & 0xffff;
+    t2 += t1 >>> 16;
+    h1 = t1 & 0xffff;
+    h3 = (t3 + (t2 >>> 16)) & 0xffff;
+    h2 = t2 & 0xffff;
+  }
+  const hex = (n: number) => n.toString(16).padStart(4, "0");
+  return hex(h3) + hex(h2) + hex(h1) + hex(h0);
+}
 
 /**
  * Evaluates flags in one WASM instance.
@@ -172,8 +208,10 @@ export class FlagEvaluator {
   private lastIncrementalError: string | undefined;
   private readonly validationMode: ValidationMode;
   private readonly onValidationWarnings: (warnings: ValidationWarnings) => void;
-  /** Successful updates: a validation reports only for the latest one. */
+  /** Successful updates with a new configuration: a validation reports only for the latest one. */
   private updateSeq = 0;
+  /** The hash (`fnv1a64`) of the latest configuration posted for validation; an identical one is not validated again. */
+  private postedHash: string | undefined;
   /** The latest update's configuration, waiting for the scheduled validation (latest wins). */
   private pendingValidation: PendingValidation | undefined;
   /** The scheduled validation; at most one. */
@@ -242,9 +280,7 @@ export class FlagEvaluator {
       ? (source as WebAssembly.Module)
       : await WebAssembly.compile(source as BufferSource);
     const wasm = instantiate(module);
-    const missing = REQUIRED_EXPORTS.filter(
-      (name) => typeof wasm[name] !== "function",
-    );
+    const missing = missingExports(wasm, validationModeOf(options));
     if (missing.length > 0) {
       throw new Error(
         `WASM module lacks the exports ${missing.join(", ")}: ` +
@@ -338,11 +374,17 @@ export class FlagEvaluator {
   /**
    * After a successful update in `permissive` mode: make `configBytes` the
    * pending validation (replacing any older one) and schedule the validation
-   * unless one is scheduled already.
+   * unless one is scheduled already. The same configuration as the latest
+   * posted one (by hash) is skipped and does not supersede it, so a poller
+   * re-sending an invalid configuration has it validated and reported once,
+   * and a pending validation of those bytes still reports.
    */
   private scheduleValidation(configBytes: Uint8Array): void {
-    this.updateSeq++;
     if (this.validationMode !== "permissive") return;
+    const hash = fnv1a64(configBytes);
+    if (hash === this.postedHash) return;
+    this.postedHash = hash;
+    this.updateSeq++;
     this.pendingValidation = { seq: this.updateSeq, configBytes };
     this.validationTimer ??= setTimeout(() => this.runValidation(), 0);
   }
