@@ -114,6 +114,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * Encapsulates a single WASM instance with its exports and pre-allocated buffers.
      * Each instance has its own linear memory and can evaluate independently.
      */
+    /** The {@code cache_bytes} export, which a byte budget needs: a clear error without it. */
+    private static ExportFunction cacheBytesExport(Instance instance) {
+        try {
+            return instance.export("cache_bytes");
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("compileCacheBytes needs a WASM module with the cache_bytes export"
+                    + " (#344); this module has none", e);
+        }
+    }
+
     private static class WasmInstance {
         final Instance instance;
         final ExportFunction loadFlagsFunction;
@@ -176,8 +186,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final ContextWriter context = new ContextWriter(4096);
         byte[] result = new byte[256];
 
-        WasmInstance(Instance instance, boolean compileCache, Generation generation, long contextBufferPtr,
-                     int contextBufferSize) {
+        /**
+         * {@code cacheBytes}: whether a compile-cache byte budget is set. Only then is the
+         * {@code cache_bytes} export (#344) bound, so a module built before it still works
+         * without a budget.
+         */
+        WasmInstance(Instance instance, boolean compileCache, boolean cacheBytes, Generation generation,
+                     long contextBufferPtr, int contextBufferSize) {
             this.instance = instance;
             this.generation = compileCache ? null : generation;
             this.image = generation.memory;
@@ -195,7 +210,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.evalCompileBinFunction = compileCache ? instance.export("eval_compile_bin") : null;
             this.clearCacheFunction = compileCache ? instance.export("clear_cache") : null;
             this.cacheLenFunction = compileCache ? instance.export("cache_len") : null;
-            this.cacheBytesFunction = compileCache ? instance.export("cache_bytes") : null;
+            this.cacheBytesFunction = compileCache && cacheBytes ? cacheBytesExport(instance) : null;
             this.evalCachedBatchFunction = compileCache ? instance.export("eval_cached_batch_bin") : null;
             this.forgetCachedFunction = compileCache ? instance.export("forget_cached") : null;
 
@@ -579,7 +594,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         setValidationMode(instance, validationMode.getValue());
         long contextBufferPtr = instance.export("alloc").apply(CONTEXT_BUFFER_SIZE)[0];
         this.current = snapshot(instance.memory(), contextBufferPtr, CONTEXT_BUFFER_SIZE, 0, CacheSnapshot.EMPTY);
-        pool.adopt(new WasmInstance(instance, compileCache, current, contextBufferPtr, CONTEXT_BUFFER_SIZE));
+        pool.adopt(new WasmInstance(instance, compileCache, compileCacheBytes > 0, current, contextBufferPtr,
+                CONTEXT_BUFFER_SIZE));
         pool.fill();
     }
 
@@ -803,8 +819,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             instance.close();
             throw e;
         }
-        WasmInstance inst = new WasmInstance(instance, compileCache, gen, gen.contextBufferPtr,
-                gen.contextBufferSize);
+        WasmInstance inst = new WasmInstance(instance, compileCache, compileCacheBytes > 0, gen,
+                gen.contextBufferPtr, gen.contextBufferSize);
         inst.forgotEpoch = forgets.epoch(); // an empty cache: nothing to forget
         return inst;
     }
@@ -2421,8 +2437,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             long total = 0;
             for (WasmInstance inst : instances) {
-                if (inst.cacheBytesFunction != null) {
-                    total += inst.cacheBytesFunction.apply()[0] & 0xFFFF_FFFFL;
+                if (compileCache) {
+                    ExportFunction fn = inst.cacheBytesFunction != null
+                            ? inst.cacheBytesFunction : inst.instance.export("cache_bytes");
+                    total += fn.apply()[0] & 0xFFFF_FFFFL;
                 }
             }
             return total;
