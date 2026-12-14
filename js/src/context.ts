@@ -69,6 +69,10 @@ export function serializeFilteredContext(
   if (requiredKeys instanceof ContextPlan && requiredKeys.sorted) {
     const proto = Object.getPrototypeOf(context);
     if (proto === Object.prototype || proto === null) {
+      // The own-key list is the only way to a plain object's size, so a
+      // large context costs one array of its keys before the plan walk is
+      // taken anyway. That only happens for plans of MIN_WALK_PLAN keys or
+      // more, where the plan walk costs far more than the list.
       const own = Object.getOwnPropertyNames(context);
       if (own.length * CONTEXT_WALK_FACTOR <= requiredKeys.size) {
         return serializeContextWalk(context, own, requiredKeys);
