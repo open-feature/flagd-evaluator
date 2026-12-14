@@ -34,6 +34,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -251,7 +252,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * instance of this generation starts from ({@code pages} WASM pages, copied byte for byte).
      *
      * <p>The memory is taken while the instance is idle: after setup (generation 0), after a
-     * successful {@code load_flags} on a loader spawned from the validator memory (stateful
+     * successful {@code load_flags} on a loader spawned from the loader base (stateful
      * mode), or reused from the previous generation in
      * compile-cache mode, where instances hold no flag state. The module's only mutable global,
      * {@code __stack_pointer}, is back at its initial value between calls, so the memory is the
@@ -529,10 +530,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private static final int RECYCLE_FACTOR = 2;
     /**
      * Pages an instance may grow by, on top of {@value #RECYCLE_FACTOR} times its recycle
-     * reference, for the compiled flag schema (2 MiB): the first {@code prepare_flags} or
-     * {@code load_flags} on an instance compiles it (~1 MiB live, ~27 pages at its peak). With
-     * the 16 KiB context buffer a fresh instance is small enough that, without it, an instance
-     * holding the schema would be retired over and over (#277).
+     * reference (2 MiB). It was sized for the flag schema the evaluator module used to compile on
+     * an instance's first load; since #348 the schema lives in the separate validator module, and
+     * the allowance stays as headroom for an instance's working memory (evaluation buffers, a
+     * grown context buffer). With the 16 KiB context buffer a fresh instance is small enough
+     * that, without it, an instance would be retired over and over for ordinary growth (#277).
      */
     static final int VALIDATION_ALLOWANCE_PAGES = (2 * 1024 * 1024) / (64 * 1024);
     /**
@@ -554,8 +556,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     // first. Replaced atomically on updateState.
     private volatile Generation current;
 
-    /** The memory update loaders are spawned from (see {@link #validator()}); under the update lock. */
-    private Generation validator;
+    /** The memory update loaders are spawned from (see {@link #loaderBase()}); under the update lock. */
+    private Generation loaderBase;
+
+    /**
+     * The validator module's memory after a warm-up validation (see {@link #validatorImage()}):
+     * every validation runs on a throwaway validator instance spawned from it. Built at
+     * construction in {@link ValidationMode#STRICT}, on the background worker's first job in
+     * {@link ValidationMode#PERMISSIVE}, never in {@link ValidationMode#OFF}.
+     */
+    private volatile ValidatorImage validatorImage;
+    private final Object validatorImageLock = new Object();
+    // Validator instances created (warm-up included), for tests
+    private final AtomicInteger validatorInstances = new AtomicInteger();
+    // Strict: the reuse-token records passed to the last validation (tests)
+    private volatile int lastValidatedKnownRecords = -1;
 
     /** Bytes of a reuse token record. */
     private static final int TOKEN_RECORD = 24;
@@ -660,61 +675,172 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
         }, poolMin, poolMax, saturatedNanos(idleTimeout));
 
-        // Setup: one instance with the validation mode and the context buffer, whose memory is
-        // generation 0. It becomes the pool's first instance.
-        Instance instance = newInstance(bytecode);
-        checkExports(instance, validationMode);
-        setValidationMode(instance, validationMode.getValue());
-        long contextBufferPtr = instance.export("alloc").apply(CONTEXT_BUFFER_SIZE)[0];
-        this.current = snapshot(instance.memory(), contextBufferPtr, CONTEXT_BUFFER_SIZE, 0, CacheSnapshot.EMPTY);
-        WasmInstance first;
+        // Strict validates every update on the validator module: load it (class, native code) and
+        // warm it up on another thread while the evaluator module is set up (#348).
+        Thread validatorSetup = null;
+        Throwable[] validatorFailure = new Throwable[1];
+        if (validationMode == ValidationMode.STRICT) {
+            validatorSetup = new Thread(() -> {
+                try {
+                    validatorImage();
+                } catch (Throwable e) {
+                    validatorFailure[0] = e;
+                }
+            }, "flagd-evaluator-validator-setup");
+            validatorSetup.setDaemon(true);
+            validatorSetup.start();
+        }
+
         try {
-            first = new WasmInstance(instance, compileCache, compileCacheBytes > 0, current, contextBufferPtr,
-                    CONTEXT_BUFFER_SIZE);
+            // Setup: one instance with the context buffer, whose memory is generation 0. It
+            // becomes the pool's first instance.
+            Instance instance = newInstance(bytecode);
+            long contextBufferPtr = instance.export("alloc").apply(CONTEXT_BUFFER_SIZE)[0];
+            this.current = snapshot(instance.memory(), contextBufferPtr, CONTEXT_BUFFER_SIZE, 0,
+                    CacheSnapshot.EMPTY);
+            WasmInstance first;
+            try {
+                first = new WasmInstance(instance, compileCache, compileCacheBytes > 0, current, contextBufferPtr,
+                        CONTEXT_BUFFER_SIZE);
+            } catch (RuntimeException | Error e) {
+                instance.close();
+                throw e;
+            }
+            pool.adopt(first);
+            pool.fill();
+        } catch (RuntimeException | Error e) {
+            joinQuietly(validatorSetup);
+            pool.close();
+            throw e;
+        }
+        if (validatorSetup != null) {
+            joinQuietly(validatorSetup);
+            Throwable failure = validatorFailure[0];
+            if (failure != null) {
+                pool.close();
+                if (failure instanceof IllegalStateException) {
+                    throw (IllegalStateException) failure;
+                }
+                throw new IllegalStateException("Failed to set up the schema validator (flagd_validator.wasm): "
+                        + failure, failure);
+            }
+        }
+    }
+
+    private static void joinQuietly(Thread thread) {
+        if (thread == null) {
+            return;
+        }
+        boolean interrupted = false;
+        while (thread.isAlive()) {
+            try {
+                thread.join();
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** The exports the validator module ({@code flagd_validator.wasm}) must have (#348). */
+    static final List<String> VALIDATOR_EXPORTS =
+            List.of("memory", "alloc", "dealloc", "validate_flags", "validate_flags_since");
+
+    /** The validator module's memory after a warm-up validation, and its page count. */
+    private static final class ValidatorImage {
+        final byte[] memory;
+        final int pages;
+
+        ValidatorImage(byte[] memory, int pages) {
+            this.memory = memory;
+            this.pages = pages;
+        }
+    }
+
+    /**
+     * The validator image, made on first use: a validator instance checked for its exports and
+     * imports, warmed up with one {@code validate_flags} of an empty configuration (which compiles
+     * the flag schema into its memory), and copied.
+     *
+     * @throws IllegalStateException if the module imports something or lacks an export
+     */
+    private ValidatorImage validatorImage() {
+        ValidatorImage image = validatorImage;
+        if (image != null) {
+            return image;
+        }
+        synchronized (validatorImageLock) {
+            if (validatorImage == null) {
+                Instance instance = newValidatorInstance();
+                try {
+                    checkValidatorModule(instance);
+                    if (!validateOn(instance, EMPTY_CONFIG, null).path("valid").asBoolean(false)) {
+                        throw new IllegalStateException(
+                                "flagd_validator.wasm reported the empty configuration invalid");
+                    }
+                    Memory memory = instance.memory();
+                    int pages = memory.pages();
+                    validatorImage = new ValidatorImage(memory.readBytes(0, Memory.bytes(pages)), pages);
+                } catch (EvaluatorException e) {
+                    throw new IllegalStateException("Failed to set up the schema validator (flagd_validator.wasm): "
+                            + e.getMessage(), e);
+                } finally {
+                    instance.close();
+                }
+            }
+            return validatorImage;
+        }
+    }
+
+    /** Fails with an error naming flagd_validator.wasm when the module imports something or lacks an export. */
+    private static void checkValidatorModule(Instance instance) {
+        if (instance.module().importSection().importCount() != 0) {
+            throw new IllegalStateException("flagd_validator.wasm must not import anything");
+        }
+        Set<String> exports = new HashSet<>();
+        var section = instance.module().exportSection();
+        for (int i = 0; i < section.exportCount(); i++) {
+            exports.add(section.getExport(i).name());
+        }
+        for (String name : VALIDATOR_EXPORTS) {
+            if (!exports.contains(name)) {
+                throw new IllegalStateException("flagd_validator.wasm does not export " + name);
+            }
+        }
+    }
+
+    private Instance newValidatorInstance() {
+        validatorInstances.incrementAndGet();
+        return bytecode ? WasmRuntime.createValidatorBytecodeInstance() : WasmRuntime.createValidatorInstance();
+    }
+
+    /** A throwaway validator instance spawned from the validator image. */
+    private Instance spawnValidator(ValidatorImage image) {
+        Instance instance = newValidatorInstance();
+        try {
+            Memory memory = instance.memory();
+            int grow = image.pages - memory.pages();
+            if (grow > 0 && memory.grow(grow) < 0) {
+                throw new IllegalStateException("Cannot grow WASM memory to " + image.pages + " pages");
+            }
+            memory.write(0, image.memory);
         } catch (RuntimeException | Error e) {
             instance.close();
             throw e;
         }
-        pool.adopt(first);
-        pool.fill();
+        return instance;
     }
 
-    /**
-     * The exports a mode needs beyond the ones every mode uses: {@code validate_flags} only in
-     * {@link ValidationMode#PERMISSIVE} (the background validation).
-     */
-    static List<String> modeExports(ValidationMode mode) {
-        return mode == ValidationMode.PERMISSIVE ? List.of("validate_flags") : List.of();
+    /** Validator instances this evaluator created, the warm-up one included (tests). */
+    int validatorInstances() {
+        return validatorInstances.get();
     }
 
-    /** Fails construction with a clear error when the module lacks an export the mode needs. */
-    private static void checkExports(Instance instance, ValidationMode mode) {
-        for (String name : modeExports(mode)) {
-            ExportFunction export;
-            try {
-                export = instance.export(name);
-            } catch (RuntimeException e) {
-                export = null;
-            }
-            if (export == null) {
-                throw new IllegalStateException("The WASM module does not export " + name + ", which validation mode "
-                        + mode + " needs");
-            }
-        }
-    }
-
-    /**
-     * Calls the {@code set_validation_mode} export, which returns a status: 0 when the mode is
-     * set, 1 when the mode is invalid.
-     *
-     * @throws IllegalStateException if the module rejects the mode
-     */
-    static void setValidationMode(Instance instance, long mode) {
-        long status = instance.export("set_validation_mode").apply(mode)[0];
-        if (status != 0) {
-            throw new IllegalStateException("Failed to set validation mode " + mode + ": invalid mode (status "
-                    + status + ")");
-        }
+    /** Strict: the reuse-token records the last validation received; -1 before the first (tests). */
+    int lastValidatedKnownRecords() {
+        return lastValidatedKnownRecords;
     }
 
     private static long saturatedNanos(Duration d) {
@@ -997,8 +1123,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * format detection and any necessary conversion internally. Both JSON and YAML
      * flag configurations are accepted.
      *
-     * <p>The configuration is loaded on one new instance, spawned from the validator memory (set
-     * up, with the flag schema compiled, and no configuration), so the new generation's memory
+     * <p>The configuration is loaded on one new instance, spawned from the loader base (set up,
+     * with an empty configuration loaded once), so the new generation's memory
      * holds this load and nothing of earlier ones (#309). The changed flags are computed on the
      * host: added, removed, or a different definition hash than in the current generation. On
      * failure the instance is retired and the current generation keeps serving. On success the
@@ -1012,10 +1138,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * instances keep the compiled flags that did not change, and an update that changes nothing
      * keeps the current generation.
      *
-     * <p>Validation: {@link ValidationMode#STRICT} validates the configuration against the flag
-     * schema during the load and rejects it on a schema error. {@link ValidationMode#PERMISSIVE}
-     * loads it without the schema and validates it afterwards on the evaluator's validation
-     * thread; schema errors go to the {@link Builder#validationWarningHandler(Consumer) warning
+     * <p>Validation runs on the separate validator module ({@code flagd_validator.wasm}, #348).
+     * {@link ValidationMode#STRICT} validates the configuration against the flag schema before
+     * the load (once a configuration is loaded, only the flags that changed, by the token records
+     * held for it) and
+     * rejects it on a schema error, with the validator's JSON result as the error.
+     * {@link ValidationMode#PERMISSIVE} loads it without the schema and validates it afterwards
+     * on the evaluator's validation thread; schema errors go to the {@link Builder#validationWarningHandler(Consumer) warning
      * handler}. {@link ValidationMode#OFF} does not validate against the schema. Every other check
      * applies in every mode.
      *
@@ -1068,12 +1197,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
             }
+            // The reuse-token records of the flags held now: compile-cache mode's reuse records
+            // (the module prepares only the flags whose token is unknown) or stateful mode's load
+            // records (#330). Strict validates only the flags whose token is unknown; every held
+            // flag passed Strict validation when it was loaded. None before the first load.
+            String[] knownKeys = compileCache ? current.cache.reuse.keySet().toArray(new String[0]) : new String[0];
+            byte[] known = compileCache ? knownRecords(current.cache, knownKeys) : heldLoadRecords(current);
+            if (validationMode == ValidationMode.STRICT) {
+                strictValidate(configBytes, known);
+            }
             WasmInstance loader = null;
-            Generation validator = validator();
+            Generation base = loaderBase();
             Generation next = null;
             boolean incremental = false;
             if (!compileCache) {
-                Incremental inc = updateIncremental(configBytes, validator);
+                Incremental inc = updateIncremental(configBytes, base);
                 if (inc != null) {
                     loader = inc.loader;
                     next = inc.next;
@@ -1082,7 +1220,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             if (loader == null) {
                 try {
-                    loader = spawn(validator);
+                    loader = spawn(base);
                 } catch (RuntimeException e) {
                     throw new EvaluatorException("Failed to create a WASM instance", e);
                 }
@@ -1091,7 +1229,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             try {
                 if (next == null) {
                     next = compileCache
-                            ? loadCached(loader, configBytes)
+                            ? loadCached(loader, configBytes, knownKeys, known)
                             : load(loader, configBytes);
                 }
                 if (next == null) {
@@ -1128,8 +1266,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 }
                 try {
                     if (compileCache) {
-                        // The loader holds the compiled schema and what prepare_flags needed, none
-                        // of which evaluating uses: pool.fill() below spawns from the setup memory.
+                        // The loader holds what prepare_flags needed, none of which evaluating
+                        // uses: pool.fill() below spawns from the setup memory.
                         loader.instance.close();
                     } else {
                         pool.adopt(loader);
@@ -1157,14 +1295,66 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * The memory every update's loader is spawned from: a set-up instance that has loaded an
-     * empty configuration, so the flag schema is compiled in it and no loader compiles it again
-     * (in permissive mode, which loads without the schema, a {@code validate_flags} call compiles
-     * it for the background validations instead). Made on the first update (under the update
-     * lock) from the current generation, which is then the setup memory.
+     * Strict: validates the configuration on a throwaway validator instance, with the token
+     * records of the flags held now ({@code validate_flags_since}: only flags whose token is
+     * unknown, plus everything that is not a flag, are validated). Every held flag passed this
+     * validation when it was loaded. Rejects an invalid configuration with the validator's JSON
+     * verbatim as the error.
      */
-    private Generation validator() throws EvaluatorException {
-        if (validator == null) {
+    private void strictValidate(byte[] configBytes, byte[] known) throws EvaluatorException {
+        lastValidatedKnownRecords = known.length / PrepareResult.TOKEN_BYTES;
+        Instance instance;
+        try {
+            instance = spawnValidator(validatorImage());
+        } catch (RuntimeException e) {
+            throw new EvaluatorException("Failed to create a validator WASM instance", e);
+        }
+        try {
+            byte[] raw = validateRaw(instance, configBytes, known);
+            JsonNode result;
+            try {
+                result = OBJECT_MAPPER.readTree(raw);
+            } catch (Exception e) {
+                throw new EvaluatorException("Failed to read the validation result", e);
+            }
+            if (!result.path("valid").asBoolean(false)) {
+                throw new EvaluatorException(new String(raw, StandardCharsets.UTF_8));
+            }
+        } finally {
+            instance.close();
+        }
+    }
+
+    /**
+     * Stateful mode: the load-token records the generation holds (one per flag, in index order),
+     * or none when it holds no consistent set (no configuration yet, or the next update loads whole).
+     */
+    private static byte[] heldLoadRecords(Generation gen) {
+        byte[] tokens = gen.tokens;
+        if (gen.cache.flagIndices == null || tokens.length != TOKEN_RECORD * gen.cache.flagIndices.size()) {
+            return NO_TOKENS;
+        }
+        return tokens;
+    }
+
+    /** The 24-byte reuse-token records of {@code keys} in {@code cache}, in that order. */
+    private static byte[] knownRecords(CacheSnapshot cache, String[] keys) {
+        byte[] known = new byte[PrepareResult.TOKEN_BYTES * keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            System.arraycopy(cache.reuse.get(keys[i]), 0, known, i * PrepareResult.TOKEN_BYTES,
+                    PrepareResult.TOKEN_BYTES);
+        }
+        return known;
+    }
+
+    /**
+     * The memory every update's loader is spawned from: a set-up instance that has loaded an
+     * empty configuration, so no loader pays for the module's first-load setup again. The
+     * evaluator module does not validate (#348). Made on the first update (under the update lock)
+     * from the current generation, which is then the setup memory.
+     */
+    private Generation loaderBase() throws EvaluatorException {
+        if (loaderBase == null) {
             WasmInstance inst;
             try {
                 inst = spawn(current);
@@ -1173,45 +1363,36 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             try {
                 loadInstance(inst, EMPTY_CONFIG);
-                if (validationMode == ValidationMode.PERMISSIVE) {
-                    // Permissive loads without the schema: compile it for the background
-                    // validations, which spawn from this memory.
-                    validateOn(inst.instance, EMPTY_CONFIG);
-                }
-                validator = snapshot(inst.memory, inst.contextBufferPtr, inst.contextBufferSize, -1,
+                loaderBase = snapshot(inst.memory, inst.contextBufferPtr, inst.contextBufferSize, -1,
                         CacheSnapshot.EMPTY);
             } finally {
                 inst.instance.close();
             }
         }
-        return validator;
+        return loaderBase;
     }
 
     /** A successful update awaiting its background validation. */
     private static final class PendingValidation {
         final long seq;
         final byte[] config;
-        /** The validator memory the validation instance is spawned from. */
-        final Generation image;
 
-        PendingValidation(long seq, byte[] config, Generation image) {
+        PendingValidation(long seq, byte[] config) {
             this.seq = seq;
             this.config = config;
-            this.image = image;
         }
     }
 
     /**
      * Permissive mode: queues the background validation of the update {@code seq}, replacing one
-     * that has not started, and starts the worker unless it runs. Under the update lock, after
-     * {@link #validator()} made the validator memory.
+     * that has not started, and starts the worker unless it runs. Under the update lock.
      */
     private void scheduleValidation(long seq, byte[] configBytes) {
         synchronized (validationLock) {
             if (closed) {
                 return;
             }
-            pendingValidation = new PendingValidation(seq, configBytes, validator);
+            pendingValidation = new PendingValidation(seq, configBytes);
             if (validationWorker == null) {
                 Thread worker = new Thread(this::runValidations, "flagd-evaluator-validation");
                 worker.setDaemon(true);
@@ -1223,7 +1404,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * The worker: validates the pending update until none is left, then exits. Each validation
-     * runs on a throwaway instance spawned from the validator memory; its errors are reported
+     * runs on a throwaway validator instance spawned from the validator image (made on the first
+     * job, off the update path); its errors are reported
      * only while its update is still the latest successful one and the evaluator is open.
      */
     private void runValidations() {
@@ -1284,32 +1466,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return true;
     }
 
-    /** Validates one update on an instance spawned from its validator memory; the schema errors. */
-    private List<ValidationError> validate(PendingValidation pending) throws EvaluatorException {
-        WasmInstance inst = spawn(pending.image);
-        try {
-            return validateOn(inst.instance, pending.config);
-        } finally {
-            inst.instance.close();
-        }
-    }
-
     /**
-     * Calls {@code validate_flags} on an instance: the schema errors of the configuration, empty
-     * when it is valid. Touches no flag state.
+     * Validates one update (the whole configuration, {@code validate_flags}) on a throwaway
+     * validator instance; the schema errors.
      */
-    private static List<ValidationError> validateOn(Instance instance, byte[] configBytes)
-            throws EvaluatorException {
-        ExportFunction alloc = instance.export("alloc");
-        ExportFunction dealloc = instance.export("dealloc");
-        Memory memory = instance.memory();
-        long configPtr = alloc.apply(configBytes.length)[0];
+    private List<ValidationError> validate(PendingValidation pending) throws EvaluatorException {
+        Instance instance = spawnValidator(validatorImage());
         try {
-            memory.write((int) configPtr, configBytes);
-            long packed = instance.export("validate_flags").apply(configPtr, configBytes.length)[0];
-            byte[] resultBytes = memory.readBytes(ptr(packed), len(packed));
-            dealloc.apply(ptr(packed), len(packed));
-            JsonNode result = OBJECT_MAPPER.readTree(resultBytes);
+            JsonNode result = validateOn(instance, pending.config, null);
             if (result.path("valid").asBoolean(false)) {
                 return Collections.emptyList();
             }
@@ -1321,10 +1485,60 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 errors.add(new ValidationError("", "validate_flags reported the configuration invalid"));
             }
             return errors;
+        } finally {
+            instance.close();
+        }
+    }
+
+    /** {@link #validateRaw} parsed. */
+    private static JsonNode validateOn(Instance instance, byte[] configBytes, byte[] known)
+            throws EvaluatorException {
+        byte[] raw = validateRaw(instance, configBytes, known);
+        try {
+            return OBJECT_MAPPER.readTree(raw);
         } catch (Exception e) {
+            throw new EvaluatorException("Failed to read the validation result", e);
+        }
+    }
+
+    /**
+     * Calls the validator module on an instance: {@code validate_flags} when {@code known} is
+     * null, else {@code validate_flags_since} with those reuse-token records (none: the whole
+     * configuration). Returns the result JSON ({@code {"valid":bool,"errors":[...]}}).
+     */
+    private static byte[] validateRaw(Instance instance, byte[] configBytes, byte[] known)
+            throws EvaluatorException {
+        ExportFunction alloc = instance.export("alloc");
+        ExportFunction dealloc = instance.export("dealloc");
+        Memory memory = instance.memory();
+        long configPtr = 0;
+        long knownPtr = 0;
+        try {
+            configPtr = alloc.apply(configBytes.length)[0];
+            memory.write((int) configPtr, configBytes);
+            long packed;
+            if (known == null) {
+                packed = instance.export("validate_flags").apply(configPtr, configBytes.length)[0];
+            } else {
+                if (known.length > 0) {
+                    knownPtr = alloc.apply(known.length)[0];
+                    memory.write((int) knownPtr, known);
+                }
+                packed = instance.export("validate_flags_since")
+                        .apply(configPtr, configBytes.length, knownPtr, known.length)[0];
+            }
+            byte[] resultBytes = memory.readBytes(ptr(packed), len(packed));
+            dealloc.apply(ptr(packed), len(packed));
+            return resultBytes;
+        } catch (RuntimeException e) {
             throw new EvaluatorException("Failed to validate the flag configuration", e);
         } finally {
-            dealloc.apply(configPtr, configBytes.length);
+            if (knownPtr != 0) {
+                dealloc.apply(knownPtr, known.length);
+            }
+            if (configPtr != 0) {
+                dealloc.apply(configPtr, configBytes.length);
+            }
         }
     }
 
@@ -1460,13 +1674,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * from it, which holds its flags, and returns that loader with the next generation (the caller
      * publishes both); or null, with nothing changed, when it does not: no configuration or no
      * tokens, the module would refuse (asked first, in a throwaway instance spawned from
-     * {@code validator}, so an update that loads whole copies no generation for nothing; not in the
+     * {@code base}, the loader base, so an update that loads whole copies no generation for nothing; not in the
      * whole load's instance, whose memory would keep the question's garbage), the module refuses
      * (a rejection: the whole load reports it), the loader's memory is over {@link #pageLimit}, or
      * anything failed (counted in {@link #incrementalErrors()}). The caller then loads the whole
      * configuration. Called under the update lock.
      */
-    private Incremental updateIncremental(byte[] configBytes, Generation validator) {
+    private Incremental updateIncremental(byte[] configBytes, Generation base) {
         Generation cur = current;
         byte[] known = cur.tokens;
         if (cur.cache.hashes == null || known.length == 0
@@ -1475,7 +1689,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         WasmInstance loader = null;
         try {
-            WasmInstance probe = spawn(validator);
+            WasmInstance probe = spawn(base);
             try {
                 if (!loadPossible(probe, configBytes, known)) {
                     return null;
@@ -1520,15 +1734,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * The most pages an incremental load from {@code cur} to {@code count} flags may leave (0: load
      * whole), as Go's {@code pageLimit}. WASM memory never shrinks, so a load that removes flags
      * keeps the copied generation's size: below 3/4 of the last whole load's flag count the update
-     * loads whole, and otherwise the limit is that load's image, scaled up above the validator
-     * image (which every load starts from) for flags added since. A generation so holds at most
+     * loads whole, and otherwise the limit is that load's image, scaled up above the loader
+     * base (which every load starts from) for flags added since. A generation so holds at most
      * the image of a whole load of 4/3 of its flags.
      */
     private int pageLimit(Generation cur, int count) {
         if (4L * count < 3L * cur.wholeFlags) {
             return 0;
         }
-        int base = validator != null ? validator.pages : 0;
+        int base = loaderBase != null ? loaderBase.pages : 0;
         if (count <= cur.wholeFlags || cur.wholeFlags <= 0 || cur.wholePages <= base) {
             return cur.wholePages;
         }
@@ -2533,15 +2747,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * their compile caches: the generation lists the hashes no flag uses any more, which
      * {@link #applyUpdate} logs for them to forget once it is published.
      */
-    private Generation loadCached(WasmInstance inst, byte[] configBytes) throws EvaluatorException {
+    private Generation loadCached(WasmInstance inst, byte[] configBytes, String[] knownKeys, byte[] known)
+            throws EvaluatorException {
         Generation oldGen = current;
         CacheSnapshot old = oldGen.cache;
-        String[] knownKeys = old.reuse.keySet().toArray(new String[0]);
-        byte[] known = new byte[PrepareResult.TOKEN_BYTES * knownKeys.length];
-        for (int i = 0; i < knownKeys.length; i++) {
-            System.arraycopy(old.reuse.get(knownKeys[i]), 0, known, i * PrepareResult.TOKEN_BYTES,
-                    PrepareResult.TOKEN_BYTES);
-        }
         PrepareResult prepared = prepareOn(inst, configBytes, known);
         if (!prepared.isSuccess()) {
             throw new EvaluatorException(
@@ -2650,15 +2859,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // or, after an incremental prepare, which measured only the changed flags, what the last
         // whole prepare needed per flag scaled to the merged set, whichever is largest.
         int preparedPages = inst.memory.pages();
-        int validatorPages = validator != null ? validator.pages : oldGen.pages;
+        int basePages = loaderBase != null ? loaderBase.pages : oldGen.pages;
         double perFlag;
         int recyclePages = Math.max(oldGen.pages, preparedPages);
         if (incremental) {
             perFlag = oldGen.prepPagesPerFlag;
             recyclePages = Math.max(recyclePages,
-                    validatorPages + (int) Math.ceil(perFlag * allHashes.size()));
+                    basePages + (int) Math.ceil(perFlag * allHashes.size()));
         } else if (hashes.size() >= MIN_FLAGS_TO_MEASURE) {
-            perFlag = (double) Math.max(0, preparedPages - validatorPages) / hashes.size();
+            perFlag = (double) Math.max(0, preparedPages - basePages) / hashes.size();
         } else {
             perFlag = DEFAULT_PREPARE_PAGES_PER_FLAG;
         }
@@ -3315,7 +3524,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         updateLock.lock();
         try {
-            validator = null; // a closed evaluator that is still referenced holds no validator memory
+            loaderBase = null; // a closed evaluator that is still referenced holds no loader memory
+            validatorImage = null; // nor validator memory
         } finally {
             updateLock.unlock();
         }

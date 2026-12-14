@@ -148,16 +148,33 @@ every instance holds the whole configuration.
 
   | Mode | `updateState` | Schema errors |
   |---|---|---|
-  | `STRICT` (default) | validates during the load | reject the configuration (`success: false`) |
+  | `STRICT` (default) | validates before the load | reject the configuration (`success: false`, `error` is the validator's JSON `{"valid":false,"errors":[...]}`) |
   | `PERMISSIVE` | loads at once, validates afterwards on a background thread | go to the warning handler; the configuration keeps serving |
   | `OFF` | loads without schema validation, for configurations validated upstream | not looked for |
+
+  Schema validation runs on its own WASM module (#348): `flagd_evaluator.wasm` (class
+  `CompiledEvaluator`) evaluates and never validates; `flagd_validator.wasm` (class
+  `CompiledValidator`, both compiled at build time) validates. Every validation runs on a
+  throwaway validator instance spawned from the *validator image*: a validator instance's memory
+  after one warm-up `validate_flags('{"flags":{}}')`, which compiles the schema into it.
+
+  | Mode | Validator module |
+  |---|---|
+  | `STRICT` | loaded and warmed up at construction, on its own thread while the evaluator module is set up; `validate_flags_since` before every load, with the token records held for the loaded configuration (compile-cache mode: the reuse records sent to `prepare_flags_since`; stateful mode: the load records sent to `load_flags_since`), so only changed flags and everything that is not a flag are validated; before the first load it validates the whole configuration. A rejection leaves the held records as they are |
+  | `PERMISSIVE` | loaded on the background worker's first job, off the update path; `validate_flags` on the whole configuration |
+  | `OFF` | never loaded (the `CompiledValidator` class is not even touched) |
+
+  The validator module must import nothing and export `memory`, `alloc`, `dealloc`,
+  `validate_flags` and `validate_flags_since`; otherwise `STRICT` fails at construction and
+  `PERMISSIVE` logs every background validation as failed (`IllegalStateException` naming
+  `flagd_validator.wasm`).
 
   Every other check (size, JSON depth, parse, `$ref` budget, resolved depth) applies in every
   mode. An unknown `state` loaded in `PERMISSIVE` or `OFF` is treated as enabled.
 - **Background validation** (`PERMISSIVE`): every successful `updateState` queues its
   configuration in one latest-wins slot. One daemon thread per evaluator (started on demand,
-  exiting when nothing is pending) validates it on a throwaway instance spawned from the validator
-  image (`validate_flags`) and calls the `validationWarningHandler` with `ValidationWarnings`
+  exiting when nothing is pending) validates it on a throwaway validator instance spawned from the
+  validator image (`validate_flags`) and calls the `validationWarningHandler` with `ValidationWarnings`
   (`errors()`: `ValidationError` with `path()`, a JSON pointer such as `/flags/my-flag/state`, and
   `message()`) only if the configuration is invalid and no later update has succeeded since. A
   handler that throws is logged (a fatal `VirtualMachineError` other than `StackOverflowError`, such as `OutOfMemoryError`, ends the worker; the next update starts a new one). An update whose configuration is byte-for-byte the same as the
@@ -167,15 +184,13 @@ every instance holds the whole configuration.
   - `close()` blocks while a validation or a handler call is in flight: up to one validation
     (seconds for a very large configuration) plus the handler.
   - Memory: an in-flight validation holds one copy of the configuration and one throwaway
-    instance spawned from the validator image, outside the pool's accounting (`poolMax`); for a
+    validator instance spawned from the validator image, outside the pool's accounting (`poolMax`); for a
     very large configuration that instance can take several times the configuration's size.
-  - The module must export `validate_flags` only in `PERMISSIVE`: the evaluator checks it at
-    construction (`IllegalStateException`); `STRICT` and `OFF` do not need it.
 
   Breaking: `PERMISSIVE` no longer validates in `updateState`; the warnings arrive later, through
   the handler, and `close()` may wait for a validation in flight.
-- **Compile cache** (the default): `updateState` parses (in `STRICT` also validates) the
-  configuration once, on one instance, and the host keeps each targeting flag's definition (a
+- **Compile cache** (the default): `updateState` parses (in `STRICT` after validating the changed
+  flags on the validator module) the configuration once, on one instance, and the host keeps each targeting flag's definition (a
   content hash and a self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
   incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
@@ -277,9 +292,9 @@ only by a successful one.
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
-- **Updates** load (and in `STRICT` validate) the configuration on one new instance, spawned from
-  the validator image (an instance after setup that has loaded an empty configuration, and in
-  `PERMISSIVE` validated it: the flag schema is compiled in it, no configuration is). The changed flags are computed on the host from each
+- **Updates** (in `STRICT` after validating on the validator module) load the configuration on
+  one new instance, spawned from the loader base (an instance after setup that has loaded an empty
+  configuration once; the evaluator module holds no schema). The changed flags are computed on the host from each
   flag's 64-bit definition hash: the flags added, removed or changed since the configuration that
   was serving (every flag on the first load), sorted by Unicode code point (UTF-8 byte order, the
   same in every wrapper). The hash is not collision-resistant; a collision would hide a change,
@@ -294,8 +309,8 @@ only by a successful one.
   (or clears its cache when most changed). An update that changes nothing keeps the current
   generation. In stateful mode the loading instance runs `load_flags_since`, its memory becomes
   the new generation's and it joins the pool. A whole load runs in an instance spawned from the
-  validator image (its memory holds that load only), and keeps each flag's 24-byte reuse token.
-  An update after it first asks a throwaway validator instance whether an incremental load would
+  loader base (its memory holds that load only), and keeps each flag's 24-byte reuse token.
+  An update after it first asks a throwaway instance spawned from the loader base whether an incremental load would
   go ahead (`load_flags_since_possible`); if so it sends the tokens to an instance spawned from
   the current generation, which loads only the changed flags, and merges its host-side caches
   (the loaded flags at their new indices, the kept ones in order). A refusal, a failure, or
@@ -315,12 +330,13 @@ cd java
 ./mvnw clean install
 ```
 
-The build runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh), copies the module into the
-classes, compiles it with the `endive-compiler-maven-plugin` (bytecode plus Redline native code),
+The build runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh), copies both modules
+(`flagd_evaluator.wasm`, `flagd_validator.wasm`) into the classes, compiles each with the
+`endive-compiler-maven-plugin` (bytecode plus Redline native code),
 compiles the Java sources, runs the tests and packages the jar.
 
-To reuse an already built module (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`) and
-skip the cargo build, pass `-Dexec.skip=true`. The wrapper needs a module from #328 or later
+To reuse already built modules (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm` and
+`flagd_validator.wasm`) and skip the cargo build, pass `-Dexec.skip=true`. The wrapper needs a module from #328 or later
 (`prepare_flags_since`, `forget_cached`); with an older one the constructor fails. Reuse tokens are
 only valid for the module build that issued them, so a different module prepares every flag again
 on its first update.

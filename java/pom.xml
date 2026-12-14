@@ -238,8 +238,9 @@
                 <version>${maven-surefire-plugin.version}</version>
             </plugin>
 
-            <!-- Build WASM. -Dexec.skip=true skips it and uses an existing
-                 ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm (CI and release do). -->
+            <!-- Build WASM. -Dexec.skip=true skips it and uses the existing
+                 ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm and flagd_validator.wasm
+                 (CI and release do). -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
@@ -282,6 +283,7 @@
                                     <directory>${project.basedir}/../target/wasm32-unknown-unknown/release</directory>
                                     <includes>
                                         <include>flagd_evaluator.wasm</include>
+                                        <include>flagd_validator.wasm</include>
                                     </includes>
                                 </resource>
                             </resources>
@@ -324,6 +326,19 @@
                             <name>dev.openfeature.flagd.evaluator.CompiledEvaluator</name>
                             <interpreterFallback>WARN</interpreterFallback>
                             <!-- Also compile to native code (Cranelift) for all six platforms -->
+                            <redlineExperimental>true</redlineExperimental>
+                        </configuration>
+                    </execution>
+                    <!-- The schema validator, its own module (#348): loaded only by the modes that validate -->
+                    <execution>
+                        <id>compiler-gen-validator</id>
+                        <goals>
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <wasmFile>${project.build.outputDirectory}/flagd_validator.wasm</wasmFile>
+                            <name>dev.openfeature.flagd.evaluator.CompiledValidator</name>
+                            <interpreterFallback>WARN</interpreterFallback>
                             <redlineExperimental>true</redlineExperimental>
                         </configuration>
                     </execution>
