@@ -40,6 +40,12 @@ public sealed partial class FlagEvaluator
     internal ForgetLog Forgets => _forgets;
 
     /// <summary>
+    /// Whether the last successful update's prepare was incremental (null before one): tests,
+    /// to tell an incremental update from the module's fallback to a whole prepare.
+    /// </summary>
+    internal bool? LastPrepareIncremental { get; private set; }
+
+    /// <summary>
     /// The memory per flag a prepare is assumed to need when no whole prepare of enough flags
     /// measured it: a compiled flag's allowance (4 KiB, as Go's), in pages.
     /// </summary>
@@ -100,6 +106,7 @@ public sealed partial class FlagEvaluator
             {
                 // Every flag held is unchanged (and so are the flag-set metadata and $evaluators,
                 // which every token covers): nothing to store.
+                LastPrepareIncremental = true;
                 return new UpdateStateResult { Success = true, ChangedFlags = Array.Empty<string>() };
             }
 
@@ -186,6 +193,7 @@ public sealed partial class FlagEvaluator
                 PrepPagesPerFlag = perFlag,
             };
             _cache = snap;
+            LastPrepareIncremental = prepared.Incremental;
 
             // After the store: an evaluation that compiles one of these hashes from the previous
             // snapshot after its instance applied the log notices the newer snapshot (NoteCompiled).

@@ -70,7 +70,7 @@ internal sealed class ForgetLog
             if (from < _base)
                 return (Array.Empty<ulong>(), epoch, true);
             int start = (int)(from - _base);
-            return (_hashes.GetRange(start, _hashes.Count - start).ToArray(), epoch, false);
+            return (System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hashes)[start..].ToArray(), epoch, false);
         }
     }
 }

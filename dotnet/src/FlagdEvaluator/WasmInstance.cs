@@ -336,38 +336,60 @@ internal sealed class WasmInstance : IDisposable
         if (code != BinaryResult.CacheMiss)
             return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
-        code = CompileEntry(entry, contextPtr, contextLen, now);
-        compiled = true;
+        code = CompileEntry(entry, contextPtr, contextLen, now, out compiled);
         return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
     }
 
-    /// <summary>Compiles a flag the cache misses (eval_compile_bin) and evaluates it: its binary result code.</summary>
-    private int CompileEntry(CompiledFlagEntry entry, int contextPtr, int contextLen, long now)
+    /// <summary>
+    /// Compiles a flag the cache misses (eval_compile_bin) and evaluates it: its binary result code,
+    /// and whether the cache gained the flag (<paramref name="compiled"/>).
+    /// </summary>
+    private int CompileEntry(CompiledFlagEntry entry, int contextPtr, int contextLen, long now, out bool compiled)
     {
         int flagPtr = _alloc(entry.Payload.Length);
         WriteBytes(flagPtr, entry.Payload);
+        int code;
+        Compiles++;
         try
         {
-            int code = _evalCompileBin!((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen, now);
-            _cacheCount++;
-            return code;
+            code = _evalCompileBin!((long)entry.Hash, flagPtr, entry.Payload.Length, contextPtr, contextLen, now);
         }
         finally
         {
             _dealloc(flagPtr, entry.Payload.Length);
         }
+        if (code >= 0 && ((code >> 27) & 0x7) != 0)
+        {
+            // An error result: the payload may not have compiled (nothing cached). Rare; ask the
+            // module rather than guess (as Go's compileBin).
+            int n = _cacheLen!();
+            compiled = n > _cacheCount;
+            _cacheCount = n;
+        }
+        else
+        {
+            compiled = true;
+            _cacheCount++;
+        }
+        return code;
     }
+
+    /// <summary>How many eval_compile_bin calls this instance made (tests).</summary>
+    internal long Compiles { get; private set; }
+
+    /// <summary>How many flags this instance counts in its compile cache (tests: matches <see cref="CompileCacheCount"/>).</summary>
+    internal int CountedCacheFlags => _cacheCount;
 
     /// <summary>
     /// A batch's miss: clears the cache first when <paramref name="limit"/> (&gt; 0) is reached,
     /// compiles the flag against the batch's context (still in the context buffer) and returns its
     /// code, to be decoded with <see cref="DecodeCompiled"/>.
     /// </summary>
-    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, ForgetLog log, int limit)
+    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, ForgetLog log, int limit, out bool compiled)
     {
         if (limit > 0 && _cacheCount >= limit)
             ClearCache(log);
-        return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now);
+        return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now, out compiled);
     }
 
     /// <summary>Decodes the code of <see cref="CompileMiss"/> (its message, if any, is read from the module).</summary>
@@ -505,15 +527,16 @@ internal sealed class WasmInstance : IDisposable
             // Through the context buffer, in chunks: no allocation in the module, so catching up
             // never grows its memory.
             int chunk = ContextBufferSize / 8;
-            var hashes = new ulong[n];
-            logged.CopyTo(hashes, 0);
-            _staleCompiled.CopyTo(hashes, logged.Length);
             for (int i = 0; i < n; i += chunk)
             {
                 int m = Math.Min(chunk, n - i);
                 var buf = _memory.GetSpan(ContextBufferPtr, 8 * m);
                 for (int j = 0; j < m; j++)
-                    BinaryPrimitives.WriteUInt64LittleEndian(buf[(8 * j)..], hashes[i + j]);
+                {
+                    int k = i + j;
+                    ulong hash = k < logged.Length ? logged[k] : _staleCompiled[k - logged.Length];
+                    BinaryPrimitives.WriteUInt64LittleEndian(buf[(8 * j)..], hash);
+                }
                 int dropped = _forgetCached!(ContextBufferPtr, 8 * m);
                 _cacheCount = Math.Max(0, _cacheCount - dropped);
             }

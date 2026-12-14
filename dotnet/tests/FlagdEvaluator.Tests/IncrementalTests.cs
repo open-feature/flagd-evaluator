@@ -94,7 +94,7 @@ public class IncrementalTests
     ];
 
     private static FlagEvaluator New(int pool, bool cache = true) =>
-        new(new FlagEvaluatorOptions { PoolMin = pool, PoolMax = pool, UseCompileCache = cache });
+        new(new FlagEvaluatorOptions { PoolMin = pool, PoolMax = pool, UseCompileCache = cache, PermissiveValidation = true });
 
     private static string Canonical(object? r) => Sort(JsonNode.Parse(JsonSerializer.Serialize(r)))?.ToJsonString() ?? "null";
 
@@ -346,5 +346,246 @@ public class IncrementalTests
             $"an instance with the grown set compiled was recycled (reference {e.Pool.RecycleAbovePages} pages)");
         Update(e, small);
         Within($"shrunk to {step} flags", e.Pool.RecycleAbovePages, Whole(small));
+    }
+    /// <summary>The free instances' compile calls (one instance per test below), taken and returned.</summary>
+    private static long Compiles(FlagEvaluator e)
+    {
+        var all = e.Pool.TakeAllFree();
+        try
+        {
+            return all.Sum(i => i.Compiles);
+        }
+        finally
+        {
+            foreach (var i in all) e.Pool.Return(i);
+        }
+    }
+
+    /// <summary>Every free instance counts the flags its compile cache really holds.</summary>
+    private static void AssertCountsMatch(FlagEvaluator e)
+    {
+        var all = e.Pool.TakeAllFree();
+        try
+        {
+            foreach (var i in all)
+                i.CountedCacheFlags.Should().Be(i.CompileCacheCount);
+        }
+        finally
+        {
+            foreach (var i in all) e.Pool.Return(i);
+        }
+    }
+
+    /// <summary>
+    /// A configuration with a flag the module gives no reuse token ("deep": its resolved targeting
+    /// nests past the limit, so its payload is an error) and two ordinary targeting flags.
+    /// </summary>
+    private static string UntokenedConfig(string variant)
+    {
+        static string Nest(int n, string leaf) => string.Concat(Enumerable.Repeat("""{"!":""", n)) + leaf + new string('}', n);
+        return $$$"""
+            {"$evaluators":{"e0":{{{Nest(100, """{"$ref":"e1"}""")}}},"e1":{{{Nest(100, """{"$ref":"e2"}""")}}},"e2":{{{Nest(100, """{"var":"x"}""")}}}},
+             "flags":{
+              "deep":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false},"targeting":{"if":[{"$ref":"e0"},"on","off"]}},
+              "a":{"state":"ENABLED","defaultVariant":"{{{variant}}}","variants":{"on":true,"off":false},"targeting":{"if":[{"==":[{"var":"k"},1]},"on","off"]}},
+              "b":{"state":"ENABLED","defaultVariant":"on","variants":{"on":"x","off":"y"},"targeting":{"if":[{"==":[{"var":"k"},2]},"off",null]}}
+            """ + "}}";
+    }
+
+    /// <summary>
+    /// A flag held without a token is prepared on every update, so an update of an unchanged
+    /// configuration is not a no-op (the snapshot is replaced), reports no change, and leaves
+    /// the other flags incremental.
+    /// </summary>
+    [Fact]
+    public void UntokenedFlagIsPreparedEverySync()
+    {
+        using var e = New(1);
+        Update(e, UntokenedConfig("on"));
+        e.Cache.Untokened.Should().Equal("deep");
+        e.Cache.Reuse.Keys.Should().BeEquivalentTo("a", "b");
+
+        var snap = e.Cache;
+        var res = e.UpdateState(UntokenedConfig("on"));
+        res.Success.Should().BeTrue(res.Error);
+        res.ChangedFlags.Should().BeEmpty();
+        e.LastPrepareIncremental.Should().BeTrue();
+        e.Cache.Should().NotBeSameAs(snap, "the untokened flag is prepared again");
+        e.Cache.Untokened.Should().Equal("deep");
+
+        e.UpdateState(UntokenedConfig("off")).ChangedFlags.Should().Equal("a");
+        e.LastPrepareIncremental.Should().BeTrue();
+
+        using var fresh = New(1);
+        Update(fresh, UntokenedConfig("off"));
+        var ctx = new Dictionary<string, object?> { ["k"] = 2, ["x"] = true };
+        foreach (var k in new[] { "deep", "a", "b" })
+            Canonical(e.EvaluateFlag(k, ctx)).Should().Be(Canonical(fresh.EvaluateFlag(k, ctx)), k);
+    }
+
+    /// <summary>
+    /// A flag whose evaluation is an error result is counted in the instance's cache only when the
+    /// cache gained it (the module is asked), so the count matches the module's after repeated
+    /// evaluations.
+    /// </summary>
+    [Fact]
+    public void ErrorResultsCountOnlyWhatTheCacheGained()
+    {
+        using var e = New(1);
+        Update(e, UntokenedConfig("on"));
+        var ctx = new Dictionary<string, object?> { ["k"] = 1 };
+        for (int i = 0; i < 5; i++)
+        {
+            e.EvaluateFlag("deep", ctx).IsError.Should().BeTrue();
+            e.EvaluateFlag("a", ctx);
+            e.EvaluateAll(ctx);
+        }
+        AssertCountsMatch(e);
+    }
+
+    /// <summary>
+    /// A change to $evaluators makes every token stale: the module prepares the whole
+    /// configuration, yet the instances forget only the flags whose payload changed (the ones
+    /// referencing the evaluator) and keep the others compiled.
+    /// </summary>
+    [Fact]
+    public void WholePrepareFallbackForgetsOnlyChangedPayloads()
+    {
+        using var e = New(1);
+        using var stateful = New(1, cache: false);
+        var f = new IncFlags(30);
+        Update(e, f.Config());
+        Update(stateful, f.Config());
+        e.LastPrepareIncremental.Should().BeFalse("the first update has no tokens to send");
+        e.EvaluateOnEveryInstance(f.Keys(), Contexts[1]);
+        int compiled = e.CompileCacheCount();
+        compiled.Should().Be(e.Cache.CacheFlags!.Count);
+
+        ulong logBase = e.Forgets.Base, epoch = e.Forgets.Epoch;
+        f.Evaluator += "x";
+        var res = e.UpdateState(f.Config());
+        res.Success.Should().BeTrue(res.Error);
+        e.LastPrepareIncremental.Should().BeFalse("a changed $evaluators makes every token stale");
+        res.ChangedFlags.Should().Equal(stateful.UpdateState(f.Config()).ChangedFlags!.Order(StringComparer.Ordinal));
+        // flag-3, 9, 15, 21, 27 reference isAdmin: only their payloads changed.
+        int referencing = Enumerable.Range(0, 30).Count(i => i % 6 == 3);
+        e.Forgets.Base.Should().Be(logBase);
+        (e.Forgets.Epoch - epoch).Should().Be((ulong)referencing);
+
+        long before = Compiles(e);
+        e.EvaluateOnEveryInstance(f.Keys(), Contexts[1]);
+        (Compiles(e) - before).Should().Be(referencing);
+        e.CompileCacheCount().Should().Be(compiled);
+
+        using var fresh = New(1);
+        Update(fresh, f.Config());
+        foreach (var ctx in Contexts)
+            Canonical(e.EvaluateAll(ctx)).Should().Be(Canonical(fresh.EvaluateAll(ctx)));
+    }
+
+    /// <summary>EvaluateAll (the batch path) after an update compiles only the changed flag and keeps the rest.</summary>
+    [Fact]
+    public void BatchKeepsCompiledFlags()
+    {
+        using var e = New(1);
+        var f = new IncFlags(60);
+        Update(e, f.Config());
+        var ctx = Contexts[1];
+        e.EvaluateAll(ctx);
+        int compiled = e.CompileCacheCount();
+        compiled.Should().Be(e.Cache.CacheFlags!.Count);
+        long before = Compiles(e);
+        e.EvaluateAll(ctx);
+        Compiles(e).Should().Be(before, "every flag is a hit");
+
+        f.Ver[1]++;
+        e.UpdateState(f.Config()).ChangedFlags.Should().Equal("flag-1");
+        e.EvaluateAll(ctx);
+        (Compiles(e) - before).Should().Be(1, "only the changed flag compiles again");
+        e.CompileCacheCount().Should().Be(compiled, "the old flag-1 is forgotten");
+        AssertCountsMatch(e);
+
+        using var fresh = New(1);
+        Update(fresh, f.Config());
+        Canonical(e.EvaluateAll(ctx)).Should().Be(Canonical(fresh.EvaluateAll(ctx)));
+    }
+
+    /// <summary>
+    /// An evaluation that compiles a flag from a snapshot an update replaced (and logged) just
+    /// before the compile leaves that hash noted on its instance, which drops it on its next use.
+    /// </summary>
+    [Fact]
+    public void RacingCompileIsDroppedOnNextUse()
+    {
+        using var e = New(1);
+        var f = new IncFlags(12);
+        Update(e, f.Config());
+        var old = e.Cache;
+        var oldHash = old.CacheFlags!["flag-1"].Hash;
+        f.Ver[1]++;
+        var next = f.Config();
+        bool raced = false;
+        e.BeforeEvaluate = _ =>
+        {
+            if (raced)
+                return;
+            raced = true;
+            // The evaluation has read the old snapshot and holds the instance: update now, on
+            // another thread (the update takes no instance from the pool).
+            Task.Run(() => Update(e, next)).Wait();
+        };
+        e.EvaluateFlag("flag-1", Contexts[1]); // compiles the old flag-1 after the update logged it
+        e.BeforeEvaluate = null;
+        e.Cache.Should().NotBeSameAs(old);
+        e.CompileCacheCount().Should().Be(1, "the old flag-1, compiled from the replaced snapshot");
+
+        var inst = e.Pool.TakeAllFree().Single();
+        try
+        {
+            inst.StaleCompiled.Should().Equal(oldHash);
+        }
+        finally
+        {
+            e.Pool.Return(inst);
+        }
+        e.EvaluateFlag("flag-2", Contexts[1]);
+        e.CompileCacheCount().Should().Be(1, "the old flag-1 is dropped, flag-2 compiled");
+        e.EvaluateFlag("flag-1", Contexts[1]);
+        e.CompileCacheCount().Should().Be(2);
+        AssertCountsMatch(e);
+    }
+
+    /// <summary>The log keeps at most MaxLength hashes; an instance behind what it keeps clears its whole cache.</summary>
+    [Fact]
+    public void ForgetLogOverflowClearsInstancesBehind()
+    {
+        var log = new ForgetLog();
+        log.Add(Enumerable.Range(1, ForgetLog.MaxLength + 10).Select(i => (ulong)i).ToArray());
+        log.Base.Should().BeGreaterThan(0);
+        log.Epoch.Should().Be((ulong)ForgetLog.MaxLength + 10);
+        log.Since(0).All.Should().BeTrue();
+        var (hashes, epoch, all) = log.Since(log.Base);
+        all.Should().BeFalse();
+        epoch.Should().Be(log.Epoch);
+        hashes.Should().HaveCount((int)(log.Epoch - log.Base));
+        hashes[^1].Should().Be((ulong)ForgetLog.MaxLength + 10);
+        log.Since(log.Epoch).Hashes.Should().BeEmpty();
+
+        ulong before = log.Epoch;
+        log.Reset();
+        log.Epoch.Should().Be(before + 1);
+        log.Since(before).All.Should().BeTrue();
+        log.Since(log.Epoch).All.Should().BeFalse();
+
+        // An instance behind the trimmed log.
+        using var e = New(1);
+        var f = new IncFlags(30);
+        Update(e, f.Config());
+        e.EvaluateOnEveryInstance(f.Keys(), Contexts[1]);
+        e.CompileCacheCount().Should().Be(e.Cache.CacheFlags!.Count);
+        e.Forgets.Add(Enumerable.Range(1, ForgetLog.MaxLength + 1).Select(i => (ulong)i).ToArray());
+        e.EvaluateFlag("flag-1", Contexts[1]);
+        e.CompileCacheCount().Should().Be(1, "the instance cleared its cache, then compiled flag-1");
+        AssertCountsMatch(e);
     }
 }

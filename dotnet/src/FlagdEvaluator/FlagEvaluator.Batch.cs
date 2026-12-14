@@ -185,8 +185,9 @@ public sealed partial class FlagEvaluator
                     foreach (int i in misses)
                     {
                         var entry = list.Entries![i];
-                        int code = inst.CompileMiss(entry, batch, _forgets, _compileCacheLimit);
-                        NoteCompiled(inst, snap, list.Keys[i], entry.Hash);
+                        int code = inst.CompileMiss(entry, batch, _forgets, _compileCacheLimit, out bool compiled);
+                        if (compiled)
+                            NoteCompiled(inst, snap, list.Keys[i], entry.Hash);
                         try
                         {
                             items[i] = Observed(inst.DecodeCompiled(code, entry.Table));
