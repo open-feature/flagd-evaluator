@@ -246,12 +246,12 @@ func stackUse(t *testing.T, p stackPath, cache, permissive bool, size int) (load
 		}
 	} else {
 		if !p.cold {
-			if _, err := prepareInstance(e.ctx, inst, []byte(`{"flags":{}}`)); err != nil {
+			if _, err := prepareInstance(e.ctx, inst, []byte(`{"flags":{}}`), nil); err != nil {
 				t.Fatal(err)
 			}
 		}
 		paint(t, inst, size)
-		res, err := prepareInstance(e.ctx, inst, []byte(p.config))
+		res, err := prepareInstance(e.ctx, inst, []byte(p.config), nil)
 		load = used(t, inst, size)
 		if err != nil {
 			return load, 0, "load failed: " + err.Error()

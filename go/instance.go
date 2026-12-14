@@ -99,7 +99,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
 		// The compile cache: UpdateState in compile-cache mode, and prepared
 		// flags (PrepareFlags) in both modes.
-		prepareFn:        mod.ExportedFunction("prepare_flags"),
+		prepareFn:        mod.ExportedFunction("prepare_flags_since"),
 		evalCachedBinFn:  mod.ExportedFunction("eval_cached_bin"),
 		evalCompileBinFn: mod.ExportedFunction("eval_compile_bin"),
 		clearCacheFn:     mod.ExportedFunction("clear_cache"),

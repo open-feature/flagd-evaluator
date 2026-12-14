@@ -151,7 +151,7 @@ func TestCommitPreparedBadPayload(t *testing.T) {
 		Hashes:     map[string]string{"broken": "1"},
 	}
 	res.Success = true
-	if _, err := e.commitPrepared(old, loader, res); err == nil || !strings.Contains(err.Error(), `"broken"`) {
+	if _, err := e.commitPrepared(old, loader, res, nil); err == nil || !strings.Contains(err.Error(), `"broken"`) {
 		t.Fatalf("want an error naming the flag, got %v", err)
 	}
 	if e.cache.Load() != old {

@@ -180,7 +180,7 @@ func (e *FlagEvaluator) LoaderStats(config string) (*allocStats, uint32, error) 
 		return nil, 0, err
 	}
 	if e.compileCache {
-		if _, err := prepareInstance(e.ctx, inst, []byte(config)); err != nil {
+		if _, err := prepareInstance(e.ctx, inst, []byte(config), nil); err != nil {
 			return nil, 0, err
 		}
 	} else {

@@ -45,7 +45,9 @@ type wasmInstance struct {
 	clearCacheFn   api.Function
 	forgetCachedFn api.Function
 	cacheLenFn     api.Function
-	cacheGen       uint64 // UpdateState generation the cache holds (compile-cache mode)
+	// Hashes compiled from a snapshot that an update replaced meanwhile,
+	// forgotten on the next tidyCache (see noteCompiled).
+	staleCompiled []uint64
 	cacheLen       int    // flags in the cache (an upper bound after a forget)
 	preparedLen    int    // of those, compiled for prepared flags (see compiledFlagAllowance)
 	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
@@ -70,6 +72,8 @@ type cacheSnapshot struct {
 	binTable       []*binaryFlag          // per flag index
 	cacheFlags     map[string]cacheEntry  // compile-cache mode only
 	hashes         map[string]string      // definition hash per flag: changedFlags of the next update
+	reuse          map[string]reuseToken  // compile-cache mode: what the next update sends to reuse a flag
+	untokened      []string               // compile-cache mode: flags without a reuse token (prepared on every update)
 	notFoundMeta   map[string]interface{} // flag-set metadata without $ keys: FlagSetMetadata and FLAG_NOT_FOUND
 	notFound       *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
 	loaded         bool                   // built from a successful configuration: unknown flags are answered on the host

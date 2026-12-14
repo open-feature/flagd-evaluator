@@ -35,6 +35,7 @@ type PreparedFlag struct {
 	pre   *sharedResult // static, disabled or context-independent: the result itself
 	entry cacheEntry    // targeting flag: payload, its hash and variant table
 	plan  *contextPlan  // the context keys the rule reads; nil = the whole context
+	reuse *reuseToken   // lets PrepareFlagsFrom reuse the value; nil = never reused
 }
 
 // Key returns the flag key the value was prepared under: the key of the
@@ -92,7 +93,30 @@ func (p PreparedFlag) Same(q PreparedFlag) bool {
 // A configuration up to 64 KiB is prepared on a pool instance: when every
 // instance is busy, PrepareFlags waits for one while it holds the update
 // lock, so an UpdateState meanwhile queues behind those evaluations too.
+//
+// A host that prepares a flag set again after a sync uses PrepareFlagsFrom,
+// which prepares only the flags that changed.
 func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag, error) {
+	return e.PrepareFlagsFrom(nil, configJSON)
+}
+
+// PrepareFlagsFrom is PrepareFlags for a host that holds the values of an
+// earlier PrepareFlags or PrepareFlagsFrom call for the same flag set:
+// previous (by any key; only the values are read). A flag whose definition
+// and configuration (its $evaluators, flag-set metadata and other top-level
+// members) are unchanged since a value in previous is not prepared again:
+// the result holds that very value, so it is Same as its replacement and
+// the host forgets nothing for it. Changed and new flags are prepared;
+// flags no longer in the configuration are not in the result. The result
+// equals what PrepareFlags gives for the configuration, and the cost of the
+// call grows with the flags that changed rather than with all flags (the
+// configuration is still read in full).
+//
+// The values of a configuration whose $evaluators, flag-set metadata or
+// other top-level members changed are all prepared again, as are values of
+// another evaluator's validation mode. After the call, forget the previous
+// values that are not Same as the result's (see Same).
+func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, configJSON string) (map[string]PreparedFlag, error) {
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
 
@@ -102,7 +126,18 @@ func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag
 	if len(configJSON) > maxConfigSize {
 		return nil, fmt.Errorf("flag configuration not prepared: configuration of %d bytes exceeds the maximum of %d bytes", len(configJSON), maxConfigSize)
 	}
-	res, err := e.prepare([]byte(configJSON))
+	held := make([]PreparedFlag, 0, len(previous))
+	tokens := make(map[string]reuseToken, len(previous))
+	for _, p := range previous {
+		if p.reuse != nil {
+			if _, dup := tokens[p.key]; !dup {
+				tokens[p.key] = *p.reuse
+				held = append(held, p)
+			}
+		}
+	}
+	keys, known := knownTokens(tokens)
+	res, err := e.prepare([]byte(configJSON), known)
 	if err != nil {
 		return nil, fmt.Errorf("flag configuration not prepared: %w", err)
 	}
@@ -111,15 +146,34 @@ func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag
 	}
 
 	flags := make(map[string]PreparedFlag, len(res.PreEvaluated)+len(res.CacheFlags))
+	if res.Incremental {
+		stale := make(map[string]struct{}, len(res.Stale))
+		for _, i := range res.Stale {
+			if int(i) < len(keys) {
+				stale[keys[i]] = struct{}{}
+			}
+		}
+		for _, p := range held {
+			if _, ok := stale[p.key]; !ok {
+				flags[p.key] = p
+			}
+		}
+	}
+	token := func(key string) *reuseToken {
+		if t, ok := res.Reuse[key]; ok {
+			return &t
+		}
+		return nil
+	}
 	for key, pr := range res.PreEvaluated {
-		flags[key] = PreparedFlag{key: key, pre: newSharedResult(&pr.EvaluationResult)}
+		flags[key] = PreparedFlag{key: key, pre: newSharedResult(&pr.EvaluationResult), reuse: token(key)}
 	}
 	for key, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
 		if entry.bin, err = binaryFlagFromPayload(entry.payload); err != nil {
 			return nil, fmt.Errorf("flag configuration not prepared: invalid payload for flag %q: %w", key, err)
 		}
-		p := PreparedFlag{key: key, entry: entry}
+		p := PreparedFlag{key: key, entry: entry, reuse: token(key)}
 		if keys, ok := res.RequiredContextKeys[key]; ok {
 			p.plan = contextPlanFor(keys)
 		}
@@ -140,13 +194,13 @@ const maxPooledPrepare = 64 << 10
 // image, as UpdateState does (the schema is compiled there already), which is
 // retired afterwards: it holds the schema and prepare_flags' peak, none of
 // which evaluating uses (#309).
-func (e *FlagEvaluator) prepare(configBytes []byte) (*prepareResult, error) {
+func (e *FlagEvaluator) prepare(configBytes, known []byte) (*prepareResult, error) {
 	if len(configBytes) > maxPooledPrepare {
 		validator, err := e.validatorImage()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create WASM instance: %w", err)
 		}
-		loader, res, err := e.prepareOnLoader(validator, configBytes)
+		loader, res, err := e.prepareOnLoader(validator, configBytes, known)
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +214,7 @@ func (e *FlagEvaluator) prepare(configBytes []byte) (*prepareResult, error) {
 	defer e.pool.put(inst) // retired if it trapped or grew too much
 	var res *prepareResult
 	err = loaderStep(inst, func() (err error) {
-		res, err = prepareInstance(e.ctx, inst, configBytes)
+		res, err = prepareInstance(e.ctx, inst, configBytes, known)
 		return err
 	})
 	return res, err
@@ -229,7 +283,7 @@ func (e *FlagEvaluator) evaluatePreparedOn(ctx context.Context, inst *wasmInstan
 		}()
 		// Hashes are content addresses (the payload includes the key): a
 		// cached entry is never stale, whatever UpdateState did since.
-		if err := e.tidyCache(ctx, inst, false); err != nil {
+		if err := e.tidyCache(ctx, inst); err != nil {
 			return err
 		}
 		contextPtr, contextLen, err := inst.writeContext(ctx, contextBytes)
