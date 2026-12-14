@@ -598,9 +598,10 @@ class _BackgroundValidator:
     def _validate(self, seq: int, config_bytes: bytes, snapshot: bytes) -> None:
         inst = _Instance(self._engine, self._module)
         inst.restore(snapshot)
-        del snapshot
         result = inst.validate(config_bytes)
-        del inst, config_bytes
+        # The throwaway instance goes before the handler runs. The bytes and
+        # the snapshot stay referenced by _run's job until its finally.
+        del inst
         if result.get("valid"):
             return
         with self._cond:
@@ -662,7 +663,8 @@ class WasmFlagEvaluator:
 
     ``close()`` waits for a running update and evaluation, then drops the
     instance, the snapshot and the host-side caches; later evaluations and
-    updates raise ``RuntimeError``. Closing twice is a no-op.
+    updates raise ``RuntimeError``. Closing again releases nothing more; like
+    the first call, it waits until the background validation worker has exited.
     """
 
     def __init__(
@@ -1089,8 +1091,8 @@ class WasmFlagEvaluator:
         """Release the instance, the snapshot and the host-side caches.
 
         Waits for a running update and evaluation. Afterwards, evaluations and
-        ``update_state`` raise ``RuntimeError``. Closing again is a no-op. A
-        pending background validation is dropped and one in flight is waited
+        ``update_state`` raise ``RuntimeError``. Closing again releases
+        nothing more but also waits for the worker. A pending background validation is dropped and one in flight is waited
         for (by every close() call); no warnings are reported after close.
         """
         # Idempotent: a second close() also waits for the thread below.

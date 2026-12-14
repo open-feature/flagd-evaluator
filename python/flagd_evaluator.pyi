@@ -225,7 +225,8 @@ class FlagEvaluator:
         """
         Release the configuration and the caches. Afterwards every evaluation,
         update_state() and get_flag_set_metadata() raise RuntimeError.
-        Closing again is a no-op. A pending background validation is dropped,
+        Closing again releases nothing more but also waits for the background
+        worker. A pending background validation is dropped,
         one in flight is waited for (by every close() call); no warnings are
         reported after close.
         """

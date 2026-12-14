@@ -440,7 +440,6 @@ impl Validator {
             if state.stop {
                 return;
             }
-            self.last_hash = Some(hash);
             state.latest += 1;
             state.pending = Some((state.latest, config.to_owned()));
             if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -454,6 +453,14 @@ impl Validator {
                     .ok();
                 state.running = self.worker.is_some();
                 state.worker_id = self.worker.as_ref().map(|w| w.thread().id());
+            }
+            // Remembered only once a worker will validate it: after a failed
+            // spawn, the same configuration sent again tries again.
+            if self.worker.is_some() {
+                self.last_hash = Some(hash);
+            } else {
+                state.pending = None;
+                self.last_hash = None;
             }
         }
         self.shared.changed.notify_all();
@@ -1215,7 +1222,8 @@ impl FlagEvaluator {
 
     /// Release the configuration, the host-side caches and the flag-set
     /// metadata. Afterwards every evaluation, update_state() and
-    /// get_flag_set_metadata() raise RuntimeError. Closing again is a no-op.
+    /// get_flag_set_metadata() raise RuntimeError. Closing again does nothing more
+    /// than wait, like the first close(), until the background worker has exited.
     /// A pending background validation is dropped and one in flight is
     /// waited for (by every close() call); no warnings are reported after
     /// close.
