@@ -1673,26 +1673,9 @@ impl FlagEvaluator {
         };
         match (obj, required_keys) {
             (Some(obj), Some(keys)) => {
-                // `keys` are sorted, like the map: either walk keeps the map's
-                // order. Walk the smaller side (#343): a rule may read
-                // thousands of keys of a context that has two.
-                let mut kept = BumpVec::with_capacity_in(keys.len().min(obj.len()), arena);
-                if obj.len() < keys.len() {
-                    kept.extend(
-                        obj.iter()
-                            .filter(|(key, _)| {
-                                keys.binary_search_by(|k| k.as_str().cmp(key.as_str()))
-                                    .is_ok()
-                            })
-                            .map(|(key, value)| (key.as_str(), value)),
-                    );
-                } else {
-                    kept.extend(
-                        keys.iter()
-                            .filter_map(|key| obj.get_key_value(key.as_str()))
-                            .map(|(key, value)| (key.as_str(), value)),
-                    );
-                }
+                // Walk the smaller side (#343): a binary search of `keys`
+                // costs about what a map lookup does.
+                let kept = Self::kept_entries(obj, keys, obj.len() < keys.len(), arena);
                 let kept = || kept.iter().copied();
                 // Measured before it is viewed: nesting over the limit is
                 // rejected before anything walks it.
@@ -1720,6 +1703,39 @@ impl FlagEvaluator {
             entries.push(flagd);
         }
         Ok(arena.alloc(DataValue::Object(entries.into_bump_slice())))
+    }
+
+    /// The entries of `obj` whose key is in `keys` (sorted), in the map's
+    /// (sorted) order. `walk_context` walks the map, binary-searching
+    /// `keys`, instead of looking each key up in the map (#343): a rule may
+    /// read thousands of keys of a context that has two. Both walks give
+    /// the same entries in the same order, as both sides are sorted (the
+    /// map is a `BTreeMap`: serde_json's `preserve_order` is off, which
+    /// `serde_json_map_iterates_sorted` guards).
+    fn kept_entries<'a>(
+        obj: &'a serde_json::Map<String, Value>,
+        keys: &[String],
+        walk_context: bool,
+        arena: &'a Bump,
+    ) -> BumpVec<'a, (&'a str, &'a Value)> {
+        let mut kept = BumpVec::with_capacity_in(keys.len().min(obj.len()), arena);
+        if walk_context {
+            kept.extend(
+                obj.iter()
+                    .filter(|(key, _)| {
+                        keys.binary_search_by(|k| k.as_str().cmp(key.as_str()))
+                            .is_ok()
+                    })
+                    .map(|(key, value)| (key.as_str(), value)),
+            );
+        } else {
+            kept.extend(
+                keys.iter()
+                    .filter_map(|key| obj.get_key_value(key.as_str()))
+                    .map(|(key, value)| (key.as_str(), value)),
+            );
+        }
+        kept
     }
 
     /// The `$flagd` entry the core adds to a context: `flagKey` and `timestamp`.
@@ -2933,22 +2949,42 @@ mod tests {
         assert_eq!(built[2].1, json!("gold"));
     }
 
-    /// Both walks (#343) keep the same entries, in the same order: the
-    /// context walk when it is smaller than the keys, the key walk otherwise.
+    /// Both walks (#343) keep the same entries, in the same order, for the
+    /// same input; `view_eval_context` walks the smaller side.
     #[test]
-    fn eval_context_walks_the_smaller_side() {
-        let wide: Vec<String> = (0..64).map(|i| format!("k{i:02}")).collect();
-        let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
-        let small = json!({"k07": 1, "zz": 2, "$flagd": 3, "k63": "x", "targetingKey": "u"});
-        // Fewer context entries than keys: the context is walked.
-        let built = view(&small, Some(&wide)).unwrap();
+    fn eval_context_walks_give_the_same_entries() {
+        let keys: Vec<String> = (0..64).map(|i| format!("k{i:02}")).collect();
+        let contexts = [
+            json!({"k07": 1, "zz": 2, "$flagd": 3, "k63": "x", "targetingKey": "u"}),
+            json!({}),
+            json!({"a": 1, "b": 2}),
+            Value::Object((0..100).map(|i| (format!("k{i:02}"), json!(i))).collect()),
+        ];
+        let arena = Bump::new();
+        for context in &contexts {
+            let obj = context.as_object().unwrap();
+            for keys in [&keys[..], &keys[..3], &[][..]] {
+                let by_keys = FlagEvaluator::kept_entries(obj, keys, false, &arena);
+                let by_context = FlagEvaluator::kept_entries(obj, keys, true, &arena);
+                assert_eq!(&by_keys[..], &by_context[..], "{context} {keys:?}");
+            }
+        }
+        let small = &contexts[0];
+        let wide: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let built = view(small, Some(&wide)).unwrap();
         assert_eq!(keys_of(&built), vec!["$flagd", "k07", "k63"]);
-        assert_eq!(built[1].1, json!(1));
-        // More context entries than keys: the keys are walked.
-        let large: serde_json::Map<String, Value> =
-            (0..100).map(|i| (format!("k{i:02}"), json!(i))).collect();
-        let built = view(&Value::Object(large), Some(&["k05", "k99", "nope"])).unwrap();
-        assert_eq!(keys_of(&built), vec!["$flagd", "k05", "k99"]);
+    }
+
+    /// The context walk relies on the map iterating in key order: serde_json
+    /// with `preserve_order` (an `IndexMap`, insertion order) would break it.
+    #[test]
+    fn serde_json_map_iterates_sorted() {
+        let mut map = serde_json::Map::new();
+        for key in ["b", "a", "$flagd", "c", " "] {
+            map.insert(key.to_string(), Value::Null);
+        }
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec![" ", "$flagd", "a", "b", "c"]);
     }
 
     #[test]

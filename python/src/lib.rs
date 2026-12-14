@@ -690,6 +690,17 @@ fn batched_pairs(
         .collect()
 }
 
+/// The fewest required keys for which the context dict is ever walked
+/// instead of the keys (#343): under it, the key walk costs well under a
+/// microsecond.
+const MIN_WALK_PLAN: usize = 32;
+
+/// Walk the context dict when it has at most 1/CONTEXT_WALK_FACTOR of the
+/// required keys (#343): each context key costs a snapshot entry, a str
+/// extraction and a set lookup where each required key costs a Python
+/// string and a dict lookup.
+const CONTEXT_WALK_FACTOR: usize = 2;
+
 impl FlagEvaluator {
     /// Converts only the required keys of the Python dict, so the cost is
     /// independent of the total context size. The core measures the context
@@ -708,13 +719,19 @@ impl FlagEvaluator {
             context_to_json(val, 2).map_err(|e| Box::new(invalid_context_result(e)))
         };
         let mut filtered = Map::new();
-        if context.len() < required_keys.len() {
-            // Walk the smaller side (#343): a rule may read thousands of keys
-            // of a context that has two. The map is sorted, so the result is
-            // the same. Dict iteration and lookup both bypass a subclass's
-            // overrides, so they agree on the keys; a key that is not a str
-            // is not one the rule reads.
-            for (key, val) in context.iter() {
+        let walk_context = required_keys.len() >= MIN_WALK_PLAN
+            && context.len() * CONTEXT_WALK_FACTOR <= required_keys.len();
+        if walk_context {
+            // Walk the context instead of the keys (#343): a rule may read
+            // thousands of keys of a context that has two. The map is sorted,
+            // so the result is the same. `items()` is a snapshot (a new
+            // list), so converting a value cannot change what is walked; it
+            // and the lookup below both bypass a subclass's overrides, so
+            // they agree on the keys. A key that is not a str is not one the
+            // rule reads.
+            for item in context.items().iter() {
+                let (key, val): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                    item.extract().map_err(conversion_error)?;
                 let Ok(key) = key.extract::<&str>() else {
                     continue;
                 };
