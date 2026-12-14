@@ -37,11 +37,12 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int, int, int, long, long> _evaluateByIndexBatchBin;
 
     // Compile-cache exports; null unless compile-cache mode is enabled
-    private readonly Func<int, int, long>? _prepareFlags;
+    private readonly Func<int, int, int, int, long>? _prepareFlagsSince;
     private readonly Func<long, int, int, long, int>? _evalCachedBin;
     private readonly Func<long, int, int, int, int, long, int>? _evalCompileBin;
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
+    private readonly Func<int, int, int>? _forgetCached;
     private readonly Func<int, int, int, int, long, long>? _evalCachedBatchBin;
 
     // Batch ids buffer in WASM memory: allocated on first use, grown geometrically (a host whose
@@ -53,9 +54,11 @@ internal sealed class WasmInstance : IDisposable
     internal int ContextBufferPtr { get; private set; }
     internal int ContextBufferSize { get; private set; }
 
-    // Compile-cache mode: the snapshot generation this instance's cache belongs to, and how many
-    // flags it has compiled since its last clear. Only touched while the instance is checked out.
-    private ulong _cacheGeneration;
+    // Compile-cache mode: the forget-log epoch this instance has applied, the hashes it compiled
+    // from a snapshot an update had replaced (see NoteStale), and how many flags its cache holds.
+    // Only touched while the instance is checked out.
+    private ulong _forgotEpoch;
+    private readonly List<ulong> _staleCompiled = new();
     private int _cacheCount;
 
     /// <summary>
@@ -191,8 +194,8 @@ internal sealed class WasmInstance : IDisposable
         if (compileCache)
         {
             const string missing = "WASM module missing compile-cache export ";
-            _prepareFlags = instance.GetFunction<int, int, long>("prepare_flags")
-                ?? throw new EvaluatorException(missing + "'prepare_flags'");
+            _prepareFlagsSince = instance.GetFunction<int, int, int, int, long>("prepare_flags_since")
+                ?? throw new EvaluatorException(missing + "'prepare_flags_since'");
             _evalCachedBin = instance.GetFunction<long, int, int, long, int>("eval_cached_bin")
                 ?? throw new EvaluatorException(missing + "'eval_cached_bin'");
             _evalCompileBin = instance.GetFunction<long, int, int, int, int, long, int>("eval_compile_bin")
@@ -201,6 +204,8 @@ internal sealed class WasmInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
+            _forgetCached = instance.GetFunction<int, int, int>("forget_cached")
+                ?? throw new EvaluatorException(missing + "'forget_cached'");
             _evalCachedBatchBin = instance.GetFunction<int, int, int, int, long, long>("eval_cached_batch_bin")
                 ?? throw new EvaluatorException(missing + "'eval_cached_batch_bin'");
         }
@@ -259,14 +264,32 @@ internal sealed class WasmInstance : IDisposable
     internal LoadedConfig CallLoadFlags(string configJson) => LoadedConfig.Parse(CallConfigExport(_loadFlags, configJson));
 
     /// <summary>
-    /// Calls prepare_flags (compile-cache mode): validates, parses and compiles the configuration
-    /// once and returns the per-flag payloads. Leaves this instance's own flag state untouched.
+    /// Calls prepare_flags_since (compile-cache mode): validates, parses and compiles the
+    /// configuration's flags that <paramref name="known"/> (the 24-byte reuse-token records of the
+    /// flags the host holds; empty: none) does not cover, and returns their payloads. Leaves this
+    /// instance's own flag state untouched.
     /// </summary>
-    internal string CallPrepareFlags(string configJson)
+    internal string CallPrepareFlagsSince(string configJson, byte[] known)
     {
-        if (_prepareFlags == null)
-            throw new EvaluatorException("prepare_flags export not available");
-        return CallConfigExport(_prepareFlags, configJson);
+        if (_prepareFlagsSince == null)
+            throw new EvaluatorException("prepare_flags_since export not available");
+        int knownPtr = 0;
+        if (known.Length > 0)
+        {
+            knownPtr = _alloc(known.Length);
+            if (knownPtr == 0)
+                throw new EvaluatorException($"alloc of {known.Length} bytes failed");
+            WriteBytes(knownPtr, known);
+        }
+        try
+        {
+            return CallConfigExport((ptr, len) => _prepareFlagsSince(ptr, len, knownPtr, known.Length), configJson);
+        }
+        finally
+        {
+            if (known.Length > 0)
+                _dealloc(knownPtr, known.Length);
+        }
     }
 
     /// <summary>
@@ -295,16 +318,17 @@ internal sealed class WasmInstance : IDisposable
 
     /// <summary>
     /// Evaluates a flag through this instance's compile cache (eval_cached_bin); on a miss compiles
-    /// the payload, caches it and evaluates (eval_compile_bin). The result is rebuilt from the
-    /// flag's table entry. The cache is cleared first when it belongs to an older snapshot
-    /// generation, or when <paramref name="limit"/> (&gt; 0) is reached.
+    /// the payload, caches it and evaluates (eval_compile_bin): <paramref name="compiled"/>. The
+    /// result is rebuilt from the flag's table entry. The cache is tidied first (see
+    /// <see cref="TidyCache"/>).
     /// </summary>
-    internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ulong generation, int limit)
+    internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ForgetLog log, int limit, out bool compiled)
     {
         if (_evalCachedBin == null || _evalCompileBin == null || _clearCache == null)
             throw new EvaluatorException("compile-cache exports not available");
 
-        ClearCacheIfStale(generation, limit);
+        compiled = false;
+        TidyCache(log, limit);
 
         var (contextPtr, contextLen) = WriteContext(context);
         long now = NowSeconds();
@@ -313,6 +337,7 @@ internal sealed class WasmInstance : IDisposable
             return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
         code = CompileEntry(entry, contextPtr, contextLen, now);
+        compiled = true;
         return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
     }
 
@@ -338,13 +363,10 @@ internal sealed class WasmInstance : IDisposable
     /// compiles the flag against the batch's context (still in the context buffer) and returns its
     /// code, to be decoded with <see cref="DecodeCompiled"/>.
     /// </summary>
-    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, int limit)
+    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, ForgetLog log, int limit)
     {
         if (limit > 0 && _cacheCount >= limit)
-        {
-            _clearCache!();
-            _cacheCount = 0;
-        }
+            ClearCache(log);
         return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now);
     }
 
@@ -373,13 +395,13 @@ internal sealed class WasmInstance : IDisposable
     /// into managed arrays before anything else runs in the module (a compile may grow its
     /// memory). In compile-cache mode the cache is cleared first when it is stale or full.
     /// </summary>
-    internal BatchOutput CallBatch(bool cached, ReadOnlySpan<byte> ids, int count, ReadOnlySpan<byte> context, ulong generation, int limit)
+    internal BatchOutput CallBatch(bool cached, ReadOnlySpan<byte> ids, int count, ReadOnlySpan<byte> context, ForgetLog log, int limit)
     {
         var export = cached ? _evalCachedBatchBin : _evaluateByIndexBatchBin;
         if (export == null)
             throw new EvaluatorException("batch exports not available");
         if (cached)
-            ClearCacheIfStale(generation, limit);
+            TidyCache(log, limit);
 
         var (contextPtr, contextLen) = WriteContext(context);
         int idsPtr = WriteBatchIds(ids);
@@ -436,18 +458,89 @@ internal sealed class WasmInstance : IDisposable
         return _batchPtr;
     }
 
-    // Content-addressed entries stay correct across generations; clearing only drops flags the
-    // current configuration may no longer use. Only move forward, so a caller still holding an
-    // older snapshot does not wipe a cache that is already current.
-    private void ClearCacheIfStale(ulong generation, int limit)
+    /// <summary>
+    /// Gets the compile cache ready for one more flag (as Go's <c>tidyCache</c>): clears it when it is
+    /// at <paramref name="limit"/> (&gt; 0), and otherwise drops the hashes the updates logged since
+    /// this instance last looked, and the ones it compiled from a replaced snapshot (see
+    /// <see cref="NoteStale"/>). Entries are content-addressed, so every other compiled flag stays
+    /// valid across updates.
+    /// </summary>
+    internal void TidyCache(ForgetLog log, int limit)
     {
-        if (generation > _cacheGeneration || (limit > 0 && _cacheCount >= limit))
+        if (limit > 0 && _cacheCount >= limit)
         {
-            _clearCache!();
-            _cacheGeneration = Math.Max(_cacheGeneration, generation);
-            _cacheCount = 0;
+            ClearCache(log);
+            return;
         }
+        ulong latest = log.Epoch;
+        if (_cacheCount == 0)
+        {
+            // Nothing compiled: nothing to forget.
+            _forgotEpoch = latest;
+            _staleCompiled.Clear();
+            return;
+        }
+        ulong epoch = _forgotEpoch;
+        ulong[] logged = Array.Empty<ulong>();
+        if (epoch != latest)
+        {
+            bool all;
+            (logged, epoch, all) = log.Since(_forgotEpoch);
+            if (all)
+            {
+                // The log no longer reaches back to this instance.
+                ClearCache(log);
+                return;
+            }
+        }
+        int n = logged.Length + _staleCompiled.Count;
+        if (n > _cacheCount)
+        {
+            // More hashes than the cache has flags: dropping everything is cheaper.
+            ClearCache(log);
+            return;
+        }
+        if (n > 0)
+        {
+            // Through the context buffer, in chunks: no allocation in the module, so catching up
+            // never grows its memory.
+            int chunk = ContextBufferSize / 8;
+            var hashes = new ulong[n];
+            logged.CopyTo(hashes, 0);
+            _staleCompiled.CopyTo(hashes, logged.Length);
+            for (int i = 0; i < n; i += chunk)
+            {
+                int m = Math.Min(chunk, n - i);
+                var buf = _memory.GetSpan(ContextBufferPtr, 8 * m);
+                for (int j = 0; j < m; j++)
+                    BinaryPrimitives.WriteUInt64LittleEndian(buf[(8 * j)..], hashes[i + j]);
+                int dropped = _forgetCached!(ContextBufferPtr, 8 * m);
+                _cacheCount = Math.Max(0, _cacheCount - dropped);
+            }
+        }
+        _staleCompiled.Clear();
+        _forgotEpoch = epoch;
     }
+
+    /// <summary>Drops the whole compile cache; it then holds nothing the log names.</summary>
+    private void ClearCache(ForgetLog log)
+    {
+        ulong epoch = log.Epoch; // before the clear: the cleared cache holds nothing older
+        _clearCache!();
+        _cacheCount = 0;
+        _forgotEpoch = epoch;
+        _staleCompiled.Clear();
+    }
+
+    /// <summary>
+    /// Records a hash this instance compiled from a snapshot an update has replaced meanwhile, and
+    /// that the update may have logged (and this instance applied) before the compile: it is
+    /// dropped on the next <see cref="TidyCache"/>.
+    /// </summary>
+    internal void NoteStale(ulong hash) => _staleCompiled.Add(hash);
+
+    /// <summary>The hashes noted with <see cref="NoteStale"/> and not dropped yet (tests).</summary>
+    internal IReadOnlyList<ulong> StaleCompiled => _staleCompiled;
 
     /// <summary>Number of flags compiled in this instance's cache (0 outside compile-cache mode).</summary>
     internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;

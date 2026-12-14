@@ -208,7 +208,7 @@ public class CompileCacheTests : IDisposable
     }
 
     [Fact]
-    public void UpdateClearsInstanceCachesLazily()
+    public void UpdateForgetsChangedFlagsLazily()
     {
         _stateful.UpdateState(Config);
         _cached.UpdateState(Config);
@@ -220,9 +220,11 @@ public class CompileCacheTests : IDisposable
         // Instances are not touched by the update itself ...
         _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
 
-        // ... each clears its cache on its next use, then compiles the new definition.
+        // ... each drops the changed flag ("targeted") on its next use and keeps the others.
+        _cached.EvaluateOnEveryInstance(["ab"], Contexts[1]);
+        _cached.CompileCacheCount().Should().Be(2 * (TargetingKeys.Length - 1));
         _cached.EvaluateOnEveryInstance(["targeted"], Contexts[1]);
-        _cached.CompileCacheCount().Should().Be(2);
+        _cached.CompileCacheCount().Should().Be(2 * TargetingKeys.Length);
         _cached.EvaluateFlag("targeted", Contexts[1]).Variant.Should().Be("granted");
         AssertAllEqual();
     }

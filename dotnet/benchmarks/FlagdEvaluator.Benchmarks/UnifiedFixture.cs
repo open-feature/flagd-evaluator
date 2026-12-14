@@ -324,7 +324,7 @@ public static class UnifiedFixture
     /// <summary>
     /// Compile-cache miss latency: with 10,000 generated flags loaded (pool size 1), evaluates each
     /// of the 5,000 targeting flags once (every call a miss: compile + evaluate), then again (every
-    /// call a hit), SMALL context. Repeats a few rounds (re-loading to clear the cache) and reports
+    /// call a hit), SMALL context. Repeats a few rounds (each on a fresh evaluator) and reports
     /// the per-call means of the best round as JSON. Fresh process.
     /// </summary>
     public static int RunMiss(int n = 10_000, int rounds = 5)
@@ -332,13 +332,12 @@ public static class UnifiedFixture
         var config = GenerateFlags(n);
         var ctx = EvaluatorContext(Ctx.Small);
         var keys = Enumerable.Range(0, n).Where(i => i % 2 == 1).Select(i => $"flag-{i}").ToArray();
-        using var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, UseCompileCache = true });
-
         double bestMiss = double.MaxValue, bestHit = double.MaxValue;
         for (int r = 0; r < rounds; r++)
         {
-            // A fresh config text bumps the generation (and the content stays the same, so no
-            // flag is reported changed); the instance clears its cache on next use.
+            // A fresh evaluator each round, so every first call misses (an update keeps the
+            // instances' compiled flags that did not change).
+            using var ev = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolMin = 1, PoolMax = 1, UseCompileCache = true });
             var u = ev.UpdateState(config);
             if (!u.Success) throw new InvalidOperationException(u.Error);
 

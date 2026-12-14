@@ -152,7 +152,7 @@ public sealed partial class FlagEvaluator
         int n = list.Keys.Length;
         if (fullOk)
         {
-            var batch = inst.CallBatch(cached, list.Ids, n, full, snap.Generation, _compileCacheLimit);
+            var batch = inst.CallBatch(cached, list.Ids, n, full, _forgets, _compileCacheLimit);
             if (batch.Status == WasmInstance.BatchOk)
             {
                 // Decode everything before the first compile: it may grow the module's memory.
@@ -185,7 +185,8 @@ public sealed partial class FlagEvaluator
                     foreach (int i in misses)
                     {
                         var entry = list.Entries![i];
-                        int code = inst.CompileMiss(entry, batch, _compileCacheLimit);
+                        int code = inst.CompileMiss(entry, batch, _forgets, _compileCacheLimit);
+                        NoteCompiled(inst, snap, list.Keys[i], entry.Hash);
                         try
                         {
                             items[i] = Observed(inst.DecodeCompiled(code, entry.Table));
@@ -208,7 +209,11 @@ public sealed partial class FlagEvaluator
                 var bytes = SerializeContext(list.Filters[i], context);
                 if (cached)
                 {
-                    items[i] = Observed(inst.CallEvaluateCachedBinary(list.Entries![i], bytes, snap.Generation, _compileCacheLimit));
+                    var entry = list.Entries![i];
+                    var result = inst.CallEvaluateCachedBinary(entry, bytes, _forgets, _compileCacheLimit, out bool compiled);
+                    if (compiled)
+                        NoteCompiled(inst, snap, list.Keys[i], entry.Hash);
+                    items[i] = Observed(result);
                 }
                 else
                 {
