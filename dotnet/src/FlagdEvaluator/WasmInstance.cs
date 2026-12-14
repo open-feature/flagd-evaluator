@@ -69,14 +69,18 @@ internal sealed class WasmInstance : IDisposable
     /// the validation mode. Its memory, captured with <see cref="CaptureSnapshot"/>, is the base
     /// every other instance is spawned from.
     /// </summary>
-    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache, bool cacheBytes = false)
+    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache, bool cacheBytes = false) =>
+        Create(runtime, permissiveValidation ? ValidationMode.Permissive : ValidationMode.Strict, compileCache, cacheBytes);
+
+    /// <inheritdoc cref="Create(WasmRuntime, bool, bool, bool)"/>
+    internal static WasmInstance Create(WasmRuntime runtime, ValidationMode mode, bool compileCache, bool cacheBytes = false)
     {
         var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
         inst.ContextBufferSize = InitialContextBufferSize;
         try
         {
-            inst.SetValidationMode(permissiveValidation ? 1 : 0);
+            inst.SetValidationMode((int)mode);
         }
         catch
         {
@@ -275,6 +279,19 @@ internal sealed class WasmInstance : IDisposable
     /// the per-flag entries the host builds its caches from (or the rejection).
     /// </summary>
     internal LoadedConfig CallLoadFlags(string configJson) => LoadedConfig.Parse(CallConfigExport(_loadFlags, configJson));
+
+    /// <summary>
+    /// Calls validate_flags: checks the configuration against the flag schema without touching
+    /// this instance's state, and returns the module's <c>{"valid":…,"errors":[…]}</c> JSON.
+    /// </summary>
+    internal string CallValidateFlags(string configJson)
+    {
+        var validateFlags = _validateFlags ??= _instance.GetFunction<int, int, long>("validate_flags")
+            ?? throw new EvaluatorException("WASM module missing 'validate_flags' export");
+        return CallConfigExport(validateFlags, configJson);
+    }
+
+    private Func<int, int, long>? _validateFlags;
 
     /// <summary>
     /// Calls prepare_flags_since (compile-cache mode): validates, parses and compiles the

@@ -67,10 +67,41 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 | `PoolMin` | `2` | WASM instances the pool starts with (spawned eagerly) and never shrinks below |
 | `PoolMax` | `Environment.ProcessorCount` | Most WASM instances the pool grows to under sustained contention (at least `PoolMin`); honours container CPU limits and `DOTNET_PROCESSOR_COUNT` |
 | `IdleTimeout` | `60 s` | Instances above `PoolMin` unused for this long are retired |
-| `PermissiveValidation` | `false` | Accept invalid configs with warnings instead of rejecting them |
+| `ValidationMode` | `Strict` | How `UpdateState` checks configurations against the flag schema (see [Validation modes](#validation-modes)) |
+| `PermissiveValidation` | `false` | Alias: `true` selects `ValidationMode.Permissive` (an explicitly set `ValidationMode` wins) |
+| `ValidationWarningHandler` | `Trace.TraceWarning` | `Action<ValidationWarnings>` called with the schema errors background validation found (`Permissive` only) |
 | `UseCompileCache` | `true` | Compile-cache mode: the host holds the flag state, instances compile flags on first use; `false` selects stateful mode (see below) |
 | `CompileCacheLimit` | `0` | With `UseCompileCache`: most flags one instance keeps compiled; its whole cache is dropped when exceeded (0 = unbounded) |
 | `CompileCacheBytes` | `0` | With `UseCompileCache`: byte budget for one instance's compile cache, by the module's estimate of the compiled size (flags with the same rule share it); its whole cache is dropped when reached (0 = unbounded; needs a module with `cache_bytes`, #344) |
+
+#### Validation modes
+
+| Mode | Behaviour |
+|------|-----------|
+| `Strict` (default) | `UpdateState` validates against the schema during the load and rejects an invalid configuration |
+| `Permissive` | `UpdateState` loads without validation, so the configuration serves at once, and validates it in the background; schema errors go to `ValidationWarningHandler` |
+| `Off` | No schema validation, for configurations validated upstream |
+
+Every other check (size, JSON depth, parse, `$ref` budget) applies in every mode.
+
+In `Permissive`, each successful update puts its configuration into one latest-wins slot, and at
+most one background task per evaluator validates it on a throwaway instance (`validate_flags`).
+The handler gets a `ValidationWarnings` (`Errors`: an `IReadOnlyList<ValidationError>` of `Path`,
+a JSON pointer such as `/flags/my-flag/state`, and `Message`) only when errors were found, only
+for the configuration still serving (a newer update supersedes a pending or running validation),
+and never after `Dispose`. It runs on a thread-pool thread; an exception it throws is traced with
+`Trace.TraceWarning`.
+
+```csharp
+using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions
+{
+    ValidationMode = ValidationMode.Permissive,
+    ValidationWarningHandler = w => logger.LogWarning("Invalid flag configuration: {Errors}", w),
+});
+```
+
+**Breaking (#341):** in `Permissive`, `UpdateState` no longer validates synchronously (it used to
+validate and accept with warnings); warnings now arrive later, via the handler.
 
 #### Steady high concurrency
 

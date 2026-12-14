@@ -17,7 +17,7 @@ public sealed partial class FlagEvaluator : IDisposable
 {
     private readonly WasmRuntime _runtime;
     private readonly InstancePool _pool;
-    private readonly bool _permissiveValidation;
+    private readonly ValidationMode _validationMode;
     private readonly bool _compileCache;
     private readonly CacheLimits _compileCacheLimit;
     private readonly bool _spawnedOnly;
@@ -66,7 +66,8 @@ public sealed partial class FlagEvaluator : IDisposable
     public FlagEvaluator(FlagEvaluatorOptions? options = null)
     {
         var opts = options ?? new FlagEvaluatorOptions();
-        _permissiveValidation = opts.PermissiveValidation;
+        _validationMode = opts.ValidationMode;
+        _warningHandler = opts.ValidationWarningHandler ?? TraceWarnings;
         _compileCache = opts.UseCompileCache;
         _compileCacheLimit = new CacheLimits(Math.Max(0, opts.CompileCacheLimit), Math.Max(0, opts.CompileCacheBytes));
         _spawnedOnly = opts.SpawnedInstancesOnly;
@@ -75,7 +76,7 @@ public sealed partial class FlagEvaluator : IDisposable
         _cache = new CacheSnapshot();
 
         // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
-        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache, _compileCacheLimit.Bytes > 0);
+        var first = WasmInstance.Create(_runtime, _validationMode, _compileCache, _compileCacheLimit.Bytes > 0);
         var snapshot = first.CaptureSnapshot(0, _cache);
         if (_spawnedOnly)
         {
@@ -147,6 +148,12 @@ public sealed partial class FlagEvaluator : IDisposable
     /// and instances of the old one are retired. On failure the current generation keeps serving.
     /// The changed flags are those added, removed, or with a different definition hash than in
     /// the configuration that was serving.
+    /// <para>
+    /// With <see cref="ValidationMode.Permissive"/> the configuration loads without schema
+    /// validation and is validated in the background afterwards (see
+    /// <see cref="FlagEvaluatorOptions.ValidationWarningHandler"/>); with
+    /// <see cref="ValidationMode.Off"/> it is not validated at all.
+    /// </para>
     /// </summary>
     public UpdateStateResult UpdateState(string configJson)
     {
@@ -154,7 +161,15 @@ public sealed partial class FlagEvaluator : IDisposable
         Enter();
         try
         {
-            return UpdateStateCore(configJson);
+            // The update lock is reentrant: held across the queueing, so validations are queued
+            // in the order the updates were applied.
+            lock (_updateLock)
+            {
+                var result = UpdateStateCore(configJson);
+                if (result.Success && _validationMode == ValidationMode.Permissive)
+                    QueueValidation(configJson);
+                return result;
+            }
         }
         finally
         {
@@ -213,11 +228,12 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// The memory every update's loader is spawned from: a set-up instance that has loaded an
-    /// empty configuration, so the flag schema is compiled in it and no loader compiles it again,
-    /// while no configuration is in it (a generation's memory holds its own load only). Made on
-    /// the first update, under the update lock, from the pool's snapshot, which is the setup
-    /// memory until then.
+    /// The memory every update's loader (and every background validator) is spawned from: a
+    /// set-up instance that has loaded an empty configuration (validated one, in permissive mode,
+    /// where loads skip the schema), so the flag schema is compiled in it and no loader compiles
+    /// it again, while no configuration is in it (a generation's memory holds its own load only).
+    /// Made on the first update, under the update lock, from the pool's snapshot, which is the
+    /// setup memory until then.
     /// </summary>
     private Snapshot Validator()
     {
@@ -226,9 +242,18 @@ public sealed partial class FlagEvaluator : IDisposable
         var inst = Spawn(_pool.Current);
         try
         {
-            var warmUp = inst.CallLoadFlags("{\"flags\":{}}");
-            if (!warmUp.Response.Success)
-                throw new EvaluatorException($"Loading an empty configuration failed: {warmUp.Response.Error}");
+            if (_validationMode == ValidationMode.Permissive)
+            {
+                var warmUp = ParseValidation(inst.CallValidateFlags(EmptyConfig));
+                if (!warmUp.Valid)
+                    throw new EvaluatorException("Validating an empty configuration failed");
+            }
+            else
+            {
+                var warmUp = inst.CallLoadFlags(EmptyConfig);
+                if (!warmUp.Response.Success)
+                    throw new EvaluatorException($"Loading an empty configuration failed: {warmUp.Response.Error}");
+            }
             return _validator = inst.CaptureSnapshot(0, new CacheSnapshot());
         }
         finally
@@ -576,7 +601,10 @@ public sealed partial class FlagEvaluator : IDisposable
         _ => "null",
     };
 
-    /// <summary>Idempotent. Afterwards every evaluation and update throws <see cref="ObjectDisposedException"/>.</summary>
+    /// <summary>
+    /// Idempotent. Afterwards every evaluation and update throws <see cref="ObjectDisposedException"/>,
+    /// and no validation warning is reported (a handler call already running finishes first).
+    /// </summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -584,6 +612,7 @@ public sealed partial class FlagEvaluator : IDisposable
         // A disposed evaluator that is still referenced holds no validator memory.
         lock (_updateLock)
             _validator = null;
+        CancelValidation();
         // In-flight calls finish first; the last one out frees the pool and runtime.
         Exit();
     }
