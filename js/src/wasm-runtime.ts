@@ -14,6 +14,11 @@ export interface WasmExports {
    * per flag of its response), packed ptr/len the host frees; 0 when none.
    */
   take_load_tokens: () => bigint;
+  /**
+   * Whether load_flags_since with these records, in an instance holding their
+   * flags, would load rather than refuse at once: 1 or 0. Any instance answers.
+   */
+  load_flags_since_possible: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => number;
   /** Status: 0 when the mode is set, 1 when the mode is invalid. */
   set_validation_mode: (mode: number) => number;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */

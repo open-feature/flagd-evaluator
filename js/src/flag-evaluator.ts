@@ -61,6 +61,7 @@ const REQUIRED_EXPORTS = [
   "dealloc",
   "load_flags_since",
   "take_load_tokens",
+  "load_flags_since_possible",
   "set_validation_mode",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
@@ -226,9 +227,6 @@ export class FlagEvaluator {
       };
     }
 
-    const incremental = this.updateIncremental(configBytes);
-    if (incremental) return incremental;
-
     let wasm: WasmExports;
     let validator: MemorySnapshot;
     let loaded: { cache: CacheSnapshot; binaryTable: BinaryFlag[] };
@@ -236,6 +234,14 @@ export class FlagEvaluator {
     try {
       validator = this.validatorSnapshot();
       wasm = spawn(this.module, validator);
+      // Only the changed flags, in an instance spawned from the current
+      // snapshot (#330), when the module would load them: asked in this small
+      // instance first, so an update that loads whole (most flags or a
+      // top-level member changed) copies no snapshot for nothing, and loads here.
+      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(wasm, configBytes, this.tokens)) {
+        const incremental = this.updateIncremental(configBytes);
+        if (incremental) return incremental;
+      }
       const result = loadFlags(wasm, configBytes);
       // A rejected configuration drops the loading instance: the current
       // instance and host-side cache keep serving.
@@ -745,6 +751,22 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
     }
   }
   return result;
+}
+
+/** Asks an instance whether load_flags_since with `known` would load rather than refuse at once (#330). */
+function loadPossible(wasm: WasmExports, configBytes: Uint8Array, known: Uint8Array): boolean {
+  const configPtr = wasm.alloc(configBytes.byteLength);
+  const knownPtr = wasm.alloc(known.byteLength);
+  try {
+    if (configPtr === 0 || knownPtr === 0) return false;
+    const mem = new Uint8Array(wasm.memory.buffer);
+    mem.set(configBytes, configPtr);
+    mem.set(known, knownPtr);
+    return wasm.load_flags_since_possible(configPtr, configBytes.byteLength, knownPtr, known.byteLength) === 1;
+  } finally {
+    if (knownPtr !== 0) wasm.dealloc(knownPtr, known.byteLength);
+    if (configPtr !== 0) wasm.dealloc(configPtr, configBytes.byteLength);
+  }
 }
 
 /** Bytes of a reuse token record. */
