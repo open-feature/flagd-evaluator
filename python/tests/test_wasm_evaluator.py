@@ -1297,7 +1297,9 @@ def test_context_walk_writes_the_plan_walks_bytes():
     assert plan == set(plan.keys) and plan == w._ContextPlan(reversed(plan.keys))
     # 65 keys: contexts of up to 16 keys are walked; small plans never.
     assert plan.walk_below == 17
-    assert w._ContextPlan([f"k{i}" for i in range(w._MIN_WALK_PLAN - 1)]).walk_below == 0
+    small = w._ContextPlan([f"k{i}" for i in range(w._MIN_WALK_PLAN - 1)] + ["$flagd"])
+    assert small.walk_below == 0 and small.keyset is None
+    assert "k3" in small and "$flagd" not in small and small == {f"k{i}" for i in range(w._MIN_WALK_PLAN - 1)}
 
     class Mapping(dict):
         pass

@@ -314,25 +314,33 @@ _CONTEXT_WALK_FACTOR = 4
 class _ContextPlan:
     """A flag's required context keys, sorted (the module's order), without
     the evaluator's own ``$flagd`` (a user key like ``$flagdUser`` is sent).
-    ``keys`` is the order they are sent in, ``keyset`` the same keys for
-    lookups: a context much smaller than the plan is walked instead of the
-    plan (#343), and the keys found, sorted, are in plan order."""
+    ``keys`` is the order they are sent in. Plans of at least
+    ``_MIN_WALK_PLAN`` keys also keep ``keyset``, the same keys for lookups:
+    a context much smaller than the plan is walked instead of the plan
+    (#343), and the keys found, sorted, are in plan order. Smaller plans
+    keep only the tuple (``keyset`` is None)."""
 
     __slots__ = ("keys", "keyset", "walk_below")
 
     def __init__(self, required_keys):
-        self.keyset = frozenset(
-            key
-            for key in required_keys
-            if key != "$flagd" and not key.startswith("$flagd.")
+        self.keys = tuple(
+            sorted(
+                {
+                    key
+                    for key in required_keys
+                    if key != "$flagd" and not key.startswith("$flagd.")
+                }
+            )
         )
-        self.keys = tuple(sorted(self.keyset))
         n = len(self.keys)
+        walkable = n >= _MIN_WALK_PLAN
+        self.keyset = frozenset(self.keys) if walkable else None
         # The largest context walked instead of the plan, plus one.
-        self.walk_below = n // _CONTEXT_WALK_FACTOR + 1 if n >= _MIN_WALK_PLAN else 0
+        self.walk_below = n // _CONTEXT_WALK_FACTOR + 1 if walkable else 0
 
     def __contains__(self, key):
-        return key in self.keyset
+        # A small plan's tuple scan is at most _MIN_WALK_PLAN - 1 compares.
+        return key in (self.keyset if self.keyset is not None else self.keys)
 
     def __iter__(self):
         return iter(self.keys)
@@ -342,9 +350,9 @@ class _ContextPlan:
 
     def __eq__(self, other):
         if isinstance(other, _ContextPlan):
-            return self.keyset == other.keyset
+            return self.keys == other.keys
         if isinstance(other, (set, frozenset)):
-            return self.keyset == other
+            return set(self.keys) == other
         return NotImplemented
 
     __hash__ = None
