@@ -2,7 +2,6 @@ package evaluator
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -106,9 +105,6 @@ type loadResponse struct {
 	Error           string                 `json:"error,omitempty"`
 	Flags           []loadedFlag           `json:"flags"`
 	FlagSetMetadata map[string]interface{} `json:"flagSetMetadata,omitempty"`
-	// Tokens is the hex-encoded reuse token record of each of Flags (absent
-	// for a configuration no later load can reuse).
-	Tokens string `json:"tokens,omitempty"`
 	// An incremental load (#330): Flags are the loaded flags only, the
 	// generation's flags at the Stale indices are not kept, At is the index
 	// of each of Flags and Count the number of flags; the kept flags take
@@ -120,16 +116,19 @@ type loadResponse struct {
 	// Reload: the load could not be incremental and loaded nothing; load
 	// the whole configuration in a fresh loader.
 	Reload bool `json:"reload,omitempty"`
+
+	// records are the reuse token records of Flags, from take_load_tokens.
+	records []byte
 }
 
-// tokens decodes Tokens: one record per flag of the response, or nil when
-// there are none (or they do not match the flags).
+// tokens returns the reuse token records of the response's flags (taken
+// with take_load_tokens): one per flag, or nil when there are none (or
+// they do not match the flags).
 func (r *loadResponse) tokens() []byte {
-	b, err := hex.DecodeString(r.Tokens)
-	if err != nil || len(b) != len(reuseToken{})*len(r.Flags) {
+	if len(r.records) != len(reuseToken{})*len(r.Flags) || len(r.Flags) == 0 {
 		return nil
 	}
-	return b
+	return r.records
 }
 
 // loadedFlag is a flag of load_flags' output: its definition hash, variant

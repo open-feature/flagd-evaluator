@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,8 @@ type wasmInstance struct {
 	allocFn     api.Function
 	deallocFn   api.Function
 	loadFlagsFn api.Function
+	// takeTokensFn hands over the reuse tokens of the last load (#330).
+	takeTokensFn api.Function
 
 	// Binary result exports (see ARCHITECTURE.md, "Binary Evaluation Result").
 	evalByIndexBinFn api.Function
@@ -77,9 +80,11 @@ type cacheSnapshot struct {
 	// tokens is the reuse token record of each flag by index (stateful
 	// mode): what the next update sends to load only the changed flags.
 	tokens []byte
-	// wholePages is the image size of the last whole load (stateful mode):
-	// an incremental load's image may not be larger.
+	// wholePages and wholeFlags are the image size and the flag count of the
+	// last whole load (stateful mode): an incremental load's image may not
+	// be larger than that load's scaled to its flag count (pageLimit).
 	wholePages uint32
+	wholeFlags int
 	// prepPagesPerFlag is the memory per flag of the last whole prepare
 	// (compile-cache mode), in pages: an incremental update scales it to
 	// its merged set for the recycle reference.
@@ -401,6 +406,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	snap.recyclePages = img.pages
 	snap.tokens = result.tokens()
 	snap.wholePages = img.pages
+	snap.wholeFlags = len(binTable)
 	e.serve(snap, loader)
 	return update.public(), nil
 }
@@ -440,11 +446,15 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 		if result, err = loadInstanceSince(e.ctx, loader, configBytes, cur.tokens); err != nil || !result.Incremental {
 			return err
 		}
+		// Checked before the image is copied.
+		if loader.module.Memory().Size()/wasmPageSize > e.pageLimit(cur, result.Count) {
+			return nil
+		}
 		// The loader is idle: its memory is the new generation's image.
 		img, err = takeImage(loader, e.initialMem)
 		return err
 	})
-	if err != nil || !result.Incremental || !result.Success || img.pages > cur.wholePages {
+	if err != nil || img == nil || !result.Success {
 		discard()
 		return nil
 	}
@@ -458,10 +468,33 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	snap.image = img
 	snap.recyclePages = img.pages
 	snap.wholePages = cur.wholePages
+	snap.wholeFlags = cur.wholeFlags
 	changed := changedFlags(cur.hashes, snap.hashes)
 	e.serve(snap, loader)
 	e.incrementalLoads.Add(1)
 	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+}
+
+// pageLimit is the most pages an incremental load from cur to count flags
+// may leave (0 when it must load whole). WASM memory never shrinks, so a
+// load that removes flags keeps the copy's size: below 3/4 of the last
+// whole load's flag count the update loads whole, and otherwise the limit
+// is that load's image, scaled up above the validator image (which every
+// load starts from) for flags added since. A generation so holds at most
+// the image of a whole load of 4/3 of its flags.
+func (e *FlagEvaluator) pageLimit(cur *cacheSnapshot, count int) uint32 {
+	if 4*count < 3*cur.wholeFlags {
+		return 0
+	}
+	var base uint32
+	if e.validator != nil {
+		base = e.validator.pages
+	}
+	if count <= cur.wholeFlags || cur.wholeFlags <= 0 || cur.wholePages <= base {
+		return cur.wholePages
+	}
+	per := float64(cur.wholePages-base) / float64(cur.wholeFlags)
+	return base + uint32(math.Ceil(per*float64(count)))
 }
 
 // mergeLoad builds the next generation's caches from cur and an
@@ -469,8 +502,8 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 // and the loaded flags at their At indices.
 func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
 	n, count := len(cur.binTable), r.Count
-	tokens := r.tokens()
-	if len(r.At) != len(r.Flags) || tokens == nil || count != n-len(r.Stale)+len(r.Flags) {
+	tokens := r.records
+	if len(r.At) != len(r.Flags) || len(tokens) != len(reuseToken{})*len(r.Flags) || count != n-len(r.Stale)+len(r.Flags) {
 		return nil, fmt.Errorf("load_flags_since: inconsistent incremental response")
 	}
 	keys := make([]string, n)
@@ -631,6 +664,23 @@ func loadInstanceSince(ctx context.Context, inst *wasmInstance, configBytes, kno
 	var result loadResponse
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal load_flags result: %w", err)
+	}
+	// The reuse tokens come apart from the response; taken (and freed in
+	// the instance) before the instance is snapshotted.
+	if result.Success {
+		results, err := inst.takeTokensFn.Call(ctx)
+		if err != nil {
+			inst.trapped = true
+			return nil, fmt.Errorf("take_load_tokens call failed: %w", err)
+		}
+		if ptr, n := unpackPtrLen(results[0]); n > 0 {
+			b, err := readFromWasm(inst.module, ptr, n)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read reuse tokens: %w", err)
+			}
+			result.records = b
+			inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
+		}
 	}
 	return &result, nil
 }

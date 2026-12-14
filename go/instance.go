@@ -94,6 +94,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		allocFn:          mod.ExportedFunction("alloc"),
 		deallocFn:        mod.ExportedFunction("dealloc"),
 		loadFlagsFn:      mod.ExportedFunction("load_flags_since"),
+		takeTokensFn:     mod.ExportedFunction("take_load_tokens"),
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
 		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
@@ -111,7 +112,7 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 		// Its cache is empty: nothing of the forget log applies to it.
 		forgotEpoch: e.forgets.epoch.Load(),
 	}
-	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn,
+	required := []api.Function{inst.allocFn, inst.deallocFn, inst.loadFlagsFn, inst.takeTokensFn,
 		inst.evalByIndexBinFn, inst.binMessageFn, inst.setValidationFn,
 		inst.prepareFn, inst.evalCachedBinFn, inst.evalCompileBinFn, inst.clearCacheFn, inst.forgetCachedFn,
 		inst.evalCachedBatchFn, inst.evalIndexBatchFn}
