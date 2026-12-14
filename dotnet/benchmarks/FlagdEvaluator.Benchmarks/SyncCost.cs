@@ -7,7 +7,9 @@ namespace FlagdEvaluator.Benchmarks;
 /// <summary>
 /// What a sync costs in compile-cache mode (#274, #329), as go/sync_cost_test.go measures it:
 /// UpdateState, then evaluating every flag once on every pool instance (what the instances
-/// compile again after the sync), for n flags with 1, 10% or 100% of them changed.
+/// compile again after the sync), for n flags with 1, 10% or 100% of them changed. The changed
+/// flags of the 1 and 10% cases are targeting flags (compiled on the instances), so the
+/// instances forget and compile them again.
 /// <para>
 /// <c>--sync-cost [case]</c>: every case, or one ("1000/1", "20000/10pct", ...), so a driver runs
 /// each in a process of its own for its peak RSS. Columns: update and recompile are medians over
@@ -19,11 +21,12 @@ namespace FlagdEvaluator.Benchmarks;
 internal static class SyncCost
 {
     /// <summary>
-    /// n flags of the #309 footprint kinds with no two rules alike; the flags i with
-    /// i % every == 0 (every &gt; 0) are changed (their variant or rule), so a sync between
-    /// version 0 and 1 changes n/every flags. Same text as go/sync_cost_test.go.
+    /// n flags of the #309 footprint kinds (i % 5: 0 static, 1 to 3 targeting, 4 disabled) with no
+    /// two rules alike, as go/sync_cost_test.go; the flags i with <paramref name="changed"/>(i)
+    /// take <paramref name="version"/> in their variant or rule, so a sync between version 0 and 1
+    /// changes exactly those.
     /// </summary>
-    internal static string Config(int n, int every, int version)
+    internal static string Config(int n, Func<int, bool> changed, int version)
     {
         var b = new StringBuilder();
         b.Append("{\"flags\":{");
@@ -31,7 +34,7 @@ internal static class SyncCost
         {
             if (i > 0)
                 b.Append(',');
-            int v = every > 0 && i % every == 0 ? version : 0;
+            int v = changed(i) ? version : 0;
             switch (i % 5)
             {
                 case 0:
@@ -58,11 +61,13 @@ internal static class SyncCost
     public static int Run(string? only)
     {
         const int pool = 4;
-        (string Name, Func<int, int> Every)[] changes =
+        // 1: flag 1 (an "if" rule). 10%: i % 30 in {1, 12, 23}, one flag of each targeting kind
+        // (i % 5 = 1, 2, 3) per 30. 100%: every flag.
+        (string Name, Func<int, bool> Changed)[] changes =
         [
-            ("1", n => n),
-            ("10pct", _ => 10),
-            ("100pct", _ => 1),
+            ("1", i => i == 1),
+            ("10pct", i => i % 30 is 1 or 12 or 23),
+            ("100pct", _ => true),
         ];
         Console.WriteLine("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | peak_MiB | recycle | inst_MiB |");
         Console.WriteLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|");
@@ -73,8 +78,7 @@ internal static class SyncCost
                 var name = $"{n}/{c.Name}";
                 if (only != null && only != name)
                     continue;
-                int every = c.Every(n);
-                string[] configs = [Config(n, every, 0), Config(n, every, 1)];
+                string[] configs = [Config(n, c.Changed, 0), Config(n, c.Changed, 1)];
                 var keys = Enumerable.Range(0, n).Select(i => $"flag-{i}").ToArray();
                 var ctx = new Dictionary<string, object?>
                 {
@@ -90,7 +94,7 @@ internal static class SyncCost
                 int syncs = n > 1000 ? 7 : 21;
                 var update = new List<double>();
                 var recompile = new List<double>();
-                int want = (n + every - 1) / every;
+                int want = Enumerable.Range(0, n).Count(c.Changed);
                 for (int i = 1; i <= syncs; i++)
                 {
                     var sw = Stopwatch.StartNew();
