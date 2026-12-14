@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/bits"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -116,15 +118,26 @@ type cacheSnapshot struct {
 type contextPlan struct {
 	keys   []string // context keys to forward, as in the context map
 	fields [][]byte // `"<escaped key>":` for each of keys
-	// index maps each of keys to its position, for plans of more than
-	// smallPlan keys: a context with fewer keys than the plan is walked
-	// instead of the plan (#343). Nil for small plans.
-	index map[string]int32
+	// sorted: keys are in byte order (the module sends them sorted), so a
+	// context much smaller than the plan can be walked instead of the plan,
+	// binary-searching keys (#343). No index: nothing per key.
+	sorted bool
 }
 
-// smallPlan is the most keys a plan walks without an index: a context
-// smaller than that costs as much to walk as the plan.
-const smallPlan = 8
+// minWalkPlan is the fewest plan keys for which the context is ever walked
+// instead of the plan (#343): under it, the plan walk costs well under a
+// microsecond.
+const minWalkPlan = 32
+
+// walkContext reports whether a context of ctxLen keys is cheaper to walk
+// than the plan: each context key costs a binary search of the plan
+// (about log2 plan comparisons) where each plan key costs one map lookup,
+// so the break-even context is about plan/log2(plan) keys (see
+// BenchmarkFilteredContextWalks: 32/5, 64/9, 256/28, 4096/315).
+func (p *contextPlan) walkContext(ctxLen int) bool {
+	n := len(p.keys)
+	return p.sorted && ctxLen*bits.Len(uint(n)) <= n
+}
 
 func newContextPlan(keys []string) *contextPlan {
 	p := &contextPlan{keys: keys, fields: make([][]byte, len(keys))}
@@ -133,12 +146,7 @@ func newContextPlan(keys []string) *contextPlan {
 		b = appendEscapedJSONString(b, k)
 		p.fields[i] = append(b, '"', ':')
 	}
-	if len(keys) > smallPlan {
-		p.index = make(map[string]int32, len(keys))
-		for i, k := range keys {
-			p.index[k] = int32(i)
-		}
-	}
+	p.sorted = len(keys) >= minWalkPlan && slices.IsSorted(keys)
 	return p
 }
 
