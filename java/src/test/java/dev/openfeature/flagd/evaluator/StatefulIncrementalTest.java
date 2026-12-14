@@ -56,11 +56,18 @@ class StatefulIncrementalTest {
         try (FlagEvaluator e = evaluator(2, 2, permissive); FlagEvaluator whole = evaluator(2, 2, permissive)) {
             Random r = new Random(330);
             Flags f = new Flags(60);
+            f.removed.add(59);
             for (int step = 0; step < 24; step++) {
                 if (step > 0) {
                     f.mutate(r);
                 }
-                String cfg = f.config();
+                if (step == 10) {
+                    // A rename: one flag removed and another added in the same sync.
+                    f.removed.add(3);
+                    f.removed.remove(59);
+                }
+                // An empty flag set, and back.
+                String cfg = step == 16 ? "{\"flags\":{}}" : f.config();
                 if (step % 7 == 6) {
                     // A rejected configuration (an unknown default variant).
                     String bad = "{\"flags\":{\"x\":{\"state\":\"ENABLED\",\"defaultVariant\":\"nope\",\"variants\":{\"a\":1}}}}";
@@ -92,6 +99,39 @@ class StatefulIncrementalTest {
             assertThat(e.incrementalLoads()).isGreaterThanOrEqualTo(10);
             assertThat(e.incrementalErrors()).as(e.lastIncrementalError()).isZero();
             assertThat(whole.incrementalLoads()).isZero();
+        }
+    }
+
+    /**
+     * A failure in the incremental attempt leaves the current generation serving while the update
+     * goes on, and the update succeeds through the whole load; the next update is incremental
+     * again.
+     */
+    @Test
+    void incrementalFailureFallsBackToTheWholeLoad() {
+        try (FlagEvaluator e = evaluator(2, 2, false)) {
+            Flags f = new Flags(50);
+            update(e, f.config());
+            List<Object> served = new ArrayList<>();
+            e.incrementalFault = () -> {
+                served.add(e.evaluateFlag(Object.class, "flag-12", CONTEXTS[0]).getValue());
+                throw new IllegalStateException("injected");
+            };
+            f.ver[12]++;
+            assertThat(update(e, f.config()).getChangedFlags()).containsExactly("flag-12");
+            assertThat(served).hasSize(1);
+            assertThat(((Number) served.get(0)).intValue()).as("the current generation serves").isEqualTo(1);
+            assertThat(e.incrementalErrors()).isEqualTo(1);
+            assertThat(e.lastIncrementalError()).isEqualTo("injected");
+            assertThat(e.incrementalLoads()).isZero();
+            assertThat(((Number) e.evaluateFlag(Object.class, "flag-12", CONTEXTS[0]).getValue()).intValue())
+                    .isEqualTo(2);
+
+            e.incrementalFault = null;
+            f.ver[18]++;
+            assertThat(update(e, f.config()).getChangedFlags()).containsExactly("flag-18");
+            assertThat(e.incrementalLoads()).isEqualTo(1);
+            assertThat(e.incrementalErrors()).isEqualTo(1);
         }
     }
 

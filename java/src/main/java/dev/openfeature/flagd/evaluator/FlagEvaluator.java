@@ -998,19 +998,19 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * flag configurations are accepted.
      *
      * <p>The configuration is loaded on one new instance, spawned from the validator memory (set
-     * up, with the flag schema compiled, and no configuration), so the new
-     * generation's memory holds this load and nothing of earlier ones (#309). The changed flags
-     * are computed on the host: added, removed, or a different definition hash than in the
-     * current generation. On failure the instance is retired and the current generation keeps
-     * serving. On success the new generation is published with one volatile write. Stateful
-     * mode: the loader's memory becomes the new generation and instances of the previous one are
-     * retired when they are returned. Once a configuration is loaded, stateful mode loads only the
-     * flags that changed, in an instance spawned from the current generation, which holds the
-     * others (#330); when that is not possible (most flags or a top-level member changed, a
-     * rejection, the instance's memory would exceed the last whole load's), it loads the whole
-     * configuration as above, with the same result. Compile-cache mode: only the flags that changed are
-     * prepared, the instances keep the compiled flags that did not change, and an update that
-     * changes nothing keeps the current generation.
+     * up, with the flag schema compiled, and no configuration), so the new generation's memory
+     * holds this load and nothing of earlier ones (#309). The changed flags are computed on the
+     * host: added, removed, or a different definition hash than in the current generation. On
+     * failure the instance is retired and the current generation keeps serving. On success the
+     * new generation is published with one volatile write. Stateful mode: the loader's memory
+     * becomes the new generation and instances of the previous one are retired when they are
+     * returned. Once a configuration is loaded, stateful mode loads only the flags that changed,
+     * in an instance spawned from the current generation, which holds the others (#330); when
+     * that is not possible (most flags or a top-level member changed, a rejection, the instance's
+     * memory would exceed the last whole load's), it loads the whole configuration as above, with
+     * the same result. Compile-cache mode: only the flags that changed are prepared, the
+     * instances keep the compiled flags that did not change, and an update that changes nothing
+     * keeps the current generation.
      *
      * <p>Validation: {@link ValidationMode#STRICT} validates the configuration against the flag
      * schema during the load and rejects it on a schema error. {@link ValidationMode#PERMISSIVE}
@@ -1485,6 +1485,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             loader = spawn(cur);
             Loaded loaded = loadInstanceSince(loader, configBytes, known);
+            Runnable fault = incrementalFault;
+            if (fault != null) {
+                fault.run();
+            }
             JsonNode response = loaded.response;
             if (!response.path("success").asBoolean(false) || !response.path("incremental").asBoolean(false)) {
                 return null;
@@ -3198,6 +3202,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     String lastIncrementalError() {
         return lastIncrementalError;
     }
+
+    /**
+     * Run in an incremental update after the module loaded the changed flags and before the
+     * response is merged; an exception it throws is a failed incremental attempt (tests).
+     */
+    volatile Runnable incrementalFault;
 
     /** The next update loads the whole configuration: the current generation forgets its tokens (tests). */
     void wholeOnly() {
