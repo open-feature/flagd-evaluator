@@ -45,9 +45,9 @@ single-threaded). `load_flags` validates and parses the configuration (JSON, or 
 doesn't start with `{`) and replaces the state. Concurrency is the host's job: the wrappers pool
 instances (see their READMEs). The compile cache, the default mode of the Go, Java and .NET
 wrappers, keeps no flag state in the instance, only compiled flags (see
-[Compile-cache path](#compile-cache-path)); Go's stateful mode and the JS wrapper use
-`load_flags_since` (see [Incremental load](#incremental-load)), Java's and .NET's stateful mode
-and the Python WASM evaluator `load_flags`.
+[Compile-cache path](#compile-cache-path)); the stateful mode of Go, Java and .NET, the JS
+wrapper and the Python WASM evaluator use `load_flags_since` (see
+[Incremental load](#incremental-load)).
 
 **Lean state.** The instance keeps only what evaluating by index reads: one `BinaryPlan` per flag
 (sorted variant names, the context-independent outcomes, the compiled rule) and whether a
@@ -138,16 +138,18 @@ cost. The two sorted flag lists are then merged.
   - `load_flags_since_possible(config, known) -> i32` answers, in any instance, whether the
     load would load (1) or refuse at once (0: nothing reused, most of the configuration
     changed). The hosts ask it before they copy the current generation, so an update that
-    loads whole copies nothing for nothing: Go in a throwaway instance spawned from the
-    validator image, JS (single-threaded) in the serving instance, which the update replaces.
+    loads whole copies nothing for nothing: Go, Java, .NET and Python WASM in a throwaway
+    instance spawned from the validator image, JS (single-threaded) in the serving instance,
+    which the update replaces.
     Not in the whole load's own instance: the question's garbage would raise its image, by 41
     pages for 20,000 flags shrinking to 2,000.
   - WASM memory never shrinks, so a copy keeps the size of the generation it was made from.
-    The hosts (Go stateful mode, JS) bound it, before they copy the memory: below 3/4 of the
-    last whole load's flag count the update loads the whole configuration, and otherwise the
-    copy's memory may not exceed the last whole load's image, scaled up above the validator
-    image for flags added since. A generation's image is so at most a whole load's of 4/3 of
-    its flags; in the sync-cost benchmark it stays at the whole load's size.
+    The hosts (the stateful mode of Go, Java and .NET, JS, Python WASM) bound it, before they
+    copy the memory: below 3/4 of the last whole load's flag count the update loads the whole
+    configuration, and otherwise the copy's memory may not exceed the last whole load's image,
+    scaled up above the validator image for flags added since. A generation's image is so at
+    most a whole load's of 4/3 of its flags; in the sync-cost benchmark it stays at the whole
+    load's size.
 
 The tokens hash source text: a flag whose text changes in whitespace or key order only is loaded
 again, with the same result, and so is a flag whose `$ref` resolution stopped at a limit (it has

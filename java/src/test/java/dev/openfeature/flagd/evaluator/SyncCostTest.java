@@ -12,16 +12,20 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * What a sync costs in compile-cache mode (#274, #329), as Go's {@code TestSyncCost}:
+ * What a sync costs in compile-cache mode (#274, #329), or in stateful mode with
+ * {@code FLAGD_SYNC_MODE=stateful} (#330, #331), as Go's {@code TestSyncCost}:
  * {@code updateState}, then evaluating every flag once on every pool instance (what the instances
- * compile again after the sync), for n flags with one targeting flag, 10% of the targeting flags
- * or every flag changed. Opt-in:
+ * compile again after the sync; in stateful mode one {@code evaluateAll}), for n flags with one
+ * targeting flag, 10% of the targeting flags, all but every tenth flag (90%) or every flag
+ * changed. Opt-in:
  * {@code FLAGD_SYNC_COST=1}; {@code FLAGD_SYNC_CASE} picks one case ("1000/1", "20000/10pct",
  * ...), so a driver can run each in a JVM of its own.
  *
  * <p>Columns: update and recompile are medians over the syncs (alternating between two versions
- * of the configuration), in ms; heap is the Java heap in use after the syncs (MiB), recycle the
- * recycle reference (pages), inst the largest instance memory (MiB).
+ * of the configuration), in ms; heap is the Java heap in use and rss the resident memory after
+ * the syncs (MiB), sync_peak the process peak RSS during the syncs (MiB; VmHWM, reset after the
+ * first load), recycle the recycle reference (pages), inst the largest instance memory (MiB,
+ * compile-cache mode), image the generation's pages, incr the updates that loaded incrementally.
  */
 @EnabledIfEnvironmentVariable(named = "FLAGD_SYNC_COST", matches = ".+")
 class SyncCostTest {
@@ -41,6 +45,9 @@ class SyncCostTest {
      * nothing.)
      */
     static boolean changes(int i, int every) {
+        if (every < 0) {
+            return i % -every != 0; // -10: all but every tenth flag (90%)
+        }
         return every == 1 || targeting(i) && ((i / 5) * 3 + (i % 5 - 1)) % every == 0;
     }
 
@@ -87,6 +94,42 @@ class SyncCostTest {
         return b.toString();
     }
 
+    /**
+     * After a sync: compile-cache mode evaluates every flag on every instance (what they compile
+     * again); stateful mode, whose instances hold the generation, evaluates every flag once.
+     */
+    private static void evaluate(FlagEvaluator e, boolean stateful, List<String> keys, EvaluationContext ctx)
+            throws Exception {
+        if (stateful) {
+            e.evaluateAll(ctx);
+        } else {
+            e.evaluateOnEveryInstance(keys, ctx);
+        }
+    }
+
+    /** Resets the process peak RSS (VmHWM), so it covers the syncs only. */
+    private static void resetPeakRss() {
+        try {
+            java.nio.file.Files.write(java.nio.file.Paths.get("/proc/self/clear_refs"), "5".getBytes());
+        } catch (java.io.IOException | RuntimeException e) {
+            System.err.println("VmHWM not reset: " + e);
+        }
+    }
+
+    /** A {@code /proc/self/status} field in bytes (-1 when unavailable). */
+    private static long procStatus(String field) {
+        try {
+            for (String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get("/proc/self/status"))) {
+                if (line.startsWith(field + ":")) {
+                    return 1024 * Long.parseLong(line.substring(field.length() + 1).trim().split("\\s+")[0]);
+                }
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            // not Linux
+        }
+        return -1;
+    }
+
     private static double medianMillis(List<Long> nanos) {
         long[] s = nanos.stream().mapToLong(Long::longValue).toArray();
         Arrays.sort(s);
@@ -100,16 +143,17 @@ class SyncCostTest {
     @Test
     void syncCost() throws Exception {
         String only = System.getenv("FLAGD_SYNC_CASE");
-        String[] changes = {"1", "10pct", "100pct"};
-        System.out.println("| flags | changed | update_ms | update_net_ms | recompile_ms | heap_MiB | recycle | inst_MiB |");
-        System.out.println("|---:|---|---:|---:|---:|---:|---:|---:|");
+        boolean stateful = "stateful".equals(System.getenv("FLAGD_SYNC_MODE"));
+        String[] changes = {"1", "1pct", "10pct", "90pct", "100pct"};
+        System.out.println("| flags | changed | update_ms | update_net_ms | recompile_ms | heap_MiB | rss_MiB | sync_peak_MiB | recycle | inst_MiB | image | incr |");
+        System.out.println("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         for (int n : new int[] {1000, 20000}) {
             for (String change : changes) {
                 String name = n + "/" + change;
                 if (only != null && !only.isEmpty() && !only.equals(name)) {
                     continue;
                 }
-                int every = change.equals("1") ? n : change.equals("10pct") ? 10 : 1;
+                int every = change.equals("1") ? n : change.equals("1pct") ? 100 : change.equals("10pct") ? 10 : change.equals("90pct") ? -10 : 1;
                 int changed = 0;
                 for (int i = 0; i < n; i++) {
                     if (changes(i, every)) {
@@ -123,9 +167,12 @@ class SyncCostTest {
                 }
                 EvaluationContext ctx = new MutableContext("u-1").add("tier", "premium")
                         .add("email", "a1@x.io").add("version", "2.1.0");
-                try (FlagEvaluator e = FlagEvaluator.builder().poolMin(POOL).poolMax(POOL).build()) {
+                try (FlagEvaluator e = FlagEvaluator.builder().poolMin(POOL).poolMax(POOL)
+                        .compileCache(!stateful).build()) {
                     assertThat(e.updateState(configs[0]).isSuccess()).isTrue();
-                    e.evaluateOnEveryInstance(keys, ctx);
+                    evaluate(e, stateful, keys, ctx);
+                    System.gc();
+                    resetPeakRss();
                     int syncs = n > 1000 ? 7 : 21;
                     List<Long> update = new ArrayList<>();
                     List<Long> updateNet = new ArrayList<>();
@@ -139,15 +186,17 @@ class SyncCostTest {
                         assertThat(r.isSuccess()).as(r.getError()).isTrue();
                         assertThat(r.getChangedFlags()).hasSize(changed);
                         start = System.nanoTime();
-                        e.evaluateOnEveryInstance(keys, ctx);
+                        evaluate(e, stateful, keys, ctx);
                         recompile.add(System.nanoTime() - start);
                     }
+                    long peak = procStatus("VmHWM");
                     System.gc();
                     Runtime rt = Runtime.getRuntime();
-                    System.out.printf("| %d | %s (%d) | %.1f | %.1f | %.1f | %s | %d | %s |%n", n, change,
-                            changed, medianMillis(update), medianMillis(updateNet), medianMillis(recompile),
-                            mib(rt.totalMemory() - rt.freeMemory()), e.recyclePages(),
-                            mib(e.maxInstancePages() * 65536L));
+                    System.out.printf("| %d | %s (%d) | %.1f | %.1f | %.1f | %s | %s | %s | %d | %s | %d | %d |%n", n,
+                            change, changed, medianMillis(update), medianMillis(updateNet), medianMillis(recompile),
+                            mib(rt.totalMemory() - rt.freeMemory()), mib(procStatus("VmRSS")), mib(peak),
+                            e.recyclePages(), stateful ? "-" : mib(e.maxInstancePages() * 65536L),
+                            e.generationPages(), e.incrementalLoads());
                 }
             }
         }

@@ -5,17 +5,20 @@ using Eval = FlagdEvaluator;
 namespace FlagdEvaluator.Benchmarks;
 
 /// <summary>
-/// What a sync costs in compile-cache mode (#274, #329), as go/sync_cost_test.go measures it:
+/// What a sync costs in compile-cache mode (#274, #329), or in stateful mode with
+/// <c>FLAGD_SYNC_MODE=stateful</c> (#330, #331), as go/sync_cost_test.go measures it:
 /// UpdateState, then evaluating every flag once on every pool instance (what the instances
-/// compile again after the sync), for n flags with 1, 10% or 100% of them changed. The changed
-/// flags of the 1 and 10% cases are targeting flags (compiled on the instances), so the
-/// instances forget and compile them again.
+/// compile again after the sync; in stateful mode one EvaluateAll), for n flags with 1, 10%, 90%
+/// or 100% of them changed. The changed flags of the 1 and 10% cases are targeting flags
+/// (compiled on the instances), so the instances forget and compile them again.
 /// <para>
 /// <c>--sync-cost [case]</c>: every case, or one ("1000/1", "20000/10pct", ...), so a driver runs
 /// each in a process of its own for its peak RSS. Columns: update and recompile are medians over
 /// the syncs (alternating between two versions of the configuration), in ms; heap is the managed
-/// heap and rss the resident memory after the syncs (MiB), peak the process peak RSS (MiB),
-/// recycle the recycle reference (pages), inst the largest free instance's memory (MiB).
+/// heap and rss the resident memory after the syncs (MiB), sync_peak the process peak RSS during
+/// the syncs (MiB; VmHWM, reset after the first load), recycle the recycle reference (pages), inst
+/// the largest free instance's memory (MiB, compile-cache mode), image the current generation's
+/// snapshot (pages), incr the updates that loaded incrementally (stateful mode).
 /// </para>
 /// </summary>
 internal static class SyncCost
@@ -61,16 +64,20 @@ internal static class SyncCost
     public static int Run(string? only)
     {
         const int pool = 4;
+        bool stateful = Environment.GetEnvironmentVariable("FLAGD_SYNC_MODE") == "stateful";
         // 1: flag 1 (an "if" rule). 10%: i % 30 in {1, 12, 23}, one flag of each targeting kind
-        // (i % 5 = 1, 2, 3) per 30. 100%: every flag.
+        // (i % 5 = 1, 2, 3) per 30. 1%: one flag per 100, at offset 1 + j % 3 of block j (a
+        // targeting flag, as go/sync_cost_test.go). 90%: all but every tenth flag. 100%: every flag.
         (string Name, Func<int, bool> Changed)[] changes =
         [
             ("1", i => i == 1),
+            ("1pct", i => i % 100 == 1 + i / 100 % 3),
             ("10pct", i => i % 30 is 1 or 12 or 23),
+            ("90pct", i => i % 10 != 0),
             ("100pct", _ => true),
         ];
-        Console.WriteLine("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | peak_MiB | recycle | inst_MiB |");
-        Console.WriteLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|");
+        Console.WriteLine("| flags | changed | update_ms | recompile_ms | heap_MiB | rss_MiB | sync_peak_MiB | recycle | inst_MiB | image | incr |");
+        Console.WriteLine("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (int n in new[] { 1000, 20000 })
         {
             foreach (var c in changes)
@@ -88,9 +95,25 @@ internal static class SyncCost
                     ["version"] = "2.1.0",
                 };
 
-                using var e = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolMin = pool, PoolMax = pool });
+                using var e = new Eval.FlagEvaluator(new Eval.FlagEvaluatorOptions { PoolMin = pool, PoolMax = pool, UseCompileCache = !stateful });
                 Check(e.UpdateState(configs[0]));
-                e.EvaluateOnEveryInstance(keys, ctx);
+                void Evaluate()
+                {
+                    if (stateful)
+                        e.EvaluateAll(ctx);
+                    else
+                        e.EvaluateOnEveryInstance(keys, ctx);
+                }
+                Evaluate();
+                GC.Collect();
+                try
+                {
+                    File.WriteAllText("/proc/self/clear_refs", "5"); // resets VmHWM
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"VmHWM not reset: {ex.Message}");
+                }
                 int syncs = n > 1000 ? 7 : 21;
                 var update = new List<double>();
                 var recompile = new List<double>();
@@ -104,13 +127,14 @@ internal static class SyncCost
                     if (r.ChangedFlags!.Count != want)
                         throw new InvalidOperationException($"{name}: {r.ChangedFlags.Count} changed flags, want {want}");
                     sw.Restart();
-                    e.EvaluateOnEveryInstance(keys, ctx);
+                    Evaluate();
                     recompile.Add(sw.Elapsed.TotalMilliseconds);
                 }
                 long heap = GC.GetTotalMemory(forceFullCollection: true);
                 using var p = Process.GetCurrentProcess();
                 p.Refresh();
-                Console.WriteLine($"| {n} | {c.Name} | {Median(update):F1} | {Median(recompile):F1} | {Mib(heap)} | {Mib(p.WorkingSet64)} | {Mib(p.PeakWorkingSet64)} | {e.Pool.RecycleAbovePages} | {Mib(e.MaxFreeInstancePages() * 65536)} |");
+                string inst = stateful ? "-" : Mib(e.MaxFreeInstancePages() * 65536);
+                Console.WriteLine($"| {n} | {c.Name} | {Median(update):F1} | {Median(recompile):F1} | {Mib(heap)} | {Mib(p.WorkingSet64)} | {Mib(PeakRss(p))} | {e.Pool.RecycleAbovePages} | {inst} | {e.Pool.Current.Pages} | {e.IncrementalStats.Loads} |");
             }
         }
         return 0;
@@ -120,6 +144,23 @@ internal static class SyncCost
     {
         if (!r.Success)
             throw new InvalidOperationException(r.Error);
+    }
+
+    /// <summary>The process peak RSS (VmHWM, which clear_refs resets), else the peak working set.</summary>
+    private static long PeakRss(Process p)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines("/proc/self/status"))
+            {
+                if (line.StartsWith("VmHWM:", StringComparison.Ordinal))
+                    return 1024 * long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        return p.PeakWorkingSet64;
     }
 
     private static double Median(List<double> d)

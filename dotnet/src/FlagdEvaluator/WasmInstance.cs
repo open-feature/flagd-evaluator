@@ -28,7 +28,11 @@ internal sealed class WasmInstance : IDisposable
     // WASM function exports
     private readonly Func<int, int> _alloc;
     private readonly Action<int, int> _dealloc;
-    private readonly Func<int, int, long> _loadFlags;
+    // load_flags_since (#330): (config_ptr, config_len, known_ptr, known_len) -> packed response;
+    // with no records it is load_flags. Its reuse tokens come from take_load_tokens.
+    private readonly Func<int, int, int, int, long> _loadFlagsSince;
+    private readonly Func<long> _takeLoadTokens;
+    private readonly Func<int, int, int, int, int> _loadFlagsSincePossible;
 
     // Binary result exports (see "Binary Evaluation Result" in ARCHITECTURE.md)
     private readonly Func<int, int, int, long, int> _evaluateByIndexBin;
@@ -207,8 +211,12 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'alloc' export");
         _dealloc = instance.GetAction<int, int>("dealloc")
             ?? throw new EvaluatorException("WASM module missing 'dealloc' export");
-        _loadFlags = instance.GetFunction<int, int, long>("load_flags")
-            ?? throw new EvaluatorException("WASM module missing 'load_flags' export");
+        _loadFlagsSince = instance.GetFunction<int, int, int, int, long>("load_flags_since")
+            ?? throw new EvaluatorException("WASM module missing 'load_flags_since' export");
+        _takeLoadTokens = instance.GetFunction<long>("take_load_tokens")
+            ?? throw new EvaluatorException("WASM module missing 'take_load_tokens' export");
+        _loadFlagsSincePossible = instance.GetFunction<int, int, int, int, int>("load_flags_since_possible")
+            ?? throw new EvaluatorException("WASM module missing 'load_flags_since_possible' export");
         _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")
             ?? throw new EvaluatorException("WASM module missing 'evaluate_by_index_bin' export");
         _evaluateByIndexBatchBin = instance.GetFunction<int, int, int, int, long, long>("evaluate_by_index_batch_bin")
@@ -289,10 +297,90 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Calls load_flags on this WASM instance: validates and loads the configuration, and returns
-    /// the per-flag entries the host builds its caches from (or the rejection).
+    /// Loads the whole configuration on this WASM instance (load_flags_since without records, which
+    /// is load_flags): validates and loads it, and returns the per-flag entries the host builds its
+    /// caches from (or the rejection), with the flags' reuse tokens.
     /// </summary>
-    internal LoadedConfig CallLoadFlags(string configJson) => LoadedConfig.Parse(CallConfigExport(_loadFlags, configJson));
+    internal LoadedConfig CallLoadFlags(string configJson) => CallLoadFlagsSince(configJson, Array.Empty<byte>());
+
+    /// <summary>
+    /// Calls load_flags_since (#330) with <paramref name="known"/>, the 24-byte reuse token records
+    /// of the flags this instance holds, in index order (empty: a whole load). With records, in an
+    /// instance that holds those flags, it loads only the flags that changed, or refuses with
+    /// <c>reload</c> (loading nothing). After a successful load the reuse tokens of the response's
+    /// flags are taken (<c>take_load_tokens</c>) and freed in the instance, before anyone captures
+    /// its memory.
+    /// </summary>
+    internal LoadedConfig CallLoadFlagsSince(string configJson, byte[] known)
+    {
+        int knownPtr = WriteKnown(known);
+        LoadedConfig loaded;
+        try
+        {
+            loaded = LoadedConfig.Parse(CallConfigExport((ptr, len) => _loadFlagsSince(ptr, len, knownPtr, known.Length), configJson));
+        }
+        finally
+        {
+            if (known.Length > 0)
+                _dealloc(knownPtr, known.Length);
+        }
+        if (loaded.Response.Success)
+        {
+            long packed = _takeLoadTokens();
+            int ptr = (int)((ulong)packed >> 32);
+            int len = (int)((ulong)packed & 0xFFFFFFFFL);
+            if (len > 0)
+            {
+                loaded.Records = _memory.GetSpan(ptr, len).ToArray();
+                _dealloc(ptr, len);
+            }
+        }
+        return loaded;
+    }
+
+    /// <summary>
+    /// Whether load_flags_since with <paramref name="known"/>, in an instance holding those flags,
+    /// would load rather than refuse at once (load_flags_since_possible, #330): false when nothing
+    /// is reused or most of the configuration changed. Any instance can answer it.
+    /// </summary>
+    internal bool CallLoadFlagsSincePossible(string configJson, byte[] known)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(configJson);
+        if (configBytes.Length > MaxConfigSize || known.Length == 0)
+            return false;
+        int configPtr = _alloc(configBytes.Length);
+        if (configPtr == 0)
+            throw new EvaluatorException($"alloc of {configBytes.Length} bytes failed");
+        try
+        {
+            WriteBytes(configPtr, configBytes);
+            int knownPtr = WriteKnown(known);
+            try
+            {
+                return _loadFlagsSincePossible(configPtr, configBytes.Length, knownPtr, known.Length) == 1;
+            }
+            finally
+            {
+                _dealloc(knownPtr, known.Length);
+            }
+        }
+        finally
+        {
+            _dealloc(configPtr, configBytes.Length);
+        }
+    }
+
+    /// <summary>Writes reuse token records into the instance: their pointer (0 when there are none).</summary>
+    private int WriteKnown(byte[] known)
+    {
+        if (known.Length == 0)
+            return 0;
+        int ptr = _alloc(known.Length);
+        if (ptr == 0)
+            throw new EvaluatorException($"alloc of {known.Length} bytes failed");
+        WriteBytes(ptr, known);
+        return ptr;
+    }
 
     /// <summary>
     /// Calls validate_flags: checks the configuration against the flag schema without touching
@@ -317,14 +405,7 @@ internal sealed class WasmInstance : IDisposable
     {
         if (_prepareFlagsSince == null)
             throw new EvaluatorException("prepare_flags_since export not available");
-        int knownPtr = 0;
-        if (known.Length > 0)
-        {
-            knownPtr = _alloc(known.Length);
-            if (knownPtr == 0)
-                throw new EvaluatorException($"alloc of {known.Length} bytes failed");
-            WriteBytes(knownPtr, known);
-        }
+        int knownPtr = WriteKnown(known);
         try
         {
             return CallConfigExport((ptr, len) => _prepareFlagsSince(ptr, len, knownPtr, known.Length), configJson);

@@ -109,10 +109,13 @@ def test_close_with_validation_in_flight_reports_nothing(make_evaluator):
     for i in range(5):
         assert evaluator.update_state(json.dumps({"flags": {f"f{i}": BROKEN}}))["success"]
     evaluator.close()
+    # Reports made before close() depend on how fast the updates ran: counted
+    # from here, when no validation starts any more.
+    closed = len(handler.calls)
     evaluator._wait_validation()
     count = len(handler.calls)
-    # At most the report in flight before close; nothing afterwards.
-    assert count <= 1
+    # At most the report in flight at close; nothing afterwards.
+    assert count <= closed + 1
     with pytest.raises(RuntimeError):
         evaluator.update_state(config(BROKEN))
     assert len(handler.calls) == count

@@ -200,7 +200,7 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   generation's snapshot and copies the snapshot in (`Memory.Grow`, `Memory.GetSpan`): no parse,
   no validation. **Retire** disposes the instance's store. A generation is one loaded and
   validated configuration plus its snapshot: the linear memory of an idle instance after setup
-  (compile-cache mode) or right after `load_flags` (stateful mode). The module's only mutable global,
+  (compile-cache mode) or right after a load (stateful mode). The module's only mutable global,
   `__stack_pointer`, is back at its initial value between calls, so the memory is the whole state.
   - *initial*: `PoolMin` instances.
   - *grow*: a thread that finds no free instance spins briefly, then waits on a monitor; if it
@@ -257,7 +257,12 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
   so a flag set whose metadata carries a changing value (a version, a timestamp) never syncs
   incrementally.
 - **Stateful.** Every pool instance holds a full copy of the flag state, so memory grows with the
-  pool size:
+  pool size. Once a configuration is loaded, an update loads only the flags that changed
+  (`load_flags_since`, #330): 1 of 20,000 flags changed costs a fraction of a whole load. It
+  loads the whole configuration when most flags or a top-level member other than `flags`
+  changed, when the set shrank below 3/4 of the last whole load's, or when the incremental
+  load's memory would exceed the last whole load's (WASM memory never shrinks), with the same
+  result either way:
 
 ```csharp
 using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCache = false });
@@ -276,12 +281,17 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
   collision-resistant; a collision would hide a change, which assumes trusted configuration
   sources. On failure `UpdateState` returns `Success = false` and the current generation keeps
   serving. In stateful mode that instance loads and validates
-  the configuration (`load_flags`); on success its memory, which holds that load only, becomes the
-  new generation's snapshot and the pool
+  the configuration (`load_flags_since` without reuse tokens, which is `load_flags`); on success its
+  memory, which holds that load only, becomes the new generation's snapshot and the pool
   switches to it at once: free instances of
   the old generation are replaced, checked-out ones are retired when returned. An evaluation uses
   the host state of its instance's generation, so it sees the old or the new configuration, never
-  a mix.
+  a mix. An incremental update (see above) first asks a throwaway instance spawned from the
+  validator image whether the module would load incrementally (`load_flags_since_possible`), then
+  loads the changed flags in an instance spawned from the current generation's snapshot, with the
+  host's 24-byte reuse token per flag; the host merges its caches (the loaded flags at their new
+  indices, the kept ones in order) and that instance's memory becomes the new snapshot, as above.
+  Any refusal or failure falls back to the whole load.
 - In compile-cache mode that instance runs `prepare_flags_since`, the new snapshot is the current
   one with the changed flags replaced, and the instances hold no flag state, so they stay across
   updates, and so do their compiled flags. An update logs the content hashes of the flags that

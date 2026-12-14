@@ -8,6 +8,7 @@ flagd-evaluator WASM binary.
 import hashlib
 import json
 import logging
+import math
 import os
 import struct
 import time
@@ -383,7 +384,9 @@ class _Instance:
         "memory",
         "alloc",
         "dealloc",
-        "load_flags",
+        "load_flags_since",
+        "load_flags_since_possible",
+        "take_load_tokens",
         "set_validation_mode",
         "validate_flags",
         "evaluate_by_index_bin",
@@ -403,7 +406,9 @@ class _Instance:
             self.memory = exports["memory"]
             self.alloc = exports["alloc"]
             self.dealloc = exports["dealloc"]
-            self.load_flags = exports["load_flags"]
+            self.load_flags_since = exports["load_flags_since"]
+            self.load_flags_since_possible = exports["load_flags_since_possible"]
+            self.take_load_tokens = exports["take_load_tokens"]
             self.set_validation_mode = exports["set_validation_mode"]
             # Binary evaluation result (see ARCHITECTURE.md)
             self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
@@ -450,7 +455,7 @@ class _Instance:
         memory size in bytes.
 
         Must be called after every export call that can grow memory (alloc,
-        load_flags, evaluate_*) before the view is used again. Memory never
+        load_flags_since, evaluate_*) before the view is used again. Memory never
         shrinks, so an unchanged size means the view is still valid.
         """
         size = self.memory.data_len(self.store)
@@ -485,13 +490,47 @@ class _Instance:
         self.refresh_view()
         return str(self.view[ptr : ptr + length], "utf-8")
 
-    def load(self, config_bytes: bytes):
-        """Call load_flags with a configuration; the parsed response: a
-        rejection, or one entry per flag in index order (see update_state)."""
+    def load(self, config_bytes: bytes, known: bytes = b""):
+        """Call load_flags_since with a configuration and the reuse token
+        records of the flags this instance holds (none: a whole load, as
+        load_flags); returns the parsed response (a rejection, or one entry
+        per flag in index order, see update_state) and the token records of
+        the response's flags (24 bytes each; empty when there are none).
+
+        The records come apart from the response; they are taken (and freed
+        in the instance) here, before the instance is snapshotted."""
         config_ptr, config_len = self.write(config_bytes)
-        packed = self.load_flags(self.store, config_ptr, config_len)
-        self.dealloc(self.store, config_ptr, config_len)
-        return self.take_result(packed)
+        known_ptr = known_len = 0
+        if known:
+            known_ptr, known_len = self.write(known)
+        try:
+            packed = self.load_flags_since(self.store, config_ptr, config_len, known_ptr, known_len)
+        finally:
+            if known_len:
+                self.dealloc(self.store, known_ptr, known_len)
+            self.dealloc(self.store, config_ptr, config_len)
+        result = self.take_result(packed)
+        records = b""
+        if isinstance(result, dict) and result.get("success"):
+            ptr, length = _unpack_ptr_len(self.take_load_tokens(self.store))
+            if length:
+                self.refresh_view()
+                records = bytes(self.view[ptr : ptr + length])
+                self.dealloc(self.store, ptr, length)
+        return result, records
+
+    def load_possible(self, config_bytes: bytes, known: bytes) -> bool:
+        """Whether load_flags_since with ``known``, in an instance holding
+        their flags, would load rather than refuse at once (#330)."""
+        config_ptr, config_len = self.write(config_bytes)
+        try:
+            known_ptr, known_len = self.write(known)
+            try:
+                return self.load_flags_since_possible(self.store, config_ptr, config_len, known_ptr, known_len) == 1
+            finally:
+                self.dealloc(self.store, known_ptr, known_len)
+        finally:
+            self.dealloc(self.store, config_ptr, config_len)
 
     def validate(self, config_bytes: bytes):
         """Call validate_flags with a configuration; the parsed result:
@@ -689,6 +728,9 @@ def _reset_after_fork() -> None:
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
+# Bytes of a reuse token record (load_flags_since, take_load_tokens).
+_TOKEN_RECORD = 24
+
 
 def _plan_walk(context, plan):
     """The filtered context, looking up each plan key in the context."""
@@ -719,7 +761,9 @@ class WasmFlagEvaluator:
     - **update:** ``update_state`` loads and validates the configuration in a
       fresh instance spawned from the validator snapshot (set up, with the
       flag schema compiled, and no configuration), so a generation's memory
-      holds its own load only. On success, that
+      holds its own load only; once a configuration is loaded, it loads only
+      the changed flags, in an instance spawned from the current snapshot
+      (#330), when it can. On success, that
       instance, its snapshot and the host-side caches become the current
       generation together; on failure, it is dropped and the current instance
       keeps serving, untouched.
@@ -806,6 +850,18 @@ class WasmFlagEvaluator:
         self._loaded = False
         # The snapshot updates load in (see _validator_snapshot); made on the first update.
         self._validator = None
+        # The reuse token record of each flag by index (24 bytes each), for
+        # incremental updates (#330); empty when the module gave none.
+        self._tokens = b""
+        # The snapshot size (bytes) and flag count of the last whole load:
+        # they bound an incremental load's memory (see _incremental_limit).
+        self._whole_bytes = 0
+        self._whole_flags = 0
+        # Updates that loaded only the changed flags, and incremental attempts
+        # that failed with an error (each then loaded whole), with the last error.
+        self._incremental_loads = 0
+        self._incremental_errors = 0
+        self._last_incremental_error = None
 
         # Serializes calls into the serving instance and generation swaps.
         self._lock = threading.Lock()
@@ -858,7 +914,7 @@ class WasmFlagEvaluator:
                 if not isinstance(warm_up, dict) or not warm_up.get("valid"):
                     raise ValueError(f"validating an empty configuration failed: {warm_up}")
             else:
-                warm_up = inst.load(b'{"flags":{}}')
+                warm_up, _ = inst.load(b'{"flags":{}}')
                 if not isinstance(warm_up, dict) or not warm_up.get("success"):
                     raise ValueError(f"loading an empty configuration failed: {warm_up}")
             self._validator = inst.snapshot()
@@ -918,15 +974,21 @@ class WasmFlagEvaluator:
         A ``config`` that is not a ``str`` raises ``TypeError``; after
         ``close()``, ``RuntimeError``.
 
-        The configuration is loaded and validated in a fresh instance spawned
-        from the validator snapshot. On success, that instance, its snapshot
-        and the host-side caches (pre-evaluated flags, required context keys,
-        flag indices, variant table, definition hashes) replace the current
-        ones together. On failure (a rejected configuration, or a trap while
-        loading), the current instance keeps serving. The changed flags are
-        those added, removed, or with a different definition hash than in the
-        configuration that was serving; a rejected update changes nothing, so
-        the next one is compared with the configuration still serving.
+        When a configuration is loaded, only the flags that changed are
+        loaded, in an instance spawned from the current snapshot, which holds
+        the others (#330). Otherwise, or when that is not possible (most flags
+        or a top-level member changed, a rejection, the instance's memory
+        grew past the last whole load's, the set shrank below 3/4 of it), the
+        configuration is loaded and validated in a fresh instance spawned
+        from the validator snapshot. Both give the same result. On success,
+        that instance, its snapshot and the host-side caches (pre-evaluated
+        flags, required context keys, flag indices, variant table, definition
+        hashes) replace the current ones together. On failure (a rejected
+        configuration, or a trap while loading), the current instance keeps
+        serving. The changed flags are those added, removed, or with a
+        different definition hash than in the configuration that was serving;
+        a rejected update changes nothing, so the next one is compared with
+        the configuration still serving.
         """
         if not isinstance(config, str):
             raise TypeError(f"config must be a str, not {type(config).__name__}")
@@ -939,38 +1001,21 @@ class WasmFlagEvaluator:
             try:
                 config_bytes = config.encode("utf-8")
                 validator = self._validator_snapshot()
+                incremental = self._update_incremental(config_bytes, validator)
+                if incremental is not None:
+                    return incremental
                 inst = self._spawn(validator)
-                result = inst.load(config_bytes)
+                result, records = inst.load(config_bytes)
                 if not isinstance(result, dict):
                     raise TypeError("the update result is not a JSON object")
                 if not result.get("success"):
                     return self._update_failed(result.get("error") or "configuration rejected")
                 snapshot = inst.snapshot()
-
-                # One entry per flag; a flag's index is its position.
-                pre_evaluated = {}
-                required_context_keys = {}
-                flag_indices = {}
-                hashes = {}
-                binary_table = []
-                for index, flag in enumerate(result["flags"]):
-                    key = flag["key"]
-                    if key in hashes:
-                        raise ValueError(f"load_flags returned flag {key} twice")
-                    hashes[key] = flag["hash"]
-                    flag_indices[key] = index
-                    binary_table.append(_BinaryFlag(flag))
-                    if "preEvaluated" in flag:
-                        pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
-                    if "requiredContextKeys" in flag:
-                        required_context_keys[key] = _ContextPlan(flag["requiredContextKeys"])
-                old = self._hashes
-                # Sorted by code point: the byte order of the UTF-8 keys, as
-                # every wrapper sorts them.
-                changed = sorted(
-                    [k for k, h in hashes.items() if old.get(k) != h]
-                    + [k for k in old if k not in hashes]
-                )
+                caches = self._loaded_caches(result["flags"])
+                pre_evaluated, required_context_keys, flag_indices, hashes, binary_table = caches
+                if len(records) != _TOKEN_RECORD * len(binary_table):
+                    records = b""
+                changed = self._changed_flags(hashes)
                 visible = {
                     k: v
                     for k, v in (result.get("flagSetMetadata") or {}).items()
@@ -994,11 +1039,180 @@ class WasmFlagEvaluator:
                 self._not_found_metadata = visible or None
                 self._binary_table = binary_table
                 self._loaded = True
+            self._tokens = records
+            self._whole_bytes = len(snapshot)
+            self._whole_flags = len(binary_table)
             # Permissive: validate in the background, as given (#341).
             if self._background is not None:
                 self._background.submit(config_bytes, validator)
 
             return {"success": True, "error": None, "changedFlags": changed}
+
+    @staticmethod
+    def _loaded_caches(flags):
+        """The host-side caches of a load_flags_since response's entries, in
+        their order: pre-evaluated results, required context keys, indices
+        (an entry's position), hashes and the variant table."""
+        pre_evaluated = {}
+        required_context_keys = {}
+        flag_indices = {}
+        hashes = {}
+        binary_table = []
+        for index, flag in enumerate(flags):
+            key = flag["key"]
+            if key in hashes:
+                raise ValueError(f"load_flags returned flag {key} twice")
+            hashes[key] = flag["hash"]
+            flag_indices[key] = index
+            binary_table.append(_BinaryFlag(flag))
+            if "preEvaluated" in flag:
+                pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
+            if "requiredContextKeys" in flag:
+                required_context_keys[key] = _ContextPlan(flag["requiredContextKeys"])
+        return pre_evaluated, required_context_keys, flag_indices, hashes, binary_table
+
+    def _changed_flags(self, hashes: dict) -> list:
+        """The flags added, removed or with a different definition hash than
+        in the configuration serving, sorted by code point: the byte order of
+        the UTF-8 keys, as every wrapper sorts them."""
+        old = self._hashes
+        return sorted(
+            [k for k, h in hashes.items() if old.get(k) != h] + [k for k in old if k not in hashes]
+        )
+
+    def _update_incremental(self, config_bytes: bytes, validator: bytes):
+        """Load only the flags that changed since the current generation, in
+        an instance spawned from its snapshot (#330), and swap the generation;
+        or None, with nothing changed, when that is not possible: no tokens,
+        the module would refuse or refuses (it then loads nothing), the
+        instance's memory is over ``_incremental_limit``, or anything failed
+        (counted in ``_incremental_errors``). The caller then loads the whole
+        configuration. Caller holds the update lock.
+
+        Whether the module would load is asked first, in a throwaway instance
+        spawned from the validator snapshot: not in the whole load's instance,
+        whose snapshot would keep the question's garbage, and not in the
+        serving one, which would hold the evaluation lock meanwhile. So an
+        update that loads whole (most flags or a top-level member changed)
+        copies no snapshot for nothing."""
+        if not self._loaded or not self._tokens:
+            return None
+        try:
+            if not self._spawn(validator).load_possible(config_bytes, self._tokens):
+                return None
+            inst = self._spawn(self._snapshot)
+            result, records = inst.load(config_bytes, self._tokens)
+            if not isinstance(result, dict) or not result.get("success") or not result.get("incremental"):
+                return None
+            count = result.get("count")
+            if not isinstance(count, int) or inst.refresh_view() > self._incremental_limit(count, len(validator)):
+                return None
+            merged = self._merge_load(result, records)
+            snapshot = inst.snapshot()
+        except _TRAPS + (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+            # Not a refusal: a failure the whole load recovers from, but which
+            # would otherwise only show as slower updates.
+            self._incremental_errors += 1
+            self._last_incremental_error = f"{type(e).__name__}: {e}"
+            return None
+        pre_evaluated, required_context_keys, flag_indices, hashes, binary_table, tokens = merged
+        changed = self._changed_flags(hashes)
+        # Swap the generation: the flag-set metadata is unchanged.
+        with self._lock:
+            self._attach(inst, snapshot)
+            self._pre_evaluated = pre_evaluated
+            self._required_context_keys = required_context_keys
+            self._flag_indices = flag_indices
+            self._hashes = hashes
+            self._batch_layout = None
+            self._binary_table = binary_table
+        self._tokens = tokens
+        self._incremental_loads += 1
+        # Permissive: validate in the background, as given (#341).
+        if self._background is not None:
+            self._background.submit(config_bytes, validator)
+        return {"success": True, "error": None, "changedFlags": changed}
+
+    def _incremental_limit(self, count: int, base: int) -> int:
+        """The most memory (bytes) an incremental load to ``count`` flags may
+        leave (0: load whole). WASM memory never shrinks, so a load that
+        removes flags keeps the spawned snapshot's size: below 3/4 of the last
+        whole load's flag count the update loads whole, and otherwise the
+        limit is that load's memory, scaled up above the validator snapshot
+        (``base`` bytes) for flags added since. A generation so holds at most
+        the memory of a whole load of 4/3 of its flags."""
+        whole_flags, whole_bytes = self._whole_flags, self._whole_bytes
+        if 4 * count < 3 * whole_flags:
+            return 0
+        if count <= whole_flags or whole_flags <= 0 or whole_bytes <= base:
+            return whole_bytes
+        return base + math.ceil((whole_bytes - base) / whole_flags * count)
+
+    def _merge_load(self, result: dict, records: bytes):
+        """The caches after an incremental load_flags_since response: the
+        current flags not at the ``stale`` indices, in their order, and the
+        loaded flags at their ``at`` indices. Raises ValueError on an
+        inconsistent response."""
+        flags = result.get("flags") or []
+        stale = result.get("stale") or []
+        at = result.get("at") or []
+        count = result["count"]
+        n = len(self._binary_table)
+        if (
+            len(at) != len(flags)
+            or count != n - len(stale) + len(flags)
+            or len(records) != _TOKEN_RECORD * len(flags)
+            or len(self._tokens) != _TOKEN_RECORD * n
+        ):
+            raise ValueError("inconsistent incremental load_flags_since response")
+        keys = [None] * n
+        for key, index in self._flag_indices.items():
+            keys[index] = key
+        pre_evaluated = dict(self._pre_evaluated)
+        required_context_keys = dict(self._required_context_keys)
+        hashes = dict(self._hashes)
+        is_stale = [False] * n
+        for i in stale:
+            if not isinstance(i, int) or not 0 <= i < n or is_stale[i]:
+                raise ValueError(f"stale index {i} of {n}")
+            is_stale[i] = True
+            pre_evaluated.pop(keys[i], None)
+            required_context_keys.pop(keys[i], None)
+            del hashes[keys[i]]
+        loaded_pre, loaded_required, _, loaded_hashes, loaded_table = self._loaded_caches(flags)
+        binary_table = [None] * count
+        tokens = bytearray(_TOKEN_RECORD * count)
+        flag_indices = {}
+        for j, flag in enumerate(flags):
+            i = at[j]
+            if not isinstance(i, int) or not 0 <= i < count or binary_table[i] is not None:
+                raise ValueError(f"index {i} of {count}")
+            key = flag["key"]
+            binary_table[i] = loaded_table[j]
+            tokens[i * _TOKEN_RECORD : (i + 1) * _TOKEN_RECORD] = records[j * _TOKEN_RECORD : (j + 1) * _TOKEN_RECORD]
+            flag_indices[key] = i
+            hashes[key] = loaded_hashes[key]
+            if key in loaded_pre:
+                pre_evaluated[key] = loaded_pre[key]
+            if key in loaded_required:
+                required_context_keys[key] = loaded_required[key]
+        slot = 0
+        for i in range(n):
+            if is_stale[i]:
+                continue
+            while slot < count and binary_table[slot] is not None:
+                slot += 1
+            if slot == count:
+                raise ValueError("more kept flags than indices")
+            binary_table[slot] = self._binary_table[i]
+            tokens[slot * _TOKEN_RECORD : (slot + 1) * _TOKEN_RECORD] = self._tokens[
+                i * _TOKEN_RECORD : (i + 1) * _TOKEN_RECORD
+            ]
+            flag_indices[keys[i]] = slot
+            slot += 1
+        if len(flag_indices) != count or len(hashes) != count:
+            raise ValueError("inconsistent incremental load_flags_since response")
+        return pre_evaluated, required_context_keys, flag_indices, hashes, binary_table, bytes(tokens)
 
     @staticmethod
     def _update_failed(error: str) -> dict:
@@ -1184,6 +1398,7 @@ class WasmFlagEvaluator:
             self._batch_layout = None
             self._not_found_metadata = None
             self._binary_table = []
+            self._tokens = b""
         # Joined outside the locks: a handler running now may call in.
         if self._background is not None:
             self._background.stop()

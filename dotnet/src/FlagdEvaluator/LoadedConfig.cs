@@ -20,6 +20,35 @@ internal sealed class LoadedConfig
     /// <summary>Definition hash of every flag, for changedFlags (empty for a rejection).</summary>
     internal Dictionary<string, string> Hashes { get; private init; } = new();
 
+    /// <summary>The response's flag keys, in the order of its entries.</summary>
+    internal string[] Keys { get; private init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// The reuse token records of the response's flags (24 bytes each, in entry order), from
+    /// <c>take_load_tokens</c>; empty when there are none.
+    /// </summary>
+    internal byte[] Records { get; set; } = Array.Empty<byte>();
+
+    /// <summary>
+    /// An incremental <c>load_flags_since</c> response (#330): its entries are the loaded flags only,
+    /// at the <see cref="At"/> indices; the flags held at the <see cref="Stale"/> indices are gone or
+    /// replaced, and the configuration has <see cref="Count"/> flags.
+    /// </summary>
+    internal bool Incremental { get; private init; }
+    internal uint[] Stale { get; private init; } = Array.Empty<uint>();
+    internal uint[] At { get; private init; } = Array.Empty<uint>();
+    internal int Count { get; private init; }
+
+    /// <summary>Bytes of a reuse token record.</summary>
+    internal const int TokenRecord = 24;
+
+    /// <summary>
+    /// The token records of a whole load, one per flag in index order; empty when they are absent
+    /// or do not match the flags (the next update then loads whole).
+    /// </summary>
+    internal byte[] WholeTokens() =>
+        Table.Length > 0 && Records.Length == TokenRecord * Table.Length ? Records : Array.Empty<byte>();
+
     internal static LoadedConfig Parse(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -41,6 +70,7 @@ internal sealed class LoadedConfig
         var flags = root.GetProperty("flags");
         int count = flags.GetArrayLength();
         var table = new FlagTableEntry[count];
+        var keyList = new string[count];
         var hashes = new Dictionary<string, string>(count);
         var indices = new Dictionary<string, uint>(count);
         var preEvaluated = new Dictionary<string, EvaluationResult>();
@@ -53,6 +83,7 @@ internal sealed class LoadedConfig
             if (!hashes.TryAdd(key, flag.GetProperty("hash").GetString() ?? ""))
                 throw new EvaluatorException($"load_flags returned flag {key} twice");
             indices[key] = index;
+            keyList[index] = key;
             table[index] = BinaryResult.TableEntry(flag);
             if (flag.TryGetProperty("preEvaluated", out var pre))
                 preEvaluated[key] = pre.Deserialize<EvaluationResult>()
@@ -82,7 +113,108 @@ internal sealed class LoadedConfig
             },
             Table = table,
             Hashes = hashes,
+            Keys = keyList,
+            Incremental = root.TryGetProperty("incremental", out var inc) && inc.ValueKind == JsonValueKind.True,
+            Stale = Indices(root, "stale"),
+            At = Indices(root, "at"),
+            Count = root.TryGetProperty("count", out var n) && n.ValueKind == JsonValueKind.Number ? n.GetInt32() : -1,
         };
+    }
+
+    private static uint[] Indices(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out var array) || array.ValueKind != JsonValueKind.Array)
+            return Array.Empty<uint>();
+        var indices = new uint[array.GetArrayLength()];
+        int i = 0;
+        foreach (var e in array.EnumerateArray())
+            indices[i++] = e.GetUInt32();
+        return indices;
+    }
+
+    /// <summary>
+    /// The caches after an incremental load (#330), as Go's <c>mergeLoad</c>: the flags of
+    /// <paramref name="cur"/> not at the <see cref="Stale"/> indices, in their order, and the loaded
+    /// flags at their <see cref="At"/> indices, with the reuse token records merged the same way.
+    /// The flag-set metadata is <paramref name="cur"/>'s (a changed one reuses nothing, so it never
+    /// loads incrementally). Throws <see cref="EvaluatorException"/> on an inconsistent response.
+    /// </summary>
+    internal (CacheSnapshot Cache, byte[] Tokens) Merge(CacheSnapshot cur, byte[] curTokens, ulong generation)
+    {
+        int n = cur.VariantTable.Length, count = Count;
+        if (!Incremental || At.Length != Keys.Length || Records.Length != TokenRecord * Keys.Length
+            || curTokens.Length != TokenRecord * n || count != n - Stale.Length + Keys.Length || cur.Hashes == null)
+            throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+        var keys = new string[n];
+        foreach (var (key, i) in cur.FlagIndices)
+        {
+            if (i >= n)
+                throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+            keys[i] = key;
+        }
+        var preEvaluated = new Dictionary<string, EvaluationResult>(cur.PreEvaluated);
+        var filters = new Dictionary<string, ContextFilter>(cur.ContextFilters);
+        var hashes = new Dictionary<string, string>(cur.Hashes);
+        var flagIndices = new Dictionary<string, uint>(count);
+        var table = new FlagTableEntry?[count];
+        var tokens = new byte[TokenRecord * count];
+
+        var stale = new bool[n];
+        foreach (var i in Stale)
+        {
+            if (i >= n || stale[i])
+                throw new EvaluatorException($"load_flags_since: stale index {i} of {n}");
+            stale[i] = true;
+            preEvaluated.Remove(keys[i]);
+            filters.Remove(keys[i]);
+            hashes.Remove(keys[i]);
+        }
+        for (int j = 0; j < Keys.Length; j++)
+        {
+            var key = Keys[j];
+            uint i = At[j];
+            if (i >= count || table[i] != null)
+                throw new EvaluatorException($"load_flags_since: index {i} of {count}");
+            table[i] = Table[j];
+            Records.AsSpan(TokenRecord * j, TokenRecord).CopyTo(tokens.AsSpan(TokenRecord * (int)i));
+            flagIndices[key] = i;
+            hashes[key] = Hashes[key];
+            if (Response.PreEvaluated!.TryGetValue(key, out var pre))
+            {
+                pre.Reason = BinaryResult.ReportedReason(pre.Reason);
+                preEvaluated[key] = pre.Copy();
+            }
+            if (Response.RequiredContextKeys!.TryGetValue(key, out var required))
+                filters[key] = new ContextFilter(required);
+        }
+        int slot = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (stale[i])
+                continue;
+            while (slot < count && table[slot] != null)
+                slot++;
+            if (slot == count)
+                throw new EvaluatorException("load_flags_since: more kept flags than indices");
+            table[slot] = cur.VariantTable[i];
+            curTokens.AsSpan(TokenRecord * i, TokenRecord).CopyTo(tokens.AsSpan(TokenRecord * slot));
+            flagIndices[keys[i]] = (uint)slot;
+            slot++;
+        }
+        if (flagIndices.Count != count || hashes.Count != count)
+            throw new EvaluatorException("load_flags_since: inconsistent incremental response");
+        var cache = new CacheSnapshot
+        {
+            Generation = generation,
+            PreEvaluated = preEvaluated,
+            ContextFilters = filters,
+            FlagIndices = flagIndices,
+            VariantTable = table!,
+            Hashes = hashes,
+            FlagSetMetadata = cur.FlagSetMetadata,
+            NotFoundMetadata = cur.NotFoundMetadata,
+        };
+        return (cache, tokens);
     }
 
     /// <summary>

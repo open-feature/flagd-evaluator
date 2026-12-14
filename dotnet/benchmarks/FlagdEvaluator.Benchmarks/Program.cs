@@ -11,7 +11,8 @@ public class Program
     ///   --m1 &lt;impl&gt;        M1 retained-memory measurement (impl = evaluator | evaluator-cache |
     ///                       evaluator-cache-worst | flagd-core); JSON on stdout
     ///   --miss              compile-cache miss vs hit latency; JSON on stdout
-    ///   --sync-cost [case]  what a compile-cache sync costs (see SyncCost); markdown table
+    ///   --sync-cost [case]  what a compile-cache sync costs, or a stateful one with
+    ///                       FLAGD_SYNC_MODE=stateful (see SyncCost); markdown table
     ///   --versions          print impl/runtime versions as JSON
     /// </summary>
     public static int Main(string[] args)
