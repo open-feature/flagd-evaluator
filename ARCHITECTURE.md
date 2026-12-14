@@ -308,7 +308,14 @@ and for a rejected configuration (for the whole configuration's error), the whol
 is prepared: `incremental` is absent, and the response replaces what the host holds.
 
 The Go wrapper uses it for `UpdateState` in compile-cache mode and for `PrepareFlagsFrom`, the
-.NET wrapper for `UpdateState` in compile-cache mode. Since payload hashes are content addresses,
+.NET wrapper for `UpdateState` in compile-cache mode (both need a module with
+`prepare_flags_since`, #328 or later). As above, any change to a top-level member other than
+`flags` (`$evaluators`, flag-set `metadata`, even in whitespace) makes every token stale, so
+such an update prepares the whole configuration (the instances still forget only the flags
+whose payload hash changed); a flag set whose metadata carries a changing value never syncs
+incrementally. A sync still costs a
+little per flag held (the tokens sent, each flag's text hashed, the snapshot copied), plus the
+changed flags. Since payload hashes are content addresses,
 their instances keep their compile caches across updates. An update logs the payload hashes of
 the flags that changed or went away, as `Forget` does (see below); when most compiled flags are
 gone it resets the log instead, and every instance clears its whole cache. An evaluation that
