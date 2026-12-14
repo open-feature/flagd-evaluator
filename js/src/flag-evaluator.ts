@@ -707,10 +707,22 @@ const TOKEN_RECORD = 24;
 
 /** The token records of a response's `count` flags; empty when they are absent or do not match. */
 function decodeTokens(hex: string | undefined, count: number): Uint8Array {
-  if (!hex || hex.length !== 2 * TOKEN_RECORD * count || !/^[0-9a-f]*$/.test(hex)) return new Uint8Array(0);
+  if (!hex || hex.length !== 2 * TOKEN_RECORD * count) return new Uint8Array(0);
   const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  for (let i = 0; i < out.length; i++) {
+    const hi = hexDigit(hex.charCodeAt(2 * i));
+    const lo = hexDigit(hex.charCodeAt(2 * i + 1));
+    if (hi < 0 || lo < 0) return new Uint8Array(0);
+    out[i] = (hi << 4) | lo;
+  }
   return out;
+}
+
+/** The value of a lowercase hex digit's char code, or -1. */
+function hexDigit(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  return -1;
 }
 
 /**
