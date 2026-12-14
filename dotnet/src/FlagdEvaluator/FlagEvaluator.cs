@@ -57,6 +57,26 @@ public sealed partial class FlagEvaluator : IDisposable
 
     private volatile string? _lastIncrementalError;
 
+    private long _publishErrors;
+    private volatile string? _lastPublishError;
+
+    /// <summary>
+    /// Pool housekeeping failures after an update was published (spawning instances for the
+    /// retired ones), with the last error. The update succeeded; the slots are refilled on
+    /// demand, where a persistent failure surfaces. Tests and diagnostics.
+    /// </summary>
+    internal (long Errors, string? LastError) PublishStats =>
+        (Interlocked.Read(ref _publishErrors), _lastPublishError);
+
+    /// <summary>Tests only: run before every spawn the pool makes (not the update's loaders).</summary>
+    internal Action? PoolSpawnFault { get; set; }
+
+    private WasmInstance PoolSpawn(Snapshot snapshot)
+    {
+        PoolSpawnFault?.Invoke();
+        return Spawn(snapshot);
+    }
+
     /// <summary>
     /// Tests only: run in an incremental update after the module loaded the changed flags and
     /// before the response is merged; an exception it throws is a failed incremental attempt.
@@ -122,7 +142,7 @@ public sealed partial class FlagEvaluator : IDisposable
             first.Dispose();
             first = null;
         }
-        _pool = new InstancePool(snapshot, Spawn, opts.PoolMin, opts.PoolMax, opts.IdleTimeout,
+        _pool = new InstancePool(snapshot, PoolSpawn, opts.PoolMin, opts.PoolMax, opts.IdleTimeout,
             first, opts.GrowAfter, opts.Clock);
     }
 
@@ -299,7 +319,9 @@ public sealed partial class FlagEvaluator : IDisposable
             // The pool serves the snapshot from its first step on; what can fail after it is the
             // housekeeping (spawning instances for the retired ones), whose slots are released
             // and refilled on demand, where a persistent failure surfaces. The update is
-            // published: it must not be reported as failed.
+            // published: it must not be reported as failed, but the failure is recorded.
+            Interlocked.Increment(ref _publishErrors);
+            _lastPublishError = e.Message;
         }
         finally
         {
