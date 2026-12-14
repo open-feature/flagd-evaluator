@@ -492,9 +492,8 @@ pub enum ValidationMode {
 ///
 /// - **The evaluator enriches it** (adds `$flagd.flagKey` and `$flagd.timestamp`,
 ///   replacing a caller's `$flagd`; no default `targetingKey`):
-///   [`evaluate_flag`](Self::evaluate_flag) (owned `serde_json::Value`),
-///   [`evaluate_flag_ref`](Self::evaluate_flag_ref) (borrowed; copies only
-///   the keys the rule reads), and the type-checked
+///   [`evaluate_flag`](Self::evaluate_flag) (a borrowed `serde_json::Value`,
+///   never cloned: only the keys the rule reads are viewed), and the type-checked
 ///   [`evaluate_bool`](Self::evaluate_bool),
 ///   [`evaluate_string`](Self::evaluate_string),
 ///   [`evaluate_int`](Self::evaluate_int),
@@ -935,7 +934,7 @@ impl FlagEvaluator {
 
     /// Load flag configuration from a YAML string.
     ///
-    /// Converts the YAML to JSON and calls [`update_state`]. The JSON Schema
+    /// Converts the YAML to JSON and calls [`update_state`](Self::update_state). The JSON Schema
     /// validation that runs inside `update_state` applies to the converted JSON.
     ///
     /// # Errors
@@ -1427,7 +1426,11 @@ impl FlagEvaluator {
                     Self::view_eval_context(flag_key, context, required_keys, timestamp, arena)
                         .map_err(TargetingError::InvalidContext)?
                 } else {
-                    &*arena.alloc(view_json(context, arena))
+                    // Not measured (the host did), but depth-limited:
+                    // the view recurses.
+                    let view =
+                        view_json(context, arena, 1).map_err(TargetingError::InvalidContext)?;
+                    &*arena.alloc(view)
                 };
                 let result = engine
                     .evaluate(compiled, data, arena)
@@ -1654,12 +1657,15 @@ impl FlagEvaluator {
         let mut entries = BumpVec::with_capacity_in(capacity, arena);
         let flagd = Self::flagd_entry(flag_key, timestamp, arena);
         let mut flagd_placed = false;
-        let mut push = |key: &'a str, value: &'a Value| {
+        // Measured (and so depth-checked) before it is viewed: the view's own
+        // depth check never fails here.
+        let mut push = |key: &'a str, value: &'a Value| -> Result<(), String> {
             if !flagd_placed && key > "$flagd" {
                 entries.push(flagd);
                 flagd_placed = true;
             }
-            entries.push((key, view_json(value, arena)));
+            entries.push((key, view_json(value, arena, 2)?));
+            Ok(())
         };
         match (obj, required_keys) {
             (Some(obj), Some(keys)) => {
@@ -1677,7 +1683,7 @@ impl FlagEvaluator {
                 }
                 size.finish_entries(kept)?;
                 for (key, value) in kept() {
-                    push(key, value);
+                    push(key, value)?;
                 }
             }
             (Some(obj), None) => {
@@ -1685,7 +1691,7 @@ impl FlagEvaluator {
                 for (key, value) in obj {
                     // The evaluator's own `$flagd` replaces the caller's.
                     if key != "$flagd" {
-                        push(key, value);
+                        push(key, value)?;
                     }
                 }
             }
@@ -1820,7 +1826,9 @@ impl FlagEvaluator {
     /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`,
     /// and to have filtered the context to the flag's required keys, and to have measured it
     /// against the context limits with [`ContextSize`] (as a WASM host does), so it is not
-    /// measured again. A context without `$flagd` is filtered, measured and enriched like in
+    /// measured again; its nesting is still limited to
+    /// [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH) (INVALID_CONTEXT). A context
+    /// without `$flagd` is filtered, measured and enriched like in
     /// [`evaluate_flag`](Self::evaluate_flag).
     pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: &Value) -> EvaluationResult {
         // If context already has $flagd, skip enrichment
@@ -2363,20 +2371,40 @@ pub(crate) fn sorted_variant_names(flag: &FeatureFlag) -> Box<[String]> {
 /// Views a `serde_json` value as an arena value: strings and object keys are
 /// borrowed from `value`, only the array and object spines are built in
 /// `arena`. Numbers convert as datalogic converts a `serde_json` input.
-fn view_json<'a>(value: &'a Value, arena: &'a Bump) -> DataValue<'a> {
-    match value {
+///
+/// `depth` is the nesting level of `value`, counted as [`ContextSize`]
+/// counts it (the context itself is level 1): a container deeper than
+/// [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH) is the INVALID_CONTEXT
+/// error message, so the recursion is bounded even for a context that was
+/// not measured (a pre-enriched one).
+fn view_json<'a>(value: &'a Value, arena: &'a Bump, depth: usize) -> Result<DataValue<'a>, String> {
+    let deeper = |depth: usize| {
+        if depth > crate::limits::MAX_JSON_DEPTH {
+            Err(crate::limits::too_deep_message())
+        } else {
+            Ok(depth + 1)
+        }
+    };
+    Ok(match value {
         Value::String(s) => DataValue::String(s),
-        Value::Array(items) => DataValue::Array(
-            arena.alloc_slice_fill_iter(items.iter().map(|item| view_json(item, arena))),
-        ),
-        Value::Object(map) => DataValue::Object(
-            arena.alloc_slice_fill_iter(
-                map.iter()
-                    .map(|(key, item)| (key.as_str(), view_json(item, arena))),
-            ),
-        ),
+        Value::Array(items) => {
+            let inner = deeper(depth)?;
+            let mut out = BumpVec::with_capacity_in(items.len(), arena);
+            for item in items {
+                out.push(view_json(item, arena, inner)?);
+            }
+            DataValue::Array(out.into_bump_slice())
+        }
+        Value::Object(map) => {
+            let inner = deeper(depth)?;
+            let mut out = BumpVec::with_capacity_in(map.len(), arena);
+            for (key, item) in map {
+                out.push((key.as_str(), view_json(item, arena, inner)?));
+            }
+            DataValue::Object(out.into_bump_slice())
+        }
         scalar => DataValue::from_serde_value_in(scalar, arena),
-    }
+    })
 }
 
 /// Parses an evaluation context given as JSON text (empty text is no context)
@@ -2929,6 +2957,47 @@ mod tests {
         let err = view(&context, Some(&["blob", "tier"])).unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
         assert!(view(&context, None).is_err());
+    }
+
+    /// A pre-enriched context is not measured, but its view is depth-limited
+    /// like a measured one: nesting past `MAX_JSON_DEPTH` is INVALID_CONTEXT,
+    /// not a stack overflow.
+    #[test]
+    fn pre_enriched_context_nesting_is_limited() {
+        use crate::limits::MAX_JSON_DEPTH;
+        fn nest(levels: usize) -> Value {
+            (0..levels).fold(Value::Null, |v, _| Value::Array(vec![v]))
+        }
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+        assert!(
+            evaluator
+                .update_state(
+                    r#"{"flags": {"f": {"state": "ENABLED", "defaultVariant": "off",
+                    "variants": {"on": true, "off": false},
+                    "targeting": {"if": [{"var": "x"}, "on", "off"]}}}}"#
+                )
+                .success
+        );
+        let flagd = json!({"flagKey": "f", "timestamp": 1});
+        // The context is level 1, so its value may nest MAX - 1 levels.
+        // Built by hand: `json!` would serialize the nested value recursively.
+        let context = |x: Value| {
+            let mut map = serde_json::Map::new();
+            map.insert("$flagd".to_string(), flagd.clone());
+            map.insert("x".to_string(), x);
+            Value::Object(map)
+        };
+        let at_limit = context(nest(MAX_JSON_DEPTH - 1));
+        let result = evaluator.evaluate_flag_pre_enriched("f", &at_limit);
+        assert_eq!(result.error_code, None, "{result:?}");
+        for levels in [MAX_JSON_DEPTH, 100_000] {
+            let deep = context(nest(levels));
+            let result = evaluator.evaluate_flag_pre_enriched("f", &deep);
+            assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+            assert!(result.error_message.unwrap().contains("depth"));
+            // A deep `serde_json::Value` drops recursively too: leak it.
+            std::mem::forget(deep);
+        }
     }
 
     #[test]

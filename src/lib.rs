@@ -549,7 +549,7 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 /// ARCHITECTURE.md.
 ///
 /// The host rebuilds the result from the code and the table it fetched with
-/// [`variant_table`] after each `update_state`. When the code has bit 30
+/// `variant_table` after each `update_state`. When the code has bit 30
 /// (`HAS_MESSAGE`) set, the host reads the error message with
 /// [`binary_result_message`] before its next evaluation call.
 ///
@@ -615,7 +615,7 @@ pub extern "C" fn binary_result_message() -> u64 {
 // ============================================================================
 
 /// Validates and parses a configuration (JSON, or YAML when it does not start
-/// with `{`, as in [`update_state`]) once, returning the update_state
+/// with `{`, as in `update_state`) once, returning the update_state
 /// response plus `cacheFlags`: `{flagKey: {hash, payload}}` for every flag that
 /// needs targeting. Keeps no state in this instance.
 ///

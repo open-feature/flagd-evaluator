@@ -167,7 +167,8 @@ fn too_large_message() -> String {
     context_too_large_message(format!("more than {}", MAX_CONTEXT_BYTES))
 }
 
-fn too_deep_message() -> String {
+/// The INVALID_CONTEXT message of a context nested deeper than [`MAX_JSON_DEPTH`].
+pub(crate) fn too_deep_message() -> String {
     format!(
         "Context nesting exceeds the maximum depth of {}",
         MAX_JSON_DEPTH

@@ -107,7 +107,7 @@ pub enum ErrorCode {
 /// The result of a feature flag evaluation.
 ///
 /// This structure matches the flagd provider specification for evaluation results.
-/// See: https://flagd.dev/reference/specifications/providers/#evaluation-results
+/// See: <https://flagd.dev/reference/specifications/providers/#evaluation-results>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluationResult {
