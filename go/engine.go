@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 
@@ -110,12 +112,41 @@ func compileEngine(ctx context.Context, cache wazero.CompilationCache, st *cache
 		rc = rc.WithCompilationCache(cache)
 	}
 	r := wazero.NewRuntimeWithConfig(ctx, rc)
+	before := heapAllocs()
 	compiled, err := compileLocked(ctx, r, st)
 	if err != nil {
 		r.Close(ctx)
 		return nil, fmt.Errorf("failed to compile WASM module: %w", err)
 	}
+	if heapAllocs()-before > releaseAfterCompile {
+		releaseMemory()
+	}
 	return &wasmEngine{rt: r, compiled: compiled, state: st}, nil
+}
+
+// releaseAfterCompile is the heap allocation above which a compilation
+// returns its garbage to the OS right away (#324). Compiling the module
+// allocates ~120 MB on the Go heap, of which ~5 MB stays live (the decoded
+// module); a cache hit allocates ~5 MB. The GC that last ran during the
+// compilation leaves a heap goal of up to ~160 MB, so an idle process would
+// keep the garbage resident until the forced GC two minutes later, and the
+// scavenger returns it slowly after that.
+const releaseAfterCompile = 32 << 20
+
+// releaseMemory runs a GC and returns the free heap to the OS: once per cold
+// compilation, a few milliseconds on a compilation of about a second.
+// Replaced in tests.
+var releaseMemory = debug.FreeOSMemory
+
+// heapAllocs is the bytes allocated on the Go heap since the process started,
+// by every goroutine.
+func heapAllocs() uint64 {
+	s := [1]metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s[:])
+	if s[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return s[0].Value.Uint64()
 }
 
 // compileLocked compiles the module, under st's lock while the cache may be
