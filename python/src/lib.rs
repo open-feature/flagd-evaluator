@@ -700,16 +700,36 @@ impl FlagEvaluator {
         context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
     ) -> Result<Value, Box<EvaluationResult>> {
+        // The evaluator's own $flagd (a user key like `$flagdUser` is read).
+        fn is_flagd(key: &str) -> bool {
+            key == "$flagd" || key.starts_with("$flagd.")
+        }
+        let convert = |val: &Bound<'_, PyAny>| {
+            context_to_json(val, 2).map_err(|e| Box::new(invalid_context_result(e)))
+        };
         let mut filtered = Map::new();
-        for key in required_keys {
-            // The evaluator's own $flagd (a user key like `$flagdUser` is read).
-            if key == "$flagd" || key.starts_with("$flagd.") {
-                continue;
+        if context.len() < required_keys.len() {
+            // Walk the smaller side (#343): a rule may read thousands of keys
+            // of a context that has two. The map is sorted, so the result is
+            // the same. Dict iteration and lookup both bypass a subclass's
+            // overrides, so they agree on the keys; a key that is not a str
+            // is not one the rule reads.
+            for (key, val) in context.iter() {
+                let Ok(key) = key.extract::<&str>() else {
+                    continue;
+                };
+                if !is_flagd(key) && required_keys.contains(key) {
+                    filtered.insert(key.to_owned(), convert(&val)?);
+                }
             }
-            if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
-                let value =
-                    context_to_json(&val, 2).map_err(|e| Box::new(invalid_context_result(e)))?;
-                filtered.insert(key.clone(), value);
+        } else {
+            for key in required_keys {
+                if is_flagd(key) {
+                    continue;
+                }
+                if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
+                    filtered.insert(key.clone(), convert(&val)?);
+                }
             }
         }
         Ok(Value::Object(filtered))

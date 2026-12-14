@@ -1654,7 +1654,7 @@ impl FlagEvaluator {
             _ => None,
         };
         let capacity = match (obj, required_keys) {
-            (Some(_), Some(keys)) => keys.len() + 1,
+            (Some(obj), Some(keys)) => keys.len().min(obj.len()) + 1,
             (Some(obj), None) => obj.len() + 1,
             (None, _) => 1,
         };
@@ -1673,12 +1673,27 @@ impl FlagEvaluator {
         };
         match (obj, required_keys) {
             (Some(obj), Some(keys)) => {
-                // `keys` are sorted, like the map: the order is the map's.
-                let kept = || {
-                    keys.iter()
-                        .filter_map(|key| obj.get_key_value(key.as_str()))
-                        .map(|(key, value)| (key.as_str(), value))
-                };
+                // `keys` are sorted, like the map: either walk keeps the map's
+                // order. Walk the smaller side (#343): a rule may read
+                // thousands of keys of a context that has two.
+                let mut kept = BumpVec::with_capacity_in(keys.len().min(obj.len()), arena);
+                if obj.len() < keys.len() {
+                    kept.extend(
+                        obj.iter()
+                            .filter(|(key, _)| {
+                                keys.binary_search_by(|k| k.as_str().cmp(key.as_str()))
+                                    .is_ok()
+                            })
+                            .map(|(key, value)| (key.as_str(), value)),
+                    );
+                } else {
+                    kept.extend(
+                        keys.iter()
+                            .filter_map(|key| obj.get_key_value(key.as_str()))
+                            .map(|(key, value)| (key.as_str(), value)),
+                    );
+                }
+                let kept = || kept.iter().copied();
                 // Measured before it is viewed: nesting over the limit is
                 // rejected before anything walks it.
                 let mut size = ContextSize::new();
@@ -2916,6 +2931,24 @@ mod tests {
         assert_eq!(built[0].1, json!({"flagKey": "f", "timestamp": 7}));
         assert_eq!(built[1].1, json!("u1"));
         assert_eq!(built[2].1, json!("gold"));
+    }
+
+    /// Both walks (#343) keep the same entries, in the same order: the
+    /// context walk when it is smaller than the keys, the key walk otherwise.
+    #[test]
+    fn eval_context_walks_the_smaller_side() {
+        let wide: Vec<String> = (0..64).map(|i| format!("k{i:02}")).collect();
+        let wide: Vec<&str> = wide.iter().map(String::as_str).collect();
+        let small = json!({"k07": 1, "zz": 2, "$flagd": 3, "k63": "x", "targetingKey": "u"});
+        // Fewer context entries than keys: the context is walked.
+        let built = view(&small, Some(&wide)).unwrap();
+        assert_eq!(keys_of(&built), vec!["$flagd", "k07", "k63"]);
+        assert_eq!(built[1].1, json!(1));
+        // More context entries than keys: the keys are walked.
+        let large: serde_json::Map<String, Value> =
+            (0..100).map(|i| (format!("k{i:02}"), json!(i))).collect();
+        let built = view(&Value::Object(large), Some(&["k05", "k99", "nope"])).unwrap();
+        assert_eq!(keys_of(&built), vec!["$flagd", "k05", "k99"]);
     }
 
     #[test]
