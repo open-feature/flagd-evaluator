@@ -339,7 +339,7 @@ func (e *FlagEvaluator) evaluateBatchOn(ctx context.Context, inst *wasmInstance,
 	for _, i := range misses {
 		// As tidyCache does before a single evaluation (the forget log was
 		// applied above; applying it here would overwrite the context).
-		if e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit {
+		if e.cacheFull(inst) {
 			if err := e.clearCache(ctx, inst); err != nil {
 				failRest(err)
 				return

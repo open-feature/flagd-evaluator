@@ -96,6 +96,38 @@ func WithCompileCacheLimit(n int) Option {
 	return func(c *evaluatorConfig) { c.compileCacheLimit = n }
 }
 
+// WithCompileCacheBytes bounds each instance's compile cache by n bytes of
+// the module's estimate of its compiled size (each flag, plus each distinct
+// rule once: flags with the same rule share it). Before a compile, an
+// instance at n drops its whole cache, so a cache exceeds n by at most one
+// flag's rule (default 0 = unbounded). It applies alongside
+// WithCompileCacheLimit: either one drops the cache.
+func WithCompileCacheBytes(n int64) Option {
+	return func(c *evaluatorConfig) { c.compileCacheBytes = n }
+}
+
+// cacheFull reports whether an instance's compile cache is at
+// WithCompileCacheLimit or WithCompileCacheBytes: it is cleared before the
+// next compile.
+func (e *FlagEvaluator) cacheFull(inst *wasmInstance) bool {
+	return (e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit) ||
+		(e.compileCacheBytes > 0 && inst.cacheBytes >= e.compileCacheBytes)
+}
+
+// readCacheBytes refreshes an instance's cacheBytes from the module, with
+// WithCompileCacheBytes only (one call, after a compile or a forget).
+func (e *FlagEvaluator) readCacheBytes(ctx context.Context, inst *wasmInstance) error {
+	if e.compileCacheBytes <= 0 {
+		return nil
+	}
+	n, err := inst.call(ctx, inst.cacheBytesFn)
+	if err != nil {
+		return fmt.Errorf("cache_bytes call failed: %w", err)
+	}
+	inst.cacheBytes = int64(uint32(n))
+	return nil
+}
+
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	old := e.cache.Load()
 	validator, err := e.validatorImage()
@@ -460,15 +492,19 @@ func (e *FlagEvaluator) compileBin(ctx context.Context, inst *wasmInstance, entr
 	} else {
 		inst.cacheLen++
 	}
+	if err := e.readCacheBytes(ctx, inst); err != nil {
+		return 0, false, err
+	}
 	return code, compiled, nil
 }
 
 // tidyCache gets an instance's compile cache ready for one more flag: it
-// clears the cache when it is at WithCompileCacheLimit, and otherwise drops
+// clears the cache when it is at WithCompileCacheLimit or
+// WithCompileCacheBytes (see cacheFull), and otherwise drops
 // the hashes Forget and UpdateState logged since the instance last looked,
 // and the ones it compiled from a replaced snapshot (see noteCompiled).
 func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance) error {
-	if e.compileCacheLimit > 0 && inst.cacheLen >= e.compileCacheLimit {
+	if e.cacheFull(inst) {
 		return e.clearCache(ctx, inst)
 	}
 	epoch := inst.forgotEpoch
@@ -513,6 +549,9 @@ func (e *FlagEvaluator) tidyCache(ctx context.Context, inst *wasmInstance) error
 			inst.cacheLen = max(0, inst.cacheLen-d)
 			inst.preparedLen = max(0, min(inst.preparedLen-d, inst.cacheLen))
 		}
+		if err := e.readCacheBytes(ctx, inst); err != nil {
+			return err
+		}
 	}
 	inst.forgotEpoch = epoch
 	return nil
@@ -525,6 +564,7 @@ func (e *FlagEvaluator) clearCache(ctx context.Context, inst *wasmInstance) erro
 		return fmt.Errorf("clear_cache call failed: %w", err)
 	}
 	inst.cacheLen = 0
+	inst.cacheBytes = 0
 	inst.preparedLen = 0
 	inst.forgotEpoch = epoch
 	inst.staleCompiled = inst.staleCompiled[:0]

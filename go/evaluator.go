@@ -52,10 +52,12 @@ type wasmInstance struct {
 	clearCacheFn   api.Function
 	forgetCachedFn api.Function
 	cacheLenFn     api.Function
+	cacheBytesFn   api.Function
 	// Hashes compiled from a snapshot that an update replaced meanwhile,
 	// forgotten on the next tidyCache (see noteCompiled).
 	staleCompiled []uint64
 	cacheLen      int    // flags in the cache (an upper bound after a forget)
+	cacheBytes    int64  // estimated compiled bytes (read only with WithCompileCacheBytes)
 	preparedLen   int    // of those, compiled for prepared flags (see compiledFlagAllowance)
 	forgotEpoch   uint64 // forget log entries applied to the cache (see forgetLog)
 
@@ -176,6 +178,7 @@ type FlagEvaluator struct {
 
 	compileCache      bool
 	compileCacheLimit int
+	compileCacheBytes int64
 
 	noMemoryRelease bool // WithoutMemoryRelease (replaceEngine)
 
@@ -225,6 +228,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		permissiveValidation: cfg.permissiveValidation,
 		compileCache:         cfg.compileCache,
 		compileCacheLimit:    cfg.compileCacheLimit,
+		compileCacheBytes:    cfg.compileCacheBytes,
 		noMemoryRelease:      cfg.noMemoryRelease,
 	}
 	e.engine.Store(en)

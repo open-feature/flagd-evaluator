@@ -199,6 +199,7 @@ type evaluatorConfig struct {
 	clock                func() int64 // pool clock, monotonic nanoseconds (tests)
 	compileCache         bool
 	compileCacheLimit    int
+	compileCacheBytes    int64
 	compilationCache     wazero.CompilationCache
 	noCompilationCache   bool
 	noMemoryRelease      bool

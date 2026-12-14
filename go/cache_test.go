@@ -1,8 +1,10 @@
 package evaluator
 
 import (
+	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -162,6 +164,101 @@ func TestCommitPreparedBadPayload(t *testing.T) {
 	}
 	if got := e.retired.Load(); got != retired+1 {
 		t.Errorf("retired %d, want %d", got, retired+1)
+	}
+}
+
+// listRulesConfig is n flags whose rule is a 300-item list: one rule text
+// for all of them, or a different one of the same length per flag.
+func listRulesConfig(n int, distinct bool) string {
+	flags := make([]string, n)
+	for i := range flags {
+		start := 10000
+		if distinct {
+			start += 1000 * i
+		}
+		items := make([]string, 300)
+		for j := range items {
+			items[j] = strconv.Itoa(start + j)
+		}
+		flags[i] = fmt.Sprintf(`"f%d": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+			"targeting": {"if": [{"in": [{"var": "n"}, [%s]]}, "on", "off"]}}`, i, strings.Join(items, ","))
+	}
+	return `{"flags": {` + strings.Join(flags, ",") + `}}`
+}
+
+// newListRules is a one-instance compile-cache evaluator loaded with cfg.
+func newListRules(t *testing.T, cfg string, opts ...Option) *FlagEvaluator {
+	t.Helper()
+	e, err := NewFlagEvaluator(append([]Option{WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(true)}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	if upd := e.UpdateState(cfg); !upd.Success {
+		t.Fatal(upd.Error)
+	}
+	return e
+}
+
+// TestFlagsWithTheSameRuleShareItsCompiledBytes: 20 flags with one rule
+// cost well under two flags with a rule each (#344).
+func TestFlagsWithTheSameRuleShareItsCompiledBytes(t *testing.T) {
+	one := newListRules(t, listRulesConfig(1, false))
+	one.EvaluateFlag("f0", nil)
+	single := one.CompileCacheBytes()
+	if single <= 0 {
+		t.Fatalf("one flag: %d bytes", single)
+	}
+	shared := newListRules(t, listRulesConfig(20, false))
+	for i := 0; i < 20; i++ {
+		if r := shared.EvaluateFlag(fmt.Sprintf("f%d", i), map[string]interface{}{"n": 10005}); r.Variant != "on" {
+			t.Fatalf("f%d: %+v", i, r)
+		}
+	}
+	if got := shared.CompileCacheLen(); got != 20 {
+		t.Fatalf("%d flags cached, want 20", got)
+	}
+	if got := shared.CompileCacheBytes(); got >= 2*single {
+		t.Errorf("20 flags of one rule: %d bytes, want under %d", got, 2*single)
+	}
+}
+
+// TestCompileCacheBytesBoundsEachInstance: with a budget of three flags'
+// rules an instance's cache stays within the budget plus one flag, single
+// and batch evaluations alike, and the results equal stateful mode's.
+func TestCompileCacheBytesBoundsEachInstance(t *testing.T) {
+	probe := newListRules(t, listRulesConfig(1, true))
+	probe.EvaluateFlag("f0", nil)
+	one := probe.CompileCacheBytes()
+
+	cfg := listRulesConfig(10, true)
+	limited := newListRules(t, cfg, WithCompileCacheBytes(3*one))
+	stateful, err := NewFlagEvaluator(WithPermissiveValidation(), WithPoolMin(1), WithPoolMax(1), WithCompileCache(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateful.Close()
+	if upd := stateful.UpdateState(cfg); !upd.Success {
+		t.Fatal(upd.Error)
+	}
+	for round := 0; round < 2; round++ {
+		for i := 0; i < 10; i++ {
+			key := fmt.Sprintf("f%d", i)
+			ctx := map[string]interface{}{"n": 10000 + 1000*i + round}
+			if got, want := limited.EvaluateFlag(key, ctx), stateful.EvaluateFlag(key, ctx); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: limited %+v, stateful %+v", key, got, want)
+			}
+			if got := limited.CompileCacheBytes(); got > 4*one {
+				t.Errorf("%s: %d bytes cached, want at most %d", key, got, 4*one)
+			}
+		}
+		ctx := map[string]interface{}{"n": 13001}
+		if got, want := limited.EvaluateAll(ctx), stateful.EvaluateAll(ctx); !reflect.DeepEqual(got, want) {
+			t.Errorf("EvaluateAll: limited %+v, stateful %+v", got, want)
+		}
+		if got := limited.CompileCacheBytes(); got > 4*one {
+			t.Errorf("after EvaluateAll: %d bytes cached, want at most %d", got, 4*one)
+		}
 	}
 }
 
