@@ -19,7 +19,7 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly InstancePool _pool;
     private readonly bool _permissiveValidation;
     private readonly bool _compileCache;
-    private readonly int _compileCacheLimit;
+    private readonly CacheLimits _compileCacheLimit;
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
     // The memory update loaders are spawned from (see Validator); under _updateLock.
@@ -68,14 +68,14 @@ public sealed partial class FlagEvaluator : IDisposable
         var opts = options ?? new FlagEvaluatorOptions();
         _permissiveValidation = opts.PermissiveValidation;
         _compileCache = opts.UseCompileCache;
-        _compileCacheLimit = Math.Max(0, opts.CompileCacheLimit);
+        _compileCacheLimit = new CacheLimits(Math.Max(0, opts.CompileCacheLimit), Math.Max(0, opts.CompileCacheBytes));
         _spawnedOnly = opts.SpawnedInstancesOnly;
 
         _runtime = new WasmRuntime();
         _cache = new CacheSnapshot();
 
         // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
-        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache);
+        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache, _compileCacheLimit.Bytes > 0);
         var snapshot = first.CaptureSnapshot(0, _cache);
         if (_spawnedOnly)
         {
@@ -86,7 +86,8 @@ public sealed partial class FlagEvaluator : IDisposable
             first, opts.GrowAfter, opts.Clock);
     }
 
-    private WasmInstance Spawn(Snapshot snapshot) => WasmInstance.Spawn(_runtime, snapshot, _compileCache);
+    private WasmInstance Spawn(Snapshot snapshot) =>
+        WasmInstance.Spawn(_runtime, snapshot, _compileCache, _compileCacheLimit.Bytes > 0);
 
     /// <summary>The result of a call whose instance trapped: the instance is retired.</summary>
     private static EvaluationResult Trapped(Exception e) => new()

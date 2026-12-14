@@ -25,7 +25,7 @@
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
 //! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
-//!   `forget_cached`, `cache_len`: the per-instance compile cache
+//!   `forget_cached`, `cache_len`, `cache_bytes`: the per-instance compile cache
 //!
 //! Evaluation results as JSON ([`EvaluationResult`]) are part of the Rust API only.
 //!
@@ -984,6 +984,14 @@ pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn cache_len() -> u32 {
     compile_cache::cache_len() as u32
+}
+
+/// Estimated compiled size in bytes of this instance's compile cache (each
+/// cached flag plus each distinct rule once, see
+/// [`compile_cache::cache_bytes`]), saturating at `u32::MAX`.
+#[no_mangle]
+pub extern "C" fn cache_bytes() -> u32 {
+    u32::try_from(compile_cache::cache_bytes()).unwrap_or(u32::MAX)
 }
 
 /// The allocation statistics since the last [`alloc_stats_reset`] as JSON

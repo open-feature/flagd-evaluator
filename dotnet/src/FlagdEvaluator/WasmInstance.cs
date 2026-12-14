@@ -42,6 +42,7 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<long, int, int, int, int, long, int>? _evalCompileBin;
     private readonly Func<int>? _clearCache;
     private readonly Func<int>? _cacheLen;
+    private readonly Func<int>? _cacheBytes;
     private readonly Func<int, int, int>? _forgetCached;
     private readonly Func<int, int, int, int, long, long>? _evalCachedBatchBin;
 
@@ -55,20 +56,22 @@ internal sealed class WasmInstance : IDisposable
     internal int ContextBufferSize { get; private set; }
 
     // Compile-cache mode: the forget-log epoch this instance has applied, the hashes it compiled
-    // from a snapshot an update had replaced (see NoteStale), and how many flags its cache holds.
-    // Only touched while the instance is checked out.
+    // from a snapshot an update had replaced (see NoteStale), how many flags its cache holds, and
+    // its estimated compiled size (read from the module only with a byte budget). Only touched
+    // while the instance is checked out.
     private ulong _forgotEpoch;
     private readonly List<ulong> _staleCompiled = new();
     private int _cacheCount;
+    private long _cacheByteCount;
 
     /// <summary>
     /// Creates an instance by running the module's setup: allocates the context buffer and sets
     /// the validation mode. Its memory, captured with <see cref="CaptureSnapshot"/>, is the base
     /// every other instance is spawned from.
     /// </summary>
-    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache)
+    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache, bool cacheBytes = false)
     {
-        var inst = new WasmInstance(runtime, compileCache);
+        var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
         inst.ContextBufferSize = InitialContextBufferSize;
         try
@@ -104,9 +107,9 @@ internal sealed class WasmInstance : IDisposable
     /// The module's only mutable global, <c>__stack_pointer</c>, is back at its initial value
     /// whenever an instance is idle, so the memory is the whole state.
     /// </summary>
-    internal static WasmInstance Spawn(WasmRuntime runtime, Snapshot snapshot, bool compileCache)
+    internal static WasmInstance Spawn(WasmRuntime runtime, Snapshot snapshot, bool compileCache, bool cacheBytes = false)
     {
-        var inst = new WasmInstance(runtime, compileCache);
+        var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         try
         {
             long pages = inst._memory.GetSize();
@@ -168,7 +171,11 @@ internal sealed class WasmInstance : IDisposable
 
     private readonly long _initialMemoryBytes;
 
-    private WasmInstance(WasmRuntime runtime, bool compileCache)
+    /// <param name="cacheBytes">
+    /// Whether a compile-cache byte budget is set: only then is the <c>cache_bytes</c> export
+    /// (#344) looked up, so a module built before it still works without a budget.
+    /// </param>
+    private WasmInstance(WasmRuntime runtime, bool compileCache, bool cacheBytes)
     {
         var (store, instance) = runtime.CreateInstance();
         _store = store;
@@ -204,6 +211,12 @@ internal sealed class WasmInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
+            if (cacheBytes)
+            {
+                _cacheBytes = instance.GetFunction<int>("cache_bytes")
+                    ?? throw new EvaluatorException(
+                        "CompileCacheBytes needs a WASM module with the 'cache_bytes' export (#344); this module has none");
+            }
             _forgetCached = instance.GetFunction<int, int, int>("forget_cached")
                 ?? throw new EvaluatorException(missing + "'forget_cached'");
             _evalCachedBatchBin = instance.GetFunction<int, int, int, int, long, long>("eval_cached_batch_bin")
@@ -322,7 +335,7 @@ internal sealed class WasmInstance : IDisposable
     /// result is rebuilt from the flag's table entry. The cache is tidied first (see
     /// <see cref="TidyCache"/>).
     /// </summary>
-    internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ForgetLog log, int limit, out bool compiled)
+    internal EvaluationResult CallEvaluateCachedBinary(CompiledFlagEntry entry, ReadOnlySpan<byte> context, ForgetLog log, CacheLimits limit, out bool compiled)
     {
         if (_evalCachedBin == null || _evalCompileBin == null || _clearCache == null)
             throw new EvaluatorException("compile-cache exports not available");
@@ -336,7 +349,7 @@ internal sealed class WasmInstance : IDisposable
         if (code != BinaryResult.CacheMiss)
             return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
 
-        code = CompileEntry(entry, contextPtr, contextLen, now, out compiled);
+        code = CompileEntry(entry, contextPtr, contextLen, now, limit, out compiled);
         return BinaryResult.Decode(code, entry.Table, _readMessage ??= ReadBinaryMessage);
     }
 
@@ -344,7 +357,7 @@ internal sealed class WasmInstance : IDisposable
     /// Compiles a flag the cache misses (eval_compile_bin) and evaluates it: its binary result code,
     /// and whether the cache gained the flag (<paramref name="compiled"/>).
     /// </summary>
-    private int CompileEntry(CompiledFlagEntry entry, int contextPtr, int contextLen, long now, out bool compiled)
+    private int CompileEntry(CompiledFlagEntry entry, int contextPtr, int contextLen, long now, CacheLimits limit, out bool compiled)
     {
         int flagPtr = _alloc(entry.Payload.Length);
         WriteBytes(flagPtr, entry.Payload);
@@ -371,6 +384,8 @@ internal sealed class WasmInstance : IDisposable
             compiled = true;
             _cacheCount++;
         }
+        if (limit.Bytes > 0)
+            _cacheByteCount = (uint)_cacheBytes!();
         return code;
     }
 
@@ -381,15 +396,15 @@ internal sealed class WasmInstance : IDisposable
     internal int CountedCacheFlags => _cacheCount;
 
     /// <summary>
-    /// A batch's miss: clears the cache first when <paramref name="limit"/> (&gt; 0) is reached,
+    /// A batch's miss: clears the cache first when <paramref name="limit"/> is reached,
     /// compiles the flag against the batch's context (still in the context buffer) and returns its
     /// code, to be decoded with <see cref="DecodeCompiled"/>.
     /// </summary>
-    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, ForgetLog log, int limit, out bool compiled)
+    internal int CompileMiss(CompiledFlagEntry entry, in BatchOutput batch, ForgetLog log, CacheLimits limit, out bool compiled)
     {
-        if (limit > 0 && _cacheCount >= limit)
+        if (limit.Reached(_cacheCount, _cacheByteCount))
             ClearCache(log);
-        return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now, out compiled);
+        return CompileEntry(entry, batch.ContextPtr, batch.ContextLen, batch.Now, limit, out compiled);
     }
 
     /// <summary>Decodes the code of <see cref="CompileMiss"/> (its message, if any, is read from the module).</summary>
@@ -417,7 +432,7 @@ internal sealed class WasmInstance : IDisposable
     /// into managed arrays before anything else runs in the module (a compile may grow its
     /// memory). In compile-cache mode the cache is cleared first when it is stale or full.
     /// </summary>
-    internal BatchOutput CallBatch(bool cached, ReadOnlySpan<byte> ids, int count, ReadOnlySpan<byte> context, ForgetLog log, int limit)
+    internal BatchOutput CallBatch(bool cached, ReadOnlySpan<byte> ids, int count, ReadOnlySpan<byte> context, ForgetLog log, CacheLimits limit)
     {
         var export = cached ? _evalCachedBatchBin : _evaluateByIndexBatchBin;
         if (export == null)
@@ -482,14 +497,14 @@ internal sealed class WasmInstance : IDisposable
 
     /// <summary>
     /// Gets the compile cache ready for one more flag (as Go's <c>tidyCache</c>): clears it when it is
-    /// at <paramref name="limit"/> (&gt; 0), and otherwise drops the hashes the updates logged since
+    /// at <paramref name="limit"/>, and otherwise drops the hashes the updates logged since
     /// this instance last looked, and the ones it compiled from a replaced snapshot (see
     /// <see cref="NoteStale"/>). Entries are content-addressed, so every other compiled flag stays
     /// valid across updates.
     /// </summary>
-    internal void TidyCache(ForgetLog log, int limit)
+    internal void TidyCache(ForgetLog log, CacheLimits limit)
     {
-        if (limit > 0 && _cacheCount >= limit)
+        if (limit.Reached(_cacheCount, _cacheByteCount))
         {
             ClearCache(log);
             return;
@@ -540,6 +555,8 @@ internal sealed class WasmInstance : IDisposable
                 int dropped = _forgetCached!(ContextBufferPtr, 8 * m);
                 _cacheCount = Math.Max(0, _cacheCount - dropped);
             }
+            if (limit.Bytes > 0)
+                _cacheByteCount = (uint)_cacheBytes!();
         }
         _staleCompiled.Clear();
         _forgotEpoch = epoch;
@@ -551,6 +568,7 @@ internal sealed class WasmInstance : IDisposable
         ulong epoch = log.Epoch; // before the clear: the cleared cache holds nothing older
         _clearCache!();
         _cacheCount = 0;
+        _cacheByteCount = 0;
         _forgotEpoch = epoch;
         _staleCompiled.Clear();
     }
@@ -567,6 +585,10 @@ internal sealed class WasmInstance : IDisposable
 
     /// <summary>Number of flags compiled in this instance's cache (0 outside compile-cache mode).</summary>
     internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;
+
+    /// <summary>Estimated compiled bytes of this instance's cache (0 outside compile-cache mode; tests).</summary>
+    internal long CompileCacheByteCount =>
+        (_cacheBytes ?? _instance.GetFunction<int>("cache_bytes")) is { } fn ? (uint)fn() : 0;
 
     /// <summary>
     /// Copies the serialized context into the instance's context buffer, growing it first when

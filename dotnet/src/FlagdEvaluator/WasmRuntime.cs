@@ -16,19 +16,28 @@ internal sealed class WasmRuntime : IDisposable
     /// <summary>The size of a freshly instantiated module's memory, in bytes.</summary>
     internal long InitialMemoryBytes { get; }
 
-    internal WasmRuntime()
+    internal WasmRuntime() : this(EmbeddedModule())
+    {
+    }
+
+    /// <summary>A runtime of the given module bytes (tests: a modified module).</summary>
+    internal WasmRuntime(byte[] module)
     {
         _engine = new Engine();
+        _module = Wasmtime.Module.FromBytes(_engine, "flagd_evaluator", module);
 
+        InitialMemoryBytes = _module.Exports.OfType<MemoryExport>().FirstOrDefault()?.Minimum * 65536 ?? 0;
+    }
+
+    /// <summary>The embedded module's bytes.</summary>
+    internal static byte[] EmbeddedModule()
+    {
         var assembly = Assembly.GetExecutingAssembly();
         using var stream = assembly.GetManifestResourceStream("flagd_evaluator.wasm")
             ?? throw new EvaluatorException("Embedded WASM resource 'flagd_evaluator.wasm' not found");
-
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
-        _module = Wasmtime.Module.FromBytes(_engine, "flagd_evaluator", ms.ToArray());
-
-        InitialMemoryBytes = _module.Exports.OfType<MemoryExport>().FirstOrDefault()?.Minimum * 65536 ?? 0;
+        return ms.ToArray();
     }
 
     /// <summary>

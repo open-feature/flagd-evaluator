@@ -1,7 +1,8 @@
 //! Spike: per-instance compile cache matches the stateful evaluator.
 use flagd_evaluator::binary_result::{self, VariantTableEntry};
 use flagd_evaluator::compile_cache::{
-    cache_len, clear_cache, eval_cached_bin, eval_compile_bin, forget, prepare_flags,
+    cache_bytes, cache_len, cache_rules, clear_cache, eval_cached_bin, eval_compile_bin, forget,
+    prepare_flags, RULE_BYTES_PER_TEXT_BYTE,
 };
 use flagd_evaluator::{FlagEvaluator, ValidationMode};
 use serde_json::{json, Map, Value};
@@ -233,6 +234,163 @@ fn forget_drops_only_the_given_hashes() {
     eval_compile_bin(gone.hash, &gone.payload, "{}", TS);
     assert!(eval_cached_bin(gone.hash, "{}", TS).is_some());
     clear_cache();
+}
+
+/// Flags whose rules have the same canonical text: `same-a`, `same-b` and
+/// `same-ref` (the same rule through a `$ref`, keys in another order), and
+/// two fractional flags that bucket by their own flag key. `LIST` is a long
+/// list, so the shared rule outweighs a flag's own bytes.
+const SHARED: &str = r#"{
+  "$evaluators": {"gate": {"if": [{"in": [{"var": "x"}, [LIST]]}, "on", "off"]}},
+  "flags": {
+    "same-a": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+      "targeting": {"if": [{"in": [{"var": "x"}, [LIST]]}, "on", "off"]}},
+    "same-b": {"state": "ENABLED", "defaultVariant": "on", "variants": {"on": 1, "off": 0},
+      "metadata": {"m": 1}, "targeting": {"if": [{"in": [{"var": "x"}, [LIST]]}, "on", "off"]}},
+    "same-ref": {"variants": {"off": "o", "on": "n"}, "targeting": {"$ref": "gate"},
+      "defaultVariant": "on", "state": "ENABLED"},
+    "split-1": {"state": "ENABLED", "defaultVariant": "a", "variants": {"a": "a", "b": "b"},
+      "targeting": {"fractional": [["a", 50], ["b", 50]]}},
+    "split-2": {"state": "ENABLED", "defaultVariant": "a", "variants": {"a": "a", "b": "b"},
+      "targeting": {"fractional": [["a", 50], ["b", 50]]}}
+  }
+}"#;
+
+/// The host's variant table entry of a payload (as in `cache_matches_stateful`).
+fn entry_of<'a>(key: &'a str, payload: &'a Value) -> VariantTableEntry<'a> {
+    let metadata = payload["metadata"].as_object().unwrap();
+    VariantTableEntry {
+        key,
+        variants: payload["variants"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect(),
+        flag_metadata: if metadata.is_empty() {
+            None
+        } else {
+            Some(
+                metadata
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        },
+    }
+}
+
+/// Flags with equal rule texts compile once per instance and share the
+/// compiled rule (#344); results are the stateful evaluator's, and the rule
+/// lives as long as some cached flag holds it.
+#[test]
+fn equal_rules_compile_once() {
+    let mode = ValidationMode::Permissive;
+    let list: Vec<String> = (1..=300).map(|i| i.to_string()).collect();
+    let config = SHARED.replace("LIST", &list.join(","));
+    let cache_flags = prepare_flags(&config, mode).cache_flags.unwrap();
+    assert_eq!(cache_flags.len(), 5);
+    let mut stateful = FlagEvaluator::new(mode);
+    let idx = stateful.update_state(&config).flag_indices.unwrap();
+
+    clear_cache();
+    let keys = ["same-a", "same-b", "same-ref", "split-1", "split-2"];
+    let payloads: Vec<Value> = keys
+        .iter()
+        .map(|k| serde_json::from_str(&cache_flags[*k].payload).unwrap())
+        .collect();
+    let mut bytes = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let pf = &cache_flags[*key];
+        eval_compile_bin(pf.hash, &pf.payload, "{}", TS);
+        bytes.push(cache_bytes());
+        // Rules: the `if` (shared by three flags), then the fractional.
+        assert_eq!(cache_rules(), if i < 3 { 1 } else { 2 }, "{key}");
+    }
+    assert_eq!(cache_len(), 5);
+    // A flag sharing a rule adds its own bytes only; a new rule adds its own.
+    let rule = |key: &str| {
+        payloads[keys.iter().position(|k| *k == key).unwrap()]["targeting"]
+            .to_string()
+            .len()
+            * RULE_BYTES_PER_TEXT_BYTE
+    };
+    assert!(bytes[0] > rule("same-a"));
+    assert!(bytes[1] - bytes[0] < rule("same-a"));
+    assert!(bytes[2] - bytes[1] < rule("same-a"));
+    // split-1 and split-2 differ only in their key's last character.
+    assert_eq!(bytes[4] - bytes[3], bytes[3] - bytes[2] - rule("split-1"));
+
+    let contexts = [
+        json!({"x": 1, "targetingKey": "u1"}),
+        json!({"x": 0, "targetingKey": "u2"}),
+        json!({"targetingKey": "u3"}),
+        json!({"targetingKey": "u4"}),
+        json!({"targetingKey": "u5"}),
+    ];
+    let check = |key: &str| {
+        let pf = &cache_flags[key];
+        let payload = &payloads[keys.iter().position(|k| *k == key).unwrap()];
+        for ctx in &contexts {
+            let ctx = ctx.to_string();
+            let bin = eval_cached_bin(pf.hash, &ctx, TS).expect("hit");
+            let got =
+                binary_result::decode(bin.code, bin.message.as_deref(), &entry_of(key, payload))
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(got).unwrap(),
+                serde_json::to_value(stateful.evaluate_flag_by_index_str(idx[key], &ctx)).unwrap(),
+                "{key} {ctx}"
+            );
+        }
+    };
+    keys.iter().for_each(|k| check(k));
+
+    // The shared fractional rule buckets per flag key: for some targeting
+    // key split-1 and split-2 (one compiled rule) give different variants,
+    // each as the stateful evaluator gives it.
+    let variant = |key: &str, ctx: &str| {
+        let pf = &cache_flags[key];
+        let payload = &payloads[keys.iter().position(|k| *k == key).unwrap()];
+        let bin = eval_cached_bin(pf.hash, ctx, TS).expect("hit");
+        let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry_of(key, payload))
+            .unwrap();
+        let want = stateful.evaluate_flag_by_index_str(idx[key], ctx);
+        assert_eq!(got.variant, want.variant, "{key} {ctx}");
+        got.variant
+    };
+    let differ = (0..100)
+        .map(|i| json!({"targetingKey": format!("user-{i}")}).to_string())
+        .filter(|ctx| variant("split-1", ctx) != variant("split-2", ctx))
+        .count();
+    assert!(differ > 0, "split-1 and split-2 bucket alike for 100 keys");
+    assert_eq!(cache_rules(), 2);
+
+    // Forgetting flags keeps the rule for the others; the last one frees it.
+    assert_eq!(forget([cache_flags["same-a"].hash]), 1);
+    assert_eq!(cache_rules(), 2);
+    check("same-b");
+    check("same-ref");
+    assert_eq!(
+        forget([cache_flags["same-b"].hash, cache_flags["same-ref"].hash]),
+        2
+    );
+    assert_eq!(cache_rules(), 1);
+    check("split-2");
+    // Compiling a forgotten flag again: same bytes as the first time.
+    forget([cache_flags["split-1"].hash, cache_flags["split-2"].hash]);
+    assert_eq!((cache_len(), cache_rules(), cache_bytes()), (0, 0, 0));
+    let a = &cache_flags["same-a"];
+    eval_compile_bin(a.hash, &a.payload, "{}", TS);
+    assert_eq!(cache_bytes(), bytes[0]);
+    // Compiling a cached hash again replaces it without counting it twice.
+    eval_compile_bin(a.hash, &a.payload, "{}", TS);
+    assert_eq!(
+        (cache_len(), cache_rules(), cache_bytes()),
+        (1, 1, bytes[0])
+    );
+    clear_cache();
+    assert_eq!((cache_len(), cache_rules(), cache_bytes()), (0, 0, 0));
 }
 
 /// A `$ref` chain resolves to a rule nested deeper than serde_json's

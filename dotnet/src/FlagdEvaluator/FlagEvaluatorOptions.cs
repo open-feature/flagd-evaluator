@@ -47,6 +47,15 @@ public sealed class FlagEvaluatorOptions
     /// </summary>
     public int CompileCacheLimit { get; set; }
 
+    /// <summary>
+    /// With <see cref="UseCompileCache"/>: a byte budget for one instance's compile cache, by the
+    /// module's estimate of the compiled size (each flag, plus each distinct rule once: flags with
+    /// the same rule share it). Before a compile, an instance at the budget drops its whole cache,
+    /// so a cache exceeds it by at most one flag's rule. 0 (the default) means unbounded. Applies
+    /// alongside <see cref="CompileCacheLimit"/>: either one drops the cache.
+    /// </summary>
+    public long CompileCacheBytes { get; set; }
+
     /// <summary>Tests only: never pool the instance that ran setup or an update, only spawned copies.</summary>
     internal bool SpawnedInstancesOnly { get; set; }
 

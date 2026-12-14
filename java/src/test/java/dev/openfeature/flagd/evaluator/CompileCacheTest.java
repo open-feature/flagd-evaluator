@@ -307,6 +307,86 @@ class CompileCacheTest {
         assertThatThrownBy(() -> create(true, 1, -1, true)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    /**
+     * {@code n} flags whose rule is a 300-item list: one rule text for all of them, or a different
+     * one of the same length per flag.
+     */
+    private static String listRules(int n, boolean distinct) {
+        List<String> flags = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            int start = distinct ? 10000 + 1000 * i : 10000;
+            StringBuilder list = new StringBuilder();
+            for (int j = 0; j < 300; j++) {
+                list.append(j > 0 ? "," : "").append(start + j);
+            }
+            flags.add("\"f" + i + "\": {\"state\": \"ENABLED\", \"defaultVariant\": \"off\","
+                    + " \"variants\": {\"on\": true, \"off\": false},"
+                    + " \"targeting\": {\"if\": [{\"in\": [{\"var\": \"n\"}, [" + list + "]]}, \"on\", \"off\"]}}");
+        }
+        return "{\"flags\": {" + String.join(",", flags) + "}}";
+    }
+
+    private static FlagEvaluator withBytes(long bytes) {
+        return FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .poolMin(1).poolMax(1)
+                .compileCache(true)
+                .compileCacheBytes(bytes)
+                .build();
+    }
+
+    private static EvaluationContext n(int n) {
+        return new ImmutableContext(Map.of("n", new Value(n)));
+    }
+
+    @Test
+    void flagsWithTheSameRuleShareItsCompiledBytes() throws Exception {
+        long single;
+        try (FlagEvaluator one = withBytes(0)) {
+            one.updateState(listRules(1, false));
+            one.evaluateFlag(Object.class, "f0", n(0));
+            single = one.compileCacheBytes();
+        }
+        assertThat(single).isPositive();
+        try (FlagEvaluator shared = withBytes(0)) {
+            shared.updateState(listRules(20, false));
+            for (int i = 0; i < 20; i++) {
+                assertThat(shared.evaluateFlag(Object.class, "f" + i, n(10005)).getVariant()).isEqualTo("on");
+            }
+            assertThat(shared.compileCacheCount()).isEqualTo(20);
+            // 20 flags, one rule: well under 2 single flags' worth.
+            assertThat(shared.compileCacheBytes()).isLessThan(2 * single);
+        }
+    }
+
+    @Test
+    void compileCacheBytesBoundsEachInstance() throws Exception {
+        long one;
+        try (FlagEvaluator probe = withBytes(0)) {
+            probe.updateState(listRules(1, true));
+            probe.evaluateFlag(Object.class, "f0", n(0));
+            one = probe.compileCacheBytes();
+        }
+        String config = listRules(10, true);
+        try (FlagEvaluator limited = withBytes(3 * one)) {
+            limited.updateState(config);
+            stateful.updateState(config);
+            for (int round = 0; round < 2; round++) {
+                for (int i = 0; i < 10; i++) {
+                    EvaluationContext ctx = n(10000 + 1000 * i + round);
+                    assertThat(canonical(limited.evaluateFlag(Object.class, "f" + i, ctx)))
+                            .isEqualTo(canonical(stateful.evaluateFlag(Object.class, "f" + i, ctx)));
+                    // At most the budget plus the flag that reached it.
+                    assertThat(limited.compileCacheBytes()).isLessThanOrEqualTo(4 * one);
+                }
+                Map<String, EvaluationResult<Object>> all = limited.evaluateAll(n(13001));
+                assertThat(all.get("f3").getVariant()).isEqualTo("on");
+                assertThat(limited.compileCacheBytes()).isLessThanOrEqualTo(4 * one);
+            }
+        }
+        assertThatThrownBy(() -> withBytes(-1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     void failedUpdateKeepsPreviousState() throws Exception {
         String valid = "{\"flags\": {\"targeted\": {\"state\": \"ENABLED\", \"defaultVariant\": \"denied\","

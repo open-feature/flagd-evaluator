@@ -377,6 +377,20 @@ public sealed partial class FlagEvaluator
         }
     }
 
+    /// <summary>Tests only: the estimated compiled bytes of every pooled instance's cache.</summary>
+    internal long CompileCacheBytes()
+    {
+        var instances = DrainPool();
+        try
+        {
+            return instances.Sum(i => i.CompileCacheByteCount);
+        }
+        finally
+        {
+            foreach (var inst in instances) _pool.Return(inst);
+        }
+    }
+
     /// <summary>The memory of the largest free pool instance, in pages (diagnostics and benchmarks).</summary>
     internal long MaxFreeInstancePages()
     {

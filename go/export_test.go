@@ -22,6 +22,21 @@ func (e *FlagEvaluator) CompileCacheLen() int {
 	return total
 }
 
+// CompileCacheBytes reports the summed estimated compiled bytes of the idle
+// instances' caches (test helper).
+func (e *FlagEvaluator) CompileCacheBytes() int64 {
+	var total int64
+	for _, inst := range e.pool.takeIdle() {
+		if fn := inst.module.ExportedFunction("cache_bytes"); fn != nil {
+			if r, err := fn.Call(e.ctx); err == nil {
+				total += int64(uint32(r[0]))
+			}
+		}
+		e.pool.put(inst)
+	}
+	return total
+}
+
 // EvaluateOnEveryInstance evaluates each flag once on every idle pool
 // instance (test helper: worst-case compile-cache fill).
 func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[string]interface{}) error {

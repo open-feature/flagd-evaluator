@@ -123,6 +123,14 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 			return nil, fmt.Errorf("WASM module missing required exports")
 		}
 	}
+	// cache_bytes (#344) only with a byte budget: a module built before it
+	// still works without one.
+	if e.compileCacheBytes > 0 {
+		if inst.cacheBytesFn = mod.ExportedFunction("cache_bytes"); inst.cacheBytesFn == nil {
+			mod.Close(e.ctx)
+			return nil, errNoCacheBytes
+		}
+	}
 	return inst, nil
 }
 

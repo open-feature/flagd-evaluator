@@ -59,7 +59,7 @@ public class CompileCacheTests : IDisposable
         _cached.Dispose();
     }
 
-    private static FlagEvaluator New(bool cache, int poolSize = 2, int limit = 0, bool permissive = true) =>
+    private static FlagEvaluator New(bool cache, int poolSize = 2, int limit = 0, bool permissive = true, long bytes = 0) =>
         new(new FlagEvaluatorOptions
         {
             PoolMin = poolSize,
@@ -67,6 +67,7 @@ public class CompileCacheTests : IDisposable
             PermissiveValidation = permissive,
             UseCompileCache = cache,
             CompileCacheLimit = limit,
+            CompileCacheBytes = bytes,
         });
 
     /// <summary>JSON of a result with object keys sorted, for order-insensitive deep comparison.</summary>
@@ -243,6 +244,97 @@ public class CompileCacheTests : IDisposable
             Canonical(limited.EvaluateFlag(key, Contexts[0]))
                 .Should().Be(Canonical(_stateful.EvaluateFlag(key, Contexts[0])));
         }
+    }
+
+    /// <summary>
+    /// <paramref name="n"/> flags whose rule is a 300-item list: one rule text for all of them, or a
+    /// different one of the same length per flag (<paramref name="distinct"/>).
+    /// </summary>
+    private static string ListRules(int n, bool distinct)
+    {
+        var flags = Enumerable.Range(0, n).Select(i =>
+        {
+            int start = distinct ? 10000 + 1000 * i : 10000;
+            var list = string.Join(",", Enumerable.Range(start, 300));
+            return $$$"""
+                "f{{{i}}}": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": true, "off": false},
+                  "targeting": {"if": [{"in": [{"var": "n"}, [{{{list}}}]]}, "on", "off"]}}
+                """;
+        });
+        return $$$"""{"flags": { {{{string.Join(",", flags)}}} }}""";
+    }
+
+    [Fact]
+    public void FlagsWithTheSameRuleShareItsCompiledBytes()
+    {
+        using var one = New(cache: true, poolSize: 1);
+        one.UpdateState(ListRules(1, distinct: false)).Success.Should().BeTrue();
+        one.EvaluateFlag("f0", Contexts[0]);
+        long single = one.CompileCacheBytes();
+        single.Should().BePositive();
+
+        using var shared = New(cache: true, poolSize: 1);
+        shared.UpdateState(ListRules(20, distinct: false)).Success.Should().BeTrue();
+        for (int i = 0; i < 20; i++)
+            shared.EvaluateFlag($"f{i}", new Dictionary<string, object?> { ["n"] = 10005 }).Variant.Should().Be("on");
+        shared.CompileCacheCount().Should().Be(20);
+        // 20 flags, one rule: well under 2 single flags' worth.
+        shared.CompileCacheBytes().Should().BeLessThan(2 * single);
+    }
+
+    [Fact]
+    public void CompileCacheBytesBoundsEachInstance()
+    {
+        using var probe = New(cache: true, poolSize: 1);
+        probe.UpdateState(ListRules(1, distinct: true)).Success.Should().BeTrue();
+        probe.EvaluateFlag("f0", Contexts[0]);
+        long one = probe.CompileCacheBytes();
+
+        var config = ListRules(10, distinct: true);
+        using var limited = New(cache: true, poolSize: 1, bytes: 3 * one);
+        limited.UpdateState(config).Success.Should().BeTrue();
+        _stateful.UpdateState(config);
+        for (int round = 0; round < 2; round++)
+        {
+            for (int i = 0; i < 10; i++)
+            {
+                var ctx = new Dictionary<string, object?> { ["n"] = 10000 + 1000 * i + round };
+                Canonical(limited.EvaluateFlag($"f{i}", ctx))
+                    .Should().Be(Canonical(_stateful.EvaluateFlag($"f{i}", ctx)));
+                // At most the budget plus the flag that reached it.
+                limited.CompileCacheBytes().Should().BeLessThanOrEqualTo(4 * one);
+            }
+            var all = limited.EvaluateAll(new Dictionary<string, object?> { ["n"] = 13001 });
+            all["f3"].Variant.Should().Be("on");
+            limited.CompileCacheBytes().Should().BeLessThanOrEqualTo(4 * one);
+        }
+        limited.CompileCacheCount().Should().BeLessThanOrEqualTo(4);
+    }
+
+    /// <summary>
+    /// A module built before #344 has no <c>cache_bytes</c> export: an instance works without a
+    /// byte budget, and with one fails naming the export.
+    /// </summary>
+    [Fact]
+    public void ModuleWithoutCacheBytesWorksWithoutABudget()
+    {
+        var module = WasmRuntime.EmbeddedModule();
+        var name = System.Text.Encoding.ASCII.GetBytes("cache_bytes");
+        int renamed = 0;
+        for (int i = module.AsSpan().IndexOf(name); i >= 0; i = module.AsSpan().IndexOf(name))
+        {
+            module[i + name.Length - 1] = (byte)'z'; // cache_bytez
+            renamed++;
+        }
+        renamed.Should().BePositive();
+        using var runtime = new WasmRuntime(module);
+
+        using (var inst = WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true))
+        {
+            inst.CompileCacheCount.Should().Be(0);
+        }
+        var act = () => WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true, cacheBytes: true);
+        act.Should().Throw<EvaluatorException>().WithMessage("*cache_bytes*");
     }
 
     [Fact]
