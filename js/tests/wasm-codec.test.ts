@@ -12,7 +12,7 @@ import {
   serializeFilteredContext,
   serializePlanWalk,
 } from "../src/context.js";
-import { instantiate, setValidationMode, unpackPtrLen } from "../src/wasm-runtime.js";
+import { instantiate, unpackPtrLen } from "../src/wasm-runtime.js";
 import { compileWasm } from "../src/node-wasm.js";
 import { decodeBinaryResult } from "../src/binary-result.js";
 import type { BinaryFlag } from "../src/binary-result.js";
@@ -305,15 +305,25 @@ describe("WASM memory codec", () => {
   });
 });
 
-describe("set_validation_mode", () => {
-  it("returns status 0 for a valid mode and rejects an invalid one", async () => {
-    const wasm = instantiate(await compileWasm(WASM_PATH));
-    expect(wasm.set_validation_mode(0)).toBe(0);
-    expect(wasm.set_validation_mode(1)).toBe(0);
-    expect(wasm.set_validation_mode(2)).toBe(0);
-    expect(wasm.set_validation_mode(3)).toBe(1);
-    expect(() => setValidationMode(wasm, 1)).not.toThrow();
-    expect(() => setValidationMode(wasm, 2)).not.toThrow();
-    expect(() => setValidationMode(wasm, 3)).toThrow(/invalid mode/);
+describe("module exports (#348)", () => {
+  const exportsOf = async (file: string) =>
+    WebAssembly.Module.exports(await compileWasm(resolve(__dirname, file))).map((e) => e.name);
+
+  it("the evaluator module no longer validates", async () => {
+    const names = await exportsOf("../flagd_evaluator.wasm");
+    expect(names).not.toContain("validate_flags");
+    expect(names).not.toContain("validate_flags_since");
+    expect(names).not.toContain("set_validation_mode");
+    expect(names).toContain("load_flags_since");
+  });
+
+  it("the validator module exports memory, alloc, dealloc, validate_flags and validate_flags_since, and imports nothing", async () => {
+    const module = await compileWasm(resolve(__dirname, "../flagd_validator.wasm"));
+    const names = WebAssembly.Module.exports(module).map((e) => e.name);
+    for (const name of ["memory", "alloc", "dealloc", "validate_flags", "validate_flags_since"]) {
+      expect(names).toContain(name);
+    }
+    expect(names).not.toContain("load_flags_since");
+    expect(WebAssembly.Module.imports(module)).toEqual([]);
   });
 });

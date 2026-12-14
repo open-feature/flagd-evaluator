@@ -3,10 +3,31 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
 import type { FlagEvaluatorOptions, ValidationWarnings } from "../src/evaluator.js";
-import { fnv1a64, missingExports } from "../src/flag-evaluator.js";
+import { fnv1a64, missingExports, missingValidatorExports } from "../src/flag-evaluator.js";
+import { compileWasm } from "../src/node-wasm.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = resolve(__dirname, "../flagd_evaluator.wasm");
+const VALIDATOR_PATH = resolve(__dirname, "../flagd_validator.wasm");
+
+/** The evaluator's private state the tests look at. */
+function internals(ev: FlagEvaluator) {
+  return ev as unknown as {
+    validatorModule: WebAssembly.Module | undefined;
+    validatorBytes: Uint8Array | undefined;
+    validatorBase: unknown;
+    lastValidationRecords: Uint8Array | undefined;
+    tokens: Uint8Array;
+  };
+}
+
+/** Twenty valid flags, `f0` replaced by `f0` when given. */
+function twenty(f0?: unknown): string {
+  const flags: Record<string, unknown> = {};
+  for (let i = 0; i < 20; i++) flags[`f${i}`] = { state: "ENABLED", variants: { a: true, b: false }, defaultVariant: "a" };
+  if (f0 !== undefined) flags.f0 = f0;
+  return JSON.stringify({ flags });
+}
 
 /** Invalid by the schema only: an unknown state, which the core treats as enabled. */
 const BROKEN = JSON.stringify({
@@ -17,7 +38,7 @@ const VALID = JSON.stringify({
 });
 
 /** An evaluator whose warnings land in the returned array. */
-async function withHandler(options: FlagEvaluatorOptions) {
+async function withHandler(options: FlagEvaluatorOptions & { validatorPath?: string }) {
   const warnings: ValidationWarnings[] = [];
   const ev = await FlagEvaluator.create(WASM_PATH, {
     ...options,
@@ -94,7 +115,7 @@ describe("validation mode", () => {
     expect(fnv1a64(enc("foobar"))).toBe("85944171f73967e8");
   });
 
-  it("requires validate_flags only in permissive mode", () => {
+  it("the evaluator needs neither validate_flags nor set_validation_mode", () => {
     const fn = () => 0;
     const exports: Record<string, unknown> = {
       alloc: fn,
@@ -102,15 +123,101 @@ describe("validation mode", () => {
       load_flags_since: fn,
       take_load_tokens: fn,
       load_flags_since_possible: fn,
-      set_validation_mode: fn,
       evaluate_by_index_bin: fn,
       evaluate_by_index_batch_bin: fn,
       binary_result_message: fn,
     };
-    expect(missingExports(exports, "strict")).toEqual([]);
-    expect(missingExports(exports, "off")).toEqual([]);
-    expect(missingExports(exports, "permissive")).toEqual(["validate_flags"]);
-    expect(missingExports({ ...exports, validate_flags: fn }, "permissive")).toEqual([]);
+    expect(missingExports(exports)).toEqual([]);
+    const { alloc: _alloc, ...withoutAlloc } = exports;
+    expect(missingExports(withoutAlloc)).toEqual(["alloc"]);
+  });
+
+  it("the validator module must export memory, alloc, dealloc, validate_flags and validate_flags_since", async () => {
+    expect(missingValidatorExports(await compileWasm(VALIDATOR_PATH))).toEqual([]);
+    expect(missingValidatorExports(await compileWasm(WASM_PATH))).toEqual(["validate_flags", "validate_flags_since"]);
+  });
+
+  it("strict rejects via the validator with its JSON as the error, and keeps serving", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    expect(internals(ev).validatorBase).toBeDefined();
+    expect(ev.updateState(VALID).success).toBe(true);
+    const r = ev.updateState(BROKEN);
+    expect(r.success).toBe(false);
+    expect(r.changedFlags).toEqual([]);
+    const parsed = JSON.parse(r.error!) as { valid: boolean; errors: { path: string; message: string }[] };
+    expect(parsed.valid).toBe(false);
+    expect(parsed.errors.some((e) => e.path.startsWith("/flags"))).toBe(true);
+    expect(ev.evaluateFlag("ok").value).toBe(true);
+    expect(ev.evaluateFlag("broken").errorCode).toBe("FLAG_NOT_FOUND");
+    ev.dispose();
+  });
+
+  it("strict incremental: validates with the held token records, rejects an invalid change and loads a valid one", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    expect(ev.updateState(twenty()).success).toBe(true);
+    // The first load had no records: the whole configuration was validated.
+    expect(internals(ev).lastValidationRecords?.byteLength).toBe(0);
+    const held = internals(ev).tokens.slice();
+    expect(held.byteLength).toBe(20 * 24);
+
+    const bad = ev.updateState(twenty({ state: "BROKEN", variants: { a: true }, defaultVariant: "a" }));
+    expect(bad.success).toBe(false);
+    expect(JSON.parse(bad.error!).valid).toBe(false);
+    expect(internals(ev).lastValidationRecords).toEqual(held);
+    expect(ev.evaluateFlag("f0").value).toBe(true);
+
+    const good = ev.updateState(twenty({ state: "ENABLED", variants: { a: true, b: false }, defaultVariant: "b" }));
+    expect(good).toEqual({ success: true, error: null, changedFlags: ["f0"] });
+    expect(internals(ev).lastValidationRecords).toEqual(held);
+    expect(ev.incrementalStats().loads).toBe(1);
+    expect(ev.evaluateFlag("f0").value).toBe(false);
+    ev.dispose();
+  });
+
+  it("off never reads, compiles or instantiates the validator", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH, {
+      validationMode: "off",
+      validatorPath: resolve(__dirname, "no-such-validator.wasm"),
+    });
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    expect(internals(ev).validatorModule).toBeUndefined();
+    expect(internals(ev).validatorBytes).toBeUndefined();
+    expect(internals(ev).validatorBase).toBeUndefined();
+    ev.dispose();
+  });
+
+  it("permissive compiles the validator on the first background validation", async () => {
+    const { ev, warnings } = await withHandler({ validationMode: "permissive" });
+    expect(internals(ev).validatorModule).toBeUndefined();
+    expect(internals(ev).validatorBytes).toBeDefined();
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    expect(internals(ev).validatorModule).toBeUndefined();
+    await ev.waitForValidation();
+    expect(internals(ev).validatorModule).toBeDefined();
+    expect(warnings).toHaveLength(1);
+    ev.dispose();
+  });
+
+  it("strict and permissive need the validator module; a missing or wrong one names flagd_validator.wasm", async () => {
+    const missing = resolve(__dirname, "no-such-validator.wasm");
+    await expect(FlagEvaluator.create(WASM_PATH, { validatorPath: missing })).rejects.toThrow(/flagd_validator\.wasm/);
+    await expect(
+      FlagEvaluator.create(WASM_PATH, { validationMode: "permissive", validatorPath: missing }),
+    ).rejects.toThrow(/flagd_validator\.wasm/);
+    // The evaluator module as the validator: compiled, but lacking the exports.
+    await expect(FlagEvaluator.create(WASM_PATH, { validatorPath: WASM_PATH })).rejects.toThrow(
+      /flagd_validator\.wasm: the validator module lacks validate_flags, validate_flags_since/,
+    );
+  });
+
+  it("permissive with a wrong validator logs instead of failing the update", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ev, warnings } = await withHandler({ validationMode: "permissive", validatorPath: WASM_PATH });
+    expect(ev.updateState(BROKEN).success).toBe(true);
+    await ev.waitForValidation();
+    expect(warnings).toHaveLength(0);
+    expect(String(warn.mock.calls[0][0])).toMatch(/background schema validation failed: flagd_validator\.wasm/);
+    ev.dispose();
   });
 
   it("validates incremental updates too", async () => {

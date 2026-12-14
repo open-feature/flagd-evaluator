@@ -1,13 +1,12 @@
 import {
   instantiate,
   readString,
-  setValidationMode,
   spawn,
   takeSnapshot,
   unpackPtrLen,
   WasmBuffer,
 } from "./wasm-runtime.js";
-import type { MemorySnapshot, WasmExports } from "./wasm-runtime.js";
+import type { MemorySnapshot, ValidatorExports, WasmExports } from "./wasm-runtime.js";
 import { ContextPlan, serializeContext, serializeFilteredContext } from "./context.js";
 import { buildBinaryTable, cloneJson, decodeBinaryResult, publicReason } from "./binary-result.js";
 import type { BinaryFlag } from "./binary-result.js";
@@ -69,15 +68,22 @@ export interface FlagEvaluatorOptions {
    * An exception it throws is caught and logged.
    */
   onValidationWarnings?: (warnings: ValidationWarnings) => void;
+  /**
+   * The schema validator module (flagd_validator.wasm, #348), compiled or as
+   * bytes: required in `strict` and `permissive` mode, never used in `off`.
+   * `strict` compiles bytes at creation, `permissive` on its first background
+   * validation (synchronously: on runtimes that forbid compiling at runtime,
+   * pass a `WebAssembly.Module`).
+   */
+  validator?: WebAssembly.Module | BufferSource;
 }
 
-/** The module's code of each validation mode. */
-const MODE_CODES: Record<ValidationMode, number> = { strict: 0, permissive: 1, off: 2 };
+const MODES: readonly ValidationMode[] = ["strict", "permissive", "off"];
 
 /** The mode `options` select: `validationMode`, else `permissive` for `permissiveValidation`, else `strict`. */
 function validationModeOf(options: FlagEvaluatorOptions | undefined): ValidationMode {
   const mode = options?.validationMode ?? (options?.permissiveValidation ? "permissive" : "strict");
-  if (!Object.hasOwn(MODE_CODES, mode)) {
+  if (!MODES.includes(mode)) {
     throw new Error(`FlagEvaluator: unknown validationMode ${JSON.stringify(mode)} (strict, permissive or off)`);
   }
   return mode;
@@ -95,28 +101,65 @@ interface PendingValidation {
   configBytes: Uint8Array;
 }
 
-/** The exports the evaluator calls in every mode; a module without one of them is rejected. */
+/** The exports the evaluator calls; a module without one of them is rejected. */
 const REQUIRED_EXPORTS = [
   "alloc",
   "dealloc",
   "load_flags_since",
   "take_load_tokens",
   "load_flags_since_possible",
-  "set_validation_mode",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
   "binary_result_message",
 ] as const;
 
+/** The functions the validator module (flagd_validator.wasm) must export, besides `memory`. */
+const VALIDATOR_EXPORTS = ["alloc", "dealloc", "validate_flags", "validate_flags_since"] as const;
+
 /**
- * The exports `mode` needs that `wasm` lacks: `validate_flags` is needed only
- * in `permissive` mode, which validates in the background.
+ * The evaluator exports `wasm` lacks.
  * @internal Exported for tests.
  */
-export function missingExports(wasm: object, mode: ValidationMode): string[] {
-  const required: readonly string[] =
-    mode === "permissive" ? [...REQUIRED_EXPORTS, "validate_flags"] : REQUIRED_EXPORTS;
-  return required.filter((name) => typeof (wasm as Record<string, unknown>)[name] !== "function");
+export function missingExports(wasm: object): string[] {
+  return REQUIRED_EXPORTS.filter((name) => typeof (wasm as Record<string, unknown>)[name] !== "function");
+}
+
+/**
+ * The validator exports `module` (flagd_validator.wasm) lacks, and
+ * `imports` when it imports anything.
+ * @internal Exported for tests.
+ */
+export function missingValidatorExports(module: WebAssembly.Module): string[] {
+  const exports = new Map(WebAssembly.Module.exports(module).map((e) => [e.name, e.kind]));
+  const missing: string[] = [];
+  if (exports.get("memory") !== "memory") missing.push("memory");
+  for (const name of VALIDATOR_EXPORTS) if (exports.get(name) !== "function") missing.push(name);
+  if (WebAssembly.Module.imports(module).length > 0) missing.push("(no imports)");
+  return missing;
+}
+
+/** Throws unless `module` is a usable flagd_validator.wasm. */
+function checkValidatorModule(module: WebAssembly.Module): void {
+  const missing = missingValidatorExports(module);
+  if (missing.length > 0) {
+    throw new Error(
+      `the validator module lacks ${missing.join(", ")}: ` +
+        "use a flagd_validator.wasm built from the same revision as this wrapper (cd js && make wasm)",
+    );
+  }
+}
+
+/** Whether `source` is a `WebAssembly.Module`: a tag check, so a module of another realm (vm context, iframe) is one too. */
+function isWasmModule(source: unknown): source is WebAssembly.Module {
+  return Object.prototype.toString.call(source) === "[object WebAssembly.Module]";
+}
+
+/** A copy of `source`'s bytes: the caller may reuse its buffer. */
+function copyBytes(source: BufferSource): Uint8Array<ArrayBuffer> {
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice();
+  }
+  return new Uint8Array(source).slice();
 }
 
 /**
@@ -152,10 +195,9 @@ export function fnv1a64(bytes: Uint8Array): string {
  * (or none yet) and a snapshot of the instance's memory, taken while it is
  * idle. A replacement instance is spawned from the snapshot (see `spawn`):
  *
- * - **update:** `updateState` loads and validates the configuration in a fresh
- *   instance spawned from the validator snapshot (set up, with the flag schema
- *   compiled, and no configuration), so a generation's memory holds its own
- *   load only. On success, that instance and its snapshot become the current
+ * - **update:** `updateState` loads the configuration in a fresh instance
+ *   spawned from the loader snapshot (set up, with an empty configuration
+ *   loaded, and no flags), so a generation's memory holds its own load only. On success, that instance and its snapshot become the current
  *   generation; on failure, it is dropped and the current instance keeps
  *   serving, untouched.
  * - **recovery:** an evaluation whose WASM call traps returns a GENERAL error;
@@ -165,18 +207,37 @@ export function fnv1a64(bytes: Uint8Array): string {
  *   instance's memory above twice the snapshot's size, the instance is replaced
  *   by one spawned from the snapshot after that evaluation.
  *
- * In `permissive` mode, a load does not validate against the schema: each
- * successful update schedules one deferred validation (`setTimeout(0)`, at
- * most one at a time, latest wins) in a throwaway instance spawned from the
- * validator snapshot, never the serving one.
+ * Schema validation runs in a second module, flagd_validator.wasm (#348), in
+ * a throwaway instance spawned from the validator snapshot (an instance of
+ * that module that has validated an empty configuration, so the schema is
+ * compiled in it):
+ *
+ * - `strict` validates before every load, with `validate_flags_since` and the
+ *   reuse token records of the flags that are loaded (each passed validation),
+ *   so only new or changed flags are validated; an invalid configuration is
+ *   rejected with the validator's JSON as the error. The validator module is
+ *   compiled at creation.
+ * - `permissive` loads without validation: each successful update schedules
+ *   one deferred validation (`setTimeout(0)`, at most one at a time, latest
+ *   wins) of the whole configuration. The validator module is compiled on the
+ *   first one.
+ * - `off` never compiles or instantiates the validator module.
  */
 export class FlagEvaluator {
   private readonly module: WebAssembly.Module;
   private wasm: WasmExports;
   /** The current generation's memory snapshot. */
   private snapshot: MemorySnapshot;
-  /** The snapshot updates load in (see `validatorSnapshot`); made on the first update. */
-  private validator: MemorySnapshot | undefined;
+  /** The snapshot whole loads start from (see `loaderSnapshot`); made on the first update. */
+  private loader: MemorySnapshot | undefined;
+  /** The validator module (flagd_validator.wasm): set at creation in `strict` mode, on the first validation in `permissive`, never in `off`. */
+  private validatorModule: WebAssembly.Module | undefined;
+  /** The validator module's bytes, compiled on the first background validation (`permissive`). */
+  private validatorBytes: Uint8Array<ArrayBuffer> | undefined;
+  /** A validator-module instance's memory after a warm-up validation: every validation spawns from it. */
+  private validatorBase: MemorySnapshot | undefined;
+  /** The token records the last strict validation passed to validate_flags_since. @internal Test hook. */
+  private lastValidationRecords: Uint8Array | undefined;
   /** Memory size in bytes above which the instance is recycled: twice the snapshot. */
   private recycleAbove: number;
   private cache: CacheSnapshot;
@@ -222,9 +283,26 @@ export class FlagEvaluator {
     return readString(this.wasm.memory, ptr, len);
   };
 
-  protected constructor(module: WebAssembly.Module, wasm: WasmExports, options?: FlagEvaluatorOptions) {
+  protected constructor(
+    module: WebAssembly.Module,
+    wasm: WasmExports,
+    options?: FlagEvaluatorOptions,
+    validator?: { module?: WebAssembly.Module; bytes?: Uint8Array<ArrayBuffer> },
+  ) {
     this.module = module;
     this.validationMode = validationModeOf(options);
+    if (this.validationMode !== "off") {
+      this.validatorModule = validator?.module;
+      this.validatorBytes = validator?.bytes;
+      if (!this.validatorModule && !this.validatorBytes) {
+        throw new Error(
+          `FlagEvaluator: validationMode "${this.validationMode}" needs the validator module ` +
+            "(flagd_validator.wasm): pass it as the `validator` option, or use validationMode \"off\"",
+        );
+      }
+      // Strict compiles (and checks) the validator now; permissive on its first validation.
+      if (this.validationMode === "strict") this.validatorSnapshot();
+    }
     this.onValidationWarnings = options?.onValidationWarnings ?? warnValidation;
     this.cache = {
       preEvaluated: new Map(),
@@ -273,14 +351,21 @@ export class FlagEvaluator {
     source: WebAssembly.Module | BufferSource,
     options?: FlagEvaluatorOptions,
   ): Promise<FlagEvaluator> {
-    // A tag check, not `instanceof`: a module from another realm (vm context, iframe) is still one.
-    const isModule =
-      Object.prototype.toString.call(source) === "[object WebAssembly.Module]";
-    const module = isModule
-      ? (source as WebAssembly.Module)
-      : await WebAssembly.compile(source as BufferSource);
+    const mode = validationModeOf(options);
+    const validatorSource = mode === "off" ? undefined : options?.validator;
+    // Strict compiles the validator's bytes now, alongside the evaluator's.
+    const compileValidator =
+      mode === "strict" && validatorSource !== undefined && !isWasmModule(validatorSource)
+        ? WebAssembly.compile(validatorSource).catch((e: unknown) => {
+            throw new Error(`flagd_validator.wasm: ${errorMessage(e)}`);
+          })
+        : undefined;
+    const [module, compiledValidator] = await Promise.all([
+      isWasmModule(source) ? source : WebAssembly.compile(source),
+      compileValidator,
+    ]);
     const wasm = instantiate(module);
-    const missing = missingExports(wasm, validationModeOf(options));
+    const missing = missingExports(wasm);
     if (missing.length > 0) {
       throw new Error(
         `WASM module lacks the exports ${missing.join(", ")}: ` +
@@ -288,10 +373,11 @@ export class FlagEvaluator {
       );
     }
 
-    // Set before the first snapshot: every instance spawned from it has the mode.
-    setValidationMode(wasm, MODE_CODES[validationModeOf(options)]);
-
-    return new this(module, wasm, options);
+    let validator: { module?: WebAssembly.Module; bytes?: Uint8Array<ArrayBuffer> } | undefined;
+    if (compiledValidator) validator = { module: compiledValidator };
+    else if (isWasmModule(validatorSource)) validator = { module: validatorSource };
+    else if (validatorSource !== undefined) validator = { bytes: copyBytes(validatorSource) };
+    return new this(module, wasm, options, validator);
   }
 
   /**
@@ -301,8 +387,9 @@ export class FlagEvaluator {
    * an instance spawned from the current snapshot, which holds the others
    * (#330). Otherwise, or when that is not possible (most flags or a top-level
    * member changed, a rejection, the instance's memory grew past the last
-   * whole load's), the configuration is loaded and validated in a fresh
-   * instance spawned from the validator snapshot. On success, that instance
+   * whole load's), the whole configuration is loaded in a fresh
+   * instance spawned from the loader snapshot. In `strict` mode the
+   * configuration is validated first (see the class comment). On success, that instance
    * and its snapshot replace the current ones; on failure (a rejected
    * configuration, or a trap while loading), the current instance keeps
    * serving and the result reports the error. The changed flags are those
@@ -320,13 +407,18 @@ export class FlagEvaluator {
       };
     }
 
+    if (this.validationMode === "strict") {
+      const rejected = this.validateStrict(configBytes);
+      if (rejected) return rejected;
+    }
+
     let wasm: WasmExports;
-    let validator: MemorySnapshot;
+    let loader: MemorySnapshot;
     let loaded: { cache: CacheSnapshot; binaryTable: BinaryFlag[] };
     let tokens: Uint8Array;
     try {
-      validator = this.validatorSnapshot();
-      wasm = spawn(this.module, validator);
+      loader = this.loaderSnapshot();
+      wasm = spawn(this.module, loader);
       // Only the changed flags, in an instance spawned from the current
       // snapshot (#330), when the module would load them, so an update that
       // loads whole (most flags or a top-level member changed) copies no
@@ -358,7 +450,7 @@ export class FlagEvaluator {
     const changedFlags = diffHashes(this.loaded ? this.cache.hashes : undefined, loaded.cache.hashes);
     // The loader never evaluated: its context buffer is the one of the
     // snapshot it was spawned from.
-    const snapshot = takeSnapshot(wasm.memory, validator.contextPtr, validator.contextSize);
+    const snapshot = takeSnapshot(wasm.memory, loader.contextPtr, loader.contextSize);
     // Swap the generation: instance, snapshot and cache together.
     this.attach(wasm, snapshot);
     this.cache = loaded.cache;
@@ -369,6 +461,59 @@ export class FlagEvaluator {
     this.loaded = true;
     this.scheduleValidation(configBytes);
     return { success: true, error: null, changedFlags };
+  }
+
+  /**
+   * Validate `configBytes` before a strict load, in a validator instance:
+   * with the token records of the loaded flags (every one passed validation),
+   * so the validator checks only new or changed flags and everything that is
+   * not a flag. The rejection to return, or `undefined` when it is valid.
+   */
+  private validateStrict(configBytes: Uint8Array): UpdateStateResult | undefined {
+    const known = this.loaded ? this.tokens : new Uint8Array(0);
+    let verdict: { json: string; valid: boolean };
+    try {
+      verdict = validateConfig(this.spawnValidator(), configBytes, known);
+    } catch (e) {
+      return { success: false, error: `schema validation failed: ${errorMessage(e)}`, changedFlags: [] };
+    }
+    this.lastValidationRecords = known;
+    // The validator's JSON, as the core put it in `error` before #348.
+    if (!verdict.valid) return { success: false, error: verdict.json, changedFlags: [] };
+    return undefined;
+  }
+
+  /** A fresh validator-module instance with the schema compiled; compiles the module first if needed. */
+  private spawnValidator(): ValidatorExports {
+    const base = this.validatorSnapshot();
+    return spawn<ValidatorExports>(this.validatorModule!, base);
+  }
+
+  /**
+   * The validator snapshot: an instance of flagd_validator.wasm that has
+   * validated an empty configuration, so the schema is compiled in it. Made
+   * on first use (at creation in `strict` mode), compiling the module from
+   * its bytes when needed. Errors name flagd_validator.wasm.
+   */
+  private validatorSnapshot(): MemorySnapshot {
+    if (this.validatorBase) return this.validatorBase;
+    try {
+      let module = this.validatorModule;
+      if (!module) {
+        if (!this.validatorBytes) throw new Error("no validator module");
+        module = new WebAssembly.Module(this.validatorBytes);
+      }
+      checkValidatorModule(module);
+      const wasm = instantiate<ValidatorExports>(module);
+      const warmUp = validateConfig(wasm, EMPTY_CONFIG);
+      if (!warmUp.valid) throw new Error(`validating an empty configuration failed: ${warmUp.json}`);
+      this.validatorModule = module;
+      this.validatorBytes = undefined;
+      this.validatorBase = takeSnapshot(wasm.memory, 0, 0);
+    } catch (e) {
+      throw new Error(`flagd_validator.wasm: ${errorMessage(e)}`);
+    }
+    return this.validatorBase;
   }
 
   /**
@@ -390,19 +535,19 @@ export class FlagEvaluator {
   }
 
   /**
-   * Validate the pending configuration in a throwaway instance spawned from
-   * the validator snapshot and report its errors, unless a newer update
+   * Validate the pending configuration in a throwaway validator-module
+   * instance (the module is compiled on the first run) and report its errors, unless a newer update
    * succeeded meanwhile or the evaluator is disposed.
    */
   private runValidation(): void {
     this.validationTimer = undefined;
     const pending = this.pendingValidation;
     this.pendingValidation = undefined;
-    if (this.disposed || !pending || !this.validator) return;
+    if (this.disposed || !pending) return;
     let warnings: ValidationWarnings | undefined;
     try {
-      const result = validateFlags(spawn(this.module, this.validator), pending.configBytes);
-      if (!result.valid) warnings = { errors: result.errors ?? [] };
+      const result = validateConfig(this.spawnValidator(), pending.configBytes);
+      if (!result.valid) warnings = { errors: result.errors };
     } catch (e) {
       console.warn(`flagd-evaluator: background schema validation failed: ${errorMessage(e)}`);
       return;
@@ -463,12 +608,12 @@ export class FlagEvaluator {
    * whole). WASM memory never shrinks, so a load that removes flags keeps the
    * spawned snapshot's size: below 3/4 of the last whole load's flag count the
    * update loads whole, and otherwise the limit is that load's memory, scaled
-   * up above the validator snapshot for flags added since. A generation so
+   * up above the loader snapshot for flags added since. A generation so
    * holds at most the memory of a whole load of 4/3 of its flags.
    */
   private incrementalLimit(count: number): number {
     if (4 * count < 3 * this.wholeFlags) return 0;
-    const base = this.validator?.bytes.byteLength ?? 0;
+    const base = this.loader?.bytes.byteLength ?? 0;
     if (count <= this.wholeFlags || this.wholeFlags <= 0 || this.wholeBytes <= base) return this.wholeBytes;
     return base + Math.ceil(((this.wholeBytes - base) / this.wholeFlags) * count);
   }
@@ -484,27 +629,18 @@ export class FlagEvaluator {
   }
 
   /**
-   * The snapshot every update loads in: an instance at setup that has loaded an
-   * empty configuration, so the flag schema is compiled in it and no update
-   * compiles it again, while no configuration is in it. In `permissive` mode a
-   * load does not compile the schema: the instance validates an empty
-   * configuration instead, so the background validations start with it
-   * compiled. Made on the first update, from the current snapshot, which is
-   * the setup one until then.
+   * The snapshot every whole load starts from: an instance at setup that has
+   * loaded an empty configuration, so the loader's one-time setup is done in
+   * it, while no flag is in it. Made on the first update, from the current
+   * snapshot, which is the setup one until then.
    */
-  private validatorSnapshot(): MemorySnapshot {
-    if (this.validator) return this.validator;
+  private loaderSnapshot(): MemorySnapshot {
+    if (this.loader) return this.loader;
     const wasm = spawn(this.module, this.snapshot);
-    const empty = new TextEncoder().encode('{"flags":{}}');
-    if (this.validationMode === "permissive") {
-      const warmUp = validateFlags(wasm, empty);
-      if (!warmUp.valid) throw new Error("validating an empty configuration failed");
-    } else {
-      const warmUp = loadFlags(wasm, empty);
-      if (!warmUp.success) throw new Error(`loading an empty configuration failed: ${warmUp.error}`);
-    }
-    this.validator = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
-    return this.validator;
+    const warmUp = loadFlags(wasm, EMPTY_CONFIG);
+    if (!warmUp.success) throw new Error(`loading an empty configuration failed: ${warmUp.error}`);
+    this.loader = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
+    return this.loader;
   }
 
   /**
@@ -921,16 +1057,39 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
   return result;
 }
 
-/** Call `validate_flags` on an instance with a configuration, as given; the parsed result. */
-function validateFlags(wasm: WasmExports, configBytes: Uint8Array): { valid: boolean; errors?: ValidationError[] } {
+const EMPTY_CONFIG = new TextEncoder().encode('{"flags":{}}');
+
+/**
+ * Validate a configuration on a validator-module instance: `validate_flags`,
+ * or with `known` (the reuse token records of flags that passed validation
+ * before; may be empty) `validate_flags_since`. The result's JSON as the
+ * module returned it, and its parsed verdict.
+ */
+function validateConfig(
+  wasm: ValidatorExports,
+  configBytes: Uint8Array,
+  known?: Uint8Array,
+): { json: string; valid: boolean; errors: ValidationError[] } {
   const configPtr = wasm.alloc(configBytes.byteLength);
   if (configPtr === 0) throw new Error("Failed to allocate WASM memory for config");
   new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
-  const [resultPtr, resultLen] = unpackPtrLen(wasm.validate_flags(configPtr, configBytes.byteLength));
-  const resultJson = readString(wasm.memory, resultPtr, resultLen);
+  let knownPtr = 0;
+  const knownLen = known?.byteLength ?? 0;
+  if (known && knownLen > 0) {
+    knownPtr = wasm.alloc(knownLen);
+    if (knownPtr === 0) throw new Error("Failed to allocate WASM memory for reuse tokens");
+    new Uint8Array(wasm.memory.buffer).set(known, knownPtr);
+  }
+  const packed = known
+    ? wasm.validate_flags_since(configPtr, configBytes.byteLength, knownPtr, knownLen)
+    : wasm.validate_flags(configPtr, configBytes.byteLength);
+  const [resultPtr, resultLen] = unpackPtrLen(packed);
+  const json = readString(wasm.memory, resultPtr, resultLen);
   wasm.dealloc(resultPtr, resultLen);
+  if (knownPtr !== 0) wasm.dealloc(knownPtr, knownLen);
   wasm.dealloc(configPtr, configBytes.byteLength);
-  return JSON.parse(resultJson) as { valid: boolean; errors?: ValidationError[] };
+  const parsed = JSON.parse(json) as { valid: boolean; errors?: ValidationError[] };
+  return { json, valid: parsed.valid === true, errors: parsed.errors ?? [] };
 }
 
 /** Asks an instance whether load_flags_since with `known` would load rather than refuse at once (#330). */
