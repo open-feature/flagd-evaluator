@@ -148,8 +148,13 @@ every instance holds the whole configuration.
   one instance, and the host keeps each targeting flag's definition (a content hash and a
   self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
-  cheaper and memory follows the flags actually evaluated, at the cost of one compilation per flag
-  and instance on first use.
+  incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
+  instances keep their compiled flags across updates, forgetting only those of flags that changed
+  or went away. Preparing and recompiling then cost what the changed flags cost; reading the
+  configuration, hashing each flag's text, sending a reuse token per flag held and copying the
+  host-side maps still touch every flag. Memory follows the flags actually evaluated, at the cost
+  of one compilation per flag and instance on first use. Any change to `$evaluators`, the
+  flag-set metadata or another top-level member (even whitespace) prepares every flag again.
 - **Stateful** (`compileCache(false)`): every instance holds the parsed flag state; the instance
   that loads a configuration becomes the memory new instances are spawned from. Results are the
   same in both modes.
@@ -205,16 +210,23 @@ only by a successful one.
     collision costs about one evaluation, so only sustained contention grows the pool.
   - **Shrink.** Instances beyond `poolMin` that stay free longer than `idleTimeout` are retired,
     oldest first. The check runs when an instance is taken or returned; there is no background
-    thread.
+    thread. With the compile cache, an update neither retires nor shrinks instances: they keep
+    their compiled flags (and their memory) across updates, so only this idle check and the
+    recycle check below retire them. A host that relied on updates to give instance memory back
+    sees that memory kept until then (measured: 200 syncs of 20,000 flags changing 1-5% each,
+    with every flag evaluated on every instance after each sync, grew the largest instance from
+    23.1 to 24.1 MiB, far below its recycle limit; `SyncCostTest`, `churn`). In stateful mode every
+    update retires the previous generation's instances.
   - **Recovery.** When a WASM call traps, the instance is retired instead of returned and the
     evaluation returns an `ERROR` / `GENERAL` result.
   - **Recycle.** An instance whose memory has grown past twice its generation's recycle reference
     is retired when it is returned (WASM memory never shrinks). With the compile cache, the
-    reference is the larger of the setup memory and the memory `prepare_flags` needed for the
-    current configuration, so instances that hold a large compile cache are kept; in stateful
-    mode it is the generation's memory.
-  - **Refill.** The thread that retires an instance (trap, recycle, previous generation) spawns
-    its replacement from the current generation while the pool is below `poolMin`, so evaluations
+    reference is the larger of the setup memory and the memory a whole prepare needs for the
+    current configuration (after an incremental update, the last whole prepare's memory per flag
+    scaled to the current flag count), so instances that hold a large compile cache are kept; in
+    stateful mode it is the generation's memory.
+  - **Refill.** The thread that retires an instance (trap, recycle, idle, or in stateful mode a
+    previous generation) spawns its replacement from the current generation while the pool is below `poolMin`, so evaluations
     do not pay for it. A replacement that fails to spawn is left to the next caller. The pool size
     (`getPoolSize()`) stays between `poolMin` and `poolMax`, except while a replacement is being
     spawned and after one failed to spawn.
@@ -239,14 +251,17 @@ only by a successful one.
   same in every wrapper). The hash is not collision-resistant; a collision would hide a change,
   which assumes trusted configuration sources. On failure it is retired, `updateState` returns
   `success: false` and the current generation keeps serving. On success the snapshot is published
-  with one volatile write as a new generation; the loading instance joins the pool, free instances
-  of the previous generation are retired at once and busy ones when they are returned. An
-  evaluation answers from the generation of the instance it took,
-  so it sees the old or the new configuration, never a mix. With the compile cache, the loading
-  instance runs `prepare_flags` and is then retired; instances hold no flag state, so the new
-  generation keeps the setup memory and each new instance starts with an empty cache. In stateful
-  mode the loading instance runs `load_flags` and its memory becomes the new generation's: it
-  holds that load only, so a reload costs what a first load costs.
+  with one volatile write as a new generation, so an evaluation sees the old or the new
+  configuration, never a mix. With the compile cache, the loading instance runs
+  `prepare_flags_since` with the reuse token of every flag held, so only the changed flags are
+  prepared, and is then retired; the next snapshot is the current one with those flags replaced.
+  Instances hold no flag state and keep serving across updates: the update logs the compiled
+  hashes of the flags that changed or went away, and each instance forgets them on its next use
+  (or clears its cache when most changed). An update that changes nothing keeps the current
+  generation. In stateful mode the loading instance runs `load_flags`, its memory becomes the new
+  generation's (it holds that load only, so a reload costs what a first load costs) and it joins
+  the pool; free instances of the previous generation are retired at once and busy ones when they
+  are returned, and an evaluation answers from the generation of the instance it took.
 
 `FlagEvaluator` is thread-safe and `AutoCloseable`.
 
@@ -265,7 +280,10 @@ classes, compiles it with the `endive-compiler-maven-plugin` (bytecode plus Redl
 compiles the Java sources, runs the tests and packages the jar.
 
 To reuse an already built module (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`) and
-skip the cargo build, pass `-Dexec.skip=true`.
+skip the cargo build, pass `-Dexec.skip=true`. The wrapper needs a module from #328 or later
+(`prepare_flags_since`, `forget_cached`); with an older one the constructor fails. Reuse tokens are
+only valid for the module build that issued them, so a different module prepares every flag again
+on its first update.
 
 Notable tests: `GoldenResultsTest` compares every result with the core's golden results
 (`tests/fixtures/evaluation-golden.jsonl`, see
