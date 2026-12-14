@@ -105,10 +105,16 @@ public class ValidationModeTests
         });
 
         // Holds the task before its validation, until Dispose returned: in flight then.
+        using var entered = new ManualResetEventSlim();
         using var gate = new ManualResetEventSlim();
-        ev.BeforeValidate = () => gate.Wait(Wait);
+        ev.BeforeValidate = () =>
+        {
+            entered.Set();
+            gate.Wait(Wait);
+        };
 
         ev.UpdateState(Broken).Success.Should().BeTrue();
+        entered.Wait(Wait).Should().BeTrue("the validation is in flight");
         ev.Dispose();
         Volatile.Write(ref disposed, 1);
         ev.Freed.Should().BeFalse("the task still holds its reference");
@@ -170,6 +176,85 @@ public class ValidationModeTests
         ev.WaitForValidation(Wait).Should().BeTrue();
 
         calls.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IdenticalConfigurationIsReportedOnce(bool compileCache)
+    {
+        var calls = 0;
+        using var ev = Create(compileCache, ValidationMode.Permissive, _ => Interlocked.Increment(ref calls));
+
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+
+        calls.Should().Be(1);
+    }
+
+    [Fact]
+    public void ChangedConfigurationIsReportedOncePerChange()
+    {
+        var calls = 0;
+        using var ev = Create(true, ValidationMode.Permissive, _ => Interlocked.Increment(ref calls));
+
+        foreach (var config in new[] { Broken, Valid, Broken })
+        {
+            ev.UpdateState(config).Success.Should().BeTrue();
+            ev.WaitForValidation(Wait).Should().BeTrue();
+        }
+
+        calls.Should().Be(2);
+    }
+
+    [Fact]
+    public void IdenticalUpdateDoesNotSupersedeAPendingValidation()
+    {
+        var calls = 0;
+        using var ev = Create(true, ValidationMode.Permissive, _ => Interlocked.Increment(ref calls));
+        using var gate = new ManualResetEventSlim();
+        ev.BeforeValidate = () => gate.Wait(Wait);
+
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        gate.Set();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+
+        calls.Should().Be(1);
+    }
+
+    [Fact]
+    public void ThrowingBeforeValidateLeavesTheWorkerIdleAndReusable()
+    {
+        var calls = 0;
+        var ev = Create(true, ValidationMode.Permissive, _ => Interlocked.Increment(ref calls));
+        var throws = 1;
+        ev.BeforeValidate = () =>
+        {
+            if (Interlocked.Exchange(ref throws, 0) == 1)
+                throw new InvalidOperationException("hook failed");
+        };
+
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+        calls.Should().Be(0);
+
+        ev.UpdateState(Broken.Replace("\"a\"", "\"b\"")).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+        calls.Should().Be(1);
+
+        ev.Dispose();
+        ev.Freed.Should().BeTrue();
+    }
+
+    [Fact]
+    public void OnlyPermissiveRequiresValidateFlags()
+    {
+        WasmInstance.ModeExports(ValidationMode.Permissive).Should().Equal("validate_flags");
+        WasmInstance.ModeExports(ValidationMode.Strict).Should().BeEmpty();
+        WasmInstance.ModeExports(ValidationMode.Off).Should().BeEmpty();
     }
 
     [Fact]

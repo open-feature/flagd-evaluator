@@ -81,6 +81,12 @@ internal sealed class WasmInstance : IDisposable
         try
         {
             inst.SetValidationMode((int)mode);
+            foreach (var name in ModeExports(mode))
+            {
+                if (inst._instance.GetFunction(name) == null)
+                    throw new EvaluatorException(
+                        $"WASM module missing '{name}' export, required by ValidationMode.{mode}");
+            }
         }
         catch
         {
@@ -89,6 +95,14 @@ internal sealed class WasmInstance : IDisposable
         }
         return inst;
     }
+
+    /// <summary>
+    /// The exports a validation mode needs beyond the ones every instance resolves: only
+    /// <see cref="ValidationMode.Permissive"/> calls <c>validate_flags</c> (in the background), so a
+    /// module without it still works in Strict and Off.
+    /// </summary>
+    internal static IReadOnlyList<string> ModeExports(ValidationMode mode) =>
+        mode == ValidationMode.Permissive ? new[] { "validate_flags" } : Array.Empty<string>();
 
     /// <summary>
     /// Calls the <c>set_validation_mode</c> export, which returns a status: 0 when the mode is

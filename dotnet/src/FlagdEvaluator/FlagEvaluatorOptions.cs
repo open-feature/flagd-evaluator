@@ -55,8 +55,8 @@ public sealed class FlagEvaluatorOptions
     /// With <see cref="FlagdEvaluator.ValidationMode.Permissive"/>: called on a background thread
     /// when the background validation of the configuration serving found schema errors. Not
     /// called for a configuration a newer update replaced, nor after <see cref="FlagEvaluator.Dispose"/>.
-    /// Defaults to <see cref="System.Diagnostics.Trace.TraceWarning(string)"/>; an exception it
-    /// throws is traced the same way.
+    /// Defaults to writing the errors to <see cref="Console.Error"/>; an exception it throws is
+    /// written there too. A configuration identical to the last one updated is not reported again.
     /// </summary>
     public Action<ValidationWarnings>? ValidationWarningHandler { get; set; }
 

@@ -1,4 +1,5 @@
-using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace FlagdEvaluator;
@@ -21,6 +22,9 @@ public sealed partial class FlagEvaluator
     private readonly object _handlerLock = new();
     // The successful updates so far; a validation reports only while its sequence is the latest.
     private long _validationSeq;
+    // SHA-256 of the configuration last posted; an identical update is not validated again.
+    // Under the update lock.
+    private byte[]? _lastPostedHash;
     private PendingValidation? _pending;
     private bool _validating;
 
@@ -28,13 +32,20 @@ public sealed partial class FlagEvaluator
 
     /// <summary>
     /// Puts the configuration just applied into the slot, replacing any pending one, and starts
-    /// the task unless it runs. Called under the update lock, from an entered call.
+    /// the task unless it runs. Called under the update lock, from an entered call. A
+    /// configuration identical to the last one posted is skipped, without bumping the sequence,
+    /// so a pending or running validation of those same bytes still reports.
     /// </summary>
     private void QueueValidation(string configJson)
     {
         var validator = _validator;
         if (validator == null)
             return; // only after Dispose: nothing to report
+        // The string's UTF-16 bytes, hashed in place (no copy of a large configuration).
+        var hash = SHA256.HashData(MemoryMarshal.AsBytes(configJson.AsSpan()));
+        if (_lastPostedHash != null && hash.AsSpan().SequenceEqual(_lastPostedHash))
+            return;
+        _lastPostedHash = hash;
         lock (_validationLock)
         {
             _pending = new PendingValidation(++_validationSeq, configJson, validator);
@@ -49,27 +60,40 @@ public sealed partial class FlagEvaluator
 
     private void RunValidations()
     {
-        while (true)
+        try
         {
-            PendingValidation next;
+            while (true)
+            {
+                PendingValidation next;
+                lock (_validationLock)
+                {
+                    if (_pending == null || Volatile.Read(ref _disposed) != 0)
+                        return;
+                    next = _pending;
+                    _pending = null;
+                }
+                BeforeValidate?.Invoke();
+                var warnings = Validate(next);
+                if (warnings != null)
+                    Report(next.Seq, warnings);
+            }
+        }
+        catch (Exception e)
+        {
+            LogError($"background validation stopped: {e}");
+        }
+        finally
+        {
+            // Whatever ended the loop, the task goes idle exactly once: the next update starts a
+            // new one, and its reference is released so Dispose can free the pool and runtime.
             lock (_validationLock)
             {
-                if (_pending == null || Volatile.Read(ref _disposed) != 0)
-                {
-                    _pending = null;
-                    _validating = false;
-                    // Inside the lock: once a waiter sees the task idle, its reference is released.
-                    Exit();
-                    Monitor.PulseAll(_validationLock);
-                    return;
-                }
-                next = _pending;
                 _pending = null;
+                _validating = false;
+                Monitor.PulseAll(_validationLock);
+                // Inside the lock: once a waiter sees the task idle, its reference is released.
+                Exit();
             }
-            BeforeValidate?.Invoke();
-            var warnings = Validate(next);
-            if (warnings != null)
-                Report(next.Seq, warnings);
         }
     }
 
@@ -90,7 +114,7 @@ public sealed partial class FlagEvaluator
         }
         catch (Exception e)
         {
-            Trace.TraceWarning($"flagd-evaluator: background validation failed: {e.Message}");
+            LogError($"background validation failed: {e.Message}");
             return null;
         }
         finally
@@ -116,7 +140,7 @@ public sealed partial class FlagEvaluator
             }
             catch (Exception e)
             {
-                Trace.TraceWarning($"flagd-evaluator: validation warning handler threw: {e}");
+                LogError($"validation warning handler threw: {e}");
             }
         }
     }
@@ -135,9 +159,22 @@ public sealed partial class FlagEvaluator
         JsonSerializer.Deserialize<ValidateResult>(json)
         ?? throw new EvaluatorException("validate_flags returned null");
 
-    private static void TraceWarnings(ValidationWarnings warnings) =>
-        Trace.TraceWarning(
-            $"flagd-evaluator: the configuration serving has {warnings.Errors.Count} schema error(s): {warnings}");
+    /// <summary>The default handler: writes the errors to standard error.</summary>
+    private static void WriteWarnings(ValidationWarnings warnings) =>
+        LogError($"the configuration serving has {warnings.Errors.Count} schema error(s): {warnings}");
+
+    /// <summary>Writes to standard error; never throws (it runs on the validation task).</summary>
+    private static void LogError(string message)
+    {
+        try
+        {
+            Console.Error.WriteLine($"flagd-evaluator: {message}");
+        }
+        catch
+        {
+            // Nothing left to report to.
+        }
+    }
 
     /// <summary>
     /// Tests only: waits until no validation is pending or running (and the task released its

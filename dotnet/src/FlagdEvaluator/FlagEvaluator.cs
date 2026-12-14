@@ -67,7 +67,7 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         var opts = options ?? new FlagEvaluatorOptions();
         _validationMode = opts.ValidationMode;
-        _warningHandler = opts.ValidationWarningHandler ?? TraceWarnings;
+        _warningHandler = opts.ValidationWarningHandler ?? WriteWarnings;
         _compileCache = opts.UseCompileCache;
         _compileCacheLimit = new CacheLimits(Math.Max(0, opts.CompileCacheLimit), Math.Max(0, opts.CompileCacheBytes));
         _spawnedOnly = opts.SpawnedInstancesOnly;
