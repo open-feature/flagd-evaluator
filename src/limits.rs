@@ -291,7 +291,7 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// at [`MAX_RESOLVED_DEPTH`], evaluating, deep contexts), uses at most
 /// ~250 KB. The limit therefore sets the size of the shadow stack, which
 /// every instance holds resident: at 20 operations validation uses at most
-/// ~411 KB, 78% of the 512 KiB stack (`.cargo/config.toml`); Go's
+/// ~367 KB, 70% of the 512 KiB stack (`.cargo/config.toml`); Go's
 /// `TestStackHeadroom` measures every path and keeps it under 85%. 40, the
 /// limit before #318, needed the 1 MiB default stack (~810 KB); `{"!": {...}}`
 /// trapped there from about 68 levels (#303). Published flag configurations

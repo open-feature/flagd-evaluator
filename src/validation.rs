@@ -284,15 +284,23 @@ fn reported_errors(e: &boon::ValidationError) -> Vec<ValidationError> {
 ///
 /// # Stack
 ///
-/// The validator (boon) recurses on the calling thread. A native release
-/// build costs about 35 KiB of stack per nested rule operation, so a rule at
-/// [`MAX_RULE_DEPTH`] needs up to ~700 KiB (measured: 704 KiB passes, 640 KiB
-/// overflows) on top of what the caller already uses. A stack overflow aborts
-/// the process; it cannot be caught. Call this on a thread with at least
-/// 1 MiB of stack: Python's main thread (8 MiB) and Rust's spawned threads
-/// (2 MiB) have it, a 512 KiB thread or musl's 128 KiB default thread stack
-/// do not. Unoptimized builds use several times more (#313). The WASM build
-/// is not affected: its shadow stack is sized for this limit.
+/// The validator (boon) recurses on the calling thread, so a native build
+/// (the Rust library, the Python/PyO3 bindings) validates on the stack of
+/// whoever calls this. A native release build costs about 35 KiB per nested
+/// rule operation: a rule at [`MAX_RULE_DEPTH`] needs up to ~760 KiB (the
+/// worst shape, the `{"!":[...]}` shorthand mixed with fractional variants;
+/// `{"!": {...}}` chains need ~620 KiB), on top of what the caller already
+/// uses. A stack overflow aborts the process; it cannot be caught. Call this
+/// on a thread with at least 1 MiB (tight) and preferably 2 MiB of stack.
+/// Rust's default for spawned threads is 2 MiB (overridable with
+/// `RUST_MIN_STACK`) and Python's main thread has 8 MiB; Windows threads
+/// default to 1 MiB, and a thread started with a smaller stack or musl's
+/// 128 KiB default thread stack overflows. Unoptimized builds use several
+/// times more (#313).
+///
+/// The WASM wrappers (Go, Java, .NET, JS) are not affected: they validate on
+/// the module's own 512 KiB shadow stack, which a rule at the limit uses 70%
+/// of (Go's `TestStackHeadroom`).
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     // Valid configurations are checked flag by flag; anything else is
     // validated as one document below, which also reports the errors.
@@ -1457,6 +1465,22 @@ mod tests {
     /// ```text
     /// FLAGD_SCHEMA_REF=8b99f4e FLAGD_DIFF_N=200000 cargo test --release --lib schemas_match_a_pinned_ref -- --ignored
     /// ```
+    /// Whether `value` holds a one-item array under `!` or `!!` whose item
+    /// is an object that is not a valid operand (checked as `{"!": item}`,
+    /// the object form, which was never loose) (#316).
+    fn has_invalid_unary_shorthand(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, v)| {
+                let shorthand = matches!(key.as_str(), "!" | "!!")
+                    && matches!(v, Value::Array(a) if a.len() == 1 && a[0].is_object()
+                        && !rule_is_valid(&serde_json::json!({ "!": a[0] })));
+                shorthand || has_invalid_unary_shorthand(v)
+            }),
+            Value::Array(items) => items.iter().any(has_invalid_unary_shorthand),
+            _ => false,
+        }
+    }
+
     #[test]
     #[ignore = "needs git history; run when changing the vendored schemas"]
     fn schemas_match_a_pinned_ref() {
@@ -1496,17 +1520,18 @@ mod tests {
                     .map_err(|e| reported_errors(&e));
                 let got = validate_flags_config(&config).map_err(|r| r.errors);
                 valid += usize::from(want.is_ok());
-                // #316 tightened the verdict on purpose: the pinned schemas
-                // accept some invalid rules inside arrays. Only that direction
-                // (pinned valid, now invalid) is allowed to differ, and a
-                // document both reject may list more errors now (the rules in
-                // its arrays). Re-pin to a ref that has #316 to drop this.
-                if want.is_ok() && got.is_err() {
-                    tightened += 1;
-                    continue;
-                }
-                if want.is_err() && got.is_err() {
-                    continue;
+                // #316 tightened the verdict on purpose, only for a one-item
+                // array under `!` or `!!` whose item is an invalid rule: the
+                // pinned schemas accept it. A document with one may be
+                // rejected now (and list more errors); every other document
+                // must get the pinned verdict and the same errors.
+                if has_invalid_unary_shorthand(&doc) {
+                    if want.is_ok() && got.is_err() {
+                        tightened += 1;
+                    }
+                    if want.is_ok() || got.is_err() {
+                        continue;
+                    }
                 }
                 if got != want && differences.len() < 10 {
                     differences.push(format!("{config}\n  pinned: {want:?}\n  now:    {got:?}"));
@@ -1517,34 +1542,72 @@ mod tests {
                 "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316)"
             );
             assert!(
+                tightened > 0 && tightened * 10 <= valid,
+                "{tightened} of {valid} valid configurations now rejected: want some (the generator \
+                 reaches the shorthand) and at most 10%"
+            );
+            assert!(
                 valid * 100 >= n * 10,
                 "only {valid} of {n} configurations valid (want 10%): the generator needs more valid ones"
             );
         });
     }
 
+    /// A rule of `objects` objects (the innermost is the var) whose levels
+    /// alternate between the unary shorthand `{"!":[...]}` (object, array,
+    /// branch of the schema's `if`) and a fractional bucket's variant (the
+    /// shape that costs the most stack per object): the worst validation
+    /// shape measured (#313).
+    fn shorthand_fractional_chain(objects: usize) -> String {
+        let mut rule = r#"{"var":"x"}"#.to_string();
+        for level in 1..objects {
+            rule = if level % 2 == 0 {
+                format!(r#"{{"!":[{rule}]}}"#)
+            } else {
+                format!(r#"{{"fractional":[{{"var":"k"}},[{rule},1]]}}"#)
+            };
+        }
+        rule
+    }
+
     /// The native stack a rule at MAX_RULE_DEPTH needs, as documented on
-    /// `validate_flags_config` (#313): validation fits a 1 MiB thread. Frames
-    /// are several times larger unoptimized and a stack overflow aborts the
-    /// test process, so it only runs in release: `cargo test --release --lib
-    /// validates_within_one_mib_of_stack`.
+    /// `validate_flags_config` (#313): validation fits a 1 MiB thread, for
+    /// the object chain, the shorthand chain `{"!":[{"!":[...]}]}`, `if`
+    /// levels, and the shorthand mixed with fractional variants (the worst,
+    /// ~760 KiB measured). Frames are several times larger unoptimized and a
+    /// stack overflow aborts the test process, so it only runs in release,
+    /// as its own invocation (`just test-rust-stack`, and a CI step).
     #[test]
     #[cfg_attr(
         debug_assertions,
         ignore = "needs optimized frames; run with --release"
     )]
     fn validates_within_one_mib_of_stack() {
+        let depth = crate::limits::MAX_RULE_DEPTH;
+        let shorthand_chain = format!(
+            "{}{{\"var\":\"x\"}}{}",
+            r#"{"!":["#.repeat(depth - 1),
+            "]}".repeat(depth - 1)
+        );
+        let if_chain = format!(
+            "{}{{\"var\":\"x\"}}{}",
+            r#"{"if":[{"var":"x"},"#.repeat(depth - 1),
+            r#","off"]}"#.repeat(depth - 1)
+        );
         for rule in [
-            not_chain(crate::limits::MAX_RULE_DEPTH),
-            format!(
-                r#"{{"if":[{{"var":"x"}},{},"off"]}}"#,
-                not_chain(crate::limits::MAX_RULE_DEPTH - 1)
-            ),
+            not_chain(depth),
+            shorthand_chain,
+            if_chain,
+            shorthand_fractional_chain(depth),
         ] {
+            assert!(!rule_depth_exceeds(
+                &serde_json::from_str(&rule).unwrap(),
+                depth
+            ));
             let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&rule));
             std::thread::Builder::new()
                 .stack_size(1 << 20)
-                .spawn(move || assert!(validate_flags_config(&config).is_ok()))
+                .spawn(move || assert!(validate_flags_config(&config).is_ok(), "{rule}"))
                 .unwrap()
                 .join()
                 .unwrap();

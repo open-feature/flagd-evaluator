@@ -46,8 +46,9 @@ merges. After it merges, re-vendor `targeting.json` from `main` and drop the loc
   mode accepted `{"!":[{"bogus":1}]}`. This changes the verdict: those rules are now rejected, as
   `{"!":{"bogus":1}}` always was (`{"!":[{}]}` too). Literal arrays elsewhere (`primitive`'s
   `array` type, e.g. `{"cat":[[{"bogus":1}]]}`) are still not looked into: descending costs stack
-  per array level, which `MAX_RULE_DEPTH` does not count. Keep this change when re-vendoring until
-  upstream adopts it; `validation::tests::dispatch_keeps_the_results` covers it.
+  per array level, which `MAX_RULE_DEPTH` does not count (follow-up: #353). Keep this change when
+  re-vendoring until upstream adopts it (upstream flagd-schemas issue: to be filed);
+  `validation::tests::dispatch_keeps_the_results` and the differential test cover it.
 
 ## Updating
 

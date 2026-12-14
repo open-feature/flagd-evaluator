@@ -153,12 +153,18 @@ snapshot.
 
 ## Stack size
 
-Validating a flag configuration (`update_state`) recurses on the calling thread: about 35 KiB of
-native stack per nested rule operation, up to ~700 KiB for a rule at the maximum depth (20
-operations). Call it on a thread with at least 1 MiB of stack. The main thread (8 MiB) and
-`threading` threads (8 MiB on Linux and macOS, 1 MiB on Windows) are fine; a thread started with a
-smaller `threading.stack_size()`, or musl's 128 KiB default thread stack, can overflow, and a stack
-overflow aborts the interpreter (#313).
+The native extension validates a flag configuration (`update_state`) on the calling thread, with
+PyO3 holding no thread of its own. Validation recurses: about 35 KiB of native stack per nested rule
+operation, up to ~760 KiB for a rule at the maximum depth (20 operations; the worst shape,
+`{"!":[...]}` mixed with fractional variants). Call it on a thread with at least 1 MiB of stack,
+preferably 2 MiB or more. The main thread (8 MiB) and `threading` threads on Linux and macOS (8 MiB)
+are fine. On Windows a thread gets 1 MiB, which is thin; set `threading.stack_size(2 << 20)` before
+starting it. A smaller `threading.stack_size()` or musl's 128 KiB default thread stack overflows,
+and a stack overflow aborts the interpreter (#313).
+
+This applies to the native extension only. The WASM wrappers (Go, Java, .NET, JavaScript, and
+`flagd_evaluator_wasm` here) validate on the module's own 512 KiB shadow stack, which a rule at the
+limit uses 70% of, and are not affected.
 
 ## Development
 
