@@ -235,10 +235,12 @@ export class FlagEvaluator {
       validator = this.validatorSnapshot();
       wasm = spawn(this.module, validator);
       // Only the changed flags, in an instance spawned from the current
-      // snapshot (#330), when the module would load them: asked in this small
-      // instance first, so an update that loads whole (most flags or a
-      // top-level member changed) copies no snapshot for nothing, and loads here.
-      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(wasm, configBytes, this.tokens)) {
+      // snapshot (#330), when the module would load them: asked first in
+      // another small instance (not `wasm`: the question's garbage would raise
+      // the whole load's snapshot, for a set that shrinks a lot), so an update
+      // that loads whole (most flags or a top-level member changed) copies no
+      // snapshot for nothing.
+      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(spawn(this.module, validator), configBytes, this.tokens)) {
         const incremental = this.updateIncremental(configBytes);
         if (incremental) return incremental;
       }

@@ -292,7 +292,12 @@ whole configuration.
   changed, on a rejection (for the whole configuration's error), when the flag count fell below
   3/4 of the last whole load's, and when that instance's memory is over the last whole load's
   image (scaled up for flags added; checked before the image is copied). WASM memory never
-  shrinks, so a generation's image is so at most a whole load's of 4/3 of its flags.
+  shrinks, so a generation's image is so at most a whole load's of 4/3 of its flags. Whether
+  the module would load incrementally is asked first in a throwaway instance spawned from the
+  validator image (`load_flags_since_possible`), so an update that loads whole copies no
+  image. An incremental update runs `runtime.GC()` (not with
+  `WithoutMemoryRelease`): it takes milliseconds, and back-to-back the generations it retires
+  outpaced the GC pacer (20,000 flags: sync peak 629 → 1,030 MiB without it).
   `ChangedFlags` is
   computed on the host from each flag's 64-bit definition hash: the flags added, removed or
   changed since the configuration that was serving (every flag on the first load), sorted by

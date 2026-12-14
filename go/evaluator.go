@@ -364,15 +364,13 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	discard := func() { evaluatorSource{e}.retire(loader) }
 
 	// Only the changed flags, in a copy of the current image (#330), when
-	// the module would load them: asked in this small loader first, so an
+	// the module would load them: asked first in another small instance
+	// (not the loader: the question's garbage would raise the whole load's
+	// image, by 41 pages for a 20,000-flag set shrinking to 2,000), so an
 	// update that loads whole (most flags or a top-level member changed)
-	// copies no image for nothing, and loads here.
+	// copies no image for nothing.
 	if cur.loaded && len(cur.tokens) > 0 {
-		var possible bool
-		err = loaderStep(loader, func() (err error) {
-			possible, err = loadPossible(e.ctx, loader, configBytes, cur.tokens)
-			return err
-		})
+		possible, err := e.loadPossible(validator, configBytes, cur.tokens)
 		if err != nil {
 			discard()
 			return nil, err
@@ -662,10 +660,25 @@ func loadInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (
 
 // loadInstanceSince calls load_flags_since on a single WASM instance with
 // the reuse token records of the flags it holds (none: a whole load).
-// loadPossible asks inst (any instance) whether load_flags_since with
-// known, in an instance holding their flags, would load rather than refuse
-// at once (#330).
-func loadPossible(ctx context.Context, inst *wasmInstance, configBytes, known []byte) (bool, error) {
+// loadPossible asks an instance spawned from img (and dropped) whether
+// load_flags_since with known, in an instance holding their flags, would
+// load rather than refuse at once (#330).
+func (e *FlagEvaluator) loadPossible(img *image, configBytes, known []byte) (bool, error) {
+	inst, err := e.spawnFrom(img)
+	if err != nil {
+		return false, err
+	}
+	defer evaluatorSource{e}.retire(inst)
+	var possible bool
+	err = loaderStep(inst, func() (err error) {
+		possible, err = loadPossibleIn(e.ctx, inst, configBytes, known)
+		return err
+	})
+	return possible, err
+}
+
+// loadPossibleIn asks inst whether load_flags_since with known would load.
+func loadPossibleIn(ctx context.Context, inst *wasmInstance, configBytes, known []byte) (bool, error) {
 	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return false, fmt.Errorf("failed to write config to WASM: %w", err)
