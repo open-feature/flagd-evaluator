@@ -76,6 +76,12 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The two WASM modules build the crate with one feature each (#348).
+      - name: Run clippy on the module feature sets
+        run: |
+          cargo clippy --lib --no-default-features --features evaluator -- -D warnings
+          cargo clippy --lib --no-default-features --features validation -- -D warnings
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
@@ -116,13 +122,16 @@ jobs:
       - name: Upload WASM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: flagd_evaluator.wasm
-          path: target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
+          name: wasm-modules
+          path: |
+            target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
+            target/wasm32-unknown-unknown/release/flagd_validator.wasm
           retention-days: 30
 
-  # The committed flagd_evaluator.wasm and go/flagd_evaluator.wasm must be the
-  # build of this commit: contributors rebuild and commit them with every change
-  # to the Rust sources, the dependencies, the build flags or rust-toolchain.toml.
+  # The committed modules (flagd_evaluator.wasm and flagd_validator.wasm, at
+  # the root and in go/) must be the one build of this commit: contributors
+  # rebuild and commit them with every change to the Rust sources, the
+  # dependencies, the build flags or rust-toolchain.toml.
   # Compares against the build-wasm artifact, so nothing is built twice.
   wasm-staleness:
     name: Check WASM Binary Staleness
@@ -134,11 +143,11 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: ${{ runner.temp }}/built
 
       - name: Compare the committed binaries with the build
-        run: ./scripts/check-wasm-staleness.sh "$RUNNER_TEMP/built/flagd_evaluator.wasm"
+        run: ./scripts/check-wasm-staleness.sh "$RUNNER_TEMP/built"
 
   test-go:
     name: Test Go Package
@@ -162,7 +171,7 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: go/
 
       - name: Run Go tests
@@ -222,7 +231,7 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: js/
 
       - name: Install dependencies
@@ -253,7 +262,7 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: dotnet/src/FlagdEvaluator/
 
       - name: Run tests
@@ -339,7 +348,7 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: python/flagd_evaluator_wasm/
 
       - name: Install dependencies
@@ -352,7 +361,7 @@ jobs:
         run: |
           cd python
           source .venv/bin/activate
-          FLAGD_REQUIRE_WASM=1 pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
+          FLAGD_REQUIRE_WASM=1 pytest tests/test_wasm_evaluator.py tests/test_validation_mode.py tests/test_incremental.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 
   test-java:
     name: Test Java Library
@@ -375,7 +384,7 @@ jobs:
       - name: Download WASM artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: flagd_evaluator.wasm
+          name: wasm-modules
           path: target/wasm32-unknown-unknown/release/
 
       - name: Make Maven wrapper executable
