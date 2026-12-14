@@ -146,6 +146,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         // compiled from a snapshot an update replaced meanwhile, forgotten on its next tidyCache
         // (see noteCompiled).
         int cacheCount;
+        /** Whether the last {@code compileOn} added the flag to the cache. */
+        boolean compiled;
         long forgotEpoch;
         long[] staleCompiled = new long[0];
         int staleCount;
@@ -1375,7 +1377,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 }
                 CompiledFlagEntry entry = batch.entries[i];
                 int code = compileOn(inst, entry, contextPtr, contextLen, now);
-                noteCompiled(inst, snap, batch.keys[i], entry.hash);
+                if (inst.compiled) {
+                    noteCompiled(inst, snap, batch.keys[i], entry.hash);
+                }
                 out[i] = binaryResult(inst, code, entry.binary);
             }
         }
@@ -2207,7 +2211,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen, now)[0];
             if (code == BinaryResult.CACHE_MISS) {
                 code = compileOn(inst, entry, contextPtr, contextLen, now);
-                noteCompiled(inst, snap, key, entry.hash);
+                if (inst.compiled) {
+                    noteCompiled(inst, snap, key, entry.hash);
+                }
             }
             return binaryResult(inst, code, entry.binary);
         } catch (RuntimeException | StackOverflowError e) {
@@ -2216,15 +2222,27 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
     }
 
-    /** Compiles a flag into the instance's cache ({@code eval_compile_bin}) and evaluates it; returns the code. */
+    /**
+     * Compiles a flag into the instance's cache ({@code eval_compile_bin}) and evaluates it;
+     * returns the code and sets {@link WasmInstance#compiled} to whether the cache gained the flag.
+     */
     private static int compileOn(WasmInstance inst, CompiledFlagEntry entry, long contextPtr, int contextLen,
                                  long now) {
         long flagPtr = inst.allocFunction.apply(entry.payload.length)[0];
         inst.memory.write((int) flagPtr, entry.payload);
         int code = (int) inst.evalCompileBinFunction.apply(
                 entry.hash, flagPtr, entry.payload.length, contextPtr, contextLen, now)[0];
-        inst.cacheCount++;
         inst.deallocFunction.apply(flagPtr, entry.payload.length);
+        if (((code >>> BinaryResult.ERROR_SHIFT) & BinaryResult.FIELD_MASK) != 0) {
+            // An error result: the payload may not have compiled (nothing cached). Rare; ask the
+            // module rather than guess.
+            int n = (int) inst.cacheLenFunction.apply()[0];
+            inst.compiled = n > inst.cacheCount;
+            inst.cacheCount = n;
+        } else {
+            inst.compiled = true;
+            inst.cacheCount++;
+        }
         return code;
     }
 
