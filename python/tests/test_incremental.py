@@ -7,6 +7,8 @@ instance, with a memory bound that makes it load whole now and then."""
 import json
 import random
 
+import pytest
+
 CONTEXTS = [
     {},
     {"targetingKey": "u-1", "role": "admin", "email": "a3@x.io", "version": "1.4.0"},
@@ -166,7 +168,8 @@ def test_wasm_incremental_failure_falls_back_to_the_whole_load(make_evaluator, m
 
     def failing_merge(result, records):
         served.append(ev.evaluate("flag-10", {})["value"])
-        raise KeyError("injected")
+        # Not one of the module's own errors: any exception falls back.
+        raise OverflowError("injected")
 
     monkeypatch.setattr(ev, "_merge_load", failing_merge)
     ver[10] += 1
@@ -206,3 +209,20 @@ def test_permissive_incremental_update_is_validated_in_the_background(make_evalu
     ev._wait_validation()
     assert len(calls) == 1
     assert any(e["path"].startswith("/flags") for e in calls[0]), calls[0]
+
+
+def test_wasm_incremental_memory_error_is_not_swallowed(make_evaluator, monkeypatch):
+    ev = wasm_evaluator(make_evaluator)
+    ver = [0] * 50
+    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["success"]
+
+    def failing_merge(result, records):
+        raise MemoryError("injected")
+
+    monkeypatch.setattr(ev, "_merge_load", failing_merge)
+    ver[10] += 1
+    with pytest.raises(MemoryError):
+        ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))
+    assert ev._incremental_errors == 0
+    monkeypatch.undo()
+    assert ev.evaluate("flag-10", {})["value"] == 1
