@@ -116,7 +116,15 @@ type cacheSnapshot struct {
 type contextPlan struct {
 	keys   []string // context keys to forward, as in the context map
 	fields [][]byte // `"<escaped key>":` for each of keys
+	// index maps each of keys to its position, for plans of more than
+	// smallPlan keys: a context with fewer keys than the plan is walked
+	// instead of the plan (#343). Nil for small plans.
+	index map[string]int32
 }
+
+// smallPlan is the most keys a plan walks without an index: a context
+// smaller than that costs as much to walk as the plan.
+const smallPlan = 8
 
 func newContextPlan(keys []string) *contextPlan {
 	p := &contextPlan{keys: keys, fields: make([][]byte, len(keys))}
@@ -124,6 +132,12 @@ func newContextPlan(keys []string) *contextPlan {
 		b := append(make([]byte, 0, len(k)+3), '"')
 		b = appendEscapedJSONString(b, k)
 		p.fields[i] = append(b, '"', ':')
+	}
+	if len(keys) > smallPlan {
+		p.index = make(map[string]int32, len(keys))
+		for i, k := range keys {
+			p.index[k] = int32(i)
+		}
 	}
 	return p
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -218,19 +219,47 @@ func nowSeconds() uint64 {
 // It fails for a value JSON cannot represent.
 func appendFilteredContext(b []byte, ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
 	b = append(b, '{')
+	if plan.index != nil && len(ctx) < len(plan.keys) {
+		// Walk the smaller side (#343): a rule may read thousands of keys of
+		// a context that has two. The plan positions of the context's keys,
+		// sorted, write the same document as the plan walk below.
+		var buf [16]int32
+		found := buf[:0]
+		for key := range ctx {
+			if i, ok := plan.index[key]; ok {
+				found = append(found, i)
+			}
+		}
+		slices.Sort(found)
+		for _, i := range found {
+			var err error
+			if b, err = appendField(b, plan, int(i), ctx[plan.keys[i]]); err != nil {
+				return b, err
+			}
+		}
+		return closeObject(b), nil
+	}
 	for i, key := range plan.keys {
 		val, exists := ctx[key]
 		if !exists {
 			continue
 		}
-		b = append(b, plan.fields[i]...)
 		var err error
-		if b, err = appendJSONValue(b, val); err != nil {
-			return b, fmt.Errorf("key %q: %w", key, err)
+		if b, err = appendField(b, plan, i, val); err != nil {
+			return b, err
 		}
-		b = append(b, ',')
 	}
 	return closeObject(b), nil
+}
+
+// appendField appends the plan's i-th key with its value and a comma.
+func appendField(b []byte, plan *contextPlan, i int, val interface{}) ([]byte, error) {
+	b = append(b, plan.fields[i]...)
+	b, err := appendJSONValue(b, val)
+	if err != nil {
+		return b, fmt.Errorf("key %q: %w", plan.keys[i], err)
+	}
+	return append(b, ','), nil
 }
 
 // appendFullContext appends the whole context but a caller's $flagd (the

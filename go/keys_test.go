@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -274,5 +275,47 @@ func TestContextWritersRejectUnserializable(t *testing.T) {
 	}
 	if b, err := appendFullContext(nil, map[string]interface{}{"x": 1.5}); err != nil || string(b) != `{"x":1.5}` {
 		t.Errorf("valid context: %s %v", b, err)
+	}
+}
+
+// planWalk is appendFilteredContext with the plan always walked: the
+// reference the context walk (#343) must match byte for byte.
+func planWalk(ctx map[string]interface{}, plan *contextPlan) ([]byte, error) {
+	small := *plan
+	small.index = nil
+	return appendFilteredContext(nil, ctx, &small)
+}
+
+// A context smaller than a large plan is walked instead of the plan, and
+// writes the same bytes: the plan's order, the same first error.
+func TestFilteredContextWalksTheSmallerSide(t *testing.T) {
+	keys := make([]string, 64)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("k%d", 63-i) // not sorted: the plan's order wins
+	}
+	plan := newContextPlan(keys)
+	if plan.index == nil {
+		t.Fatal("a 64-key plan has no index")
+	}
+	if small := newContextPlan(keys[:smallPlan]); small.index != nil {
+		t.Fatal("a small plan has an index")
+	}
+	large := map[string]interface{}{}
+	for i := 0; i < 100; i++ {
+		large[fmt.Sprintf("k%d", i)] = i
+	}
+	for name, ctx := range map[string]map[string]interface{}{
+		"none":        {"other": 1, "$flagd": 2},
+		"two":         {"k0": "v", "targetingKey": "u"},
+		"order":       {"k1": 1, "k50": "x", "k7": true, "k63": nil, "z": []interface{}{1}},
+		"many":        {"k3": 3, "k2": 2, "k1": 1, "k9": 9, "k30": 30, "k31": 31, "k40": 40, "k41": 41, "k42": 42, "k43": 43, "k44": 44, "k45": 45, "k46": 46, "k47": 47, "k48": 48, "k49": 49, "k50": 50, "k51": 51},
+		"plan-walked": large,
+		"two-errors":  {"k5": math.NaN(), "k60": math.Inf(1)},
+	} {
+		want, wantErr := planWalk(ctx, plan)
+		got, gotErr := appendFilteredContext(nil, ctx, plan)
+		if string(got) != string(want) || fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
+			t.Errorf("%s: got %s %v, want %s %v", name, got, gotErr, want, wantErr)
+		}
 	}
 }
