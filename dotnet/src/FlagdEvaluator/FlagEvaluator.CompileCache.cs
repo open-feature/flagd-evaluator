@@ -4,7 +4,8 @@ namespace FlagdEvaluator;
 
 // Compile-cache mode (FlagEvaluatorOptions.UseCompileCache).
 //
-// UpdateState validates and parses the configuration once (prepare_flags_since on a single
+// UpdateState validates (Strict: on the validator module, only the flags whose reuse token the host
+// does not hold) and parses the configuration once (prepare_flags_since on a single
 // instance) and keeps, per targeting flag, a self-contained payload and its 64-bit content hash in
 // an immutable CacheSnapshot ("cold storage"), published with one volatile write. WASM instances
 // hold no flag state: each compiles a flag on first use (eval_compile_bin) and serves later calls
@@ -60,16 +61,23 @@ public sealed partial class FlagEvaluator
         {
             var old = _cache;
             var (keys, known) = KnownTokens(old.Reuse);
+            if (_validationMode == ValidationMode.Strict)
+            {
+                // The same records prepare_flags_since gets: every flag held passed Strict validation.
+                var rejection = StrictValidate(configJson, known);
+                if (rejection != null)
+                    return rejection;
+            }
             string resultJson;
-            long loaderPages, validatorPages;
+            long loaderPages, basePages;
             WasmInstance? loader = null;
             try
             {
-                // From the validator memory, which holds the compiled schema: the loader doesn't
-                // compile it again. It is disposed below; the pool keeps spawning from setup.
-                var validator = Validator();
-                validatorPages = validator.Pages;
-                loader = Spawn(validator);
+                // From the loader base (an empty configuration loaded). It is disposed below; the
+                // pool keeps spawning from setup.
+                var loaderBase = LoaderBase();
+                basePages = loaderBase.Pages;
+                loader = Spawn(loaderBase);
                 resultJson = loader.CallPrepareFlagsSince(configJson, known);
                 loaderPages = loader.MemoryPages;
             }
@@ -79,7 +87,7 @@ public sealed partial class FlagEvaluator
             }
             catch (Exception e) when (e is EvaluatorException or JsonException or KeyNotFoundException or InvalidOperationException)
             {
-                // Also a validator warm-up whose output does not decode: a failed update, not an exception.
+                // Also a loader warm-up that fails: a failed update, not an exception.
                 return new UpdateStateResult { Success = false, Error = $"prepare_flags_since failed: {e.Message}" };
             }
             finally
@@ -163,7 +171,7 @@ public sealed partial class FlagEvaluator
                 // The reduced prepare's memory says nothing about the merged set: scale the last
                 // whole prepare's to it, so the reference follows the set as it grows or shrinks.
                 perFlag = old.PrepPagesPerFlag;
-                estimate = validatorPages + (long)Math.Ceiling(perFlag * allHashes.Count);
+                estimate = basePages + (long)Math.Ceiling(perFlag * allHashes.Count);
             }
             else
             {
@@ -172,7 +180,7 @@ public sealed partial class FlagEvaluator
                 perFlag = hashes.Count < 100
                     // Too few flags to tell the per-flag memory from the fixed part.
                     ? DefaultPreparePagesPerFlag
-                    : (double)Math.Max(0, loaderPages - validatorPages) / hashes.Count;
+                    : (double)Math.Max(0, loaderPages - basePages) / hashes.Count;
                 estimate = loaderPages;
             }
             var untokened = hashes.Keys.Where(k => !reuse.ContainsKey(k)).ToArray();

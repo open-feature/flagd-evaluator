@@ -78,15 +78,35 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 
 | Mode | Behaviour |
 |------|-----------|
-| `Strict` (default) | `UpdateState` validates against the schema during the load and rejects an invalid configuration |
+| `Strict` (default) | `UpdateState` validates against the schema before the load and rejects an invalid configuration |
 | `Permissive` | `UpdateState` loads without validation, so the configuration serves at once, and validates it in the background; schema errors go to `ValidationWarningHandler` |
 | `Off` | No schema validation, for configurations validated upstream |
+
+The library embeds two WASM modules (#348): `flagd_evaluator.wasm` loads and evaluates and never
+validates, and `flagd_validator.wasm` (about 2 MB) holds the flag schema and validates. Which mode
+loads the validator:
+
+- `Strict` compiles it in the constructor, on a thread-pool task concurrently with the evaluator
+  module, and the constructor throws `EvaluatorException` when it fails to compile or lacks an
+  export. Every update is validated on a throwaway validator instance before it loads. In
+  compile-cache mode the validator gets the reuse tokens of the flags held
+  (`validate_flags_since`), so only the flags that changed, plus everything that is not a flag,
+  are validated again; stateful mode validates the whole configuration (`validate_flags`). An
+  invalid configuration is rejected with `Success = false` and the validator's JSON as `Error`
+  (`{"valid":false,"errors":[{"path":…,"message":…}]}`); the current configuration keeps serving.
+- `Permissive` compiles it lazily, on the background task's first validation, off the update path.
+- `Off` never compiles or instantiates it.
+
+Validator instances are spawned from an image (a validator instance's memory after validating an
+empty configuration, so the schema is compiled in it), one per validation, so validations never
+share an instance.
 
 The other limits apply in every mode: the size limit, the JSON depth limit, the parse, the `$ref`
 budget and the resolved depth.
 
 In `Permissive`, each successful update puts its configuration into one latest-wins slot, and at
-most one background task per evaluator validates it on a throwaway instance (`validate_flags`).
+most one background task per evaluator validates it on a throwaway validator instance
+(`validate_flags`).
 The handler gets a `ValidationWarnings` (`Errors`: an `IReadOnlyList<ValidationError>` of `Path`,
 a JSON pointer such as `/flags/my-flag/state`, and `Message`) only when errors were found, only
 for the configuration still serving (a newer update supersedes a pending or running validation),
@@ -110,11 +130,12 @@ validate and accept with warnings); warnings now arrive later, via the handler. 
 - `Dispose()` blocks while a handler call is in flight, until it returns. It does not wait for a
   running validation (up to one validation, seconds for very large configurations): that
   finishes in the background, reports nothing, and the pool and runtime are freed when it ends.
-- Each in-flight validation holds one copy of the configuration and one throwaway instance
-  spawned from the validator memory, outside the pool's accounting (`PoolMax`, idle retirement).
-  For a very large configuration that instance can take several times the configuration's size.
-- The `validate_flags` export is required only in `Permissive`: a module without it still works
-  in `Strict` and `Off`, and in `Permissive` the constructor throws `EvaluatorException`.
+- Each in-flight validation holds one copy of the configuration and one throwaway validator
+  instance spawned from the validator image, outside the pool's accounting (`PoolMax`, idle
+  retirement). For a very large configuration that instance can take several times the
+  configuration's size.
+- In `Permissive`, a validator module that fails to compile is reported on `Console.Error` by the
+  background task (no warnings are reported then); the evaluator keeps working.
 - The default `ValidationWarningHandler` writes to `Console.Error` (it is not routed through
   `Trace` or an `ILogger`; set a handler to log elsewhere).
 
@@ -171,8 +192,8 @@ The public API follows the [wrapper API contract](../ARCHITECTURE.md#wrapper-api
 
 Only an unusable installation and caller misuse throw:
 
-- the `FlagEvaluator` constructor throws `EvaluatorException` when the embedded WASM module is
-  missing, lacks an export (`validate_flags` only in `Permissive`) or rejects the validation mode;
+- the `FlagEvaluator` constructor throws `EvaluatorException` when an embedded WASM module is
+  missing or lacks an export (`flagd_validator.wasm` is checked at construction only in `Strict`);
 - a `null` flag key or configuration throws `ArgumentNullException`, and every evaluation
   (host-answered flags included) and `UpdateState` after `Dispose()` throws
   `ObjectDisposedException`. `Dispose()` is idempotent.
@@ -242,8 +263,8 @@ The WASM ABI (exports, binary result, variant table, context contract) is descri
 
 ### Modes
 
-- **Compile cache (default).** `UpdateState` validates and parses the configuration once, on one
-  instance (`prepare_flags_since`), and the host keeps each targeting flag as a self-contained
+- **Compile cache (default).** `UpdateState` validates (in `Strict`, on the validator module) and
+  parses the configuration once, on one instance (`prepare_flags_since`), and the host keeps each targeting flag as a self-contained
   payload plus a content hash. Instances hold no flag state: each compiles a flag on its first
   evaluation (`eval_compile_bin`) and serves later ones from its own cache (`eval_cached_bin`), so
   memory follows the flags actually evaluated. `ChangedFlags` is computed on the host from
@@ -272,15 +293,15 @@ using var evaluator = new FlagEvaluator(new FlagEvaluatorOptions { UseCompileCac
 
 `FlagEvaluator` is thread-safe:
 
-- `UpdateState()` is serialized by a lock and runs on one instance spawned from the validator
-  image (an instance after setup that has loaded an empty configuration: the flag schema is
-  compiled in it, no configuration is), outside the pool, so evaluations continue meanwhile.
+- `UpdateState()` is serialized by a lock and runs on one instance spawned from the loader base
+  (an instance after setup that has loaded an empty configuration, so no configuration is in it),
+  outside the pool, so evaluations continue meanwhile.
   `ChangedFlags` is computed on the host from each flag's 64-bit definition hash: the flags added,
   removed or changed since the configuration that was serving (every flag on the first load),
   sorted by Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not
   collision-resistant; a collision would hide a change, which assumes trusted configuration
   sources. On failure `UpdateState` returns `Success = false` and the current generation keeps
-  serving. In stateful mode that instance loads and validates
+  serving. In stateful mode that instance loads
   the configuration (`load_flags_since` without reuse tokens, which is `load_flags`); on success its
   memory, which holds that load only, becomes the new generation's snapshot and the pool
   switches to it at once: free instances of

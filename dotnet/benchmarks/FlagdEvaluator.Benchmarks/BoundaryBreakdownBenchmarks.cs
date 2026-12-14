@@ -67,7 +67,7 @@ public class BoundaryBreakdownBenchmarks
         _entry = loaded.Table[_flagIndex];
         _required = required;
 
-        var first = Eval.WasmInstance.Create(_runtime, false, false);
+        var first = Eval.WasmInstance.Create(_runtime, false);
         _instancePool = new Eval.InstancePool(first.CaptureSnapshot(0, null),
             s => Eval.WasmInstance.Spawn(_runtime, s, false), 1, 1, TimeSpan.FromSeconds(60), first);
     }

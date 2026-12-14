@@ -5,10 +5,16 @@ using System.Text.Json;
 namespace FlagdEvaluator;
 
 /// <summary>
-/// Background validation (<see cref="ValidationMode.Permissive"/>): a configuration loads without
-/// the schema and is validated afterwards, on a throwaway instance spawned from the validator
-/// memory. One latest-wins slot holds the configuration of the last successful update; at most
-/// one task drains it, and reports only for the configuration still serving.
+/// Schema validation, on the validator module (<c>flagd_validator.wasm</c>, #348), always on a
+/// throwaway instance spawned from the validator image.
+/// <para>
+/// <see cref="ValidationMode.Strict"/>: every update is validated before it loads
+/// (<see cref="StrictValidate"/>). <see cref="ValidationMode.Permissive"/>: a configuration loads
+/// without the schema and is validated afterwards, in the background. One latest-wins slot holds
+/// the configuration of the last successful update; at most one task drains it, and reports only
+/// for the configuration still serving. <see cref="ValidationMode.Off"/>: the validator module is
+/// never compiled or instantiated.
+/// </para>
 /// </summary>
 public sealed partial class FlagEvaluator
 {
@@ -28,7 +34,75 @@ public sealed partial class FlagEvaluator
     private PendingValidation? _pending;
     private bool _validating;
 
-    private sealed record PendingValidation(long Seq, string Config, Snapshot Validator);
+    private sealed record PendingValidation(long Seq, string Config);
+
+    // The validator image: a validator-module instance's memory after one warm-up
+    // validate_flags('{"flags":{}}'), so the schema is compiled in it. Made on first use.
+    private readonly object _validatorImageLock = new();
+    private Snapshot? _validatorImage;
+
+    /// <summary>Tests only: the reuse-token records each Strict validation passed (empty: none).</summary>
+    internal Action<byte[]>? StrictValidated { get; set; }
+
+    /// <summary>True once the validator module has been compiled (tests).</summary>
+    internal bool ValidatorCreated => _runtime.ValidatorCompiled;
+
+    /// <summary>
+    /// The image validators are spawned from; the first call instantiates the validator module
+    /// (compiling it, in Permissive) and warms it up.
+    /// </summary>
+    private Snapshot ValidatorImage()
+    {
+        lock (_validatorImageLock)
+        {
+            if (_validatorImage != null)
+                return _validatorImage;
+            using var inst = ValidatorInstance.Create(_runtime);
+            var warmUp = ParseValidation(inst.CallValidateFlags(EmptyConfig));
+            if (!warmUp.Valid)
+                throw new EvaluatorException($"{WasmRuntime.ValidatorResource}: validating an empty configuration failed");
+            return _validatorImage = inst.CaptureImage();
+        }
+    }
+
+    /// <summary>
+    /// Strict: validates the configuration on a throwaway validator instance before it loads.
+    /// With <paramref name="known"/> records (the reuse tokens of the flags held, all of which
+    /// passed Strict validation) only the flags they don't cover are validated
+    /// (<c>validate_flags_since</c>). Null when valid; else the failed update, whose error is the
+    /// validator's JSON verbatim.
+    /// </summary>
+    private UpdateStateResult? StrictValidate(string configJson, byte[] known)
+    {
+        string json;
+        try
+        {
+            var image = ValidatorImage();
+            using var inst = ValidatorInstance.Spawn(_runtime, image);
+            StrictValidated?.Invoke(known);
+            json = known.Length > 0
+                ? inst.CallValidateFlagsSince(configJson, known)
+                : inst.CallValidateFlags(configJson);
+        }
+        catch (Wasmtime.WasmtimeException e)
+        {
+            return new UpdateStateResult { Success = false, Error = $"validator instance trapped: {e.Message}" };
+        }
+        catch (EvaluatorException e)
+        {
+            return new UpdateStateResult { Success = false, Error = $"validation failed: {e.Message}" };
+        }
+        ValidateResult result;
+        try
+        {
+            result = ParseValidation(json);
+        }
+        catch (Exception e) when (e is JsonException or EvaluatorException)
+        {
+            return new UpdateStateResult { Success = false, Error = $"validation failed: {e.Message}" };
+        }
+        return result.Valid ? null : new UpdateStateResult { Success = false, Error = json };
+    }
 
     /// <summary>
     /// Puts the configuration just applied into the slot, replacing any pending one, and starts
@@ -38,9 +112,8 @@ public sealed partial class FlagEvaluator
     /// </summary>
     private void QueueValidation(string configJson)
     {
-        var validator = _validator;
-        if (validator == null)
-            return; // only after Dispose: nothing to report
+        if (Volatile.Read(ref _disposed) != 0)
+            return; // nothing to report after Dispose
         // The string's UTF-16 bytes, hashed in place (no copy of a large configuration).
         var hash = SHA256.HashData(MemoryMarshal.AsBytes(configJson.AsSpan()));
         if (_lastPostedHash != null && hash.AsSpan().SequenceEqual(_lastPostedHash))
@@ -48,7 +121,7 @@ public sealed partial class FlagEvaluator
         _lastPostedHash = hash;
         lock (_validationLock)
         {
-            _pending = new PendingValidation(++_validationSeq, configJson, validator);
+            _pending = new PendingValidation(++_validationSeq, configJson);
             if (_validating)
                 return;
             _validating = true;
@@ -109,10 +182,11 @@ public sealed partial class FlagEvaluator
     /// <summary>The schema errors of the configuration, or null when it is valid or the validation failed.</summary>
     private ValidationWarnings? Validate(PendingValidation job)
     {
-        WasmInstance? inst = null;
+        ValidatorInstance? inst = null;
         try
         {
-            inst = Spawn(job.Validator);
+            // The first job compiles the validator module and makes the image, off the update path.
+            inst = ValidatorInstance.Spawn(_runtime, ValidatorImage());
             var result = ParseValidation(inst.CallValidateFlags(job.Config));
             if (result.Valid)
                 return null;

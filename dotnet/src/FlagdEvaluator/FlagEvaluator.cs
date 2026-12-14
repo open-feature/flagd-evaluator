@@ -22,8 +22,8 @@ public sealed partial class FlagEvaluator : IDisposable
     private readonly CacheLimits _compileCacheLimit;
     private readonly bool _spawnedOnly;
     private readonly object _updateLock = new();
-    // The memory update loaders are spawned from (see Validator); under _updateLock.
-    private Snapshot? _validator;
+    // The memory update loaders are spawned from (see LoaderBase); under _updateLock.
+    private Snapshot? _loaderBase;
     private int _disposed;
     // In-flight calls plus one reference held by the owner until Dispose. The last one out frees the pool and runtime.
     private int _active = 1;
@@ -131,19 +131,33 @@ public sealed partial class FlagEvaluator : IDisposable
         _compileCacheLimit = new CacheLimits(Math.Max(0, opts.CompileCacheLimit), Math.Max(0, opts.CompileCacheBytes));
         _spawnedOnly = opts.SpawnedInstancesOnly;
 
-        _runtime = new WasmRuntime();
+        // Strict: the validator module compiles concurrently with the evaluator module and its setup.
+        _runtime = new WasmRuntime(_validationMode);
         _cache = new CacheSnapshot();
 
-        // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
-        var first = WasmInstance.Create(_runtime, _validationMode, _compileCache, _compileCacheLimit.Bytes > 0);
-        var snapshot = first.CaptureSnapshot(0, _cache);
-        if (_spawnedOnly)
+        InstancePool? pool = null;
+        try
         {
-            first.Dispose();
-            first = null;
+            // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
+            var first = WasmInstance.Create(_runtime, _compileCache, _compileCacheLimit.Bytes > 0);
+            var snapshot = first.CaptureSnapshot(0, _cache);
+            if (_spawnedOnly)
+            {
+                first.Dispose();
+                first = null;
+            }
+            pool = new InstancePool(snapshot, PoolSpawn, opts.PoolMin, opts.PoolMax, opts.IdleTimeout,
+                first, opts.GrowAfter, opts.Clock);
+            // Strict: a validator module that fails to compile (or lacks an export) fails construction.
+            _runtime.AwaitValidator();
         }
-        _pool = new InstancePool(snapshot, PoolSpawn, opts.PoolMin, opts.PoolMax, opts.IdleTimeout,
-            first, opts.GrowAfter, opts.Clock);
+        catch
+        {
+            pool?.Dispose();
+            _runtime.Dispose();
+            throw;
+        }
+        _pool = pool;
     }
 
     private WasmInstance Spawn(Snapshot snapshot) =>
@@ -201,8 +215,10 @@ public sealed partial class FlagEvaluator : IDisposable
     };
 
     /// <summary>
-    /// Loads a new flag configuration. One instance, spawned from the validator memory (set up,
-    /// with the flag schema compiled, and no configuration), loads and validates it; on success
+    /// Loads a new flag configuration. In <see cref="ValidationMode.Strict"/> it is validated
+    /// first, on a validator-module instance, and rejected (with the validator's
+    /// <c>{"valid":false,"errors":[…]}</c> JSON as the error) when invalid. Then one instance,
+    /// spawned from the loader base (set up, with an empty configuration loaded), loads it; on success
     /// its memory becomes the snapshot of a new generation, which the pool serves from then on,
     /// and instances of the old one are retired. On failure the current generation keeps serving.
     /// The changed flags are those added, removed, or with a different definition hash than in
@@ -256,14 +272,23 @@ public sealed partial class FlagEvaluator : IDisposable
                 LoadedConfig loaded;
                 try
                 {
-                    var validator = Validator();
+                    if (_validationMode == ValidationMode.Strict)
+                    {
+                        // The records held for the configuration loaded now (none before the first
+                        // load): every flag held passed Strict validation, so only the others are
+                        // validated. A rejection leaves the held records alone.
+                        var rejection = StrictValidate(configJson, _cache.Loaded ? _tokens : Array.Empty<byte>());
+                        if (rejection != null)
+                            return rejection;
+                    }
+                    var loaderBase = LoaderBase();
                     if (_cache.Loaded && _tokens.Length > 0)
                     {
-                        var incremental = UpdateIncremental(configJson, validator);
+                        var incremental = UpdateIncremental(configJson, loaderBase);
                         if (incremental != null)
                             return incremental;
                     }
-                    loader = Spawn(validator);
+                    loader = Spawn(loaderBase);
                     loaded = loader.CallLoadFlags(configJson);
                     if (!loaded.Response.Success)
                         return new UpdateStateResult { Success = false, Error = loaded.Response.Error };
@@ -333,13 +358,13 @@ public sealed partial class FlagEvaluator : IDisposable
     /// Loads only the flags that changed since the current generation (#330), in an instance
     /// spawned from its snapshot, which holds its flags, and publishes the result; or returns null,
     /// with the current generation serving, when it does not: the module would refuse (asked first,
-    /// in a throwaway instance spawned from <paramref name="validator"/>, so an update that loads
+    /// in a throwaway instance spawned from <paramref name="loaderBase"/>, so an update that loads
     /// whole copies no snapshot for nothing; not in the whole load's instance, whose memory would
     /// keep the question's garbage), the module refuses (a rejection: the whole load reports it),
     /// the instance's memory is over <see cref="PageLimit"/>, or anything failed (counted in
     /// <see cref="IncrementalStats"/>). The caller then loads the whole configuration.
     /// </summary>
-    private UpdateStateResult? UpdateIncremental(string configJson, Snapshot validator)
+    private UpdateStateResult? UpdateIncremental(string configJson, Snapshot loaderBase)
     {
         WasmInstance? loader = null;
         WasmInstance publishing;
@@ -348,7 +373,7 @@ public sealed partial class FlagEvaluator : IDisposable
         string[] changed;
         try
         {
-            using (var probe = Spawn(validator))
+            using (var probe = Spawn(loaderBase))
             {
                 if (!probe.CallLoadFlagsSincePossible(configJson, _tokens))
                     return null;
@@ -395,15 +420,15 @@ public sealed partial class FlagEvaluator : IDisposable
     /// The most pages an incremental load to <paramref name="count"/> flags may leave (0: load
     /// whole), as Go's <c>pageLimit</c>. WASM memory never shrinks, so a load that removes flags
     /// keeps the copied snapshot's size: below 3/4 of the last whole load's flag count the update
-    /// loads whole, and otherwise the limit is that load's image, scaled up above the validator
-    /// image (which every load starts from) for flags added since. A generation so holds at most
+    /// loads whole, and otherwise the limit is that load's image, scaled up above the loader
+    /// base (which every load starts from) for flags added since. A generation so holds at most
     /// the image of a whole load of 4/3 of its flags.
     /// </summary>
     private long PageLimit(int count)
     {
         if (4L * count < 3L * _wholeFlags)
             return 0;
-        long @base = _validator?.Pages ?? 0;
+        long @base = _loaderBase?.Pages ?? 0;
         if (count <= _wholeFlags || _wholeFlags <= 0 || _wholePages <= @base)
             return _wholePages;
         double per = (double)(_wholePages - @base) / _wholeFlags;
@@ -411,33 +436,22 @@ public sealed partial class FlagEvaluator : IDisposable
     }
 
     /// <summary>
-    /// The memory every update's loader (and every background validator) is spawned from: a
-    /// set-up instance that has loaded an empty configuration (validated one, in permissive mode,
-    /// where loads skip the schema), so the flag schema is compiled in it and no loader compiles
-    /// it again, while no configuration is in it (a generation's memory holds its own load only).
-    /// Made on the first update, under the update lock, from the pool's snapshot, which is the
-    /// setup memory until then.
+    /// The memory every update's loader is spawned from: a set-up instance that has loaded an
+    /// empty configuration, so the module's one-time work is done in it while no configuration is
+    /// in it (a generation's memory holds its own load only). Made on the first update, under the
+    /// update lock, from the pool's snapshot, which is the setup memory until then.
     /// </summary>
-    private Snapshot Validator()
+    private Snapshot LoaderBase()
     {
-        if (_validator != null)
-            return _validator;
+        if (_loaderBase != null)
+            return _loaderBase;
         var inst = Spawn(_pool.Current);
         try
         {
-            if (_validationMode == ValidationMode.Permissive)
-            {
-                var warmUp = ParseValidation(inst.CallValidateFlags(EmptyConfig));
-                if (!warmUp.Valid)
-                    throw new EvaluatorException("Validating an empty configuration failed");
-            }
-            else
-            {
-                var warmUp = inst.CallLoadFlags(EmptyConfig);
-                if (!warmUp.Response.Success)
-                    throw new EvaluatorException($"Loading an empty configuration failed: {warmUp.Response.Error}");
-            }
-            return _validator = inst.CaptureSnapshot(0, new CacheSnapshot());
+            var warmUp = inst.CallLoadFlags(EmptyConfig);
+            if (!warmUp.Response.Success)
+                throw new EvaluatorException($"Loading an empty configuration failed: {warmUp.Response.Error}");
+            return _loaderBase = inst.CaptureSnapshot(0, new CacheSnapshot());
         }
         finally
         {
@@ -792,9 +806,11 @@ public sealed partial class FlagEvaluator : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        // A disposed evaluator that is still referenced holds no validator memory.
+        // A disposed evaluator that is still referenced holds no loader or validator memory.
         lock (_updateLock)
-            _validator = null;
+            _loaderBase = null;
+        lock (_validatorImageLock)
+            _validatorImage = null;
         CancelValidation();
         // In-flight calls finish first; the last one out frees the pool and runtime.
         Exit();
