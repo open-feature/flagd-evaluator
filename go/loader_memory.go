@@ -72,8 +72,14 @@ func withLoaderMemory(ctx context.Context, reserve uint64, regrows *atomic.Uint6
 }
 
 // minEstimatedConfig is the smallest configuration a loader's memory is
-// reserved for: below it, the load's growth garbage is a few MiB.
+// reserved for, an estimate is recorded from, and a load releases its
+// garbage after: below it, the load's growth garbage is a few MiB, and its
+// memory is mostly the fixed part of a load, which scaling by length would
+// count as cost per byte.
 const minEstimatedConfig = 1 << 20
+
+// reserveLoaderMemory turns the reservation on (tests turn it off).
+var reserveLoaderMemory = true
 
 // loadEstimate is what a load needed, for reserving the next one's memory.
 type loadEstimate struct {
@@ -81,37 +87,45 @@ type loadEstimate struct {
 	pages     uint32 // the loader's memory after the load, in pages
 }
 
+// record sets l to a load of configLen bytes that left pages of memory,
+// when configLen is at least minEstimatedConfig; it keeps l otherwise.
+func (l *loadEstimate) record(configLen int, pages uint32) {
+	if configLen >= minEstimatedConfig {
+		*l = loadEstimate{configLen: configLen, pages: pages}
+	}
+}
+
 // loaderReserve is the memory, in bytes, to reserve for a loader spawned
-// from base that loads configLen bytes: last's memory above base scaled to
-// configLen, plus a sixteenth, or defaultBytesPerConfigByte times configLen
-// without a last load. 0 below minEstimatedConfig.
+// from base that loads configLen bytes: base, plus what last needed above
+// base per configuration byte times configLen, plus a sixteenth; without
+// last, defaultBytesPerConfigByte per byte. The measured ratio is clamped
+// to half to twice the default, so the reservation never exceeds base and
+// 2.125 times the default per byte, whatever an odd last load measured.
+// 0 below minEstimatedConfig.
 func loaderReserve(last loadEstimate, base *image, configLen int, defaultBytesPerConfigByte float64) uint64 {
-	if configLen < minEstimatedConfig {
+	if configLen < minEstimatedConfig || !reserveLoaderMemory {
 		return 0
 	}
 	var basePages uint32
 	if base != nil {
 		basePages = base.pages
 	}
-	var above float64
+	perByte := defaultBytesPerConfigByte
 	if last.configLen > 0 && last.pages > basePages {
-		above = float64(last.pages-basePages) * wasmPageSize * float64(configLen) / float64(last.configLen)
-		above += above / 16
-	} else {
-		above = defaultBytesPerConfigByte * float64(configLen)
+		perByte = float64(last.pages-basePages) * wasmPageSize / float64(last.configLen)
+		perByte = min(max(perByte, defaultBytesPerConfigByte/2), 2*defaultBytesPerConfigByte)
+		perByte += perByte / 16
 	}
-	return uint64(basePages)*wasmPageSize + uint64(above)
+	return uint64(basePages)*wasmPageSize + uint64(perByte*float64(configLen))
 }
 
 // The memory a loader needs per configuration byte, above the validator
-// image, when no earlier load of the evaluator measured it: about the
-// least measured across the validation modes and configuration shapes
-// (#336's 64 flags of 4096-branch chains: load 2.6, prepare 7.4, validate
-// 1.3; 20,000 small flags: load 4.5, prepare 11). A stateful loader
-// becomes a pool instance, capacity included, so its reservation errs
-// short and growth covers the rest; a compile-cache loader is retired
-// after the prepare, so its reservation may err long: what it does not
-// touch is never resident.
+// image, when no earlier load of the evaluator measured it (#336's 64
+// flags of 4096-branch chains: load 2.6, prepare 7.4, validate 1.3;
+// 20,000 small flags: load 4.5, prepare 11). A stateful loader becomes a
+// pool instance, capacity included, so its reservation errs short and
+// growth covers the rest; a compile-cache loader is retired after the
+// prepare, so its reservation may err a little long.
 const (
 	loadBytesPerConfigByte     = 2.5 // load_flags (stateful mode)
 	prepareBytesPerConfigByte  = 8.0 // prepare_flags (compile-cache mode)

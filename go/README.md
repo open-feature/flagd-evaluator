@@ -326,25 +326,18 @@ instances spawned from it. Two things keep it down:
   configuration's size, or a per-byte default for the first one. Growth past the reservation
   goes by half, not by a quarter. Only configurations of 1 MiB or more, and only whole loads:
   an incremental update reserves nothing.
-- **A release after a large update.** An `UpdateState` that allocated at least 32 MiB on the Go
-  heap, and at least a quarter of the live heap, calls `debug.FreeOSMemory()` once before it
-  returns, as after a cold compilation (20–60 ms on #336's configuration). Not with
-  `WithoutMemoryRelease()`.
+- **A release after a large load.** A whole load of a configuration of 1 MiB or more whose
+  loader grew by 16 MiB or more (`UpdateState` in either mode, and `PrepareFlags`) calls
+  `debug.FreeOSMemory()` once before it returns, as after a cold compilation, at most once every
+  10 seconds per evaluator. The gate is the load itself, not the process's allocation meanwhile,
+  so the host's own allocation never triggers it. Rejected loads and incremental updates don't
+  release. **This is on by default**: the caller of a large `UpdateState` waits for a full GC
+  (20–60 ms on #336's configuration in a small process, more with a large host heap). A host that
+  tunes the GC itself (`GOGC`, `GOMEMLIMIT`, `debug.SetGCPercent`) can turn it off with
+  `WithoutMemoryRelease()`, which also turns off the release after a cold compilation and the GC
+  after incremental updates.
 
-#336's configuration (13.5 MiB, 64 flags of 4096-branch chains), RSS right after the update,
-median of 3 runs:
-
-| mode | validation | load, before | load, after | resync, before | resync, after |
-|---|---|---:|---:|---:|---:|
-| compile cache | Strict | 537 MiB | 117 MiB | (cache-bound) | (cache-bound) |
-| compile cache | Permissive | 565 MiB | 133 MiB | | |
-| compile cache | Off | 462 MiB | 114 MiB | | |
-| stateful | Strict | 292 MiB | 214 MiB | 437–973 MiB | 215–217 MiB |
-| stateful | Permissive | 280 MiB | 231 MiB | 493–968 MiB | 216 MiB |
-| stateful | Off | 285 MiB | 209 MiB | 454–957 MiB | 210–211 MiB |
-
-In compile-cache mode the Go heap allocated by the first load fell from 705 to about 240 MiB
-(Off: 626 to 240).
+RESULTS_TABLE
 
 To keep the memory down further:
 

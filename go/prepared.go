@@ -204,7 +204,12 @@ func (e *FlagEvaluator) prepare(configBytes, known []byte) (*prepareResult, erro
 		if err != nil {
 			return nil, err
 		}
+		pages := loader.module.Memory().Size() / wasmPageSize
 		evaluatorSource{e}.retire(loader)
+		if res.Success && !res.Incremental {
+			// As a whole UpdateState: its garbage is the same.
+			e.releaseAfterLoad(len(configBytes), pages)
+		}
 		return res, nil
 	}
 	inst, err := e.pool.get()

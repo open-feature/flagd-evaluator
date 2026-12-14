@@ -255,7 +255,7 @@ func (e *FlagEvaluator) validateOnSpawn(img *image, config []byte, last *loadEst
 		return err
 	})
 	if err == nil {
-		*last = loadEstimate{configLen: len(config), pages: inst.module.Memory().Size() / wasmPageSize}
+		last.record(len(config), inst.module.Memory().Size()/wasmPageSize)
 	}
 	return res, err
 }

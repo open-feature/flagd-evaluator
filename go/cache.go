@@ -150,7 +150,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		evaluatorSource{e}.retire(loader)
 		return res.public(), nil
 	}
-	return e.commitPrepared(old, loader, res, keys)
+	return e.commitPrepared(old, loader, res, keys, configBytes)
 }
 
 // prepareOnLoader runs prepare_flags on a loader: a fresh copy of img, so its
@@ -184,7 +184,7 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 		return nil, nil, err
 	}
 	if res.Success && !res.Incremental {
-		e.lastPrepare = loadEstimate{configLen: len(configBytes), pages: loader.module.Memory().Size() / wasmPageSize}
+		e.lastPrepare.record(len(configBytes), loader.module.Memory().Size()/wasmPageSize)
 	}
 	return loader, res, nil
 }
@@ -194,11 +194,12 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 // (incremental), or a snapshot of the response alone. keys are the flags of
 // the tokens sent, in order. It stores the snapshot, logs the compiled
 // hashes no flag uses any more for the instances to forget, and retires the
-// loader. An update that changes nothing keeps the current snapshot and
-// generation. When a payload does not parse it retires the loader and
-// returns an error; the current generation keeps serving and the
-// generation counter is untouched.
-func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult, keys []string) (*UpdateStateResult, error) {
+// loader; after a whole prepare of configBytes it may release the garbage
+// (releaseAfterLoad). An update that changes nothing keeps the current
+// snapshot and generation. When a payload does not parse it retires the
+// loader and returns an error; the current generation keeps serving and
+// the generation counter is untouched.
+func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult, keys []string, configBytes []byte) (*UpdateStateResult, error) {
 	if res.Incremental && len(res.Stale) == 0 && len(res.Hashes) == 0 && len(old.untokened) == 0 {
 		// Every flag held is unchanged (and so are the flag-set metadata and
 		// $evaluators, which every token covers): nothing to store.
@@ -285,6 +286,9 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	// image instead (#309).
 	evaluatorSource{e}.retire(loader)
 	_ = e.pool.fill() // a failed spawn is retried on demand
+	if !res.Incremental {
+		e.releaseAfterLoad(len(configBytes), preparedPages)
+	}
 	return res.public(), nil
 }
 

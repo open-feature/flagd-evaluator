@@ -2,6 +2,7 @@ package evaluator
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"unsafe"
@@ -50,8 +51,9 @@ func TestLoaderMemory(t *testing.T) {
 }
 
 // TestLoaderReserve checks the reservation: none for a small
-// configuration, the default ratio without a measured load, and the last
-// load scaled to the configuration otherwise.
+// configuration or with the reservation off, the default ratio without a
+// measured load, the last load's ratio otherwise, clamped to half to twice
+// the default.
 func TestLoaderReserve(t *testing.T) {
 	base := &image{pages: 100}
 	baseBytes := uint64(100 * wasmPageSize)
@@ -61,22 +63,137 @@ func TestLoaderReserve(t *testing.T) {
 	if r := loaderReserve(loadEstimate{}, base, 2<<20, 4); r != baseBytes+8<<20 {
 		t.Fatalf("default ratio: reserve %d, want %d", r, baseBytes+8<<20)
 	}
-	last := loadEstimate{configLen: 4 << 20, pages: 100 + 160} // 10 MiB above the base
-	want := baseBytes + 5<<20 + (5<<20)/16                     // half the configuration
+	last := loadEstimate{configLen: 4 << 20, pages: 100 + 320} // 20 MiB above the base: 5 bytes a byte
+	want := baseBytes + 10<<20 + (10<<20)/16
 	if r := loaderReserve(last, base, 2<<20, 4); r != want {
 		t.Fatalf("scaled: reserve %d, want %d", r, want)
 	}
-	if r := loaderReserve(last, nil, 2<<20, 4); r != (260*wasmPageSize/2)+(260*wasmPageSize/2)/16 {
-		t.Fatalf("no base image: reserve %d", r)
+	// A small configuration's fixed part, scaled as cost per byte: 192 KiB
+	// for 10 KB is 19.7 bytes a byte, clamped to twice the default (#355
+	// review: a 60 MiB load reserved 1.2 GiB).
+	odd := loadEstimate{configLen: 10_000, pages: 100 + 3}
+	capped := baseBytes + uint64(8.5*float64(60<<20))
+	if r := loaderReserve(odd, base, 60<<20, 4); r != capped {
+		t.Fatalf("clamped high: reserve %d, want %d", r, capped)
+	}
+	low := loadEstimate{configLen: 1 << 30, pages: 100 + 1}
+	if r := loaderReserve(low, base, 2<<20, 4); r != baseBytes+uint64(2.125*float64(2<<20)) {
+		t.Fatalf("clamped low: reserve %d", r)
+	}
+	defer func(v bool) { reserveLoaderMemory = v }(reserveLoaderMemory)
+	reserveLoaderMemory = false
+	if r := loaderReserve(last, base, 2<<20, 4); r != 0 {
+		t.Fatalf("reservation off: reserve %d", r)
 	}
 }
 
-// TestReleaseAfterLoad checks that a large load returns its garbage to the
-// OS once, a small one does not, and WithoutMemoryRelease turns it off,
-// in both modes (#345).
+// TestLoadEstimateRecord checks that a load below minEstimatedConfig is
+// not recorded: its memory is mostly the fixed part of a load.
+func TestLoadEstimateRecord(t *testing.T) {
+	var l loadEstimate
+	l.record(minEstimatedConfig-1, 500)
+	if l != (loadEstimate{}) {
+		t.Fatalf("recorded a small load: %+v", l)
+	}
+	l.record(minEstimatedConfig, 500)
+	if l.configLen != minEstimatedConfig || l.pages != 500 {
+		t.Fatalf("not recorded: %+v", l)
+	}
+	l.record(10, 1)
+	if l.configLen != minEstimatedConfig {
+		t.Fatalf("a small load replaced the estimate: %+v", l)
+	}
+}
+
+// TestSmallThenLargeLoad loads a small configuration, then a large one: the
+// small one records no estimate, so the large one reserves the default
+// per byte, not the small one's fixed part scaled up (#355 review).
+func TestSmallThenLargeLoad(t *testing.T) {
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(false), WithoutMemoryRelease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if r := e.UpdateState(generateFlagConfig(10)); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if e.lastLoad != (loadEstimate{}) {
+		t.Fatalf("a small load recorded %+v", e.lastLoad)
+	}
+	large := footprintConfig(20000)
+	want := uint64(e.validator.pages)*wasmPageSize + uint64(loadBytesPerConfigByte*float64(len(large)))
+	if r := loaderReserve(e.lastLoad, e.validator, len(large), loadBytesPerConfigByte); r != want {
+		t.Fatalf("reserve %d after a small load, want the default %d", r, want)
+	}
+	if r := e.UpdateState(large); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if e.lastLoad.configLen != len(large) {
+		t.Fatalf("the large load was not recorded: %+v", e.lastLoad)
+	}
+	if res := e.EvaluateFlag("flag-19999", map[string]interface{}{}); res.ErrorCode != "" {
+		t.Fatalf("flag-19999: %+v", res)
+	}
+}
+
+// TestShortReservationLoads loads with a reservation far short of what the
+// load needs (the low clamp): the memory grows past it, and the load and
+// its evaluations are those of an unreserved one.
+func TestShortReservationLoads(t *testing.T) {
+	cfg := footprintConfig(20000)
+	next := strings.Replace(cfg, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithCompileCache(false), WithoutMemoryRelease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if r := e.UpdateState(cfg); !r.Success {
+		t.Fatal(r.Error)
+	}
+	want := e.EvaluateFlag("flag-3", map[string]interface{}{"version": "2.2.0"})
+	e.lastLoad = loadEstimate{configLen: 1 << 30, pages: e.validator.pages + 1} // clamped to half the default
+	regrows := e.loaderRegrows.Load()
+	if r := e.UpdateState(next); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if e.loaderRegrows.Load() == regrows {
+		t.Fatal("the load fit a reservation of half the default per byte; pick a larger configuration")
+	}
+	got := e.EvaluateFlag("flag-3", map[string]interface{}{"version": "2.2.0"})
+	if !reflect.DeepEqual(got.Value, want.Value) || got.Variant != want.Variant || got.Reason != want.Reason {
+		t.Fatalf("after a regrown load: %+v, before: %+v", got, want)
+	}
+}
+
+// TestPermissiveValidationReserves checks that the background validation
+// records what it needed, for the next one's reservation.
+func TestPermissiveValidationReserves(t *testing.T) {
+	cfg := footprintConfig(20000)
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithValidationMode(ValidationPermissive), WithoutMemoryRelease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if r := e.UpdateState(cfg); !r.Success {
+		t.Fatal(r.Error)
+	}
+	e.waitValidation()
+	if l := e.validation.last; l.configLen != len(cfg) || l.pages <= e.validator.pages {
+		t.Fatalf("the validation recorded %+v for %d bytes above %d pages", l, len(cfg), e.validator.pages)
+	}
+}
+
+// TestReleaseAfterLoad checks when a load returns its garbage to the OS
+// (#345): after a large whole load, in both modes, and a large
+// PrepareFlags; not after a small or rejected load, not twice within
+// releaseInterval, not with WithoutMemoryRelease, and not because other
+// goroutines allocated during a small update.
 func TestReleaseAfterLoad(t *testing.T) {
 	calls := stubRelease(t)
+	defer func(g uint64) { releaseGrowth = g }(releaseGrowth)
+	releaseGrowth = 4 << 20 // 20,000 small flags grow a stateful loader by ~13 MiB
 	large := footprintConfig(20000)
+	rejected := strings.Replace(large, `"state":"DISABLED"`, `"state":"BROKEN"`, 1)
 	for _, mode := range []struct {
 		name string
 		opts []Option
@@ -85,27 +202,69 @@ func TestReleaseAfterLoad(t *testing.T) {
 		{"stateful", []Option{WithCompileCache(false)}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
-			load := func(cfg string, opts ...Option) (int32, uint64) {
+			newEval := func(opts ...Option) *FlagEvaluator {
 				t.Helper()
 				e, err := NewFlagEvaluator(append([]Option{WithPoolMin(1), WithPoolMax(1)}, append(mode.opts, opts...)...)...)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer e.Close()
+				t.Cleanup(func() { e.Close() })
+				return e
+			}
+			released := func(e *FlagEvaluator, cfg string, ok bool) int32 {
+				t.Helper()
 				before := calls.Load()
-				if r := e.UpdateState(cfg); !r.Success {
-					t.Fatal(r.Error)
+				if r := e.UpdateState(cfg); r.Success != ok {
+					t.Fatalf("success %v, want %v: %s", r.Success, ok, r.Error)
 				}
-				return calls.Load() - before, e.loadReleases.Load()
+				return calls.Load() - before
 			}
-			if n, _ := load(generateFlagConfig(10)); n != 0 {
-				t.Fatalf("a small load released memory %d times", n)
+
+			// A small update while another goroutine allocates far more
+			// than any threshold.
+			e := newEval()
+			stop := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				var sink []byte
+				for {
+					select {
+					case <-stop:
+						_ = sink
+						return
+					default:
+						sink = make([]byte, 1<<20)
+					}
+				}
+			}()
+			n := released(e, generateFlagConfig(10), true)
+			close(stop)
+			<-done
+			if n != 0 {
+				t.Fatalf("a small load under allocation pressure released memory %d times", n)
 			}
-			if n, count := load(large); n != 1 || count != 1 {
-				t.Fatalf("a large load released memory %d times (counted %d), want 1", n, count)
+
+			if n := released(e, large, true); n != 1 || e.loadReleases.Load() != 1 {
+				t.Fatalf("a large load released memory %d times (counted %d), want 1", n, e.loadReleases.Load())
 			}
-			if n, _ := load(large, WithoutMemoryRelease()); n != 0 {
+			next := strings.Replace(large, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)
+			if n := released(e, next, true); n != 0 {
+				t.Fatalf("a second large load within releaseInterval released memory %d times", n)
+			}
+			if n := released(newEval(), rejected, false); n != 0 {
+				t.Fatalf("a rejected large load released memory %d times", n)
+			}
+			if n := released(newEval(WithoutMemoryRelease()), large, true); n != 0 {
 				t.Fatalf("WithoutMemoryRelease: a large load released memory %d times", n)
+			}
+			p := newEval()
+			before := calls.Load()
+			if _, err := p.PrepareFlags(large); err != nil {
+				t.Fatal(err)
+			}
+			if n := calls.Load() - before; n != 1 {
+				t.Fatalf("a large PrepareFlags released memory %d times, want 1", n)
 			}
 		})
 	}

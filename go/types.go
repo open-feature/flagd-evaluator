@@ -305,11 +305,16 @@ func WithoutCompilationCache() Option {
 // with a large heap of its own reaches that share only every many updates.
 // This option turns that off too.
 //
-// An UpdateState that allocated at least 32 MiB on the Go heap, and at
-// least a quarter of the live heap, calls debug.FreeOSMemory once before it
-// returns (#345): a large load's garbage (the loader's memory, 3 to 8
-// bytes per configuration byte, and the decoded response) would otherwise
-// stay resident in an idle process. This option turns that off too.
+// A whole load of a configuration of 1 MiB or more whose loader grew by
+// 16 MiB or more (UpdateState in either mode, and PrepareFlags) calls
+// debug.FreeOSMemory once before it returns, at most once every 10 seconds
+// per evaluator (#345): the load's garbage (the loader's memory, 3 to 8
+// bytes per configuration byte, the decoded response and the instances the
+// update retired) would otherwise stay resident in an idle process until
+// the forced GC. The caller waits for it: 20 to 60 ms on a 13.5 MiB
+// configuration in a small process, more with a large host heap. Rejected
+// loads and incremental updates do not release. This option turns that
+// off too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true

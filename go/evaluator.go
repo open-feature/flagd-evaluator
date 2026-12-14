@@ -13,6 +13,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -213,8 +214,10 @@ type FlagEvaluator struct {
 	// the next loader's memory (under updateMu; see loaderMemory).
 	lastLoad, lastPrepare loadEstimate
 
-	// UpdateState calls that returned their garbage to the OS (#345).
+	// Loads that returned their garbage to the OS (#345), and when the
+	// last one did (under updateMu).
 	loadReleases atomic.Uint64
+	lastRelease  time.Time
 	// Growths of a loader's memory past its reservation (#345).
 	loaderRegrows atomic.Uint64
 
@@ -371,9 +374,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 		return failedUpdate(fmt.Sprintf("configuration of %d bytes exceeds the maximum of %d bytes", len(configJSON), maxConfigSize))
 	}
 	configBytes := []byte(configJSON)
-	before := heapAllocs()
 	res, err := e.updateState(configBytes)
-	e.releaseAfterUpdate(heapAllocs() - before)
 	if err != nil {
 		return failedUpdate(err.Error())
 	}
@@ -492,8 +493,9 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	snap.tokens = result.tokens()
 	snap.wholePages = img.pages
 	snap.wholeFlags = len(binTable)
-	e.lastLoad = loadEstimate{configLen: len(configBytes), pages: img.pages}
+	e.lastLoad.record(len(configBytes), img.pages)
 	e.serve(snap, loader)
+	e.releaseAfterLoad(len(configBytes), img.pages)
 	return update.public(), nil
 }
 
@@ -564,25 +566,47 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	return &UpdateStateResult{Success: true, ChangedFlags: changed}
 }
 
-// releaseAfterLoad is the heap allocation above which an update returns its
-// garbage to the OS (#345), when it is also retiredGCShare percent of the
-// live heap. A load allocates on the Go heap mostly its loader's memory
-// (and its image), all of it garbage once the update retired what it
-// replaced; an idle process would keep it resident until the forced GC
-// two minutes later, as with the compiler's (releaseAfterCompile).
-const releaseAfterLoad = 32 << 20
+// releaseGrowth is the loader growth (memory above the validator image)
+// from which a whole load returns its garbage to the OS (#345). A load's
+// garbage on the Go heap is a few times its loader's growth: the memory
+// itself (copied as it grew past a reservation), the image, the decoded
+// response and, in stateful mode, the instances the update retired. An
+// idle process would keep it resident until the forced GC two minutes
+// later, as with the compiler's (releaseAfterCompile). Lowered in tests.
+var releaseGrowth uint64 = 16 << 20
 
-// releaseAfterUpdate returns an update's garbage to the OS (debug.FreeOSMemory)
-// when it allocated allocs bytes, at least releaseAfterLoad and
-// retiredGCShare percent of the live heap, unless WithoutMemoryRelease: a
-// host with a large heap of its own pays the full GC only for loads large
-// against it. Applied, rejected and failed updates alike: a rejected load
-// left the same garbage. Called under updateMu.
-func (e *FlagEvaluator) releaseAfterUpdate(allocs uint64) {
-	if e.noMemoryRelease || allocs < releaseAfterLoad || allocs*100 < liveHeap()*retiredGCShare {
+// releaseInterval is the least time between two load releases of an
+// evaluator: a host loading large configurations back to back pays the
+// full GC at most this often. Lowered in tests.
+var releaseInterval = 10 * time.Second
+
+// releaseAfterLoad returns a whole load's garbage to the OS
+// (debug.FreeOSMemory) after it applied: a configuration of at least
+// minEstimatedConfig bytes whose loader ended with pages of memory, at
+// least releaseGrowth above the validator image, at most once per
+// releaseInterval, unless WithoutMemoryRelease. The gate is the load
+// itself, not the process's allocation meanwhile, so the host's own
+// allocation never triggers it. Incremental updates leave little garbage
+// (collectRetired covers what they retire); a rejected or failed load
+// releases nothing, so a host retrying a bad configuration pays no GC.
+// Called under updateMu (UpdateState, PrepareFlags).
+func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
+	if e.noMemoryRelease || configLen < minEstimatedConfig {
+		return
+	}
+	var base uint32
+	if e.validator != nil {
+		base = e.validator.pages
+	}
+	if pages <= base || uint64(pages-base)*wasmPageSize < releaseGrowth {
+		return
+	}
+	now := time.Now()
+	if !e.lastRelease.IsZero() && now.Sub(e.lastRelease) < releaseInterval {
 		return
 	}
 	releaseMemory()
+	e.lastRelease = time.Now()
 	e.loadReleases.Add(1)
 	e.retiredSinceGC = 0 // what earlier updates retired is collected too
 }
