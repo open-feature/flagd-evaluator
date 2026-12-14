@@ -203,6 +203,35 @@ e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
 | every later evaluator | 1.0–1.4 s | 25–35 ms |
 | first evaluator, on-disk cache already filled | – | 42–50 ms |
 
+#### Memory
+
+An idle evaluator adds about 35 MB to a process (Linux, Go 1.27, `GOMAXPROCS=4`, default pool,
+measured per mapping with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`):
+
+| part | MB | where |
+|---|---:|---|
+| machine code | 15.5 | off the Go heap (executable mmap), shared by every evaluator on a cache |
+| decoded module | ~4.5 | Go heap, one per evaluator, plus one held by the shared in-memory cache |
+| pool instances' linear memory | 1.25 each | Go heap; two at idle by default |
+| generation snapshot | 1.2 | Go heap |
+| Go runtime growth | ~4 | runtime metadata and stacks |
+
+Compiling the module allocates about 120 MB of short-lived garbage on the Go heap. A compilation
+that allocates more than 32 MB (a cold one; a cache hit allocates about 5 MB) runs
+`debug.FreeOSMemory()` once when it finishes: one GC and a return of the free heap to the OS.
+That takes a few milliseconds of the compilation's second. Without it, the garbage stays
+resident until the next GC, which an idle process runs only every two minutes. An idle process
+then showed about 140 MB instead of 50 MB, or either one depending on when the last GC ran during
+the compilation.
+
+To keep the memory down further:
+
+- An on-disk cache (above) skips the compilation and its garbage in every later process. A
+  restart then takes about 50 ms and about 40 MB, and the shared in-memory cache holds no second
+  decoded module.
+- In a container, set `GOMEMLIMIT` below the memory limit, so the GC runs before the limit
+  rather than only at twice the live heap.
+
 #### Steady high concurrency
 
 The pool starts with `WithPoolMin` instances and grows by one only when a goroutine has waited
