@@ -339,10 +339,12 @@ whole configuration.
   and the next generation is the current one with those replaced, stored at once, so an
   evaluation sees one generation or the other. Instances keep their compiled flags across
   updates and forget only those of flags that changed or went away, on their next use; every
-  generation spawns from the setup snapshot, so instances are kept across updates. A sync costs
-  in proportion to the flags it changes, memory stays proportional to the flags actually
-  evaluated, and update time does not grow with the pool size. A changed `$evaluators` or
-  flag-set metadata prepares every flag again.
+  generation spawns from the setup snapshot, so instances are kept across updates. Preparing
+  and recompiling cost in proportion to the flags a sync changes; reading the configuration,
+  hashing each flag's text and copying the host-side maps still touch every flag (about 1 ms at
+  20,000 flags). Memory stays proportional to the flags actually evaluated, and update time
+  does not grow with the pool size. Any change to `$evaluators`, the flag-set metadata or another
+  top-level member (even whitespace) prepares every flag again.
 - **Stateful (`WithCompileCache(false)`).** `UpdateState` loads and validates the configuration
   in one instance, spawned for it, while the pool keeps serving. On success the loading
   instance's memory becomes the new generation's snapshot and the pool serves only the new
@@ -387,9 +389,10 @@ for key, old := range previous {
   without a pool instance. A targeting flag sends only the context keys its rule reads, then
   evaluates from the instance's compile cache, compiling from the value on a miss.
 - **Incremental.** `PrepareFlagsFrom(previous, config)` prepares only the flags that changed
-  since the values in `previous` and returns those very values for the others, so a sync costs
-  in proportion to what it changes. A changed `$evaluators` or flag-set metadata prepares every
-  flag again. Preparing a flag set again with `PrepareFlags` also gives unchanged flags a `Same`
+  since the values in `previous` and returns those very values for the others, so preparing
+  costs in proportion to what a sync changes (the configuration is still read and hashed in
+  full). Any change to `$evaluators`, the flag-set metadata or another top-level member prepares
+  every flag again. Preparing a flag set again with `PrepareFlags` also gives unchanged flags a `Same`
   value, which keeps its compiled entry, but prepares every flag. A small configuration (up to 64 KiB) is prepared on a pool instance, so a
   call costs about its own size (~60 µs for one flag); a larger one gets a fresh loader instance
   (~10 ms more). `PrepareFlags` changes nothing in the evaluator's own configuration.
