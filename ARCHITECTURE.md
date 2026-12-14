@@ -448,18 +448,19 @@ keys, `$ref`s resolved; two SipHash passes, faster in WASM than FNV-1a's 128-bit
 the text's length, each flag's plan holds its rule, and a rule is dropped with the last cached
 flag that holds it. A key held by a text of another length is a collision: that flag compiles
 its own rule, unshared. Two texts of the same length whose 128-bit hashes collide would share a
-rule; the risk is accepted, as for the payload hash (the configuration is trusted input). A compiled rule depends on its text only (`$flagd.flagKey` and
-the context are read when it is evaluated), as in the stateful parse's sharing (#309). 64 flags
-of one 4,096-branch rule compile once, not 64 times (#336: 113 MiB of linear memory per
-instance). `cache_bytes` estimates the cache's compiled size: per flag, its payload without the
-rule plus a constant; per distinct rule, once, 8 bytes per byte of rule text (measured: about 5
-to 11 in WASM). The wrappers bound each instance's cache by a flag count, a byte budget or both
-(Go `WithCompileCacheLimit` / `WithCompileCacheBytes`, Java `compileCacheLimit` /
-`compileCacheBytes`, .NET `CompileCacheLimit` / `CompileCacheBytes`): before a compile, an
-instance at either limit clears its whole cache, so a cache exceeds the budget by at most one
-flag's rule. The wrappers look `cache_bytes` up only when a byte budget is set: a module without
-it (built before #344) still works without a budget, and with one the evaluator fails to start
-with an error naming the missing export.
+rule; the risk is accepted, as for the payload hash (the configuration is trusted input). A
+compiled rule depends on its text only (`$flagd.flagKey` and the context are read when it is
+evaluated), as in the stateful parse's sharing (#309). 64 flags of one 4,096-branch rule compile
+once, not 64 times (#336: 113 MiB of linear memory per instance). `cache_bytes` estimates the
+cache's compiled size: per flag, its payload without the rule plus a constant; per distinct
+rule, once, 8 bytes per byte of rule text (measured: about 5 to 11 in WASM). The wrappers bound
+each instance's cache by a flag count, a byte budget or both (Go `WithCompileCacheLimit` /
+`WithCompileCacheBytes`, Java `compileCacheLimit` / `compileCacheBytes`, .NET
+`CompileCacheLimit` / `CompileCacheBytes`): before a compile, an instance at either limit clears
+its whole cache, so a cache exceeds the budget by at most one flag's rule. The wrappers look
+`cache_bytes` up only when a byte budget is set: a module without it (built before #344) still
+works without a budget, and with one the evaluator fails to start with an error naming the
+missing export.
 
 **Incremental prepare.** A host that already holds a configuration's results calls
 `prepare_flags_since` instead, so a sync costs what the changed flags cost (#274). It passes

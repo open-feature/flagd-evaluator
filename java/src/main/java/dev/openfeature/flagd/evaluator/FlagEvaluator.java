@@ -111,19 +111,31 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
+     * The {@code cache_bytes} export, which a byte budget needs: a clear error without it,
+     * whether the runtime throws for a missing export or returns null.
+     */
+    private static ExportFunction cacheBytesExport(Instance instance) {
+        ExportFunction fn;
+        try {
+            fn = instance.export("cache_bytes");
+        } catch (RuntimeException e) {
+            throw noCacheBytes(e);
+        }
+        if (fn == null) {
+            throw noCacheBytes(null);
+        }
+        return fn;
+    }
+
+    private static IllegalStateException noCacheBytes(Throwable cause) {
+        return new IllegalStateException("compileCacheBytes needs a WASM module with the cache_bytes export"
+                + " (#344); this module has none", cause);
+    }
+
+    /**
      * Encapsulates a single WASM instance with its exports and pre-allocated buffers.
      * Each instance has its own linear memory and can evaluate independently.
      */
-    /** The {@code cache_bytes} export, which a byte budget needs: a clear error without it. */
-    private static ExportFunction cacheBytesExport(Instance instance) {
-        try {
-            return instance.export("cache_bytes");
-        } catch (RuntimeException e) {
-            throw new IllegalStateException("compileCacheBytes needs a WASM module with the cache_bytes export"
-                    + " (#344); this module has none", e);
-        }
-    }
-
     private static class WasmInstance {
         final Instance instance;
         final ExportFunction loadFlagsFunction;
@@ -594,8 +606,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         setValidationMode(instance, validationMode.getValue());
         long contextBufferPtr = instance.export("alloc").apply(CONTEXT_BUFFER_SIZE)[0];
         this.current = snapshot(instance.memory(), contextBufferPtr, CONTEXT_BUFFER_SIZE, 0, CacheSnapshot.EMPTY);
-        pool.adopt(new WasmInstance(instance, compileCache, compileCacheBytes > 0, current, contextBufferPtr,
-                CONTEXT_BUFFER_SIZE));
+        WasmInstance first;
+        try {
+            first = new WasmInstance(instance, compileCache, compileCacheBytes > 0, current, contextBufferPtr,
+                    CONTEXT_BUFFER_SIZE);
+        } catch (RuntimeException | Error e) {
+            instance.close();
+            throw e;
+        }
+        pool.adopt(first);
         pool.fill();
     }
 
@@ -819,8 +838,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             instance.close();
             throw e;
         }
-        WasmInstance inst = new WasmInstance(instance, compileCache, compileCacheBytes > 0, gen,
-                gen.contextBufferPtr, gen.contextBufferSize);
+        WasmInstance inst;
+        try {
+            inst = new WasmInstance(instance, compileCache, compileCacheBytes > 0, gen,
+                    gen.contextBufferPtr, gen.contextBufferSize);
+        } catch (RuntimeException | Error e) {
+            instance.close();
+            throw e;
+        }
         inst.forgotEpoch = forgets.epoch(); // an empty cache: nothing to forget
         return inst;
     }
