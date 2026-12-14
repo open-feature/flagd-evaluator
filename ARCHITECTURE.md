@@ -991,7 +991,14 @@ Python: one goroutine, thread or task; JS: one deferred `setTimeout`) calls `val
 the bytes as given, in a throwaway instance spawned from the validator image (Python native:
 `validation::validate_config`), and reports the errors through the wrapper's warnings handler only
 if that update is still the latest and the evaluator is open. A newer update supersedes a pending
-or in-flight validation; close/dispose drops it. The host never parses the configuration.
+or in-flight validation; close/dispose drops a pending one and waits for one in flight (up to
+one validation: seconds for a very large configuration). An update whose configuration bytes
+hash to the last one posted is neither validated nor reported again. Each in-flight validation
+holds one copy of the configuration and one throwaway instance spawned from the validator image,
+outside the pool's accounting: for a very large configuration that can be several times its
+size. The host never parses the configuration. JS validates on the event loop (deferred, not
+parallel), so it blocks the loop for the validation's duration. `validate_flags` is a required
+export only in Permissive mode.
 
 Strict mode validates against the schema's `flagdConfig` definition, not its root
 (`providerConfig`), so `flags` may be an object keyed by flag key or an array of flags that each

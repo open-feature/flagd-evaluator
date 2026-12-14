@@ -194,7 +194,7 @@ fn evaluating_schema_invalid_flags_without_the_schema() {
         Option<&str>,
         ResolutionReason,
         Option<ErrorCode>,
-    ); 6] = [
+    ); 8] = [
         (
             "unknown state: not DISABLED, so enabled",
             SCHEMA_INVALID,
@@ -240,6 +240,22 @@ fn evaluating_schema_invalid_flags_without_the_schema() {
             r#"{"state":"ENABLED","variants":{"a":true,"b":false},"defaultVariant":"a","targeting":"a"}"#,
             json!(true),
             Some("a"),
+            ResolutionReason::TargetingMatch,
+            None,
+        ),
+        (
+            "a datalogic extension operator the schema does not list (ext-math)",
+            r#"{"state":"ENABLED","variants":{"a":true,"b":false},"defaultVariant":"a","targeting":{"if":[{"==":[{"abs":-1},1]},"b","a"]}}"#,
+            json!(false),
+            Some("b"),
+            ResolutionReason::TargetingMatch,
+            None,
+        ),
+        (
+            "a datalogic extension operator the schema does not list (ext-control)",
+            r#"{"state":"ENABLED","variants":{"a":true,"b":false},"defaultVariant":"a","targeting":{"??":[{"var":"missing"},"b"]}}"#,
+            json!(false),
+            Some("b"),
             ResolutionReason::TargetingMatch,
             None,
         ),
@@ -289,5 +305,59 @@ fn validate_config_reports_what_strict_rejects() {
     assert_eq!(
         (r.valid, r.errors.len(), r.errors[0].path.as_str()),
         (false, 1, "")
+    );
+}
+
+/// A rule nested to the JSON depth limit, the deepest a configuration can
+/// be, loads without the schema and evaluates without overflowing (one more
+/// level is rejected in every mode).
+#[test]
+fn off_loads_and_evaluates_a_rule_at_the_json_depth_limit() {
+    let with = |objects: usize| {
+        format!(
+            r#"{{"flags":{{"g":{{"state":"ENABLED","variants":{{"on":true,"off":false}},"defaultVariant":"off","targeting":{{"if":[{}{{"var":"x"}}{},"on","off"]}}}}}}}}"#,
+            r#"{"!":"#.repeat(objects - 1),
+            "}".repeat(objects - 1)
+        )
+    };
+    // The most `!` levels the depth limit admits.
+    let objects = (1..=limits::MAX_JSON_DEPTH)
+        .take_while(|&n| limits::check_json_depth(&with(n)).is_ok())
+        .last()
+        .unwrap();
+    assert!(objects > limits::MAX_RULE_DEPTH * 5, "{objects}");
+    for mode in [ValidationMode::Permissive, ValidationMode::Off] {
+        let mut e = FlagEvaluator::new(mode);
+        let r = e.update_state(&with(objects));
+        assert!(r.success, "{mode:?}: {:?}", r.error);
+        let result = e.evaluate_flag("g", &json!({"x": true}));
+        assert_eq!(
+            result.error_code, None,
+            "{mode:?}: {:?}",
+            result.error_message
+        );
+        assert_eq!(
+            result.value,
+            json!((objects - 1).is_multiple_of(2)),
+            "{mode:?}"
+        );
+        assert!(!e.update_state(&with(objects + 1)).success, "{mode:?}");
+    }
+}
+
+/// The datalogic features decide which operators a rule may use beyond the
+/// schema's, and Permissive and Off load whatever parses (#341): a new
+/// feature widens what they accept, so it is a decision, not a bump. (No
+/// `datetime`: `now` would trap on wasm32.)
+#[test]
+fn datalogic_features_are_pinned() {
+    let manifest = include_str!("../Cargo.toml");
+    let line = manifest
+        .lines()
+        .find(|l| l.starts_with("datalogic-rs"))
+        .expect("datalogic-rs dependency");
+    assert_eq!(
+        line,
+        r#"datalogic-rs = { version = "=5.9.0", default-features = false, features = ["serde_json", "ext-array", "ext-object", "ext-control", "ext-math", "error-handling"] }"#
     );
 }

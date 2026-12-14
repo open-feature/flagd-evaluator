@@ -11,7 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - New validation mode **Off** (2) in the core and every wrapper: the load skips schema validation; every other check (size, JSON depth, parse, `$ref` budget, resolved depth) stays. For configurations validated upstream.
 - **Permissive** no longer validates during the load: the new generation serves at once, and the wrapper validates in the background (at most one worker per evaluator, latest update wins, close drops it) and reports the errors through a new warnings handler. Breaking: Permissive's warnings arrive asynchronously, through the handler, never from `UpdateState`. (They used to go to stderr only, which WASM hosts never saw.) Native Rust users of `ValidationMode::Permissive` get no warnings from the load; call `validate_config` themselves.
-- New WASM export `validate_flags` and Rust `validate_config`: validate without loading.
+- New WASM export `validate_flags` and Rust `validate_config`: validate without loading. A wrapper requires the export only in Permissive mode; Strict and Off still instantiate an older or custom module without it.
+- Breaking (Rust API): `ValidationMode` has a third variant, `Off`, so an exhaustive `match` on it no longer compiles. The load's `eprintln!` warning in Permissive is gone.
+- Breaking (all wrappers): close/`Close()`/`Dispose()` wait for a background validation or handler call in flight (up to one validation: seconds for a very large configuration). Each in-flight validation holds one copy of the configuration and one throwaway instance spawned from the validator image, outside the pool's accounting. An update whose configuration bytes equal the last one validated is neither validated nor reported again.
+- Breaking (Python): `permissive=True` with a conflicting `validation_mode` raises `ValueError`; the other wrappers let the explicit mode win.
+- Breaking (.NET): the default warnings handler writes to `Console.Error`, and the `PermissiveValidation` getter reflects the resolved mode.
+- JS: Permissive's validation is deferred on the event loop, not parallel: it blocks the loop for the validation's duration. For large configurations use `off` with upstream validation.
 - Options: Go `WithValidationMode` and `WithValidationWarningHandler`; Java `ValidationMode.OFF` and `Builder.validationWarningHandler`; .NET `ValidationMode` enum, `FlagEvaluatorOptions.ValidationMode` and `ValidationWarningHandler`; JS `validationMode` and `onValidationWarnings`; Python `validation_mode` and `on_validation_warnings`. The boolean options (`WithPermissiveValidation`, `PermissiveValidation`, `permissiveValidation`, `permissive=`) stay as aliases of Permissive.
 
 ### Core (breaking)
