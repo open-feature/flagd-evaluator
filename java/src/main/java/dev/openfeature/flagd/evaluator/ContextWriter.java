@@ -42,11 +42,21 @@ final class ContextWriter {
     static final int MIN_WALK_PLAN = 32;
 
     /**
-     * The fewest plan keys for which a {@link LayeredEvaluationContext} is walked: its key set is a
-     * merge of its layers, built on the first call, so it is only worth building when the plan
-     * walk (a lookup through the layers for each plan key) costs more than any likely merge.
+     * Walk the context when it has at most 1/CONTEXT_WALK_FACTOR of the plan's keys (#343). Each
+     * context key costs a binary search with {@code String.compareTo}, and the walk an
+     * {@code int[]} and a sort, against one map lookup a plan key: ContextWalkBenchmark puts the
+     * break-even at about 64/4, 256/64 and 4096/512, and 16 stays under it for every plan size.
      */
-    static final int MIN_WALK_PLAN_LAYERED = 256;
+    static final int CONTEXT_WALK_FACTOR = 16;
+
+    /**
+     * The fewest plan keys for which a {@link LayeredEvaluationContext} (what the SDK's client
+     * hands a provider) is walked. It has no cheap size: its {@code keySet()} copies every layer's
+     * keys into a new set, paid whether or not the walk is then taken. Only from this plan size
+     * does the plan walk cost enough for that to be a good bet; a context too large for the walk
+     * pays the merge on top of the plan walk (see ContextWalkBenchmark's layered cases).
+     */
+    static final int MIN_WALK_PLAN_LAYERED = 1024;
 
     /** The precomputed, immutable part of a flag's context document. */
     static final class Plan {
@@ -89,14 +99,9 @@ final class ContextWriter {
                     : null;
         }
 
-        /**
-         * Whether a context of {@code n} keys is cheaper to walk than the plan: each context key
-         * costs a binary search (about log2 plan comparisons) where each plan key costs one map
-         * lookup, so the break-even context is about plan/log2(plan) keys (see
-         * ContextWalkBenchmark).
-         */
+        /** Whether a context of {@code n} keys is cheaper to walk than the plan. */
         boolean walkContext(int n) {
-            return byKey != null && (long) n * (32 - Integer.numberOfLeadingZeros(keys.length)) <= keys.length;
+            return byKey != null && (long) n * CONTEXT_WALK_FACTOR <= keys.length;
         }
 
         /** The position of {@code key} in keys, or -1. */

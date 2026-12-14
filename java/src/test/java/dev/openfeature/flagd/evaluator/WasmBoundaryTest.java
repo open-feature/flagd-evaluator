@@ -185,9 +185,9 @@ class WasmBoundaryTest {
             wide.add("k" + i);
         }
         ContextWriter.Plan plan = new ContextWriter.Plan(wide);
-        // 64 keys: 7 comparisons a context key, so up to 9 context keys.
-        assertThat(plan.walkContext(9)).isTrue();
-        assertThat(plan.walkContext(10)).isFalse();
+        // 64 keys: up to 64/16 = 4 context keys.
+        assertThat(plan.walkContext(4)).isTrue();
+        assertThat(plan.walkContext(5)).isFalse();
         EvaluationContext small = new MutableContext("u").add("k1", 1);
         EvaluationContext layered = new LayeredEvaluationContext(small, null, null, null);
         assertThat(ContextWriter.contextWalkKeys(plan, small)).containsExactlyInAnyOrder("targetingKey", "k1");
@@ -197,11 +197,11 @@ class WasmBoundaryTest {
             huge.add("k" + i);
         }
         assertThat(ContextWriter.contextWalkKeys(new ContextWriter.Plan(huge), layered)).isNotNull();
-        MutableContext ten = new MutableContext();
-        for (int i = 0; i < 10; i++) {
-            ten.add("k" + i, i);
+        MutableContext five = new MutableContext();
+        for (int i = 0; i < 5; i++) {
+            five.add("k" + i, i);
         }
-        assertThat(ContextWriter.contextWalkKeys(plan, ten)).isNull();
+        assertThat(ContextWriter.contextWalkKeys(plan, five)).isNull();
     }
 
     @Test

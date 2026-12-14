@@ -55,7 +55,8 @@ def main():
     for n, m in CASES:
         keys, ctx = case(n, m)
         line = f"plan={n}\tctx={m}"
-        if w is not None and hasattr(w, "_context_walk"):
+        # A plan under the walk minimum keeps no frozenset: never walked.
+        if w is not None and hasattr(w, "_context_walk") and n >= getattr(w, "_MIN_WALK_PLAN", 0):
             plan = w._ContextPlan(keys)
             p = per_call_ns(lambda: w._plan_walk(ctx, plan))
             c = per_call_ns(lambda: w._context_walk(ctx, plan))

@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The two context writers over (plan keys, context keys) pairs around the gate (#343): the numbers
- * behind {@code Plan.walkContext} and {@code MIN_WALK_PLAN_LAYERED}. Every context key is a plan
+ * behind {@code CONTEXT_WALK_FACTOR} and {@code MIN_WALK_PLAN_LAYERED}. Every context key is a plan
  * key (the context walk's worst case). {@code planWalk}/{@code contextWalk} force a walk on a
  * {@code MutableContext}; {@code layeredPlanWalk}/{@code layeredWrite} build a fresh
  * {@code LayeredEvaluationContext} per call (as the SDK does per evaluation) and compare the plan
@@ -31,7 +31,8 @@ import java.util.concurrent.TimeUnit;
 public class ContextWalkBenchmark {
 
     @Param({"9/8", "32/2", "32/8", "64/4", "64/8", "64/16", "64/40", "256/16", "256/32", "256/64",
-            "256/100", "4096/2", "4096/256", "4096/512", "4096/2048"})
+            "256/100", "1024/2", "1024/64", "1024/128", "1024/512", "4096/2", "4096/256", "4096/512",
+            "4096/2048"})
     public String c;
 
     ContextWriter.Plan plan;
@@ -63,6 +64,9 @@ public class ContextWalkBenchmark {
 
     @Benchmark
     public int contextWalk() {
+        if (plan.byKey == null) {
+            return -1; // a plan under MIN_WALK_PLAN is never context-walked
+        }
         return writer.writeContextWalk(plan, ctx, ctx.asUnmodifiableMap().keySet());
     }
 
