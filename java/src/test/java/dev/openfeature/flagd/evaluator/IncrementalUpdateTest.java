@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import dev.openfeature.sdk.EvaluationContext;
 import dev.openfeature.sdk.ImmutableContext;
 import dev.openfeature.sdk.MutableContext;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -395,5 +396,148 @@ class IncrementalUpdateTest {
     private static void assertWithin(String what, int got, int want) {
         assertThat((double) got).as("%s: recycle reference %d pages, a whole prepare %d", what, got, want)
                 .isBetween(0.6 * want, 1.5 * want);
+    }
+
+    /**
+     * Instances outlive the generation they were spawned at, but do not keep its snapshot alive:
+     * after updates, an old snapshot is collectable while those instances still serve.
+     */
+    @Test
+    void instancesDoNotKeepAnOldSnapshotAlive() throws Exception {
+        try (FlagEvaluator e = FlagEvaluator.builder().poolMin(1).poolMax(4).build()) {
+            Flags f = new Flags(60);
+            update(e, f.config());
+            f.ver[1]++;
+            update(e, f.config());
+            WeakReference<Object> old = new WeakReference<>(e.currentSnapshot());
+            // Grow the pool: these instances are spawned at the generation of that snapshot.
+            List<?> held = e.checkOut(3);
+            for (Object inst : held) {
+                e.checkIn(inst);
+            }
+            held = null;
+            int pool = e.getPoolSize();
+            assertThat(pool).isGreaterThan(1);
+            e.evaluateOnEveryInstance(f.keys(), CONTEXTS[1]);
+            for (int i = 0; i < 20; i++) {
+                f.ver[(6 * i + 1) % f.ver.length]++;
+                update(e, f.config());
+            }
+            assertThat(e.getPoolSize()).as("the instances still serve").isEqualTo(pool);
+            for (int i = 0; i < 100 && old.get() != null; i++) {
+                System.gc();
+                Thread.sleep(10);
+            }
+            assertThat(old.get()).as("the snapshot of the instances' spawn generation").isNull();
+        }
+    }
+
+    /** A config whose flag "deep" resolves too deep: it gets no reuse token (permissive only). */
+    private static String withDeepFlag(String a) {
+        String nest1 = "{\"!\":".repeat(100);
+        String close = "}".repeat(100);
+        String flag = "{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":true,\"off\":false},"
+                + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"k\"},\"%s\"]},\"on\",\"off\"]}}";
+        return "{\"$evaluators\":{"
+                + "\"e0\":" + nest1 + "{\"$ref\":\"e1\"}" + close + ","
+                + "\"e1\":" + nest1 + "{\"$ref\":\"e2\"}" + close + ","
+                + "\"e2\":" + nest1 + "{\"var\":\"x\"}" + close + "},"
+                + "\"flags\":{\"deep\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\","
+                + "\"variants\":{\"on\":true,\"off\":false},\"targeting\":{\"if\":[{\"$ref\":\"e0\"},\"on\",\"off\"]}},"
+                + "\"a\":" + String.format(flag, a) + ",\"b\":" + String.format(flag, "b") + "}}";
+    }
+
+    /**
+     * A flag without a reuse token is prepared on every update, so an update of an unchanged
+     * configuration is not a no-op; the flags with tokens stay incremental and compiled.
+     */
+    @Test
+    void aFlagWithoutATokenIsPreparedOnEveryUpdate() throws Exception {
+        try (FlagEvaluator e = FlagEvaluator.builder().poolMin(1).poolMax(1)
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE).build()) {
+            update(e, withDeepFlag("1"));
+            List<String> keys = List.of("a", "b", "deep");
+            e.evaluateOnEveryInstance(keys, CONTEXTS[1]);
+            int cached = e.compileCacheCount();
+            long gen = e.generationId();
+
+            UpdateStateResult res = e.updateState(withDeepFlag("1"));
+            assertThat(res.isSuccess()).as(res.getError()).isTrue();
+            assertThat(res.getChangedFlags()).isEmpty();
+            assertThat(e.lastUpdateIncremental()).isTrue();
+            assertThat(e.generationId()).as("the untokened flag was prepared again").isEqualTo(gen + 1);
+            e.evaluateOnEveryInstance(keys, CONTEXTS[1]);
+            assertThat(e.compileCacheCount()).as("same payloads: nothing forgotten").isEqualTo(cached);
+
+            res = e.updateState(withDeepFlag("2"));
+            assertThat(res.getChangedFlags()).containsExactly("a");
+            assertThat(e.lastUpdateIncremental()).isTrue();
+            assertThat(e.evaluateFlag(Boolean.class, "a", new MutableContext().add("k", "2")).getValue()).isTrue();
+        }
+    }
+
+    /**
+     * A change to {@code $evaluators} makes every token stale: the whole configuration is prepared
+     * (not incremental), yet only the flags whose payload changed are reported and forgotten.
+     */
+    @Test
+    void aChangedEvaluatorFallsBackToAWholePrepare() throws Exception {
+        try (FlagEvaluator e = evaluator(true, 1); FlagEvaluator stateful = evaluator(false, 1)) {
+            Flags f = new Flags(30);
+            update(e, f.config());
+            update(stateful, f.config());
+            e.evaluateOnEveryInstance(f.keys(), CONTEXTS[1]);
+            int cached = e.compileCacheCount();
+            f.ver[1]++;
+            update(e, f.config());
+            update(stateful, f.config());
+            assertThat(e.lastUpdateIncremental()).isTrue();
+
+            f.evaluator += "x"; // only the $ref flags (i % 6 == 3) change
+            long epoch = e.forgetEpoch();
+            UpdateStateResult res = e.updateState(f.config());
+            assertThat(e.lastUpdateIncremental()).as("a whole prepare").isFalse();
+            assertThat(res.getChangedFlags()).isEqualTo(stateful.updateState(f.config()).getChangedFlags())
+                    .containsExactly("flag-15", "flag-21", "flag-27", "flag-3", "flag-9");
+            assertThat(e.forgetEpoch() - epoch).as("only the changed payloads are forgotten, no reset").isEqualTo(5);
+            e.evaluateOnEveryInstance(f.keys(), CONTEXTS[1]);
+            assertThat(e.compileCacheCount()).isEqualTo(cached);
+            try (FlagEvaluator fresh = evaluator(true, 1)) {
+                update(fresh, f.config());
+                for (String k : f.keys()) {
+                    assertThat(canonical(e.evaluateFlag(Object.class, k, CONTEXTS[1])))
+                            .isEqualTo(canonical(fresh.evaluateFlag(Object.class, k, CONTEXTS[1])));
+                }
+            }
+        }
+    }
+
+    /**
+     * An evaluation that read the snapshot before an update and compiles after its instance
+     * applied the update's forget log leaves the old payload compiled; the instance drops it on its
+     * next use (noteCompiled).
+     */
+    @Test
+    void anEvaluationRacingAnUpdateDropsWhatItCompiledFromTheOldSnapshot() throws Exception {
+        try (FlagEvaluator e = evaluator(true, 1)) {
+            Flags f = new Flags(30);
+            update(e, f.config());
+            e.evaluateOnEveryInstance(f.keys(), CONTEXTS[1]);
+            int cached = e.compileCacheCount();
+
+            // Between reading the snapshot and taking the instance: flag-1 changes.
+            e.beforeTakeHook = () -> {
+                f.ver[1]++;
+                update(e, f.config());
+            };
+            e.evaluateFlag(Object.class, "flag-1", CONTEXTS[1]);
+            // The instance forgot the old flag-1, then compiled it again from the old snapshot.
+            assertThat(e.compileCacheCount()).isEqualTo(cached);
+            // Its next use drops it.
+            e.evaluateFlag(Object.class, "flag-2", CONTEXTS[1]);
+            assertThat(e.compileCacheCount()).isEqualTo(cached - 1);
+            e.evaluateFlag(Object.class, "flag-1", CONTEXTS[1]);
+            assertThat(e.compileCacheCount()).isEqualTo(cached);
+        }
     }
 }

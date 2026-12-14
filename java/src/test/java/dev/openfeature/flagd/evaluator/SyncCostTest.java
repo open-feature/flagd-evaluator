@@ -49,12 +49,22 @@ class SyncCostTest {
      * picks are changed (their variant or rule) between version 0 and 1.
      */
     static String config(int n, int every, int version) {
+        int[] ver = new int[n];
+        for (int i = 0; i < n; i++) {
+            ver[i] = changes(i, every) ? version : 0;
+        }
+        return config(ver);
+    }
+
+    /** The flags of {@link #config(int, int, int)}, flag i at version {@code ver[i]}. */
+    static String config(int[] ver) {
+        int n = ver.length;
         StringBuilder b = new StringBuilder("{\"flags\":{");
         for (int i = 0; i < n; i++) {
             if (i > 0) {
                 b.append(',');
             }
-            int v = changes(i, every) ? version : 0;
+            int v = ver[i];
             switch (i % 5) {
                 case 0:
                     b.append(String.format("\"flag-%d\":{\"state\":\"ENABLED\",\"defaultVariant\":\"on\",\"variants\":{\"on\":%d,\"off\":0}}", i, v + 1));
@@ -91,8 +101,8 @@ class SyncCostTest {
     void syncCost() throws Exception {
         String only = System.getenv("FLAGD_SYNC_CASE");
         String[] changes = {"1", "10pct", "100pct"};
-        System.out.println("| flags | changed | update_ms | recompile_ms | heap_MiB | recycle | inst_MiB |");
-        System.out.println("|---:|---|---:|---:|---:|---:|---:|");
+        System.out.println("| flags | changed | update_ms | update_net_ms | recompile_ms | heap_MiB | recycle | inst_MiB |");
+        System.out.println("|---:|---|---:|---:|---:|---:|---:|---:|");
         for (int n : new int[] {1000, 20000}) {
             for (String change : changes) {
                 String name = n + "/" + change;
@@ -118,11 +128,14 @@ class SyncCostTest {
                     e.evaluateOnEveryInstance(keys, ctx);
                     int syncs = n > 1000 ? 7 : 21;
                     List<Long> update = new ArrayList<>();
+                    List<Long> updateNet = new ArrayList<>();
                     List<Long> recompile = new ArrayList<>();
                     for (int i = 1; i <= syncs; i++) {
                         long start = System.nanoTime();
                         UpdateStateResult r = e.updateState(configs[i % 2]);
-                        update.add(System.nanoTime() - start);
+                        long took = System.nanoTime() - start;
+                        update.add(took);
+                        updateNet.add(took - e.lastHousekeepingNanos());
                         assertThat(r.isSuccess()).as(r.getError()).isTrue();
                         assertThat(r.getChangedFlags()).hasSize(changed);
                         start = System.nanoTime();
@@ -131,11 +144,91 @@ class SyncCostTest {
                     }
                     System.gc();
                     Runtime rt = Runtime.getRuntime();
-                    System.out.printf("| %d | %s (%d) | %.1f | %.1f | %s | %d | %s |%n", n, change,
-                            changed, medianMillis(update), medianMillis(recompile),
+                    System.out.printf("| %d | %s (%d) | %.1f | %.1f | %.1f | %s | %d | %s |%n", n, change,
+                            changed, medianMillis(update), medianMillis(updateNet), medianMillis(recompile),
                             mib(rt.totalMemory() - rt.freeMemory()), e.recyclePages(),
                             mib(e.maxInstancePages() * 65536L));
                 }
+            }
+        }
+    }
+
+    /**
+     * Memory over many syncs with churn (#334 review): {@code CHURN_SYNCS} (default 200) syncs of
+     * 20,000 flags, each changing a random 1-5% of the targeting flags, with a pool of 2 to 4
+     * instances under load (4 threads evaluating random flags throughout) and every flag
+     * evaluated on every instance after each sync (the worst case: each instance recompiles every
+     * changed flag). Prints, every 50 syncs, the pool size, the largest instance memory, the
+     * recycle reference and the heap in use. Runs with FLAGD_SYNC_CASE unset or "churn".
+     */
+    @Test
+    void churn() throws Exception {
+        String only = System.getenv("FLAGD_SYNC_CASE");
+        if (only != null && !only.isEmpty() && !only.equals("churn")) {
+            return;
+        }
+        int n = 20000;
+        int syncs = Integer.parseInt(System.getenv().getOrDefault("CHURN_SYNCS", "200"));
+        int[] ver = new int[n];
+        List<Integer> targetingFlags = new ArrayList<>();
+        List<String> keys = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            keys.add("flag-" + i);
+            if (targeting(i)) {
+                targetingFlags.add(i);
+            }
+        }
+        EvaluationContext ctx = new MutableContext("u-1").add("tier", "premium")
+                .add("email", "a1@x.io").add("version", "2.1.0");
+        java.util.Random r = new java.util.Random(334);
+        System.out.println("| sync | pool | inst_max_MiB | recycle_MiB | heap_MiB | update_ms (median so far) |");
+        System.out.println("|---:|---:|---:|---:|---:|---:|");
+        try (FlagEvaluator e = FlagEvaluator.builder().poolMin(2).poolMax(4).build()) {
+            assertThat(e.updateState(config(ver)).isSuccess()).isTrue();
+            e.evaluateOnEveryInstance(keys, ctx);
+            java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.ExecutorService load = java.util.concurrent.Executors.newFixedThreadPool(4);
+            List<java.util.concurrent.Future<?>> running = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                long seed = t;
+                running.add(load.submit(() -> {
+                    java.util.Random lr = new java.util.Random(seed);
+                    while (!stop.get()) {
+                        e.evaluateFlag(Object.class, keys.get(lr.nextInt(n)), ctx);
+                    }
+                    return null;
+                }));
+            }
+            List<Long> update = new ArrayList<>();
+            try {
+                for (int s = 0; s <= syncs; s++) {
+                    if (s > 0) {
+                        int change = targetingFlags.size() * (1 + r.nextInt(5)) / 100;
+                        for (int c = 0; c < change; c++) {
+                            ver[targetingFlags.get(r.nextInt(targetingFlags.size()))]++;
+                        }
+                        String cfg = config(ver);
+                        long start = System.nanoTime();
+                        UpdateStateResult res = e.updateState(cfg);
+                        update.add(System.nanoTime() - start);
+                        assertThat(res.isSuccess()).as(res.getError()).isTrue();
+                        e.evaluateOnEveryInstance(keys, ctx);
+                    }
+                    if (s % 50 == 0) {
+                        System.gc();
+                        Runtime rt = Runtime.getRuntime();
+                        System.out.printf("| %d | %d | %s | %s | %s | %s |%n", s, e.getPoolSize(),
+                                mib(e.maxInstancePages() * 65536L), mib(e.recyclePages() * 65536L),
+                                mib(rt.totalMemory() - rt.freeMemory()),
+                                update.isEmpty() ? "-" : String.format("%.1f", medianMillis(update)));
+                    }
+                }
+            } finally {
+                stop.set(true);
+                for (java.util.concurrent.Future<?> f : running) {
+                    f.get(60, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                load.shutdown();
             }
         }
     }
