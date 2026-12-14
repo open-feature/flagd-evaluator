@@ -4,7 +4,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FlagEvaluator } from "../src/evaluator.js";
 import type { EvaluationResult } from "../src/evaluator.js";
-import { serializeContext, serializeFilteredContext } from "../src/context.js";
+import { ContextPlan, SMALL_PLAN, serializeContext, serializeFilteredContext } from "../src/context.js";
 import { instantiate, setValidationMode, unpackPtrLen } from "../src/wasm-runtime.js";
 import { compileWasm } from "../src/node-wasm.js";
 import { decodeBinaryResult } from "../src/binary-result.js";
@@ -176,6 +176,34 @@ describe("WASM memory codec", () => {
     );
     // A caller's $flagd is passed through; the core replaces it.
     expect(serializeContext({ $flagd: { flagKey: "x" } })).toBe('{"$flagd":{"flagKey":"x"}}');
+  });
+
+  it("walks a context smaller than a large plan, writing the plan walk's bytes (#343)", () => {
+    const keys = Array.from({ length: 64 }, (_, i) => `k${63 - i}`);
+    keys.push("__proto__", "toString", "1", "0");
+    const plan = new ContextPlan(keys);
+    expect(plan.index).toBeDefined();
+    expect(new ContextPlan(keys.slice(0, SMALL_PLAN)).index).toBeUndefined();
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { k5: 5, k60: "x" });
+    const inherited = Object.assign(Object.create({ k1: "inherited" }) as Record<string, unknown>, { k2: 2 });
+    const hidden: Record<string, unknown> = { k3: 3 };
+    Object.defineProperty(hidden, "k4", { value: 4, enumerable: false });
+    const large = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, i]));
+    const contexts: Record<string, unknown>[] = [
+      {},
+      { k0: "v", targetingKey: "u" },
+      { k1: 1, k50: "x", k7: true, k63: null, z: [1], undef: undefined, k8: undefined },
+      { "1": "one", "0": "zero", k9: 9 },
+      JSON.parse('{"__proto__": {"a": 1}, "k2": 2}') as Record<string, unknown>,
+      nullProto,
+      inherited,
+      hidden,
+      large,
+    ];
+    for (const ctx of contexts) {
+      // The reference: the plan walk, as a plain Set takes it.
+      expect(serializeFilteredContext(ctx, plan)).toBe(serializeFilteredContext(ctx, new Set(keys)));
+    }
   });
 
   it("encodes multi-byte UTF-8 context values", () => {
