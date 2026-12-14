@@ -162,10 +162,13 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
     from the current snapshot, which holds the others; the host keeps a 24-byte reuse token per
     flag for it;
   - the first load, and any update where that is not possible (most flags or a top-level member
-    changed, a rejection, or that instance's memory grew past the last whole load's snapshot),
-    loads the whole configuration in an instance spawned from the validator snapshot (an
-    instance after setup that has loaded an empty configuration: the flag schema is compiled in
-    it, no configuration is). A generation's memory never holds more than a whole load gives.
+    changed, a rejection, the flag count fell below 3/4 of the last whole load's, or that
+    instance's memory is over the last whole load's snapshot, scaled up for flags added), loads
+    the whole configuration in an instance spawned from the validator snapshot (an instance
+    after setup that has loaded an empty configuration: the flag schema is compiled in it, no
+    configuration is). WASM memory never shrinks, so a generation's snapshot is so at most a
+    whole load's of 4/3 of its flags. `incrementalStats()` counts the incremental updates and
+    the attempts that failed with an error (each then loaded the whole configuration).
 - Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
 - The host sends only each flag's `requiredContextKeys`; the core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`).
 - An evaluation is one WASM call (`evaluate_by_index_bin`) returning an `i32` code that the host rebuilds with the variant table.

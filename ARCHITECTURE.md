@@ -101,20 +101,29 @@ cost. The two sorted flag lists are then merged.
   and loads incrementally when it can: the kept flags keep their parsed and compiled state, and
   `changed_flags` is the loaded flags that are new or differ plus the removed ones, as a whole
   load reports them. It loads the whole configuration when nothing is reused (the first load, a
-  changed top-level member or validation mode), the configuration does not split, the changed
+  changed top-level member or validation mode), the configuration does not split, the
+  configuration with only the changed flags is over half of the whole (the changed flags are
+  parsed while the state they replace is held, where a whole load frees it first), the changed
   flags are rejected (for the whole configuration's error) or run out of the shared `$ref`
-  budget.
+  budget. `update_state_delta` is the same load with a response for a host that keeps the
+  response's caches (the Python wrapper): after an incremental load, a `StateDelta` names the
+  flags loaded and removed, and the response's `pre_evaluated` and `required_context_keys`
+  hold the loaded flags' entries only (`flag_indices` all of them, when the set of keys
+  changed).
 - **WASM (`load_flags_since`).** The instance keeps no tokens: instance memory is copied into
-  every pool instance. The host keeps them, one 24-byte record per flag in index order, as the
-  responses give them (`tokens`, hex), and sends them as `known`; a record's position is the
-  index of the plan it reuses.
-  - Without records it is `load_flags`, plus `"tokens"` (absent for a configuration no load can
+  every pool instance. The host keeps them, one 24-byte record per flag in index order, and
+  sends them as `known`; a record's position is the index of the plan it reuses. After a
+  successful load, `take_load_tokens` hands over the records of the response's flags (a packed
+  pointer and length the host frees; 0 when there are none). They are kept apart from the
+  response so its buffer stays the size `load_flags` reserves for it, and the host takes them
+  before it snapshots the instance.
+  - Without records it is `load_flags` (and its tokens; none for a configuration no load can
     reuse). Hosts run it in a fresh instance (the validator image), as before.
   - With records it runs in an instance that holds those flags: a copy of the current
     generation. The response holds the loaded flags' entries in their index order, plus
     `"incremental": true`, `"stale"` (indices of the flags held that are not kept: changed or
-    removed), `"at"` (the new index of each entry), `"count"` (the number of flags) and
-    `"tokens"` (one per entry). The kept flags take the other indices, in their order; the
+    removed), `"at"` (the new index of each entry) and `"count"` (the number of flags), and a
+    token per entry. The kept flags take the other indices, in their order; the
     flag-set metadata is unchanged. The host merges its caches the same way and computes
     `changedFlags` from the hashes, as for a whole load.
   - It refuses, loading nothing, with `{"success": false, "reload": true, "error": …}` when the
@@ -123,15 +132,22 @@ cost. The two sorted flag lists are then merged.
     most of a whole load's memory on top of the state held), the changed flags are rejected or
     run out of the shared budget. The host then loads the whole configuration in a fresh
     instance. A host that doesn't know `reload` reads a rejection.
-  - The hosts (Go stateful mode, JS) also load the whole configuration when the copy's memory
-    grew past the last whole load's image, so a generation never holds more than a whole load
-    gives.
+  - WASM memory never shrinks, so a copy keeps the size of the generation it was made from.
+    The hosts (Go stateful mode, JS) bound it, before they copy the memory: below 3/4 of the
+    last whole load's flag count the update loads the whole configuration, and otherwise the
+    copy's memory may not exceed the last whole load's image, scaled up above the validator
+    image for flags added since. A generation's image is so at most a whole load's of 4/3 of
+    its flags; in the sync-cost benchmark it stays at the whole load's size.
 
 The tokens hash source text: a flag whose text changes in whitespace or key order only is loaded
 again, with the same result, and so is a flag whose `$ref` resolution stopped at a limit (it has
 no token). Flags that share a rule share one compiled rule within a load; a loaded flag does not
 share with a kept one, so an incremental generation can hold a rule twice until the next whole
-load.
+load. In the WASM hosts the memory bound turns that drift into a whole load now and then (go's
+`TestSyncDrift`: with every rule shared by 100 flags (1k) or 2,000 flags (20k), syncs of 1%
+of the flags loaded whole about every 45 (1k) and 90 (20k) syncs, and the image stayed at the
+whole load's); the native evaluator has no such bound, and holds at most one copy of a rule per
+flag (no sharing).
 
 ## WASM Exports
 

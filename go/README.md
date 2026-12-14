@@ -289,9 +289,11 @@ whole configuration.
   update after the first loads only the flags that changed (`load_flags_since`, #330), in an
   instance spawned from the current generation's image, which holds the others; it falls back
   to a whole load when most flags or a top-level member (`$evaluators`, flag-set metadata)
-  changed, on a rejection (for the whole configuration's error), and when that instance's
-  memory grew past the last whole load's image, so a generation never holds more than a whole
-  load gives. `ChangedFlags` is
+  changed, on a rejection (for the whole configuration's error), when the flag count fell below
+  3/4 of the last whole load's, and when that instance's memory is over the last whole load's
+  image (scaled up for flags added; checked before the image is copied). WASM memory never
+  shrinks, so a generation's image is so at most a whole load's of 4/3 of its flags.
+  `ChangedFlags` is
   computed on the host from each flag's 64-bit definition hash: the flags added, removed or
   changed since the configuration that was serving (every flag on the first load), sorted by
   Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not
