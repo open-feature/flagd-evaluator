@@ -48,9 +48,9 @@ type wasmInstance struct {
 	// Hashes compiled from a snapshot that an update replaced meanwhile,
 	// forgotten on the next tidyCache (see noteCompiled).
 	staleCompiled []uint64
-	cacheLen       int    // flags in the cache (an upper bound after a forget)
-	preparedLen    int    // of those, compiled for prepared flags (see compiledFlagAllowance)
-	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
+	cacheLen      int    // flags in the cache (an upper bound after a forget)
+	preparedLen   int    // of those, compiled for prepared flags (see compiledFlagAllowance)
+	forgotEpoch   uint64 // forget log entries applied to the cache (see forgetLog)
 
 	// Batch evaluation (EvaluateAll, EvaluatePreparedFlags): the exports, and
 	// the buffer the flags' ids are written to (allocated on first use,
