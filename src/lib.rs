@@ -21,7 +21,7 @@
 //! The WASM ABI is documented in ARCHITECTURE.md:
 //!
 //! - `alloc` / `dealloc`: allocate and free WASM linear memory
-//! - `update_state`, `set_validation_mode`: load the flag configuration
+//! - `load_flags`, `load_flags_since`, `set_validation_mode`: load the flag configuration
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
 //! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
@@ -136,7 +136,7 @@ pub fn get_current_time() -> u64 {
 
 pub mod limits;
 
-pub use evaluator::{FlagEvaluator, ValidationMode};
+pub use evaluator::{FlagEvaluator, StateDelta, ValidationMode};
 use memory::{
     json_to_memory, pack_ptr_len, string_to_memory, vec_to_memory, wasm_alloc, wasm_dealloc,
 };
@@ -240,6 +240,181 @@ pub extern "C" fn load_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     let packed = load_flags_to(ToMemory, config_ptr, config_len);
     alloc_stats::phase("export");
     packed
+}
+
+/// [`load_flags`] for a host that holds the reuse tokens of the loaded flags
+/// (#330): only the flags that changed are loaded.
+///
+/// `known_ptr` holds `known_len` bytes of 24-byte records, one per flag the
+/// instance holds, in index order: the records [`take_load_tokens`] gave
+/// after the loads (trailing bytes short of a record are ignored).
+///
+/// - No records: [`load_flags`]' load and response; [`take_load_tokens`]
+///   then hands over each flag's token record in index order (none for a
+///   configuration no later load can reuse).
+/// - Records: only the flags without a known token are loaded, in this
+///   instance, which must hold the configuration the tokens are of (a copy
+///   of the current generation). The response holds their entries, plus
+///   `"incremental": true`, `"stale"` (indices of the flags held that are
+///   not kept), `"at"` (the new index of each entry) and `"count"` (the
+///   number of flags), and a token record per entry ([`take_load_tokens`]).
+///   The kept flags take the other indices, in their order; the flag-set
+///   metadata is unchanged. [`load_flags_since_possible`] tells beforehand,
+///   in any instance, whether it would load or refuse for the first reasons.
+///   When the load cannot be incremental (no flag reused, most of the
+///   configuration changed, the changed flags rejected, ...), nothing is
+///   loaded and the response is
+///   `{"success": false, "reload": true, "error": "..."}`: the host loads
+///   the whole configuration, without records, in a fresh instance.
+///
+/// A rejected configuration returns `{"success": false, "error": "..."}`
+/// (without records only), and the loaded configuration keeps serving.
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
+/// to `known_len` (or be null with a length of 0).
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn load_flags_since(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> u64 {
+    alloc_stats::phase("entry");
+    let packed = load_flags_since_to(ToMemory, config_ptr, config_len, known_ptr, known_len);
+    alloc_stats::phase("export");
+    packed
+}
+
+/// Whether [`load_flags_since`] with these records, in an instance that
+/// holds the flags they are of, would load incrementally rather than refuse
+/// at once (#330): 1 when a flag is reused and the changed flags are at most
+/// half of the configuration, 0 otherwise (or when the configuration does
+/// not read or split). It may still refuse after loading (the changed
+/// flags rejected, the `$ref` budget). Changes nothing; any instance answers
+/// it, so a host asks the small instance a whole load would run in before
+/// it copies the current generation for an incremental load, and on 0
+/// loads the whole configuration in that instance.
+///
+/// # Safety
+/// As [`load_flags_since`].
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn load_flags_since_possible(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> i32 {
+    if known_len == 0 || limits::check_config_size("Config", config_len as usize).is_err() {
+        return 0;
+    }
+    // SAFETY: The caller guarantees known_len readable bytes at known_ptr.
+    let known: Vec<compile_cache::ReuseToken> =
+        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
+            .map(compile_cache::ReuseToken::from_record)
+            .collect();
+    // SAFETY: as in load_flags: borrowed for the call only.
+    let Ok(config) = (unsafe { memory::str_from_memory(config_ptr, config_len) }) else {
+        return 0;
+    };
+    let json: std::borrow::Cow<str> = if yaml::is_json(config) {
+        config.into()
+    } else {
+        match yaml::yaml_to_json(config) {
+            Ok(json) => json.into(),
+            Err(_) => return 0,
+        }
+    };
+    wasm_evaluator::with_evaluator(|eval| eval.load_since_possible(&json, &known)) as i32
+}
+
+/// Internal implementation of [`load_flags_since`], writing its JSON to `sink`.
+fn load_flags_since_to<S: JsonSink>(
+    sink: S,
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> S::Out {
+    if let Err(error) = limits::check_config_size("Config", config_len as usize) {
+        return sink.text(&rejected_json(error));
+    }
+    // Tokens of an earlier load that the host did not take are dropped.
+    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
+    // SAFETY: The caller guarantees known_len readable bytes at known_ptr
+    // (or a null pointer).
+    let known: Vec<compile_cache::ReuseToken> =
+        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
+            .map(compile_cache::ReuseToken::from_record)
+            .collect();
+    // SAFETY: as in load_flags: borrowed for the call only.
+    let config = match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(s) => s,
+        Err(e) => {
+            return sink.text(&rejected_json(format!(
+                "Failed to read configuration: {}",
+                e
+            )))
+        }
+    };
+    let json: std::borrow::Cow<str> = if yaml::is_json(config) {
+        config.into()
+    } else {
+        match yaml::yaml_to_json(config) {
+            Ok(json) => json.into(),
+            Err(e) => return sink.text(&rejected_json(e)),
+        }
+    };
+    let outcome = wasm_evaluator::with_evaluator(|eval| eval.load_lean_since(&json, &known));
+    drop(known);
+    match outcome {
+        evaluator::LoadSince::Loaded { response, tokens } => {
+            LOAD_TOKENS.with(|t| *t.borrow_mut() = tokens);
+            sink.bytes(response)
+        }
+        evaluator::LoadSince::Rejected(rejected) => sink
+            .json(&rejected)
+            .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string()))),
+        evaluator::LoadSince::Reload(reason) => sink.text(&format!(
+            r#"{{"success":false,"reload":true,"error":"incremental load not possible: {reason}"}}"#
+        )),
+    }
+}
+
+thread_local! {
+    /// The reuse token records of the last successful [`load_flags_since`],
+    /// until the host takes them ([`take_load_tokens`]).
+    static LOAD_TOKENS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hands the host the reuse token records of the last successful
+/// [`load_flags_since`] (#330): 24 bytes per flag of its response, in the
+/// response's order, as a packed pointer and length the host frees with
+/// `dealloc` (0 when there are none). Kept apart from the response so its
+/// buffer stays the size `load_flags` gives it. A host takes them before it
+/// snapshots the instance, so the instance holds none.
+#[no_mangle]
+pub extern "C" fn take_load_tokens() -> u64 {
+    let tokens = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if tokens.is_empty() {
+        return 0;
+    }
+    vec_to_memory(tokens)
+}
+
+/// [`load_flags_since`] as text (tests).
+#[cfg(test)]
+fn load_flags_since_internal(config: &str, known: &[compile_cache::ReuseToken]) -> String {
+    let bytes: Vec<u8> = known.iter().flat_map(|t| t.record()).collect();
+    load_flags_since_to(
+        ToText,
+        config.as_ptr(),
+        config.len() as u32,
+        bytes.as_ptr(),
+        bytes.len() as u32,
+    )
 }
 
 /// Where an export's JSON goes: into memory the host takes over
@@ -2800,6 +2975,94 @@ mod adversarial_wasm_tests {
         let since = prepare_flags_since_internal(bad_yaml, &known);
         let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
         assert_eq!(since, prepare);
+    }
+
+    /// `load_flags_since` (#330): without records, `load_flags`' response
+    /// plus the tokens (JSON or YAML); with them, an incremental response in
+    /// the instance that holds those flags, or the reload shape, which a
+    /// host that does not know it reads as a rejection.
+    #[test]
+    fn test_load_flags_since_export() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = |k: &str, v: &str| {
+            format!(
+                r#""{k}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":{v},"off":0}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}"#
+            )
+        };
+        let config = |b: &str| {
+            let flags: Vec<String> = (0..12)
+                .map(|i| flag(&format!("k{i:02}"), if i == 5 { b } else { "1" }))
+                .collect();
+            format!(r#"{{"flags":{{{}}}}}"#, flags.join(","))
+        };
+        // The records the last load left for the host, taken once.
+        // (Read from the thread-local: `take_load_tokens` packs a 32-bit
+        // pointer, which a native test cannot follow.)
+        let take = || -> Vec<compile_cache::ReuseToken> {
+            let bytes = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            bytes
+                .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
+                .0
+                .iter()
+                .map(|record| compile_cache::ReuseToken::from_record(record))
+                .collect()
+        };
+        let first: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("2"), &[])).unwrap();
+        let known = take();
+        assert_eq!(known.len(), 12);
+        assert!(take().is_empty(), "taken once");
+        let plain: serde_json::Value = serde_json::from_str(&load_flags_internal(
+            config("2").as_ptr(),
+            config("2").len() as u32,
+        ))
+        .unwrap();
+        assert_eq!(first, plain);
+
+        // YAML: the same tokens as its JSON.
+        let yaml = serde_yaml::to_string(
+            &serde_json::from_str::<serde_json::Value>(&config("2")).unwrap(),
+        )
+        .unwrap();
+        let from_yaml: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&yaml, &[])).unwrap();
+        assert_eq!(from_yaml["flags"], first["flags"]);
+        assert_eq!(take().len(), 12);
+
+        // The probe: k05 changed (1), no records or every flag changed (0).
+        let records: Vec<u8> = known.iter().flat_map(|t| t.record()).collect();
+        let probe = |c: &str, r: &[u8]| {
+            load_flags_since_possible(c.as_ptr(), c.len() as u32, r.as_ptr(), r.len() as u32)
+        };
+        assert_eq!(probe(&config("9"), &records), 1);
+        assert_eq!(probe(&config("9"), &[]), 0);
+        assert_eq!(probe(&config("2").replace("k", "j"), &records), 0);
+        assert_eq!(probe("{", &records), 0);
+
+        // The instance holds config("2") (loaded last from YAML): k05
+        // changed.
+        let next: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("9"), &known)).unwrap();
+        assert_eq!(next["incremental"], true, "{next}");
+        assert_eq!(next["stale"], serde_json::json!([5]));
+        assert_eq!(next["at"], serde_json::json!([5]));
+        assert_eq!(next["count"], 12);
+        assert_eq!(next["flags"][0]["key"], "k05");
+        assert_eq!(take().len(), 1);
+
+        // Tokens of another configuration: reload, nothing loaded.
+        let reload: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("9"), &known[1..])).unwrap();
+        assert_eq!(reload["success"], false);
+        assert_eq!(reload["reload"], true);
+        assert!(reload["error"].as_str().unwrap().contains("incremental"));
+
+        // A rejection without records: load_flags' rejection.
+        let bad = "flags:\n  bad: [unclosed";
+        assert_eq!(
+            load_flags_since_internal(bad, &[]),
+            load_flags_internal(bad.as_ptr(), bad.len() as u32)
+        );
     }
 
     /// Verifies that `eval_compile_bin` rejects a flag payload length exceeding

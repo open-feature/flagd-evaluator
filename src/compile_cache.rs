@@ -149,6 +149,9 @@ fn sorted_object(map: &HashMap<String, Value>) -> Value {
 /// in `preEvaluated`).
 pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
     let mut ev = FlagEvaluator::new(mode);
+    // One load, inside the caller's `$ref` scope (prepare_flags_since): no
+    // reuse tokens of its own.
+    ev.load_whole_only();
     let update = ev.update_state_json_or_yaml(config);
     if !update.success {
         return PrepareResponse {
@@ -255,6 +258,9 @@ pub struct ReuseToken {
 impl ReuseToken {
     /// Bytes of a token's record in `known`.
     pub const RECORD: usize = 24;
+
+    /// The token of a flag that is never reused (all zero: matches nothing).
+    pub const NONE: ReuseToken = ReuseToken { hash: 0, cost: 0 };
 
     /// The token of a record (`bytes` is [`Self::RECORD`] long).
     pub fn from_record(bytes: &[u8]) -> Self {
@@ -382,19 +388,25 @@ pub fn prepare_flags_since(
 /// An incremental prepare, planned: the configuration with only the changed
 /// flags, the `$ref` budget left for them, their keys and hashes, and the
 /// stale known tokens.
-struct Incremental {
-    reduced: String,
-    budget: usize,
-    changed: Vec<(String, u128)>,
-    stale: Vec<u32>,
+pub(crate) struct Incremental {
+    pub(crate) reduced: String,
+    pub(crate) budget: usize,
+    pub(crate) changed: Vec<(String, u128)>,
+    pub(crate) stale: Vec<u32>,
 }
 
 impl Incremental {
     /// `None` when the configuration does not split, no token matches, or
     /// the known flags took more than the budget: prepare it whole.
-    fn plan(json: &str, mode: ValidationMode, known: &[ReuseToken]) -> Option<Self> {
+    pub(crate) fn plan(json: &str, mode: ValidationMode, known: &[ReuseToken]) -> Option<Self> {
         let split = Split::of(json, mode)?;
-        let known_cost: HashMap<u128, u64> = known.iter().map(|t| (t.hash, t.cost)).collect();
+        // A zero hash is the record of a flag without a token (stateful
+        // loads, see `tokens_of`): it matches nothing.
+        let known_cost: HashMap<u128, u64> = known
+            .iter()
+            .filter(|t| t.hash != 0)
+            .map(|t| (t.hash, t.cost))
+            .collect();
         let mut matched = std::collections::HashSet::new();
         let mut reused_cost: u64 = 0;
         let mut changed = Vec::new();
@@ -469,6 +481,32 @@ fn prepare_whole(
         stale: (0..known as u32).collect(),
         reuse,
     }
+}
+
+/// The reuse token of each of `keys` (flags of the JSON configuration
+/// `json`, just loaded or prepared whole under a [`resolve_scope`] that
+/// recorded `recorded`), for a later incremental load: a flag a limit
+/// stopped gets [`ReuseToken::NONE`], which matches nothing. `None` when the
+/// configuration does not split (no incremental load can follow).
+///
+/// [`resolve_scope`]: crate::model::resolve_scope
+pub(crate) fn tokens_of<'k>(
+    json: &str,
+    mode: ValidationMode,
+    keys: impl Iterator<Item = &'k str>,
+    recorded: &crate::model::resolve_scope::Recorded,
+) -> Option<Vec<ReuseToken>> {
+    let split = Split::of(json, mode)?;
+    Some(
+        keys.map(|key| match split.flags.get(key) {
+            Some(raw) if !recorded.limited.contains(key) => ReuseToken {
+                hash: split.flag_hash(key, raw),
+                cost: recorded.costs.get(key).copied().unwrap_or(0) as u64,
+            },
+            _ => ReuseToken::NONE,
+        })
+        .collect(),
+    )
 }
 
 /// A JSON configuration split into its top-level members and its flags,

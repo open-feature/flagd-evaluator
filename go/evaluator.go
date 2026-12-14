@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
+	"runtime"
+	"runtime/metrics"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,10 @@ type wasmInstance struct {
 	allocFn     api.Function
 	deallocFn   api.Function
 	loadFlagsFn api.Function
+	// takeTokensFn hands over the reuse tokens of the last load (#330).
+	takeTokensFn api.Function
+	// possibleFn tells whether an incremental load would load (#330).
+	possibleFn api.Function
 
 	// Binary result exports (see ARCHITECTURE.md, "Binary Evaluation Result").
 	evalByIndexBinFn api.Function
@@ -74,6 +81,14 @@ type cacheSnapshot struct {
 	hashes         map[string]string     // definition hash per flag: changedFlags of the next update
 	reuse          map[string]reuseToken // compile-cache mode: what the next update sends to reuse a flag
 	untokened      []string              // compile-cache mode: flags without a reuse token (prepared on every update)
+	// tokens is the reuse token record of each flag by index (stateful
+	// mode): what the next update sends to load only the changed flags.
+	tokens []byte
+	// wholePages and wholeFlags are the image size and the flag count of the
+	// last whole load (stateful mode): an incremental load's image may not
+	// be larger than that load's scaled to its flag count (pageLimit).
+	wholePages uint32
+	wholeFlags int
 	// prepPagesPerFlag is the memory per flag of the last whole prepare
 	// (compile-cache mode), in pages: an incremental update scales it to
 	// its merged set for the recycle reference.
@@ -148,6 +163,13 @@ type FlagEvaluator struct {
 
 	// Generation counter — incremented on each UpdateState
 	generation atomic.Uint64
+
+	// Stateful updates that loaded only the changed flags (#330).
+	incrementalLoads atomic.Uint64
+	// Memory retired by incremental updates since the last GC
+	// collectRetired forced (under updateMu), and the GCs it forced.
+	retiredSinceGC uint64
+	forcedGCs      atomic.Uint64
 
 	// Config retained for creating new instances
 	permissiveValidation bool
@@ -346,9 +368,29 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	}
 	discard := func() { evaluatorSource{e}.retire(loader) }
 
+	// Only the changed flags, in a copy of the current image (#330), when
+	// the module would load them: asked first in another small instance
+	// (not the loader: the question's garbage would raise the whole load's
+	// image, by 41 pages for a 20,000-flag set shrinking to 2,000), so an
+	// update that loads whole (most flags or a top-level member changed)
+	// copies no image for nothing.
+	if cur.loaded && len(cur.tokens) > 0 {
+		possible, err := e.loadPossible(validator, configBytes, cur.tokens)
+		if err != nil {
+			discard()
+			return nil, err
+		}
+		if possible {
+			if res := e.updateIncremental(cur, configBytes); res != nil {
+				discard()
+				return res, nil
+			}
+		}
+	}
+
 	var result *loadResponse
 	err = loaderStep(loader, func() (err error) {
-		result, err = loadInstance(e.ctx, loader, configBytes)
+		result, err = loadInstanceSince(e.ctx, loader, configBytes, nil)
 		return err
 	})
 	if err != nil {
@@ -387,18 +429,222 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	snap.hashes = hashes
 	snap.image = img
 	snap.recyclePages = img.pages
+	snap.tokens = result.tokens()
+	snap.wholePages = img.pages
+	snap.wholeFlags = len(binTable)
+	e.serve(snap, loader)
+	return update.public(), nil
+}
 
-	// The pool serves the new generation from here: it only hands out
-	// instances of the current image and retires the others when they are
-	// returned (or now, if idle).
+// serve makes snap, whose image loader holds, the current generation (the
+// caller holds updateMu). The pool serves it from here: it only hands out
+// instances of the current image and retires the others when they are
+// returned (or now, if idle).
+func (e *FlagEvaluator) serve(snap *cacheSnapshot, loader *wasmInstance) {
 	e.cache.Store(snap)
 	e.pool.retireStale()
 	if e.pool.adopt(loader) {
 		e.pool.put(loader)
 	}
 	_ = e.pool.fill() // a failed spawn is retried on demand
+}
 
-	return update.public(), nil
+// updateIncremental loads only the flags that changed since cur (#330), in
+// a copy of cur's image, which holds cur's flags, and serves the result.
+// It returns nil, with cur serving, when it does not: no tokens, the module
+// refuses (a rejection: the whole load reports it), the copy's memory is
+// over pageLimit, or anything failed. The caller then loads the whole
+// configuration in the validator loader it asked loadPossible.
+func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte) *UpdateStateResult {
+	if !cur.loaded || len(cur.tokens) == 0 || len(cur.tokens) != len(reuseToken{})*len(cur.binTable) {
+		return nil
+	}
+	loader, err := e.spawnFrom(cur.image)
+	if err != nil {
+		return nil
+	}
+	discard := func() { evaluatorSource{e}.retire(loader) }
+	var result *loadResponse
+	var img *image
+	err = loaderStep(loader, func() (err error) {
+		if result, err = loadInstanceSince(e.ctx, loader, configBytes, cur.tokens); err != nil || !result.Incremental {
+			return err
+		}
+		// Checked before the image is copied.
+		if loader.module.Memory().Size()/wasmPageSize > e.pageLimit(cur, result.Count) {
+			return nil
+		}
+		// The loader is idle: its memory is the new generation's image.
+		img, err = takeImage(loader, e.initialMem)
+		return err
+	})
+	if err != nil || img == nil || !result.Success {
+		discard()
+		return nil
+	}
+	loader.image = img
+	snap, err := mergeLoad(cur, result)
+	if err != nil {
+		discard()
+		return nil
+	}
+	snap.generation = e.generation.Add(1)
+	snap.image = img
+	snap.recyclePages = img.pages
+	snap.wholePages = cur.wholePages
+	snap.wholeFlags = cur.wholeFlags
+	changed := changedFlags(cur.hashes, snap.hashes)
+	// What the update retires: the old image and the pool's instances of it
+	// (each at least the image's size).
+	retired := uint64(cur.image.pages) * wasmPageSize * uint64(1+e.pool.len())
+	e.serve(snap, loader)
+	e.collectRetired(retired)
+	e.incrementalLoads.Add(1)
+	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+}
+
+// retiredGCShare is the share of the live heap (in percent) incremental
+// updates may retire before one forces a GC cycle (collectRetired).
+var retiredGCShare uint64 = 25
+
+// collectRetired runs a GC (runtime.GC, without returning memory to the OS)
+// once incremental updates (#330) have retired, since the last GC it
+// forced, images and instances of retiredGCShare percent of the live heap,
+// unless WithoutMemoryRelease. An incremental update takes milliseconds
+// where a whole load took seconds: back-to-back, the runtime's own cycles
+// fell mid-update, with two or three generations alive, and set the heap
+// goal from that, so the process peak rose by half (20,000 flags, 7 syncs:
+// 719 -> 946 MiB). A GC right after the old generation is retired finds
+// it unreachable. Its cost grows with the live heap, and so does the
+// memory retired before the next one: a host with a large heap of its own
+// forces one only every many updates, so the GC work stays in proportion
+// to what the updates retire. With 25%, a small process forces one about
+// every update (20,000 flags, 7 syncs: peak 714 MiB, 720 before #330), a
+// host with 2 GiB live forces one in 7 updates at 20,000 flags and none at
+// 1,000, and its peak stays at or below what whole loads gave. Called
+// under updateMu.
+func (e *FlagEvaluator) collectRetired(retired uint64) {
+	if e.noMemoryRelease {
+		return
+	}
+	e.retiredSinceGC += retired
+	if e.retiredSinceGC*100 < liveHeap()*retiredGCShare {
+		return
+	}
+	runtime.GC()
+	e.forcedGCs.Add(1)
+	e.retiredSinceGC = 0
+}
+
+// liveHeap is the heap the last GC cycle marked live (read without
+// stopping the world, unlike runtime.ReadMemStats).
+func liveHeap() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return sample[0].Value.Uint64()
+}
+
+// pageLimit is the most pages an incremental load from cur to count flags
+// may leave (0 when it must load whole). WASM memory never shrinks, so a
+// load that removes flags keeps the copy's size: below 3/4 of the last
+// whole load's flag count the update loads whole, and otherwise the limit
+// is that load's image, scaled up above the validator image (which every
+// load starts from) for flags added since. A generation so holds at most
+// the image of a whole load of 4/3 of its flags.
+func (e *FlagEvaluator) pageLimit(cur *cacheSnapshot, count int) uint32 {
+	if 4*count < 3*cur.wholeFlags {
+		return 0
+	}
+	var base uint32
+	if e.validator != nil {
+		base = e.validator.pages
+	}
+	if count <= cur.wholeFlags || cur.wholeFlags <= 0 || cur.wholePages <= base {
+		return cur.wholePages
+	}
+	per := float64(cur.wholePages-base) / float64(cur.wholeFlags)
+	return base + uint32(math.Ceil(per*float64(count)))
+}
+
+// mergeLoad builds the next generation's caches from cur and an
+// incremental load: cur's flags not at the Stale indices, in their order,
+// and the loaded flags at their At indices.
+func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
+	n, count := len(cur.binTable), r.Count
+	tokens := r.records
+	if len(r.At) != len(r.Flags) || len(tokens) != len(reuseToken{})*len(r.Flags) || count != n-len(r.Stale)+len(r.Flags) {
+		return nil, fmt.Errorf("load_flags_since: inconsistent incremental response")
+	}
+	keys := make([]string, n)
+	for k, i := range cur.flagIndex {
+		keys[i] = k
+	}
+	snap := &cacheSnapshot{
+		preEvaluated:   maps.Clone(cur.preEvaluated),
+		requiredCtxKey: maps.Clone(cur.requiredCtxKey),
+		flagIndex:      make(map[string]uint32, count),
+		binTable:       make([]*binaryFlag, count),
+		hashes:         maps.Clone(cur.hashes),
+		tokens:         make([]byte, len(reuseToken{})*count),
+		notFoundMeta:   cur.notFoundMeta,
+		notFound:       cur.notFound,
+		loaded:         true,
+	}
+	stale := make([]bool, n)
+	for _, i := range r.Stale {
+		if int(i) >= n || stale[i] {
+			return nil, fmt.Errorf("load_flags_since: stale index %d of %d", i, n)
+		}
+		stale[i] = true
+		delete(snap.preEvaluated, keys[i])
+		delete(snap.requiredCtxKey, keys[i])
+		delete(snap.hashes, keys[i])
+	}
+	const rec = len(reuseToken{})
+	for j := range r.Flags {
+		f := &r.Flags[j]
+		i := r.At[j]
+		if int(i) >= count || snap.binTable[i] != nil {
+			return nil, fmt.Errorf("load_flags_since: index %d of %d", i, count)
+		}
+		bin, err := binaryFlagFromPairs(f.Variants, f.FlagMetadata)
+		if err != nil {
+			return nil, fmt.Errorf("flag %q: %w", f.Key, err)
+		}
+		snap.binTable[i] = bin
+		copy(snap.tokens[int(i)*rec:], tokens[j*rec:(j+1)*rec])
+		snap.flagIndex[f.Key] = i
+		snap.hashes[f.Key] = f.Hash
+		if f.PreEvaluated != nil {
+			snap.preEvaluated[f.Key] = newSharedResult(&f.PreEvaluated.EvaluationResult)
+		}
+		if f.RequiredContextKeys != nil {
+			snap.requiredCtxKey[f.Key] = contextPlanFor(f.RequiredContextKeys)
+		}
+	}
+	slot := 0
+	for i := 0; i < n; i++ {
+		if stale[i] {
+			continue
+		}
+		for slot < count && snap.binTable[slot] != nil {
+			slot++
+		}
+		if slot == count {
+			return nil, fmt.Errorf("load_flags_since: more kept flags than indices")
+		}
+		snap.binTable[slot] = cur.binTable[i]
+		copy(snap.tokens[slot*rec:], cur.tokens[i*rec:(i+1)*rec])
+		snap.flagIndex[keys[i]] = uint32(slot)
+		slot++
+	}
+	if len(snap.flagIndex) != count || len(snap.hashes) != count {
+		return nil, fmt.Errorf("load_flags_since: inconsistent incremental response")
+	}
+	return snap, nil
 }
 
 // validatorImage returns the image UpdateState loaders are spawned from (the
@@ -453,15 +699,65 @@ func changedFlags(old, hashes map[string]string) []string {
 	return changed
 }
 
-// loadInstance calls load_flags on a single WASM instance.
+// loadInstance loads a whole configuration on a single WASM instance.
 func loadInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (*loadResponse, error) {
+	return loadInstanceSince(ctx, inst, configBytes, nil)
+}
+
+// loadInstanceSince calls load_flags_since on a single WASM instance with
+// the reuse token records of the flags it holds (none: a whole load).
+// loadPossible asks an instance spawned from img (and dropped) whether
+// load_flags_since with known, in an instance holding their flags, would
+// load rather than refuse at once (#330).
+func (e *FlagEvaluator) loadPossible(img *image, configBytes, known []byte) (bool, error) {
+	inst, err := e.spawnFrom(img)
+	if err != nil {
+		return false, err
+	}
+	defer evaluatorSource{e}.retire(inst)
+	var possible bool
+	err = loaderStep(inst, func() (err error) {
+		possible, err = loadPossibleIn(e.ctx, inst, configBytes, known)
+		return err
+	})
+	return possible, err
+}
+
+// loadPossibleIn asks inst whether load_flags_since with known would load.
+func loadPossibleIn(ctx context.Context, inst *wasmInstance, configBytes, known []byte) (bool, error) {
+	configPtr, configLen, err := inst.write(ctx, configBytes)
+	if err != nil {
+		return false, fmt.Errorf("failed to write config to WASM: %w", err)
+	}
+	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	knownPtr, knownLen, err := inst.write(ctx, known)
+	if err != nil {
+		return false, fmt.Errorf("failed to write reuse tokens to WASM: %w", err)
+	}
+	defer inst.deallocFn.Call(ctx, uint64(knownPtr), uint64(knownLen))
+	results, err := inst.possibleFn.Call(ctx, uint64(configPtr), uint64(configLen), uint64(knownPtr), uint64(knownLen))
+	if err != nil {
+		inst.trapped = true
+		return false, fmt.Errorf("load_flags_since_possible call failed: %w", err)
+	}
+	return uint32(results[0]) == 1, nil
+}
+
+func loadInstanceSince(ctx context.Context, inst *wasmInstance, configBytes, known []byte) (*loadResponse, error) {
 	configPtr, configLen, err := inst.write(ctx, configBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	var knownPtr, knownLen uint32
+	if len(known) > 0 {
+		if knownPtr, knownLen, err = inst.write(ctx, known); err != nil {
+			return nil, fmt.Errorf("failed to write reuse tokens to WASM: %w", err)
+		}
+		defer inst.deallocFn.Call(ctx, uint64(knownPtr), uint64(knownLen))
+	}
 
-	results, err := inst.loadFlagsFn.Call(ctx, uint64(configPtr), uint64(configLen))
+	results, err := inst.loadFlagsFn.Call(ctx, uint64(configPtr), uint64(configLen), uint64(knownPtr), uint64(knownLen))
 	if err != nil {
 		inst.trapped = true
 		return nil, fmt.Errorf("load_flags call failed: %w", err)
@@ -477,6 +773,23 @@ func loadInstance(ctx context.Context, inst *wasmInstance, configBytes []byte) (
 	var result loadResponse
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal load_flags result: %w", err)
+	}
+	// The reuse tokens come apart from the response; taken (and freed in
+	// the instance) before the instance is snapshotted.
+	if result.Success {
+		results, err := inst.takeTokensFn.Call(ctx)
+		if err != nil {
+			inst.trapped = true
+			return nil, fmt.Errorf("take_load_tokens call failed: %w", err)
+		}
+		if ptr, n := unpackPtrLen(results[0]); n > 0 {
+			b, err := readFromWasm(inst.module, ptr, n)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read reuse tokens: %w", err)
+			}
+			result.records = b
+			inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
+		}
 	}
 	return &result, nil
 }

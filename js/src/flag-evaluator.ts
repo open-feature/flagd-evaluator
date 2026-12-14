@@ -59,7 +59,9 @@ export interface FlagEvaluatorOptions {
 const REQUIRED_EXPORTS = [
   "alloc",
   "dealloc",
-  "load_flags",
+  "load_flags_since",
+  "take_load_tokens",
+  "load_flags_since_possible",
   "set_validation_mode",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
@@ -109,6 +111,19 @@ export class FlagEvaluator {
   private batchCap = 0;
   /** Variant table per flag index, for binary results. */
   private binaryTable: BinaryFlag[] = [];
+  /**
+   * The reuse token record of each flag by index (#330): what the next update
+   * sends to load only the changed flags. Empty: it loads the whole configuration.
+   */
+  private tokens: Uint8Array = new Uint8Array(0);
+  /** The memory size and flag count of the last whole load's snapshot: bound an incremental load's (`incrementalLimit`). */
+  private wholeBytes = 0;
+  private wholeFlags = 0;
+  /** Updates that loaded only the changed flags. */
+  private incrementalLoads = 0;
+  /** Incremental attempts that failed with an error (not a refusal), and the last error: each fell back to a whole load. */
+  private incrementalErrors = 0;
+  private lastIncrementalError: string | undefined;
   private readonly readBinaryMessage = (): string => {
     const [ptr, len] = unpackPtrLen(this.wasm.binary_result_message());
     // Module-owned buffer: not freed.
@@ -189,12 +204,17 @@ export class FlagEvaluator {
   /**
    * Update flag state. Returns the parsed result with changed flags.
    *
-   * The configuration is loaded and validated in a fresh instance spawned from
-   * the validator snapshot. On success, that instance and its snapshot replace
-   * the current ones; on failure (a rejected configuration, or a trap while
-   * loading), the current instance keeps serving and the result reports the
-   * error. The changed flags are those added, removed, or with a different
-   * definition hash than in the configuration that was serving.
+   * When a configuration is loaded, only the flags that changed are loaded, in
+   * an instance spawned from the current snapshot, which holds the others
+   * (#330). Otherwise, or when that is not possible (most flags or a top-level
+   * member changed, a rejection, the instance's memory grew past the last
+   * whole load's), the configuration is loaded and validated in a fresh
+   * instance spawned from the validator snapshot. On success, that instance
+   * and its snapshot replace the current ones; on failure (a rejected
+   * configuration, or a trap while loading), the current instance keeps
+   * serving and the result reports the error. The changed flags are those
+   * added, removed, or with a different definition hash than in the
+   * configuration that was serving.
    */
   updateState(configJson: string): UpdateStateResult {
     this.assertNotDisposed();
@@ -210,9 +230,22 @@ export class FlagEvaluator {
     let wasm: WasmExports;
     let validator: MemorySnapshot;
     let loaded: { cache: CacheSnapshot; binaryTable: BinaryFlag[] };
+    let tokens: Uint8Array;
     try {
       validator = this.validatorSnapshot();
       wasm = spawn(this.module, validator);
+      // Only the changed flags, in an instance spawned from the current
+      // snapshot (#330), when the module would load them, so an update that
+      // loads whole (most flags or a top-level member changed) copies no
+      // snapshot for nothing. Asked in the serving instance (no evaluation
+      // runs meanwhile): a successful update replaces it anyway, so the
+      // question leaves no instance for V8 to free (a throwaway instance per
+      // update raised the sync peak by up to a fifth at 20,000 flags), and
+      // not in `wasm`, whose memory would keep the question's garbage.
+      if (this.loaded && this.tokens.byteLength > 0 && loadPossible(this.wasm, configBytes, this.tokens)) {
+        const incremental = this.updateIncremental(configBytes);
+        if (incremental) return incremental;
+      }
       const result = loadFlags(wasm, configBytes);
       // A rejected configuration drops the loading instance: the current
       // instance and host-side cache keep serving.
@@ -220,6 +253,7 @@ export class FlagEvaluator {
         return { success: false, error: result.error ?? "load_flags returned success=false", changedFlags: [] };
       }
       loaded = buildCacheSnapshot(result);
+      tokens = recordsOf(result, loaded.binaryTable.length);
     } catch (e) {
       // The loading instance is dropped; the current one keeps serving.
       return { success: false, error: `load_flags failed: ${errorMessage(e)}`, changedFlags: [] };
@@ -233,8 +267,69 @@ export class FlagEvaluator {
     this.attach(wasm, snapshot);
     this.cache = loaded.cache;
     this.binaryTable = loaded.binaryTable;
+    this.tokens = tokens;
+    this.wholeBytes = snapshot.bytes.byteLength;
+    this.wholeFlags = loaded.binaryTable.length;
     this.loaded = true;
     return { success: true, error: null, changedFlags };
+  }
+
+  /**
+   * Load only the flags that changed since the current generation, in an
+   * instance spawned from its snapshot (#330), and swap the generation; or
+   * `undefined`, with nothing changed, when that is not possible: no tokens,
+   * the module refuses (it then loads nothing), the instance's memory is over
+   * `incrementalLimit`, or anything failed (counted in `incrementalErrors`).
+   * The caller then loads the whole configuration.
+   */
+  private updateIncremental(configBytes: Uint8Array): UpdateStateResult | undefined {
+    if (!this.loaded || this.tokens.byteLength === 0) return undefined;
+    try {
+      const wasm = spawn(this.module, this.snapshot);
+      const result = loadFlags(wasm, configBytes, this.tokens);
+      if (!result.success || !result.incremental) return undefined;
+      if (wasm.memory.buffer.byteLength > this.incrementalLimit(result.count ?? 0)) return undefined;
+      const merged = mergeCacheSnapshot(this.cache, this.binaryTable, this.tokens, result);
+      const changedFlags = diffHashes(this.cache.hashes, merged.cache.hashes);
+      const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
+      this.attach(wasm, snapshot);
+      this.cache = merged.cache;
+      this.binaryTable = merged.binaryTable;
+      this.tokens = merged.tokens;
+      this.incrementalLoads++;
+      return { success: true, error: null, changedFlags };
+    } catch (e) {
+      // Not a refusal: a failure the whole load recovers from, but which
+      // would otherwise only show as slower updates.
+      this.incrementalErrors++;
+      this.lastIncrementalError = errorMessage(e);
+      return undefined;
+    }
+  }
+
+  /**
+   * The most memory an incremental load to `count` flags may leave (0: load
+   * whole). WASM memory never shrinks, so a load that removes flags keeps the
+   * spawned snapshot's size: below 3/4 of the last whole load's flag count the
+   * update loads whole, and otherwise the limit is that load's memory, scaled
+   * up above the validator snapshot for flags added since. A generation so
+   * holds at most the memory of a whole load of 4/3 of its flags.
+   */
+  private incrementalLimit(count: number): number {
+    if (4 * count < 3 * this.wholeFlags) return 0;
+    const base = this.validator?.bytes.byteLength ?? 0;
+    if (count <= this.wholeFlags || this.wholeFlags <= 0 || this.wholeBytes <= base) return this.wholeBytes;
+    return base + Math.ceil(((this.wholeBytes - base) / this.wholeFlags) * count);
+  }
+
+  /**
+   * Incremental update counts: updates that loaded only the changed flags, and
+   * attempts that failed with an error (each then loaded the whole
+   * configuration), with the last error. Refusals (most flags changed, a
+   * top-level member changed, …) are not errors.
+   */
+  incrementalStats(): { loads: number; errors: number; lastError?: string } {
+    return { loads: this.incrementalLoads, errors: this.incrementalErrors, lastError: this.lastIncrementalError };
   }
 
   /**
@@ -625,20 +720,144 @@ function buildSnapshotBatch(cache: CacheSnapshot): SnapshotBatch {
   return { static: staticKeys, keys: entries.map((e) => e[0]), indices: entries.map((e) => e[1]), ids };
 }
 
-/** Call `load_flags` on an instance with a configuration; the parsed response. */
-function loadFlags(wasm: WasmExports, configBytes: Uint8Array): LoadFlagsResponse {
+/**
+ * Call `load_flags_since` on an instance with a configuration and the reuse
+ * token records of the flags it holds (none: a whole load); the parsed response.
+ */
+function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Array): LoadFlagsResponse {
   const configPtr = wasm.alloc(configBytes.byteLength);
   if (configPtr === 0) {
     throw new Error("Failed to allocate WASM memory for config");
   }
   new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
-  const packed = wasm.load_flags(configPtr, configBytes.byteLength);
+  let knownPtr = 0;
+  const knownLen = known?.byteLength ?? 0;
+  if (known && knownLen > 0) {
+    knownPtr = wasm.alloc(knownLen);
+    if (knownPtr === 0) throw new Error("Failed to allocate WASM memory for reuse tokens");
+    new Uint8Array(wasm.memory.buffer).set(known, knownPtr);
+  }
+  const packed = wasm.load_flags_since(configPtr, configBytes.byteLength, knownPtr, knownLen);
   const [resultPtr, resultLen] = unpackPtrLen(packed);
   // Read the result before freeing it.
   const resultJson = readString(wasm.memory, resultPtr, resultLen);
   wasm.dealloc(resultPtr, resultLen);
+  if (knownPtr !== 0) wasm.dealloc(knownPtr, knownLen);
   wasm.dealloc(configPtr, configBytes.byteLength);
-  return JSON.parse(resultJson) as LoadFlagsResponse;
+  const result = JSON.parse(resultJson) as LoadFlagsResponse;
+  if (result.success) {
+    // The tokens come apart from the response; taken (and freed in the
+    // instance) before the instance is snapshotted.
+    const [ptr, len] = unpackPtrLen(wasm.take_load_tokens());
+    if (len > 0) {
+      result.records = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+      wasm.dealloc(ptr, len);
+    }
+  }
+  return result;
+}
+
+/** Asks an instance whether load_flags_since with `known` would load rather than refuse at once (#330). */
+function loadPossible(wasm: WasmExports, configBytes: Uint8Array, known: Uint8Array): boolean {
+  const configPtr = wasm.alloc(configBytes.byteLength);
+  const knownPtr = wasm.alloc(known.byteLength);
+  try {
+    if (configPtr === 0 || knownPtr === 0) return false;
+    const mem = new Uint8Array(wasm.memory.buffer);
+    mem.set(configBytes, configPtr);
+    mem.set(known, knownPtr);
+    return wasm.load_flags_since_possible(configPtr, configBytes.byteLength, knownPtr, known.byteLength) === 1;
+  } finally {
+    if (knownPtr !== 0) wasm.dealloc(knownPtr, known.byteLength);
+    if (configPtr !== 0) wasm.dealloc(configPtr, configBytes.byteLength);
+  }
+}
+
+/** Bytes of a reuse token record. */
+const TOKEN_RECORD = 24;
+
+/** The token records of a response's `count` flags; empty when they are absent or do not match. */
+function recordsOf(result: LoadFlagsResponse, count: number): Uint8Array {
+  const records = result.records;
+  if (!records || count === 0 || records.byteLength !== TOKEN_RECORD * count) return new Uint8Array(0);
+  return records;
+}
+
+/**
+ * The caches after an incremental load_flags_since response (#330): the
+ * current flags not at the `stale` indices, in their order, and the loaded
+ * flags at their `at` indices. Throws on an inconsistent response.
+ */
+function mergeCacheSnapshot(
+  cur: CacheSnapshot,
+  curTable: BinaryFlag[],
+  curTokens: Uint8Array,
+  result: LoadFlagsResponse,
+): { cache: CacheSnapshot; binaryTable: BinaryFlag[]; tokens: Uint8Array } {
+  const flags = result.flags ?? [];
+  const stale = result.stale ?? [];
+  const at = result.at ?? [];
+  const n = curTable.length;
+  const count = result.count ?? -1;
+  const tokens = result.records ?? new Uint8Array(0);
+  if (at.length !== flags.length || count !== n - stale.length + flags.length || tokens.byteLength !== TOKEN_RECORD * flags.length) {
+    throw new Error("inconsistent incremental load_flags_since response");
+  }
+  const keys: string[] = new Array(n);
+  for (const [key, index] of cur.flagIndices) keys[index] = key;
+  const preEvaluated = new Map(cur.preEvaluated);
+  const requiredContextKeys = new Map(cur.requiredContextKeys);
+  const hashes = new Map(cur.hashes);
+  const isStale = new Array<boolean>(n).fill(false);
+  for (const i of stale) {
+    if (i >= n || isStale[i]) throw new Error(`stale index ${i} of ${n}`);
+    isStale[i] = true;
+    preEvaluated.delete(keys[i]);
+    requiredContextKeys.delete(keys[i]);
+    hashes.delete(keys[i]);
+  }
+  const loaded = buildCacheSnapshot(result);
+  const binaryTable: BinaryFlag[] = new Array(count);
+  const mergedTokens = new Uint8Array(TOKEN_RECORD * count);
+  const flagIndices = new Map<string, number>();
+  flags.forEach((flag, j) => {
+    const i = at[j];
+    if (i >= count || binaryTable[i] !== undefined) throw new Error(`index ${i} of ${count}`);
+    binaryTable[i] = loaded.binaryTable[j];
+    mergedTokens.set(tokens.subarray(j * TOKEN_RECORD, (j + 1) * TOKEN_RECORD), i * TOKEN_RECORD);
+    flagIndices.set(flag.key, i);
+    hashes.set(flag.key, flag.hash);
+    const pre = loaded.cache.preEvaluated.get(flag.key);
+    if (pre) preEvaluated.set(flag.key, pre);
+    const required = loaded.cache.requiredContextKeys.get(flag.key);
+    if (required) requiredContextKeys.set(flag.key, required);
+  });
+  let slot = 0;
+  for (let i = 0; i < n; i++) {
+    if (isStale[i]) continue;
+    while (slot < count && binaryTable[slot] !== undefined) slot++;
+    if (slot === count) throw new Error("more kept flags than indices");
+    binaryTable[slot] = curTable[i];
+    mergedTokens.set(curTokens.subarray(i * TOKEN_RECORD, (i + 1) * TOKEN_RECORD), slot * TOKEN_RECORD);
+    flagIndices.set(keys[i], slot);
+    slot++;
+  }
+  if (flagIndices.size !== count || hashes.size !== count) {
+    throw new Error("inconsistent incremental load_flags_since response");
+  }
+  return {
+    cache: {
+      preEvaluated,
+      requiredContextKeys,
+      flagIndices,
+      hashes,
+      // A load is incremental only when the top-level members are unchanged.
+      flagSetMetadata: cur.flagSetMetadata,
+      notFoundMetadata: cur.notFoundMetadata,
+    },
+    binaryTable,
+    tokens: mergedTokens,
+  };
 }
 
 /**

@@ -156,7 +156,7 @@ empty map before the first successful update, and replaced only by a successful 
 | `WithCompileCacheLimit(n)` | Drop an instance's compile cache when it would exceed `n` flags (compile-cache mode and prepared flags; 0 = unbounded) |
 | `WithCompilationCache(c)` | Compile the WASM module through the wazero cache `c` (for example on disk) instead of the shared in-memory one, see [Startup](#startup) |
 | `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator, and a process-wide memory release each time, see [Memory](#memory)) |
-| `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, see [Memory](#memory) |
+| `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, nor the GC after incremental stateful updates, see [Memory](#memory) |
 
 #### Startup
 
@@ -241,6 +241,28 @@ reached `/readyz` in the same time with and without it, though it ran 1–3 more
 before getting there. A host that manages the GC itself (`debug.SetGCPercent(-1)`) or creates
 evaluators while serving can turn it off with `WithoutMemoryRelease()`.
 
+In stateful mode (`WithCompileCache(false)`), an update that loads only the changed flags (#330)
+takes milliseconds where a whole load took seconds. Back to back, the generations such updates
+retire (the old image and the pool's instances of it, about 176 MB at 20,000 flags with four
+instances) raised the process peak: the runtime's own GC cycles fell mid-update, with two or
+three generations alive, and set the heap goal from that. So the evaluator runs `runtime.GC()`
+(no `FreeOSMemory`) once the memory incremental updates retired since the last such GC reaches
+**a quarter of the live heap** (`/gc/heap/live:bytes`). A GC costs in proportion to the live
+heap, and a host with a large heap of its own retires more before the next one, so the GC work
+stays in proportion to what the updates retire. Seven back-to-back syncs, sync peak:
+
+| process | flags, changed | before #330 (whole loads) | no GC | this GC |
+|---|---|---:|---:|---:|
+| evaluator only | 1,000, 1 | 189 MiB | 202 MiB | 131 MiB (21 GCs in 21 syncs) |
+| evaluator only | 20,000, 1 | 720 MiB | 910 MiB | 714 MiB (7 GCs in 7 syncs) |
+| evaluator only | 20,000, 10% | 720 MiB | 915 MiB | 556 MiB (7 GCs) |
+| 2 GiB live host heap | 1,000, 1 | 2,726 MiB | 2,776 MiB | 2,776 MiB (no GC) |
+| 2 GiB live host heap | 20,000, 1 | 4,599 MiB | 3,882 MiB | 3,581 MiB (1 GC in 7 syncs) |
+
+A host syncing every few seconds usually runs GC cycles of its own in between, which collect the
+retired generations too; this one only runs when the updates' share of the heap adds up.
+`WithoutMemoryRelease()` turns it off as well.
+
 To keep the memory down further:
 
 - An on-disk cache (above) skips the compilation and its garbage in every later process. A
@@ -283,9 +305,21 @@ whole configuration.
   other instance is *spawned*: instantiated, its memory grown to the snapshot's size, and the
   snapshot copied in, with no parsing or validation. The snapshot of a generation is the linear
   memory of an idle instance after a successful `UpdateState` (stateful mode) or after setup
-  (compile-cache mode). Every update loads in an instance spawned from the validator image (an
+  (compile-cache mode). A whole load runs in an instance spawned from the validator image (an
   instance after setup that has loaded an empty configuration: the flag schema is compiled in it,
-  no configuration is), so a generation's snapshot holds its own load only. `ChangedFlags` is
+  no configuration is), so a generation's snapshot holds its own load only. In stateful mode an
+  update after the first loads only the flags that changed (`load_flags_since`, #330), in an
+  instance spawned from the current generation's image, which holds the others; it falls back
+  to a whole load when most flags or a top-level member (`$evaluators`, flag-set metadata)
+  changed, on a rejection (for the whole configuration's error), when the flag count fell below
+  3/4 of the last whole load's, and when that instance's memory is over the last whole load's
+  image (scaled up for flags added; checked before the image is copied). WASM memory never
+  shrinks, so a generation's image is so at most a whole load's of 4/3 of its flags. Whether
+  the module would load incrementally is asked first in a throwaway instance spawned from the
+  validator image (`load_flags_since_possible`), so an update that loads whole copies no
+  image. After incremental updates have retired a quarter of the live heap, one runs
+  `runtime.GC()` (see [Memory](#memory); not with `WithoutMemoryRelease`).
+  `ChangedFlags` is
   computed on the host from each flag's 64-bit definition hash: the flags added, removed or
   changed since the configuration that was serving (every flag on the first load), sorted by
   Unicode code point (UTF-8 byte order, the same in every wrapper). The hash is not

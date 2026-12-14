@@ -98,13 +98,37 @@ type updateResponse struct {
 	FlagSetMetadata     map[string]interface{}         `json:"flagSetMetadata,omitempty"`
 }
 
-// loadResponse is the module's load_flags output: per flag, in flag index
-// order, what the host keeps of it.
+// loadResponse is the module's load_flags_since output: per flag, in flag
+// index order, what the host keeps of it.
 type loadResponse struct {
 	Success         bool                   `json:"success"`
 	Error           string                 `json:"error,omitempty"`
 	Flags           []loadedFlag           `json:"flags"`
 	FlagSetMetadata map[string]interface{} `json:"flagSetMetadata,omitempty"`
+	// An incremental load (#330): Flags are the loaded flags only, the
+	// generation's flags at the Stale indices are not kept, At is the index
+	// of each of Flags and Count the number of flags; the kept flags take
+	// the other indices, in their order.
+	Incremental bool     `json:"incremental,omitempty"`
+	Stale       []uint32 `json:"stale,omitempty"`
+	At          []uint32 `json:"at,omitempty"`
+	Count       int      `json:"count,omitempty"`
+	// Reload: the load could not be incremental and loaded nothing; load
+	// the whole configuration in a fresh loader.
+	Reload bool `json:"reload,omitempty"`
+
+	// records are the reuse token records of Flags, from take_load_tokens.
+	records []byte
+}
+
+// tokens returns the reuse token records of the response's flags (taken
+// with take_load_tokens): one per flag, or nil when there are none (or
+// they do not match the flags).
+func (r *loadResponse) tokens() []byte {
+	if len(r.records) != len(reuseToken{})*len(r.Flags) || len(r.Flags) == 0 {
+		return nil
+	}
+	return r.records
 }
 
 // loadedFlag is a flag of load_flags' output: its definition hash, variant
@@ -267,6 +291,14 @@ func WithoutCompilationCache() Option {
 // latency-critical start-up) or creates evaluators while serving. A cache hit
 // never releases. The release also happens through an evaluator that moves
 // to the shared cache when its own cache fails and the shared one is cold.
+//
+// In stateful mode (WithCompileCache(false)), updates that load only the
+// changed flags (#330) run a GC (runtime.GC, without returning memory to
+// the OS) once the images and instances they retired since the last one
+// reach a quarter of the live heap: such updates take milliseconds, and
+// back-to-back the generations they retire raised the process peak. A host
+// with a large heap of its own reaches that share only every many updates.
+// This option turns that off too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true

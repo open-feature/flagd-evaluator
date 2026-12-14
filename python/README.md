@@ -92,6 +92,14 @@ time as the `timestamp` argument. One instance per evaluator, calls serialized b
 
 The module is compiled once, and a replacement instance is spawned from a snapshot of the serving
 instance's memory (instantiated, memory grown to the snapshot's page count, snapshot written in).
+The native evaluator's `update_state` loads only the flags that changed since its configuration
+(#330), by a 24-byte reuse token it keeps per flag, with the result of a whole load (changed
+flags included); a change to `$evaluators` or the flag-set metadata, changed flags over half
+of the configuration, or a rejection, loads the whole configuration. After an incremental load
+the wrapper updates its caches (pre-evaluated results, required context keys) for the loaded
+and removed flags only; finding the changed flags still hashes the whole configuration text,
+so an update stays O(configuration size), only with a much smaller constant. The WASM
+evaluator's
 `update_state` loads and validates a configuration (`load_flags`) in a fresh instance spawned
 from the validator snapshot (an instance after setup that has loaded an empty configuration: the
 flag schema is compiled in it, no configuration is), so a generation's memory holds its own load
