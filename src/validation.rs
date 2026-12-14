@@ -947,6 +947,10 @@ mod tests {
     /// - `terminalResultArg` and the root dispatch as described, ending in
     ///   `args` and `anyRule`, so `terminalResultArg` accepts all of `args`;
     /// - `anyRule` has no `resolve`.
+    ///
+    /// The shapes are compared exactly, so any edit to these definitions
+    /// fails here: after a re-vendor that means re-checking the inclusion
+    /// argument above (and the dispatch), not necessarily a bug.
     #[test]
     fn terminal_forms_include_the_plain_ones() {
         use serde_json::json;
@@ -1070,7 +1074,9 @@ mod tests {
     /// (see `run_schema`): for an invalid rule they name the part of the
     /// configuration it is in, not the schema's inside, so reshaping the
     /// targeting schema (#342) left them as they were. Pinned for an invalid
-    /// rule in a flag and in `$evaluators`.
+    /// rule in a flag and in `$evaluators`. The messages are boon's: a
+    /// failure after a boon upgrade or a re-vendor means re-checking what
+    /// is reported (and the API's documented errors), not necessarily a bug.
     #[test]
     fn reported_errors_for_an_invalid_rule() {
         let errors = |config: &str| {
@@ -1113,8 +1119,10 @@ mod tests {
     /// every variant type, as a map or an array, with `$evaluators`, whose
     /// rules are random trees of every operation, literals, `$ref`s, `{}`,
     /// unknown and mixed keys, mostly of the right shape so that some are
-    /// valid. A xorshift generator: the same seed, the same configurations.
-    struct RandomConfigs(u64);
+    /// valid; half the configurations are tame (one key per rule, real
+    /// operations only), so more of them are. A xorshift generator: the same
+    /// seed, the same configurations.
+    struct RandomConfigs(u64, bool);
 
     impl RandomConfigs {
         const OPS: [&'static str; 40] = [
@@ -1202,7 +1210,12 @@ mod tests {
 
         fn value(&mut self, depth: usize) -> String {
             if depth == 0 || self.chance(35) {
-                self.pick(&Self::LITERALS).to_string()
+                let literals = if self.1 {
+                    &Self::LITERALS[..11]
+                } else {
+                    &Self::LITERALS[..]
+                };
+                self.pick(literals).to_string()
             } else if self.chance(15) {
                 let n = self.below(4);
                 self.array(n, depth - 1)
@@ -1218,10 +1231,15 @@ mod tests {
             if self.chance(3) {
                 return "{}".into();
             }
-            let keys = if self.chance(6) { 2 } else { 1 };
+            let keys = if !self.1 && self.chance(6) { 2 } else { 1 };
             let fields: Vec<String> = (0..keys)
                 .map(|_| {
-                    let op = self.pick(&Self::OPS);
+                    let ops = if self.1 {
+                        &Self::OPS[..38]
+                    } else {
+                        &Self::OPS[..]
+                    };
+                    let op = self.pick(ops);
                     let arg = match op {
                         "var" => self
                             .pick(&[
@@ -1282,6 +1300,19 @@ mod tests {
                             }
                             format!("[{}]", items.join(","))
                         }
+                        "missing" if self.1 => "[\"a\",\"b\"]".to_string(),
+                        "missing_some" if self.1 => "[1,[\"a\",\"b\"]]".to_string(),
+                        _ if self.1 => {
+                            let n = match op {
+                                "!" | "!!" => 1,
+                                "reduce" => 3,
+                                "<" | "<=" => 2 + self.below(2),
+                                "or" | "and" | "+" | "*" | "-" | "max" | "min" | "merge"
+                                | "cat" | "if" => 1 + self.below(3),
+                                _ => 2,
+                            };
+                            self.array(n, depth - 1)
+                        }
                         _ if self.chance(15) => self.value(depth - 1),
                         _ => {
                             let n = 1 + self.below(3);
@@ -1294,17 +1325,24 @@ mod tests {
             format!("{{{}}}", fields.join(","))
         }
         fn config(&mut self) -> String {
+            self.1 = self.chance(50);
             let variants = [
                 r#"{"on":true,"off":false}"#,
                 r#"{"a":1,"b":2.5}"#,
                 r#"{"a":"x","b":"y"}"#,
                 r#"{"a":{"o":1}}"#,
+                r#"{"on":true,"off":false}"#,
+                r#"{"a":1,"b":2.5}"#,
+                r#"{"a":"x","b":"y"}"#,
                 r#"{"a":1,"b":"x"}"#,
                 "{}",
             ];
             let flags: Vec<(String, String)> = (0..1 + self.below(3))
                 .map(|i| {
-                    let state = self.pick(&["ENABLED", "ENABLED", "DISABLED", "BOGUS"]);
+                    let state = self.pick(&[
+                        "ENABLED", "ENABLED", "ENABLED", "ENABLED", "DISABLED", "DISABLED",
+                        "DISABLED", "BOGUS",
+                    ]);
                     let variants = self.pick(&variants);
                     let targeting = if self.chance(90) {
                         let depth = 1 + self.below(5);
@@ -1378,7 +1416,7 @@ mod tests {
         let pinned =
             compile_schemas(&show("schemas/flags.json"), &show("schemas/targeting.json")).unwrap();
         big_stack(move || {
-            let mut configs = RandomConfigs(seed.max(1));
+            let mut configs = RandomConfigs(seed.max(1), false);
             let (mut valid, mut differences) = (0, Vec::new());
             for _ in 0..n {
                 let config = configs.config();
@@ -1394,9 +1432,10 @@ mod tests {
                 }
             }
             assert!(differences.is_empty(), "{}", differences.join("\n"));
+            eprintln!("{valid} of {n} configurations valid under {git_ref}");
             assert!(
-                valid > n / 50,
-                "only {valid} of {n} configurations valid: the generator needs more valid ones"
+                valid * 100 >= n * 10,
+                "only {valid} of {n} configurations valid (want 10%): the generator needs more valid ones"
             );
         });
     }
