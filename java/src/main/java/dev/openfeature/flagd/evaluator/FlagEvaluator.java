@@ -53,12 +53,17 @@ import java.util.concurrent.locks.ReentrantLock;
  * configuration plus the linear memory new instances are spawned from, without parsing or
  * validating again: in stateful mode a copy of the memory of the instance that loaded it, in
  * compile-cache mode the memory after setup. In stateful mode instances of an older generation
- * are retired when they are returned, so no instance ever serves a mix of two configurations. In
- * compile-cache mode instances hold no flag state and keep serving across updates: an update
- * prepares only the flags that changed, and the instances forget only the compiled flags that
- * changed or went away. An instance whose call traps is retired, never returned to the pool. The thread that retires an
- * instance spawns its replacement from the current generation when the pool would otherwise drop
- * below {@code poolMin}, so evaluations do not pay for it.
+ * are retired when they are returned, so no instance ever serves a mix of two configurations.
+ *
+ * <p>In compile-cache mode instances hold no flag state and keep serving across updates: an
+ * update prepares only the flags that changed, and the instances forget only the compiled flags
+ * that changed or went away. An update therefore neither retires nor shrinks instances; an
+ * instance is retired only when its memory has grown past its recycle limit or, beyond
+ * {@code poolMin}, when it has been idle for the idle timeout.
+ *
+ * <p>In both modes an instance whose call traps is retired, never returned to the pool. The
+ * thread that retires an instance spawns its replacement from the current generation when the
+ * pool would otherwise drop below {@code poolMin}, so evaluations do not pay for it.
  *
  * <p>Returns {@link EvaluationResult} objects that contain the resolved value,
  * variant, reason, error information, and metadata.
@@ -121,8 +126,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          */
         long contextBufferPtr;
         int contextBufferSize;
-        /** The generation this instance serves; changed only before the instance joins the pool. */
+        /**
+         * Stateful mode: the generation this instance serves; changed only before the instance
+         * joins the pool. Null in compile-cache mode, where an instance serves every generation
+         * spawned from {@link #image}: holding the generation would keep its snapshot alive for
+         * as long as the instance lives.
+         */
         Generation generation;
+        /** The memory this instance was spawned from ({@link Generation#memory}). */
+        final byte[] image;
         /** Set when a WASM call trapped: the instance is retired instead of returned. */
         boolean trapped;
 
@@ -164,7 +176,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         WasmInstance(Instance instance, boolean compileCache, Generation generation, long contextBufferPtr,
                      int contextBufferSize) {
             this.instance = instance;
-            this.generation = generation;
+            this.generation = compileCache ? null : generation;
+            this.image = generation.memory;
             this.loadFlagsFunction = instance.export("load_flags");
             this.allocFunction = instance.export("alloc");
             this.deallocFunction = instance.export("dealloc");
@@ -777,7 +790,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * the instance joined the pool, so another thread may call it while the instance is in use.
      */
     private boolean isCurrent(WasmInstance inst, Generation gen) {
-        return compileCache ? inst.generation.memory == gen.memory : inst.generation == gen;
+        return compileCache ? inst.image == gen.memory : inst.generation == gen;
     }
 
     /**
@@ -876,9 +889,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 if (next == null) {
                     // Compile-cache mode, nothing changed: the current generation stays (the
                     // finally block retires the loader).
+                    lastHousekeepingNanos = 0;
                     return new UpdateStateResult(true, null, new ArrayList<>());
                 }
-                loader.generation = next;
+                if (!compileCache) {
+                    loader.generation = next; // it joins the pool below
+                }
                 this.current = next;
                 published = true;
                 if (next.forgetAll) {
@@ -893,6 +909,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 // The update is published: a failure of the pool housekeeping below must not
                 // report it as rejected. A missing instance is spawned on the next demand,
                 // where a persistent failure surfaces.
+                long housekeeping = System.nanoTime();
                 try {
                     pool.retireStale();
                 } catch (RuntimeException e) {
@@ -918,6 +935,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 } catch (RuntimeException e) {
                     // see above
                 }
+                lastHousekeepingNanos = System.nanoTime() - housekeeping;
                 return next.result;
             } finally {
                 if (!published) {
@@ -1837,6 +1855,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, String> hashes = prepared.getHashes() != null ? prepared.getHashes() : Collections.emptyMap();
         int[] stale = prepared.getStale() != null ? prepared.getStale() : new int[0];
         boolean incremental = prepared.isIncremental() && old.cacheFlags != null;
+        lastIncremental = incremental;
         if (incremental && stale.length == 0 && hashes.isEmpty() && old.untokened.isEmpty()) {
             // Every flag held is unchanged (and so are the flag-set metadata and $evaluators,
             // which every token covers): nothing to publish.
@@ -2077,6 +2096,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         if (rawContext != null && rawContext.length > MAX_CONTEXT_SIZE) {
             throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
+        Runnable hook = beforeTakeHook;
+        if (hook != null) {
+            beforeTakeHook = null;
+            hook.run();
+        }
         WasmInstance inst = takeInstance();
         try {
             // Any instance serves any snapshot: its compile cache is keyed by payload hash. Before
@@ -2244,6 +2268,29 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             inst.cacheCount++;
         }
         return code;
+    }
+
+    /**
+     * Test hook, run once by the next compile-cache evaluation after it read the snapshot and
+     * before it takes an instance: lets a test run an update in between. Set and read by the same
+     * thread.
+     */
+    Runnable beforeTakeHook;
+
+    // Diagnostics of the last update, written under the update lock (tests and benchmarks): the
+    // time it spent retiring, closing and spawning instances after it published, and whether its
+    // prepare was incremental (compile-cache mode).
+    private volatile long lastHousekeepingNanos;
+    private volatile boolean lastIncremental;
+
+    /** Nanoseconds the last update spent on pool housekeeping (retire, close, spawn) after publishing. */
+    long lastHousekeepingNanos() {
+        return lastHousekeepingNanos;
+    }
+
+    /** Whether the last compile-cache update's prepare was incremental (tests). */
+    boolean lastUpdateIncremental() {
+        return lastIncremental;
     }
 
     /** Test hook: the next batch call into the module traps (see {@link #evaluateOutOfBounds}). */
