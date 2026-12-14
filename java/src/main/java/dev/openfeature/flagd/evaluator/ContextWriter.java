@@ -7,7 +7,9 @@ import dev.openfeature.sdk.Value;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -30,10 +32,23 @@ final class ContextWriter {
     private static final byte[] FALSE = {'f', 'a', 'l', 's', 'e'};
     private static final byte[] HEX = "0123456789ABCDEF".getBytes(StandardCharsets.US_ASCII);
 
+    /**
+     * The most keys a plan walks without an index: a context smaller than that costs as much to
+     * walk as the plan.
+     */
+    static final int SMALL_PLAN = 8;
+
     /** The precomputed, immutable part of a flag's context document. */
     static final class Plan {
         final String[] keys;        // the flag's required context keys
         final byte[][] fieldNames;  // "key": for each of keys, UTF-8
+        /**
+         * Each of keys with its position, for plans of more than {@link #SMALL_PLAN} keys: a
+         * context with fewer keys than the plan is walked instead of the plan (#343). Null for
+         * small plans.
+         */
+        final Map<String, Integer> index;
+        final int targetingKeyIndex;  // the position of "targetingKey" in keys, or -1
 
         Plan(Set<String> requiredKeys) {
             List<String> ks = new ArrayList<>(requiredKeys.size());
@@ -52,6 +67,21 @@ final class ContextWriter {
                 w.put((byte) ':');
                 fieldNames[i] = w.toByteArray();
             }
+            int tk = -1;
+            Map<String, Integer> idx = null;
+            if (keys.length > SMALL_PLAN) {
+                idx = new HashMap<>(keys.length * 2);
+                for (int i = 0; i < keys.length; i++) {
+                    idx.put(keys[i], i);
+                }
+            }
+            for (int i = 0; i < keys.length; i++) {
+                if ("targetingKey".equals(keys[i])) {
+                    tk = i;
+                }
+            }
+            this.index = idx;
+            this.targetingKeyIndex = tk;
         }
     }
 
@@ -85,19 +115,49 @@ final class ContextWriter {
         len = 0;
         put((byte) '{');
         String[] keys = plan.keys;
-        for (int i = 0; i < keys.length; i++) {
-            Value value = ctx.getValue(keys[i]);
-            if (value != null) {
-                put(plan.fieldNames[i]);
-                value(value);
-                put((byte) ',');
-            } else if ("targetingKey".equals(keys[i]) && ctx.getTargetingKey() != null) {
-                put(plan.fieldNames[i]);
-                targetingKey(ctx);
-                put((byte) ',');
+        Set<String> present = plan.index != null ? ctx.keySet() : null;
+        if (present != null && present.size() < keys.length) {
+            // Walk the smaller side (#343): a rule may read thousands of keys of a context that has
+            // two. The plan positions of the context's keys (and of targetingKey, which the
+            // context may hold outside its attributes), sorted, write the same document as the
+            // plan walk below.
+            int[] found = new int[present.size() + 1];
+            int n = 0;
+            for (String key : present) {
+                Integer i = plan.index.get(key);
+                if (i != null) {
+                    found[n++] = i;
+                }
             }
+            int tk = plan.targetingKeyIndex;
+            if (tk >= 0 && !present.contains("targetingKey")) {
+                found[n++] = tk;
+            }
+            Arrays.sort(found, 0, n);
+            for (int j = 0; j < n; j++) {
+                field(plan, found[j], ctx);
+            }
+            return close();
+        }
+        for (int i = 0; i < keys.length; i++) {
+            field(plan, i, ctx);
         }
         return close();
+    }
+
+    /** Writes the plan's i-th key with its value and a comma, if the context has a value. */
+    private void field(Plan plan, int i, EvaluationContext ctx) {
+        String key = plan.keys[i];
+        Value value = ctx.getValue(key);
+        if (value != null) {
+            put(plan.fieldNames[i]);
+            value(value);
+            put((byte) ',');
+        } else if ("targetingKey".equals(key) && ctx.getTargetingKey() != null) {
+            put(plan.fieldNames[i]);
+            targetingKey(ctx);
+            put((byte) ',');
+        }
     }
 
     /**

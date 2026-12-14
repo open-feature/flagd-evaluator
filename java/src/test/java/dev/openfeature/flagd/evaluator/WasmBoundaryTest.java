@@ -137,6 +137,39 @@ class WasmBoundaryTest {
         assertThat(new String(w.buffer(), 0, len, StandardCharsets.UTF_8)).doesNotContain("targetingKey");
     }
 
+    /**
+     * A context smaller than a large plan is walked instead of the plan (#343) and writes the same
+     * bytes: the plan's order, targetingKey from the attribute or from the context.
+     */
+    @Test
+    void contextWalkWritesThePlanWalksBytes() throws Exception {
+        Set<String> wide = new LinkedHashSet<>();
+        for (int i = 63; i >= 0; i--) {
+            wide.add("k" + i);
+        }
+        wide.add("targetingKey");
+        assertThat(new ContextWriter.Plan(wide).index).isNotNull();
+        assertThat(new ContextWriter.Plan(keys("a", "b", "c", "d", "e", "f", "g", "h")).index).isNull();
+
+        MutableContext large = new MutableContext("u");
+        for (int i = 0; i < 100; i++) {
+            large.add("k" + i, i);
+        }
+        List<EvaluationContext> contexts = List.of(
+                new MutableContext(),
+                new MutableContext("u").add("k0", "v"),
+                new MutableContext().add("k1", 1).add("k50", "x").add("k7", true).add("k63", (String) null),
+                new ImmutableContext("tk", Map.of("k5", new Value(5), "other", new Value("o"))),
+                new ImmutableContext(Map.of("targetingKey", new Value("attr"), "k9", new Value(9))),
+                new LayeredEvaluationContext(
+                        new ImmutableContext(Map.of("k3", new Value("api"))), ImmutableContext.EMPTY,
+                        new ImmutableContext("user-9", Map.of("k2", new Value("inv"))), ImmutableContext.EMPTY),
+                large);
+        for (EvaluationContext ctx : contexts) {
+            assertThat(written(ctx, wide)).as("%s", ctx.asMap()).isEqualTo(jackson(ctx, wide));
+        }
+    }
+
     @Test
     void escapesKeyNames() throws Exception {
         MutableContext ctx = new MutableContext("u");
