@@ -177,6 +177,7 @@ type evaluatorConfig struct {
 	compileCacheLimit    int
 	compilationCache     wazero.CompilationCache
 	noCompilationCache   bool
+	noMemoryRelease      bool
 }
 
 // WithPermissiveValidation configures the evaluator to accept invalid flag
@@ -243,11 +244,32 @@ func WithCompilationCache(c wazero.CompilationCache) Option {
 // WithoutCompilationCache gives the evaluator its own compilation of the WASM
 // module, freed by Close, instead of sharing compiled code with other
 // evaluators. Construction then takes the full compile time (about a second)
-// every time.
+// every time, and, as every compilation is cold, runs the process-wide memory
+// release each time (see WithoutMemoryRelease).
 func WithoutCompilationCache() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.compilationCache = nil
 		cfg.noCompilationCache = true
+	}
+}
+
+// WithoutMemoryRelease keeps NewFlagEvaluator from returning a cold
+// compilation's garbage to the OS. By default, when the evaluator's creation
+// compiled the WASM module (the first evaluator on a cache, or any evaluator
+// with WithoutCompilationCache), it calls debug.FreeOSMemory once: about
+// 120 MB of compiler garbage would otherwise stay resident until the next
+// GC, which an idle process runs only every two minutes.
+//
+// The release is process-wide: it collects the host's heap too and returns
+// all free heap to the OS, so its cost grows with the host's live heap (a few
+// milliseconds with a small heap; a multi-GB heap takes longer). Use this
+// option when the host manages the GC itself (debug.SetGCPercent(-1),
+// latency-critical start-up) or creates evaluators while serving. A cache hit
+// never releases. The release also happens through an evaluator that moves
+// to the shared cache when its own cache fails and the shared one is cold.
+func WithoutMemoryRelease() Option {
+	return func(cfg *evaluatorConfig) {
+		cfg.noMemoryRelease = true
 	}
 }
 
