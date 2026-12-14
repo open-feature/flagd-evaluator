@@ -304,6 +304,12 @@ func WithoutCompilationCache() Option {
 // back-to-back the generations they retire raised the process peak. A host
 // with a large heap of its own reaches that share only every many updates.
 // This option turns that off too.
+//
+// An UpdateState that allocated at least 32 MiB on the Go heap, and at
+// least a quarter of the live heap, calls debug.FreeOSMemory once before it
+// returns (#345): a large load's garbage (the loader's memory, 3 to 8
+// bytes per configuration byte, and the decoded response) would otherwise
+// stay resident in an idle process. This option turns that off too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true

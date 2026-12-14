@@ -159,7 +159,7 @@ empty map before the first successful update, and replaced only by a successful 
 | `WithCompileCacheBytes(n)` | Drop an instance's compile cache when it reaches `n` bytes, by the module's estimate of the compiled size; flags with the same rule share it (compile-cache mode and prepared flags; 0 = unbounded; needs a module with `cache_bytes`, #344) |
 | `WithCompilationCache(c)` | Compile the WASM module through the wazero cache `c` (for example on disk) instead of the shared in-memory one, see [Startup](#startup) |
 | `WithoutCompilationCache()` | Compile the WASM module for this evaluator alone, freed by `Close` (about 1 s per evaluator, and a process-wide memory release each time, see [Memory](#memory)) |
-| `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation, nor the GC after incremental stateful updates, see [Memory](#memory) |
+| `WithoutMemoryRelease()` | Don't run the process-wide `debug.FreeOSMemory()` after a cold compilation or a large `UpdateState`, nor the GC after incremental stateful updates, see [Memory](#memory) |
 
 #### Validation
 
@@ -314,6 +314,37 @@ stays in proportion to what the updates retire. Seven back-to-back syncs, sync p
 A host syncing every few seconds usually runs GC cycles of its own in between, which collect the
 retired generations too; this one only runs when the updates' share of the heap adds up.
 `WithoutMemoryRelease()` turns it off as well.
+
+A large `UpdateState` leaves garbage of its own (#345): the loader instance's WASM memory, 3–8
+bytes per configuration byte, the decoded response and, in stateful mode, the image and the
+instances spawned from it. Two things keep it down:
+
+- **A reserved loader memory.** wazero grows a module's memory with `append`, so each
+  `memory.grow` past the capacity copied the whole memory, and the module grows it a few pages
+  at a time. A loader's memory is instead reserved at once (wazero's `experimental`
+  `MemoryAllocator`) for what the evaluator's last whole load needed, scaled to the new
+  configuration's size, or a per-byte default for the first one. Growth past the reservation
+  goes by half, not by a quarter. Only configurations of 1 MiB or more, and only whole loads:
+  an incremental update reserves nothing.
+- **A release after a large update.** An `UpdateState` that allocated at least 32 MiB on the Go
+  heap, and at least a quarter of the live heap, calls `debug.FreeOSMemory()` once before it
+  returns, as after a cold compilation (20–60 ms on #336's configuration). Not with
+  `WithoutMemoryRelease()`.
+
+#336's configuration (13.5 MiB, 64 flags of 4096-branch chains), RSS right after the update,
+median of 3 runs:
+
+| mode | validation | load, before | load, after | resync, before | resync, after |
+|---|---|---:|---:|---:|---:|
+| compile cache | Strict | 537 MiB | 117 MiB | (cache-bound) | (cache-bound) |
+| compile cache | Permissive | 565 MiB | 133 MiB | | |
+| compile cache | Off | 462 MiB | 114 MiB | | |
+| stateful | Strict | 292 MiB | 214 MiB | 437–973 MiB | 215–217 MiB |
+| stateful | Permissive | 280 MiB | 231 MiB | 493–968 MiB | 216 MiB |
+| stateful | Off | 285 MiB | 209 MiB | 454–957 MiB | 210–211 MiB |
+
+In compile-cache mode the Go heap allocated by the first load fell from 705 to about 240 MiB
+(Off: 626 to 240).
 
 To keep the memory down further:
 

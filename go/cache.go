@@ -158,8 +158,19 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 // what an earlier compile cache left. known are the reuse tokens the
 // caller holds (see knownTokens). On an error the loader is retired;
 // otherwise the caller adopts or retires it.
+//
+// Without tokens (a whole prepare), the loader's memory is reserved for
+// what the last whole prepare needed, scaled to this configuration (see
+// loaderMemory), and a successful one becomes the next one's reference.
+// With tokens nothing is reserved: an update that changes a few flags
+// prepares only those, in a fraction of that memory. The caller holds
+// updateMu.
 func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (*wasmInstance, *prepareResult, error) {
-	loader, err := e.spawnFrom(img)
+	var reserve uint64
+	if len(known) == 0 {
+		reserve = loaderReserve(e.lastPrepare, img, len(configBytes), prepareBytesPerConfigByte)
+	}
+	loader, err := e.spawnReserved(img, reserve)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -171,6 +182,9 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 	if err != nil {
 		evaluatorSource{e}.retire(loader)
 		return nil, nil, err
+	}
+	if res.Success && !res.Incremental {
+		e.lastPrepare = loadEstimate{configLen: len(configBytes), pages: loader.module.Memory().Size() / wasmPageSize}
 	}
 	return loader, res, nil
 }
