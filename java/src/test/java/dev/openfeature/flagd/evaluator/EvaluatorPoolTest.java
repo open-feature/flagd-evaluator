@@ -103,7 +103,8 @@ class EvaluatorPoolTest {
         try {
             FlagEvaluator.setValidationMode(instance, 0);
             FlagEvaluator.setValidationMode(instance, 1);
-            assertThatThrownBy(() -> FlagEvaluator.setValidationMode(instance, 2))
+            FlagEvaluator.setValidationMode(instance, 2); // Off (#341)
+            assertThatThrownBy(() -> FlagEvaluator.setValidationMode(instance, 3))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("invalid mode");
         } finally {
