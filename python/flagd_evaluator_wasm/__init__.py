@@ -302,33 +302,37 @@ def _trap_message(error: Exception) -> str:
 _TRAPS = (wasmtime.Trap, wasmtime.WasmtimeError)
 
 
-# The most keys a plan walks without an index: a smaller context costs as
-# much to walk.
-_SMALL_PLAN = 8
+# The fewest plan keys for which the context is ever walked instead of the
+# plan (#343): under it, the plan walk costs well under a microsecond.
+_MIN_WALK_PLAN = 32
+# Walk the context when it has at most 1/_CONTEXT_WALK_FACTOR of the plan's
+# keys: each context key costs a set lookup like each plan key, plus a sort
+# of the keys found (see benchmarks/context_walk.py).
+_CONTEXT_WALK_FACTOR = 4
 
 
 class _ContextPlan:
-    """A flag's required context keys, in the order they are sent, without
+    """A flag's required context keys, sorted (the module's order), without
     the evaluator's own ``$flagd`` (a user key like ``$flagdUser`` is sent).
-    Plans of more than ``_SMALL_PLAN`` keys also map each key to its position,
-    so a context with fewer keys than the plan is walked instead (#343)."""
+    ``keys`` is the order they are sent in, ``keyset`` the same keys for
+    lookups: a context much smaller than the plan is walked instead of the
+    plan (#343), and the keys found, sorted, are in plan order."""
 
-    __slots__ = ("keys", "index")
+    __slots__ = ("keys", "keyset", "walk_below")
 
     def __init__(self, required_keys):
-        self.keys = tuple(
+        self.keyset = frozenset(
             key
-            for key in set(required_keys)
+            for key in required_keys
             if key != "$flagd" and not key.startswith("$flagd.")
         )
-        self.index = (
-            {key: i for i, key in enumerate(self.keys)}
-            if len(self.keys) > _SMALL_PLAN
-            else None
-        )
+        self.keys = tuple(sorted(self.keyset))
+        n = len(self.keys)
+        # The largest context walked instead of the plan, plus one.
+        self.walk_below = n // _CONTEXT_WALK_FACTOR + 1 if n >= _MIN_WALK_PLAN else 0
 
     def __contains__(self, key):
-        return key in self.keys
+        return key in self.keyset
 
     def __iter__(self):
         return iter(self.keys)
@@ -337,14 +341,16 @@ class _ContextPlan:
         return len(self.keys)
 
     def __eq__(self, other):
-        if not isinstance(other, _ContextPlan):
-            return NotImplemented
-        return set(self.keys) == set(other.keys)
+        if isinstance(other, _ContextPlan):
+            return self.keyset == other.keyset
+        if isinstance(other, (set, frozenset)):
+            return self.keyset == other
+        return NotImplemented
 
     __hash__ = None
 
     def __repr__(self):
-        return f"_ContextPlan({sorted(self.keys)!r})"
+        return f"_ContextPlan({list(self.keys)!r})"
 
 
 class _BatchAllocError(wasmtime.WasmtimeError):
@@ -676,6 +682,21 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
+def _plan_walk(context, plan):
+    """The filtered context, looking up each plan key in the context."""
+    return {key: context[key] for key in plan.keys if key in context}
+
+
+def _context_walk(context, plan):
+    """The same dict as :func:`_plan_walk`, walking the context (#343): a
+    rule may read thousands of keys of a context that has two. The keys
+    found, sorted, are in plan order. Only for a plain dict, whose iteration
+    and lookup agree on its keys; a key that is not a str is not in the
+    plan."""
+    keyset = plan.keyset
+    return {key: context[key] for key in sorted(key for key in context if key in keyset)}
+
+
 class WasmFlagEvaluator:
     """Feature flag evaluator backed by the flagd-evaluator WASM module.
 
@@ -854,18 +875,10 @@ class WasmFlagEvaluator:
         rule (see :func:`_check_context_value`).
         """
         if required_keys is not None:
-            keys = required_keys.keys
-            index = required_keys.index
-            if index is not None and type(context) is dict and len(context) < len(keys):
-                # Walk the smaller side (#343): a rule may read thousands of
-                # keys of a context that has two. The plan positions of the
-                # context's keys, sorted, build the same dict as the plan
-                # walk. Only for a plain dict, whose iteration and lookup
-                # agree on its keys.
-                found = sorted(index[key] for key in context if key in index)
-                sent = {keys[i]: context[keys[i]] for i in found}
+            if type(context) is dict and len(context) < required_keys.walk_below:
+                sent = _context_walk(context, required_keys)
             else:
-                sent = {key: context[key] for key in keys if key in context}
+                sent = _plan_walk(context, required_keys)
         else:
             sent = {}
             for key, value in context.items():

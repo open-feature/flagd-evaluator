@@ -2,7 +2,7 @@
 (#343): filtering the context should cost the context, not the rule.
 "first" matches the first branch of the if chain, "last" the last one.
 Mirrors BenchmarkE14_WideRule_SmallContext in go/. Runs the native
-evaluator and, when installed, the WASM one:
+evaluator and, when installed, the WASM one (it says when it skips it):
 
     .venv/bin/python benchmarks/wide_rule.py
 
@@ -11,7 +11,12 @@ over several timed rounds, in µs.
 """
 
 import statistics
+import sys
 import timeit
+from pathlib import Path
+
+# The WASM evaluator is imported from the source tree (python/), as in the tests.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 KEYS = 4096
 
@@ -31,7 +36,8 @@ def evaluators():
     yield "native", FlagEvaluator(permissive=True)
     try:
         from flagd_evaluator_wasm import WasmFlagEvaluator
-    except ImportError:
+    except ImportError as e:
+        print(f"wasm\tskipped: {e} (uv sync --group wasm)")
         return
     yield "wasm", WasmFlagEvaluator(permissive=True)
 
