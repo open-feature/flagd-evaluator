@@ -108,7 +108,7 @@ fn test_deep_ref_chain_rejected() {
     let response = evaluator.update_state(&config);
     assert!(response.success, "{:?}", response.error);
 
-    let result = evaluator.evaluate_bool("refFlag", serde_json::json!({}));
+    let result = evaluator.evaluate_bool("refFlag", &serde_json::json!({}));
     assert_eq!(result.error_code, Some(ErrorCode::ParseError));
 }
 
@@ -155,7 +155,7 @@ fn test_circular_ref_still_rejected() {
 
     assert!(response.success, "{:?}", response.error);
 
-    let result = evaluator.evaluate_bool("circularFlag", serde_json::json!({}));
+    let result = evaluator.evaluate_bool("circularFlag", &serde_json::json!({}));
     assert_eq!(result.error_code, Some(ErrorCode::ParseError));
 }
 
@@ -205,11 +205,11 @@ fn assert_only_f_fails(config: &str, reason: &str) {
         assert!(response.success, "{mode:?}: {:?}", response.error);
 
         let ctx = serde_json::json!({"x": true});
-        let f = evaluator.evaluate_bool("f", ctx.clone());
+        let f = evaluator.evaluate_bool("f", &ctx);
         assert_eq!(f.error_code, Some(ErrorCode::ParseError), "{mode:?}");
         let message = f.error_message.unwrap_or_default();
         assert!(message.contains(reason), "{mode:?}: {message}");
-        let plain = evaluator.evaluate_bool("plain", ctx);
+        let plain = evaluator.evaluate_bool("plain", &ctx);
         assert_eq!(plain.error_code, None, "{mode:?}");
         assert_eq!(plain.value, serde_json::json!(true));
     }
@@ -277,7 +277,7 @@ fn test_ref_chain_within_resolved_depth_evaluates() {
             let response = evaluator.update_state(&config);
             assert!(response.success, "{:?}", response.error);
             // 64 negations: `!!x` an even number of times is `x`.
-            let f = evaluator.evaluate_bool("f", serde_json::json!({"x": true}));
+            let f = evaluator.evaluate_bool("f", &serde_json::json!({"x": true}));
             assert_eq!(f.error_code, None, "{:?}", f.error_message);
             assert_eq!(f.value, serde_json::json!(true));
         })

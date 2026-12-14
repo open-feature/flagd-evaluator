@@ -265,9 +265,9 @@ benchmarks/run-rust.sh smoke --quick  # fast sanity run
 ```
 
 `benches/unified.rs` covers U1-U7, L1 and M1 for the native `FlagEvaluator` (no flagd-core
-exists for Rust). Each op is `evaluate_flag(key, ctx.clone())`: `evaluate_flag` takes an owned
-`Value`, so the clone is part of the op (`evaluate_flag_ref` borrows the context and would skip
-it, but is not what the bench measures). U6/U7 build one evaluator per thread, as a multi-threaded
+exists for Rust). Each op is `evaluate_flag(key, &ctx)`: the context is borrowed, and the core
+views only the keys the flag's rule reads in its evaluation arena, so a large context (U3) costs
+about what a small one does (#335). U6/U7 build one evaluator per thread, as a multi-threaded
 native host would, and report per-thread ns/op plus aggregate ops/s. bytes/op and M1 (retained
 live heap after loading 10k flags) come from a counting global allocator in the bench binary
 that is only active outside the timed loops.

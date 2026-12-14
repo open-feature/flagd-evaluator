@@ -2,7 +2,6 @@
 // which clippy flags as "useless conversion" when used with the ? operator.
 #![allow(clippy::useless_conversion)]
 
-use ::flagd_evaluator::limits::ContextSize;
 use ::flagd_evaluator::{
     as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason, ValidationMode,
 };
@@ -213,10 +212,10 @@ struct FlagEvaluator {
 enum PreparedEvaluation {
     /// Result is already known (pre-evaluated static/disabled flag).
     Done(EvaluationResult),
-    /// Filtered, pre-enriched context; evaluate by index when one is known.
-    Filtered { index: Option<u32>, context: Value },
-    /// Full context conversion; required keys unknown for this flag.
-    Full(Value),
+    /// The converted context: only the flag's required keys when they are
+    /// known, the full context otherwise. The core filters, measures and
+    /// enriches it.
+    Context(Value),
 }
 
 /// The ERROR/INVALID_CONTEXT result for a context that cannot be converted to JSON.
@@ -352,27 +351,16 @@ fn batched_pairs(
 }
 
 impl FlagEvaluator {
-    /// Builds a filtered context Value containing only the required keys,
-    /// plus $flagd enrichment and targetingKey.
-    ///
-    /// Only the values of the required keys are read from the Python dict and
-    /// converted, so the cost is independent of the total context size.
-    ///
-    /// The filtered context is measured against the context limits while it
-    /// is built, before `$flagd` is added: the
-    /// same bytes a WASM host would send. The core does not measure a
-    /// pre-enriched context again. `Err` holds the ERROR/INVALID_CONTEXT
-    /// result for a value that cannot be converted to JSON or a context over
-    /// the limits (see `prepare`).
+    /// Converts only the required keys of the Python dict, so the cost is
+    /// independent of the total context size. The core measures the context
+    /// against the limits and adds `$flagd`, as for any native caller.
+    /// `Err` holds the ERROR/INVALID_CONTEXT result for a value that cannot
+    /// be converted to JSON (see `prepare`).
     fn build_filtered_context(
-        flag_key: &str,
         context: &Bound<'_, PyDict>,
         required_keys: &HashSet<String>,
     ) -> Result<Value, Box<EvaluationResult>> {
         let mut filtered = Map::new();
-        let mut size = ContextSize::new();
-
-        // Copy only the required keys from the original context
         for key in required_keys {
             // The evaluator's own $flagd (a user key like `$flagdUser` is read).
             if key == "$flagd" || key.starts_with("$flagd.") {
@@ -381,21 +369,9 @@ impl FlagEvaluator {
             if let Some(val) = context.get_item(key.as_str()).map_err(conversion_error)? {
                 let value =
                     context_to_json(&val, 2).map_err(|e| Box::new(invalid_context_result(e)))?;
-                size.add_entry(key, &value);
                 filtered.insert(key.clone(), value);
             }
         }
-        size.finish(&filtered).map_err(|message| {
-            Box::new(EvaluationResult::error(ErrorCode::InvalidContext, message))
-        })?;
-
-        // Add $flagd enrichment
-        let timestamp = ::flagd_evaluator::get_current_time();
-        let mut flagd_props = Map::new();
-        flagd_props.insert("flagKey".to_string(), Value::String(flag_key.to_string()));
-        flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
-        filtered.insert("$flagd".to_string(), Value::Object(flagd_props));
-
         Ok(Value::Object(filtered))
     }
 
@@ -417,21 +393,16 @@ impl FlagEvaluator {
 
         // Filtered path: only convert the context keys the targeting rule references
         if let Some(required_keys) = self.required_context_keys.get(flag_key) {
-            return Ok(
-                match Self::build_filtered_context(flag_key, context, required_keys) {
-                    Ok(context) => {
-                        let index = self.flag_indices.get(flag_key).copied();
-                        PreparedEvaluation::Filtered { index, context }
-                    }
-                    Err(result) => PreparedEvaluation::Done(*result),
-                },
-            );
+            return Ok(match Self::build_filtered_context(context, required_keys) {
+                Ok(context) => PreparedEvaluation::Context(context),
+                Err(result) => PreparedEvaluation::Done(*result),
+            });
         }
 
         // Full path (no optimization data available for this flag)
         // A caller's $flagd is left out: the core replaces it anyway.
         Ok(match dict_to_json(context, 2, Some("$flagd")) {
-            Ok(context) => PreparedEvaluation::Full(Value::Object(context)),
+            Ok(context) => PreparedEvaluation::Context(Value::Object(context)),
             Err(e) => invalid_context(e),
         })
     }
@@ -453,17 +424,7 @@ impl FlagEvaluator {
     fn run(&self, flag_key: &str, prepared: PreparedEvaluation) -> EvaluationResult {
         match prepared {
             PreparedEvaluation::Done(result) => result,
-            // Index-based evaluation path (context already has $flagd)
-            PreparedEvaluation::Filtered {
-                index: Some(index),
-                context,
-            } => self.inner.evaluate_flag_by_index(index, context),
-            // Pre-enriched evaluation (context already has $flagd)
-            PreparedEvaluation::Filtered {
-                index: None,
-                context,
-            } => self.inner.evaluate_flag_pre_enriched(flag_key, context),
-            PreparedEvaluation::Full(context) => self.inner.evaluate_flag(flag_key, context),
+            PreparedEvaluation::Context(context) => self.inner.evaluate_flag(flag_key, &context),
         }
     }
 

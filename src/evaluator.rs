@@ -11,9 +11,10 @@ use crate::operators::resolve::{resolve_payload, ResolveExtras, ResolvePayload};
 use crate::operators::{create_evaluator, FlagdLogic};
 use crate::types::{ErrorCode, EvaluationResult, ResolutionReason};
 use crate::validation::validate_flags_config;
+use datalogic_rs::bumpalo::collections::Vec as BumpVec;
 use datalogic_rs::bumpalo::Bump;
 use datalogic_rs::{ArenaExt, DataValue, Engine, Logic};
-use serde_json::{Map, Value as JsonValue, Value};
+use serde_json::{Value as JsonValue, Value};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -65,27 +66,12 @@ fn with_context_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
 
 /// An evaluation context as handed to the evaluator.
 enum Ctx<'a> {
-    /// A parsed `serde_json` context (Rust/Python API), owned or borrowed.
-    Json(ContextArg<'a>),
+    /// A parsed `serde_json` context (Rust/Python API), borrowed: it is
+    /// viewed in the evaluation arena, never cloned.
+    Json(&'a Value),
     /// A context parsed straight into the evaluation arena from JSON text
     /// (WASM exports): strings borrow from the input.
     Data(&'a DataValue<'a>, &'a Bump),
-}
-
-/// Evaluation context as passed by the caller: owned (values can be moved out)
-/// or borrowed (only the values that are needed get cloned).
-enum ContextArg<'a> {
-    Owned(Value),
-    Borrowed(&'a Value),
-}
-
-impl ContextArg<'_> {
-    fn into_owned(self) -> Value {
-        match self {
-            ContextArg::Owned(value) => value,
-            ContextArg::Borrowed(value) => value.clone(),
-        }
-    }
 }
 
 /// What the targeting rule selected.
@@ -506,9 +492,8 @@ pub enum ValidationMode {
 ///
 /// - **The evaluator enriches it** (adds `$flagd.flagKey` and `$flagd.timestamp`,
 ///   replacing a caller's `$flagd`; no default `targetingKey`):
-///   [`evaluate_flag`](Self::evaluate_flag) (owned `serde_json::Value`),
-///   [`evaluate_flag_ref`](Self::evaluate_flag_ref) (borrowed; copies only
-///   the keys the rule reads), and the type-checked
+///   [`evaluate_flag`](Self::evaluate_flag) (a borrowed `serde_json::Value`,
+///   never cloned: only the keys the rule reads are viewed), and the type-checked
 ///   [`evaluate_bool`](Self::evaluate_bool),
 ///   [`evaluate_string`](Self::evaluate_string),
 ///   [`evaluate_int`](Self::evaluate_int),
@@ -949,7 +934,7 @@ impl FlagEvaluator {
 
     /// Load flag configuration from a YAML string.
     ///
-    /// Converts the YAML to JSON and calls [`update_state`]. The JSON Schema
+    /// Converts the YAML to JSON and calls [`update_state`](Self::update_state). The JSON Schema
     /// validation that runs inside `update_state` applies to the converted JSON.
     ///
     /// # Errors
@@ -1027,10 +1012,11 @@ impl FlagEvaluator {
     ///
     /// This is the main evaluation method that handles all flag types.
     ///
-    /// Only the context keys the flag's targeting rule reads (plus `targetingKey`)
-    /// are kept; the rest of `context` is dropped.
-    /// When the keys cannot be determined statically the full context is used.
-    /// To avoid cloning a large context, use [`evaluate_flag_ref`](Self::evaluate_flag_ref).
+    /// The context is borrowed and never cloned: only the context keys the
+    /// flag's targeting rule reads (plus `targetingKey`) are viewed, so the
+    /// cost does not grow with the size of the context. When the keys cannot
+    /// be determined statically the full context is viewed. Static and
+    /// disabled flags do not touch the context at all.
     ///
     /// A context over [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES)
     /// or nested deeper than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH)
@@ -1044,67 +1030,6 @@ impl FlagEvaluator {
     ///
     /// # Returns
     /// An EvaluationResult containing the resolved value, variant, reason, and metadata
-    pub fn evaluate_flag(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, ContextArg::Owned(context), None, true)
-    }
-
-    /// Evaluates a boolean flag with type checking.
-    pub fn evaluate_bool(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Owned(context),
-            Some(ExpectedType::Boolean),
-            true,
-        )
-    }
-
-    /// Evaluates a string flag with type checking.
-    pub fn evaluate_string(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Owned(context),
-            Some(ExpectedType::String),
-            true,
-        )
-    }
-
-    /// Evaluates an integer flag with type checking.
-    pub fn evaluate_int(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Owned(context),
-            Some(ExpectedType::Integer),
-            true,
-        )
-    }
-
-    /// Evaluates a float flag with type checking.
-    pub fn evaluate_float(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Owned(context),
-            Some(ExpectedType::Float),
-            true,
-        )
-    }
-
-    /// Evaluates an object flag with type checking.
-    pub fn evaluate_object(&self, flag_key: &str, context: Value) -> EvaluationResult {
-        self.evaluate_with_type_check(
-            flag_key,
-            ContextArg::Owned(context),
-            Some(ExpectedType::Object),
-            true,
-        )
-    }
-
-    /// Evaluates a feature flag against a borrowed context.
-    ///
-    /// Same result as [`evaluate_flag`](Self::evaluate_flag), but only the values of
-    /// the context keys the flag's targeting rule reads (plus `targetingKey`) are
-    /// cloned, so the cost does not grow with the size of the context. Static and
-    /// disabled flags do not touch the context at all. When the keys cannot be
-    /// determined statically, the full context is cloned.
     ///
     /// # Example
     ///
@@ -1120,11 +1045,36 @@ impl FlagEvaluator {
     /// }}}"#);
     ///
     /// let context = json!({"tier": "gold", "attributes": {"many": "values"}});
-    /// let result = evaluator.evaluate_flag_ref("premium", &context);
+    /// let result = evaluator.evaluate_flag("premium", &context);
     /// assert_eq!(result.value, json!(true));
     /// ```
-    pub fn evaluate_flag_ref(&self, flag_key: &str, context: &Value) -> EvaluationResult {
-        self.evaluate_with_type_check(flag_key, ContextArg::Borrowed(context), None, true)
+    pub fn evaluate_flag(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, None, true)
+    }
+
+    /// Evaluates a boolean flag with type checking.
+    pub fn evaluate_bool(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Boolean), true)
+    }
+
+    /// Evaluates a string flag with type checking.
+    pub fn evaluate_string(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::String), true)
+    }
+
+    /// Evaluates an integer flag with type checking.
+    pub fn evaluate_int(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Integer), true)
+    }
+
+    /// Evaluates a float flag with type checking.
+    pub fn evaluate_float(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Float), true)
+    }
+
+    /// Evaluates an object flag with type checking.
+    pub fn evaluate_object(&self, flag_key: &str, context: &Value) -> EvaluationResult {
+        self.evaluate_with_type_check(flag_key, context, Some(ExpectedType::Object), true)
     }
 
     // =========================================================================
@@ -1135,7 +1085,7 @@ impl FlagEvaluator {
     fn evaluate_with_type_check(
         &self,
         flag_key: &str,
-        context: ContextArg<'_>,
+        context: &Value,
         expected_type: Option<ExpectedType>,
         needs_enrichment: bool,
     ) -> EvaluationResult {
@@ -1444,7 +1394,7 @@ impl FlagEvaluator {
     /// Evaluates the flag's targeting rule and reads the selected variant.
     ///
     /// A parsed (`serde_json`) context that the core enriches is measured
-    /// while it is filtered ([`Self::build_eval_context`]). A pre-enriched
+    /// while it is filtered ([`Self::view_eval_context`]). A pre-enriched
     /// context (it carries `$flagd`) comes from a host that filtered, enriched
     /// and measured it, as a WASM host does, and is not measured again. A
     /// context given as text was checked on its length when it was parsed.
@@ -1468,22 +1418,25 @@ impl FlagEvaluator {
         };
 
         match context {
-            Ctx::Json(context) => {
-                // Conditionally filter and enrich the context
-                let eval_context = if needs_enrichment {
+            Ctx::Json(context) => with_arena(|arena| {
+                // Filter and enrich the context, or view it as it is.
+                let data = if needs_enrichment {
                     let required_keys = self.required_context_keys.get(flag_key).map(|k| &**k);
-                    Self::build_eval_context(flag_key, context, required_keys)
+                    let timestamp = crate::get_current_time() as i64;
+                    Self::view_eval_context(flag_key, context, required_keys, timestamp, arena)
                         .map_err(TargetingError::InvalidContext)?
                 } else {
-                    context.into_owned()
+                    // Not measured (the host did), but depth-limited:
+                    // the view recurses.
+                    let view =
+                        view_json(context, arena, 1).map_err(TargetingError::InvalidContext)?;
+                    &*arena.alloc(view)
                 };
-                with_arena(|arena| {
-                    let result = engine
-                        .evaluate(compiled, &eval_context, arena)
-                        .map_err(|e| e.to_string())?;
-                    Ok(selected_of(result))
-                })
-            }
+                let result = engine
+                    .evaluate(compiled, data, arena)
+                    .map_err(|e| e.to_string())?;
+                Ok(selected_of(result))
+            }),
             Ctx::Data(data, arena) => {
                 let data = if needs_enrichment {
                     Self::enrich_data(flag_key, data, crate::get_current_time() as i64, arena)
@@ -1610,10 +1563,12 @@ impl FlagEvaluator {
         flag_set_metadata: &HashMap<String, JsonValue>,
     ) -> Option<EvaluationResult> {
         Self::is_pre_evaluated(flag).then(|| {
+            // Never read: a disabled or static flag does not touch its context.
+            let context = Value::Null;
             self.evaluate_flag_core(
                 flag,
                 flag_key,
-                Ctx::Json(ContextArg::Owned(Value::Object(Map::new()))),
+                Ctx::Json(&context),
                 false,
                 flag_set_metadata,
             )
@@ -1665,80 +1620,103 @@ impl FlagEvaluator {
         result
     }
 
-    /// Builds the context a targeting rule is evaluated against.
+    /// Views the context a targeting rule is evaluated against in `arena`,
+    /// without cloning it: keys and strings are borrowed from `context`.
     ///
-    /// With `required_keys`, only those keys are taken from the caller's context
-    /// (retained in an owned one, cloned from a borrowed one); without, the whole
-    /// context is used. A non-object context counts as empty. The standard flagd
-    /// fields are then added: `$flagd.flagKey` and `$flagd.timestamp`. An
-    /// absent `targetingKey` stays absent (as in flagd and the other providers).
+    /// With `required_keys`, only those keys are taken from the caller's
+    /// context; without, the whole context is used (but a caller's `$flagd`).
+    /// A non-object context counts as empty. The standard flagd fields are
+    /// then added: `$flagd.flagKey` and `$flagd.timestamp`, at the key's
+    /// sorted position, so the rule sees the keys in the same order as in the
+    /// (sorted) `serde_json` map. An absent `targetingKey` stays absent (as
+    /// in flagd and the other providers).
     ///
     /// This mirrors the filtering the WASM wrappers do on the host side, and
     /// like the WASM exports it measures what a host would send: the filtered
-    /// context, before `$flagd` is added. The
-    /// size is summed while filtering (see [`ContextSize`]), so a typical
-    /// context costs no extra walk. Over
+    /// context, before `$flagd` is added. The size is summed while filtering
+    /// (see [`ContextSize`]), so a typical context costs no extra walk. Over
     /// [`MAX_CONTEXT_BYTES`](crate::limits::MAX_CONTEXT_BYTES) or nested deeper
     /// than [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH), the error message
     /// is returned (INVALID_CONTEXT).
-    fn build_eval_context(
+    fn view_eval_context<'a>(
         flag_key: &str,
-        context: ContextArg<'_>,
+        context: &'a Value,
         required_keys: Option<&[String]>,
-    ) -> Result<Value, String> {
-        let mut enriched = match (context, required_keys) {
-            (ContextArg::Owned(Value::Object(obj)), None) => {
-                ContextSize::check_map(&obj)?;
-                obj
+        timestamp: i64,
+        arena: &'a Bump,
+    ) -> Result<&'a DataValue<'a>, String> {
+        let obj = match context {
+            Value::Object(obj) => Some(obj),
+            _ => None,
+        };
+        let capacity = match (obj, required_keys) {
+            (Some(_), Some(keys)) => keys.len() + 1,
+            (Some(obj), None) => obj.len() + 1,
+            (None, _) => 1,
+        };
+        let mut entries = BumpVec::with_capacity_in(capacity, arena);
+        let flagd = Self::flagd_entry(flag_key, timestamp, arena);
+        let mut flagd_placed = false;
+        // Measured (and so depth-checked) before it is viewed: the view's own
+        // depth check never fails here.
+        let mut push = |key: &'a str, value: &'a Value| -> Result<(), String> {
+            if !flagd_placed && key > "$flagd" {
+                entries.push(flagd);
+                flagd_placed = true;
             }
-            (ContextArg::Borrowed(Value::Object(obj)), None) => {
-                // Measured before the copy: an oversized context is not cloned.
+            entries.push((key, view_json(value, arena, 2)?));
+            Ok(())
+        };
+        match (obj, required_keys) {
+            (Some(obj), Some(keys)) => {
+                // `keys` are sorted, like the map: the order is the map's.
+                let kept = || {
+                    keys.iter()
+                        .filter_map(|key| obj.get_key_value(key.as_str()))
+                        .map(|(key, value)| (key.as_str(), value))
+                };
+                // Measured before it is viewed: nesting over the limit is
+                // rejected before anything walks it.
+                let mut size = ContextSize::new();
+                for (key, value) in kept() {
+                    size.add_entry(key, value);
+                }
+                size.finish_entries(kept)?;
+                for (key, value) in kept() {
+                    push(key, value)?;
+                }
+            }
+            (Some(obj), None) => {
                 ContextSize::check_map(obj)?;
-                obj.clone()
-            }
-            (ContextArg::Owned(Value::Object(mut obj)), Some(keys)) => {
-                // Filter in place: no new map or key allocations.
-                let mut size = ContextSize::new();
-                obj.retain(|key, value| {
-                    let keep = keys.iter().any(|required| required == key);
-                    if keep {
-                        size.add_entry(key, value);
-                    }
-                    keep
-                });
-                size.finish(&obj)?;
-                obj
-            }
-            (ContextArg::Borrowed(Value::Object(obj)), Some(keys)) => {
-                let mut filtered = Map::new();
-                let mut size = ContextSize::new();
-                for key in keys {
-                    if let Some(value) = obj.get(key.as_str()) {
-                        size.add_entry(key, value);
-                        filtered.insert(key.clone(), value.clone());
+                for (key, value) in obj {
+                    // The evaluator's own `$flagd` replaces the caller's.
+                    if key != "$flagd" {
+                        push(key, value)?;
                     }
                 }
-                size.finish(&filtered)?;
-                filtered
             }
-            _ => Map::new(),
-        };
-
-        // Get current Unix timestamp (seconds since epoch)
-        let timestamp = crate::get_current_time();
-
-        // Create $flagd object with nested properties
-        let mut flagd_props = Map::new();
-        flagd_props.insert("flagKey".to_string(), Value::String(flag_key.to_string()));
-        flagd_props.insert("timestamp".to_string(), Value::Number(timestamp.into()));
-
-        // Add $flagd object to context (replaces any user-supplied $flagd)
-        enriched.insert("$flagd".to_string(), Value::Object(flagd_props));
-
-        Ok(Value::Object(enriched))
+            (None, _) => {}
+        }
+        if !flagd_placed {
+            entries.push(flagd);
+        }
+        Ok(arena.alloc(DataValue::Object(entries.into_bump_slice())))
     }
 
-    /// [`Self::build_eval_context`] (unfiltered) for an arena context: a new top-level object
+    /// The `$flagd` entry the core adds to a context: `flagKey` and `timestamp`.
+    fn flagd_entry<'a>(
+        flag_key: &str,
+        timestamp: i64,
+        arena: &'a Bump,
+    ) -> (&'a str, DataValue<'a>) {
+        let flagd = arena.object(&[
+            ("flagKey", DataValue::String(arena.alloc_str(flag_key))),
+            ("timestamp", DataValue::from_i64(timestamp)),
+        ]);
+        ("$flagd", *flagd)
+    }
+
+    /// [`Self::view_eval_context`] (unfiltered) for an arena context: a new top-level object
     /// with every input entry except `$flagd`, then `$flagd`. A non-object context
     /// becomes an object holding only `$flagd`.
     fn enrich_data<'a>(
@@ -1755,11 +1733,7 @@ impl FlagEvaluator {
             }
             out.push((key, *value));
         }
-        let flagd = arena.object(&[
-            ("flagKey", DataValue::String(arena.alloc_str(flag_key))),
-            ("timestamp", DataValue::from_i64(timestamp)),
-        ]);
-        out.push(("$flagd", *flagd));
+        out.push(Self::flagd_entry(flag_key, timestamp, arena));
         arena.object(&out)
     }
 
@@ -1833,9 +1807,9 @@ impl FlagEvaluator {
     /// The context is expected to be pre-enriched with `$flagd.*` by the host.
     /// A pre-enriched context is not measured against the context limits: the host measured
     /// it while filtering, as a WASM host does (see [`ContextSize`]).
-    pub fn evaluate_flag_by_index(&self, index: u32, context: Value) -> EvaluationResult {
+    pub fn evaluate_flag_by_index(&self, index: u32, context: &Value) -> EvaluationResult {
         let flag_key = match self.flag_index_map.get(index as usize) {
-            Some(key) => key.clone(),
+            Some(key) => key.as_str(),
             None => {
                 return EvaluationResult::error(
                     ErrorCode::FlagNotFound,
@@ -1844,7 +1818,7 @@ impl FlagEvaluator {
             }
         };
 
-        self.evaluate_flag_pre_enriched(&flag_key, context)
+        self.evaluate_flag_pre_enriched(flag_key, context)
     }
 
     /// Evaluates a flag with a pre-enriched context (skips enrichment if `$flagd` is present).
@@ -1852,9 +1826,11 @@ impl FlagEvaluator {
     /// The host is expected to have added `$flagd.flagKey`, `$flagd.timestamp`,
     /// and to have filtered the context to the flag's required keys, and to have measured it
     /// against the context limits with [`ContextSize`] (as a WASM host does), so it is not
-    /// measured again. A context without `$flagd` is filtered, measured and enriched like in
+    /// measured again; its nesting is still limited to
+    /// [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH) (INVALID_CONTEXT). A context
+    /// without `$flagd` is filtered, measured and enriched like in
     /// [`evaluate_flag`](Self::evaluate_flag).
-    pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: Value) -> EvaluationResult {
+    pub fn evaluate_flag_pre_enriched(&self, flag_key: &str, context: &Value) -> EvaluationResult {
         // If context already has $flagd, skip enrichment
         let is_pre_enriched = context
             .as_object()
@@ -1862,7 +1838,7 @@ impl FlagEvaluator {
             .unwrap_or(false);
 
         let needs_enrichment = !is_pre_enriched;
-        self.evaluate_with_type_check(flag_key, ContextArg::Owned(context), None, needs_enrichment)
+        self.evaluate_with_type_check(flag_key, context, None, needs_enrichment)
     }
 
     /// [`Self::evaluate_flag_by_index`] for a context given as JSON text: the
@@ -2392,6 +2368,45 @@ pub(crate) fn sorted_variant_names(flag: &FeatureFlag) -> Box<[String]> {
     names.into_boxed_slice()
 }
 
+/// Views a `serde_json` value as an arena value: strings and object keys are
+/// borrowed from `value`, only the array and object spines are built in
+/// `arena`. Numbers convert as datalogic converts a `serde_json` input.
+///
+/// `depth` is the nesting level of `value`, counted as [`ContextSize`]
+/// counts it (the context itself is level 1): a container deeper than
+/// [`MAX_JSON_DEPTH`](crate::limits::MAX_JSON_DEPTH) is the INVALID_CONTEXT
+/// error message, so the recursion is bounded even for a context that was
+/// not measured (a pre-enriched one).
+fn view_json<'a>(value: &'a Value, arena: &'a Bump, depth: usize) -> Result<DataValue<'a>, String> {
+    let deeper = |depth: usize| {
+        if depth > crate::limits::MAX_JSON_DEPTH {
+            Err(crate::limits::too_deep_message())
+        } else {
+            Ok(depth + 1)
+        }
+    };
+    Ok(match value {
+        Value::String(s) => DataValue::String(s),
+        Value::Array(items) => {
+            let inner = deeper(depth)?;
+            let mut out = BumpVec::with_capacity_in(items.len(), arena);
+            for item in items {
+                out.push(view_json(item, arena, inner)?);
+            }
+            DataValue::Array(out.into_bump_slice())
+        }
+        Value::Object(map) => {
+            let inner = deeper(depth)?;
+            let mut out = BumpVec::with_capacity_in(map.len(), arena);
+            for (key, item) in map {
+                out.push((key.as_str(), view_json(item, arena, inner)?));
+            }
+            DataValue::Object(out.into_bump_slice())
+        }
+        scalar => DataValue::from_serde_value_in(scalar, arena),
+    })
+}
+
 /// Parses an evaluation context given as JSON text (empty text is no context)
 /// into the arena, and tells whether it needs enrichment: always with
 /// `always_enrich`, otherwise only when it has no `$flagd`.
@@ -2544,7 +2559,7 @@ mod tests {
 
         let differs = (0..64).any(|i| {
             let context = serde_json::json!({"targetingKey": format!("user-{i}")});
-            ev.evaluate_flag("a", context.clone()).variant != ev.evaluate_flag("b", context).variant
+            ev.evaluate_flag("a", &context).variant != ev.evaluate_flag("b", &context).variant
         });
         assert!(differs, "both flags bucketed every key alike");
     }
@@ -2870,65 +2885,118 @@ mod tests {
         );
     }
 
-    fn context_keys(context: &Value) -> Vec<&str> {
-        let mut keys: Vec<&str> = context
+    /// The entries of the context `view_eval_context` builds, in order.
+    fn view(context: &Value, required: Option<&[&str]>) -> Result<Vec<(String, Value)>, String> {
+        let required: Option<Vec<String>> =
+            required.map(|keys| keys.iter().map(|k| k.to_string()).collect());
+        let arena = Bump::new();
+        let data = FlagEvaluator::view_eval_context("f", context, required.as_deref(), 7, &arena)?;
+        Ok(data
             .as_object()
             .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        keys
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_serde_value()))
+            .collect())
+    }
+
+    fn keys_of(entries: &[(String, Value)]) -> Vec<&str> {
+        entries.iter().map(|(key, _)| key.as_str()).collect()
     }
 
     #[test]
     fn eval_context_keeps_only_required_keys() {
         let context = json!({"tier": "gold", "targetingKey": "u1", "other": [1, 2], "$flagd": 1});
-        let required: Vec<String> = vec!["targetingKey".into(), "tier".into(), "absent".into()];
-
-        let borrowed = FlagEvaluator::build_eval_context(
-            "f",
-            ContextArg::Borrowed(&context),
-            Some(required.as_slice()),
-        )
-        .unwrap();
-        let owned = FlagEvaluator::build_eval_context(
-            "f",
-            ContextArg::Owned(context.clone()),
-            Some(required.as_slice()),
-        )
-        .unwrap();
-        for built in [&borrowed, &owned] {
-            assert_eq!(context_keys(built), vec!["$flagd", "targetingKey", "tier"]);
-            assert_eq!(built["tier"], json!("gold"));
-            assert_eq!(built["targetingKey"], json!("u1"));
-            assert_eq!(built["$flagd"]["flagKey"], json!("f"));
-        }
+        // Sorted, as the evaluator keeps them.
+        let built = view(&context, Some(&["absent", "targetingKey", "tier"])).unwrap();
+        assert_eq!(keys_of(&built), vec!["$flagd", "targetingKey", "tier"]);
+        assert_eq!(built[0].1, json!({"flagKey": "f", "timestamp": 7}));
+        assert_eq!(built[1].1, json!("u1"));
+        assert_eq!(built[2].1, json!("gold"));
     }
 
     #[test]
     fn eval_context_without_required_keys_is_the_full_context() {
-        let context = json!({"tier": "gold", "other": [1, 2]});
-        let built =
-            FlagEvaluator::build_eval_context("f", ContextArg::Borrowed(&context), None).unwrap();
+        let context = json!({"tier": "gold", "other": [1, {"a": 2.5}], "$flagd": "mine"});
+        let built = view(&context, None).unwrap();
         // No default targetingKey: an absent one stays absent (#280).
-        assert_eq!(context_keys(&built), vec!["$flagd", "other", "tier"]);
+        assert_eq!(keys_of(&built), vec!["$flagd", "other", "tier"]);
+        assert_eq!(built[0].1, json!({"flagKey": "f", "timestamp": 7}));
+        assert_eq!(built[1].1, json!([1, {"a": 2.5}]));
+    }
+
+    /// `$flagd` takes its sorted place, as in the `serde_json` map it replaces.
+    #[test]
+    fn eval_context_places_flagd_in_key_order() {
+        let context = json!({" space": 1, "!bang": 2, "Zed": 3, "a": 4});
+        let built = view(&context, None).unwrap();
+        assert_eq!(
+            keys_of(&built),
+            vec![" space", "!bang", "$flagd", "Zed", "a"]
+        );
+        let built = view(&context, Some(&[" space", "a"])).unwrap();
+        assert_eq!(keys_of(&built), vec![" space", "$flagd", "a"]);
     }
 
     #[test]
     fn eval_context_from_non_object_is_empty() {
-        let required: Vec<String> = vec!["targetingKey".into()];
         for context in [Value::Null, json!([1, 2]), json!("tier")] {
-            let built = FlagEvaluator::build_eval_context(
-                "f",
-                ContextArg::Borrowed(&context),
-                Some(required.as_slice()),
-            )
-            .unwrap();
-            assert_eq!(context_keys(&built), vec!["$flagd"]);
-            let built =
-                FlagEvaluator::build_eval_context("f", ContextArg::Owned(context), None).unwrap();
-            assert_eq!(context_keys(&built), vec!["$flagd"]);
+            let built = view(&context, Some(&["targetingKey"])).unwrap();
+            assert_eq!(keys_of(&built), vec!["$flagd"]);
+            let built = view(&context, None).unwrap();
+            assert_eq!(keys_of(&built), vec!["$flagd"]);
+        }
+    }
+
+    /// Only what is kept is measured: a large value the rule does not read
+    /// passes, the same value under a key it reads is INVALID_CONTEXT.
+    #[test]
+    fn eval_context_measures_only_the_kept_keys() {
+        let large = "a".repeat(crate::limits::MAX_CONTEXT_BYTES);
+        let context = json!({"tier": "gold", "blob": large});
+        assert!(view(&context, Some(&["tier"])).is_ok());
+        let err = view(&context, Some(&["blob", "tier"])).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(view(&context, None).is_err());
+    }
+
+    /// A pre-enriched context is not measured, but its view is depth-limited
+    /// like a measured one: nesting past `MAX_JSON_DEPTH` is INVALID_CONTEXT,
+    /// not a stack overflow.
+    #[test]
+    fn pre_enriched_context_nesting_is_limited() {
+        use crate::limits::MAX_JSON_DEPTH;
+        fn nest(levels: usize) -> Value {
+            (0..levels).fold(Value::Null, |v, _| Value::Array(vec![v]))
+        }
+        let mut evaluator = FlagEvaluator::new(ValidationMode::Permissive);
+        assert!(
+            evaluator
+                .update_state(
+                    r#"{"flags": {"f": {"state": "ENABLED", "defaultVariant": "off",
+                    "variants": {"on": true, "off": false},
+                    "targeting": {"if": [{"var": "x"}, "on", "off"]}}}}"#
+                )
+                .success
+        );
+        let flagd = json!({"flagKey": "f", "timestamp": 1});
+        // The context is level 1, so its value may nest MAX - 1 levels.
+        // Built by hand: `json!` would serialize the nested value recursively.
+        let context = |x: Value| {
+            let mut map = serde_json::Map::new();
+            map.insert("$flagd".to_string(), flagd.clone());
+            map.insert("x".to_string(), x);
+            Value::Object(map)
+        };
+        let at_limit = context(nest(MAX_JSON_DEPTH - 1));
+        let result = evaluator.evaluate_flag_pre_enriched("f", &at_limit);
+        assert_eq!(result.error_code, None, "{result:?}");
+        for levels in [MAX_JSON_DEPTH, 100_000] {
+            let deep = context(nest(levels));
+            let result = evaluator.evaluate_flag_pre_enriched("f", &deep);
+            assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
+            assert!(result.error_message.unwrap().contains("depth"));
+            // A deep `serde_json::Value` drops recursively too: leak it.
+            std::mem::forget(deep);
         }
     }
 

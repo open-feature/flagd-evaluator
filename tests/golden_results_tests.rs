@@ -96,7 +96,7 @@ fn generate() -> Vec<Value> {
                 } else {
                     context.clone()
                 };
-                let result = serde_json::to_value(ev.evaluate_flag(&key, context)).unwrap();
+                let result = serde_json::to_value(ev.evaluate_flag(&key, &context)).unwrap();
                 lines.push(json!({"path": path, "flag": key, "context": i, "result": result}));
             }
         }

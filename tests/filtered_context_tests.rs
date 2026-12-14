@@ -480,16 +480,9 @@ fn evaluate_flag_parity() {
     let (filtered, full) = evaluators();
     for flag_key in flag_keys() {
         for (ctx_name, ctx) in contexts() {
-            let expected = as_json(&full.evaluate_flag(&flag_key, ctx.clone()));
-            let owned = as_json(&filtered.evaluate_flag(&flag_key, ctx.clone()));
-            let borrowed = as_json(&filtered.evaluate_flag_ref(&flag_key, &ctx));
-            let full_borrowed = as_json(&full.evaluate_flag_ref(&flag_key, &ctx));
-            assert_eq!(owned, expected, "owned: flag={flag_key} ctx={ctx_name}");
-            assert_eq!(borrowed, expected, "ref: flag={flag_key} ctx={ctx_name}");
-            assert_eq!(
-                full_borrowed, expected,
-                "full ref: flag={flag_key} ctx={ctx_name}"
-            );
+            let expected = as_json(&full.evaluate_flag(&flag_key, &ctx));
+            let filtered_result = as_json(&filtered.evaluate_flag(&flag_key, &ctx));
+            assert_eq!(filtered_result, expected, "flag={flag_key} ctx={ctx_name}");
         }
     }
 }
@@ -497,8 +490,8 @@ fn evaluate_flag_parity() {
 #[test]
 fn typed_evaluation_parity() {
     let (filtered, full) = evaluators();
-    type Owned = fn(&FlagEvaluator, &str, Value) -> EvaluationResult;
-    let variants: [(&str, Owned); 5] = [
+    type Typed = fn(&FlagEvaluator, &str, &Value) -> EvaluationResult;
+    let variants: [(&str, Typed); 5] = [
         ("bool", FlagEvaluator::evaluate_bool),
         ("string", FlagEvaluator::evaluate_string),
         ("int", FlagEvaluator::evaluate_int),
@@ -507,11 +500,11 @@ fn typed_evaluation_parity() {
     ];
     for flag_key in flag_keys() {
         for (ctx_name, ctx) in contexts() {
-            for (type_name, owned_fn) in &variants {
-                let expected = as_json(&owned_fn(&full, &flag_key, ctx.clone()));
-                let owned = as_json(&owned_fn(&filtered, &flag_key, ctx.clone()));
+            for (type_name, typed_fn) in &variants {
+                let expected = as_json(&typed_fn(&full, &flag_key, &ctx));
+                let filtered_result = as_json(&typed_fn(&filtered, &flag_key, &ctx));
                 assert_eq!(
-                    owned, expected,
+                    filtered_result, expected,
                     "{type_name}: flag={flag_key} ctx={ctx_name}"
                 );
             }
@@ -528,8 +521,8 @@ fn pre_enriched_without_flagd_parity() {
             if ctx.get("$flagd").is_some() {
                 continue;
             }
-            let expected = as_json(&full.evaluate_flag(&flag_key, ctx.clone()));
-            let actual = as_json(&filtered.evaluate_flag_pre_enriched(&flag_key, ctx.clone()));
+            let expected = as_json(&full.evaluate_flag(&flag_key, &ctx));
+            let actual = as_json(&filtered.evaluate_flag_pre_enriched(&flag_key, &ctx));
             assert_eq!(actual, expected, "flag={flag_key} ctx={ctx_name}");
         }
     }
@@ -547,22 +540,11 @@ fn fractional_distribution_parity() {
             "padding": i
         });
         for flag_key in ["fractional", "fractional_by_email"] {
-            let expected = as_json(&full.evaluate_flag(flag_key, ctx.clone()));
-            assert_eq!(
-                as_json(&filtered.evaluate_flag(flag_key, ctx.clone())),
-                expected
-            );
-            assert_eq!(
-                as_json(&filtered.evaluate_flag_ref(flag_key, &ctx)),
-                expected
-            );
+            let expected = as_json(&full.evaluate_flag(flag_key, &ctx));
+            assert_eq!(as_json(&filtered.evaluate_flag(flag_key, &ctx)), expected);
+            assert_eq!(as_json(&filtered.evaluate_flag(flag_key, &ctx)), expected);
         }
-        seen.insert(
-            filtered
-                .evaluate_flag_ref("fractional", &ctx)
-                .variant
-                .unwrap(),
-        );
+        seen.insert(filtered.evaluate_flag("fractional", &ctx).variant.unwrap());
     }
     let all: BTreeSet<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
     assert_eq!(seen, all);
@@ -573,7 +555,7 @@ fn expected_values_on_filtered_path() {
     // Spot-check absolute values so parity is not trivially "both wrong".
     let (filtered, _) = evaluators();
     let large = large_context();
-    let eval = |flag: &str, ctx: &Value| filtered.evaluate_flag_ref(flag, ctx);
+    let eval = |flag: &str, ctx: &Value| filtered.evaluate_flag(flag, ctx);
     let variant = |flag: &str, ctx: &Value| eval(flag, ctx).variant.unwrap_or_default();
 
     assert_eq!(eval("equals", &large).value, json!(true));
@@ -595,12 +577,9 @@ fn expected_values_on_filtered_path() {
     assert_eq!(eval("flagd_prefixed_user_key", &large).value, json!(true));
     assert_eq!(variant("targeting_key_rule", &json!({})), "c");
     assert_eq!(variant("targeting_key_rule", &large), "b");
+    assert_eq!(filtered.evaluate_int("int_flag", &large).value, json!(100));
     assert_eq!(
-        filtered.evaluate_int("int_flag", large.clone()).value,
-        json!(100)
-    );
-    assert_eq!(
-        filtered.evaluate_float("float_flag", large.clone()).value,
+        filtered.evaluate_float("float_flag", &large).value,
         json!(2.5)
     );
     assert_eq!(
@@ -695,12 +674,12 @@ fn update_state_switches_paths() {
 
     evaluator.update_state(&json!({"flags": {"f": flag("static")}}).to_string());
     assert_eq!(
-        serde_json::to_value(evaluator.evaluate_flag_ref("f", &ctx).reason).unwrap(),
+        serde_json::to_value(evaluator.evaluate_flag("f", &ctx).reason).unwrap(),
         json!("STATIC")
     );
 
     evaluator.update_state(&json!({"flags": {"f": flag("equals")}}).to_string());
-    let result = evaluator.evaluate_flag_ref("f", &ctx);
+    let result = evaluator.evaluate_flag("f", &ctx);
     assert_eq!(
         serde_json::to_value(&result.reason).unwrap(),
         json!("TARGETING_MATCH")
@@ -711,17 +690,17 @@ fn update_state_switches_paths() {
     let mut other_rule = flag("equals");
     other_rule["targeting"] = json!({"if": [{"==": [{"var": "other.a"}, 1]}, "on", "off"]});
     evaluator.update_state(&json!({"flags": {"f": other_rule}}).to_string());
-    assert_eq!(evaluator.evaluate_flag_ref("f", &ctx).value, json!(true));
-    assert_eq!(evaluator.evaluate_flag("f", ctx.clone()).value, json!(true));
+    assert_eq!(evaluator.evaluate_flag("f", &ctx).value, json!(true));
+    assert_eq!(evaluator.evaluate_flag("f", &ctx).value, json!(true));
 
     let mut full = flag("equals");
     full["targeting"] = force_full_context(full["targeting"].clone());
     evaluator.update_state(&json!({"flags": {"f": full}}).to_string());
-    assert_eq!(evaluator.evaluate_flag_ref("f", &ctx).value, json!(true));
+    assert_eq!(evaluator.evaluate_flag("f", &ctx).value, json!(true));
 
     evaluator.clear_state();
     assert_eq!(
-        serde_json::to_value(evaluator.evaluate_flag_ref("f", &ctx).reason).unwrap(),
+        serde_json::to_value(evaluator.evaluate_flag("f", &ctx).reason).unwrap(),
         json!("ERROR")
     );
 }

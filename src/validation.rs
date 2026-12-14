@@ -1,7 +1,7 @@
 //! JSON Schema validation for feature flag configurations.
 //!
 //! This module provides validation of flag configurations against the official
-//! flagd JSON schema from https://github.com/open-feature/flagd-schemas.
+//! flagd JSON schema from <https://github.com/open-feature/flagd-schemas>.
 
 use crate::limits::{rule_depth_exceeds, MAX_RULE_DEPTH};
 use boon::{Compiler, SchemaIndex, Schemas};

@@ -31,11 +31,11 @@ fn default_for(requested: &str) -> Value {
 fn evaluate(ev: &FlagEvaluator, flag: &str, requested: &str) -> EvaluationResult {
     let ctx = json!({});
     match requested {
-        "boolean" => ev.evaluate_bool(flag, ctx),
-        "string" => ev.evaluate_string(flag, ctx),
-        "integer" => ev.evaluate_int(flag, ctx),
-        "float" => ev.evaluate_float(flag, ctx),
-        _ => ev.evaluate_object(flag, ctx),
+        "boolean" => ev.evaluate_bool(flag, &ctx),
+        "string" => ev.evaluate_string(flag, &ctx),
+        "integer" => ev.evaluate_int(flag, &ctx),
+        "float" => ev.evaluate_float(flag, &ctx),
+        _ => ev.evaluate_object(flag, &ctx),
     }
 }
 

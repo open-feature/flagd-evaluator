@@ -549,7 +549,7 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 /// ARCHITECTURE.md.
 ///
 /// The host rebuilds the result from the code and the table it fetched with
-/// [`variant_table`] after each `update_state`. When the code has bit 30
+/// `variant_table` after each `update_state`. When the code has bit 30
 /// (`HAS_MESSAGE`) set, the host reads the error message with
 /// [`binary_result_message`] before its next evaluation call.
 ///
@@ -615,7 +615,7 @@ pub extern "C" fn binary_result_message() -> u64 {
 // ============================================================================
 
 /// Validates and parses a configuration (JSON, or YAML when it does not start
-/// with `{`, as in [`update_state`]) once, returning the update_state
+/// with `{`, as in `update_state`) once, returning the update_state
 /// response plus `cacheFlags`: `{flagKey: {hash, payload}}` for every flag that
 /// needs targeting. Keeps no state in this instance.
 ///
@@ -1090,7 +1090,7 @@ mod tests {
         let response = evaluator.update_state(config);
         assert!(response.success);
 
-        let result = evaluator.evaluate_bool("boolFlag", json!({}));
+        let result = evaluator.evaluate_bool("boolFlag", &json!({}));
         assert_eq!(result.value, json!(false));
         assert_eq!(result.variant, Some("off".to_string()));
         assert_eq!(result.reason, ResolutionReason::Static);
@@ -1115,7 +1115,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_int("intFlag", json!({}));
+        let result = evaluator.evaluate_int("intFlag", &json!({}));
         assert_eq!(result.value, json!(10));
         assert_eq!(result.variant, Some("small".to_string()));
     }
@@ -1139,7 +1139,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_float("floatFlag", json!({}));
+        let result = evaluator.evaluate_float("floatFlag", &json!({}));
         assert_eq!(result.value, json!(2.5));
         assert_eq!(result.variant, Some("pi".to_string()));
     }
@@ -1163,7 +1163,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_string("stringFlag", json!({}));
+        let result = evaluator.evaluate_string("stringFlag", &json!({}));
         assert_eq!(result.value, json!("Hello, World!"));
         assert_eq!(result.variant, Some("hello".to_string()));
     }
@@ -1187,7 +1187,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_flag("objectFlag", json!({}));
+        let result = evaluator.evaluate_flag("objectFlag", &json!({}));
         assert_eq!(result.value, json!({"key": "value1"}));
         assert_eq!(result.variant, Some("config1".to_string()));
     }
@@ -1219,13 +1219,13 @@ mod tests {
         evaluator.update_state(config);
 
         // Test admin role
-        let result_admin = evaluator.evaluate_flag("targetedFlag", json!({"role": "admin"}));
+        let result_admin = evaluator.evaluate_flag("targetedFlag", &json!({"role": "admin"}));
         assert_eq!(result_admin.value, json!("admin-value"));
         assert_eq!(result_admin.variant, Some("admin".to_string()));
         assert_eq!(result_admin.reason, ResolutionReason::TargetingMatch);
 
         // Test user role
-        let result_user = evaluator.evaluate_flag("targetedFlag", json!({"role": "user"}));
+        let result_user = evaluator.evaluate_flag("targetedFlag", &json!({"role": "user"}));
         assert_eq!(result_user.value, json!("user-value"));
         assert_eq!(result_user.variant, Some("user".to_string()));
         assert_eq!(result_user.reason, ResolutionReason::TargetingMatch);
@@ -1247,7 +1247,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_bool("disabledFlag", json!({}));
+        let result = evaluator.evaluate_bool("disabledFlag", &json!({}));
         assert_eq!(result.value, Value::Null);
         assert_eq!(result.variant, None);
         assert_eq!(result.reason, ResolutionReason::Disabled);
@@ -1258,7 +1258,7 @@ mod tests {
     #[test]
     fn test_evaluator_without_configuration_is_flag_not_found() {
         let evaluator = FlagEvaluator::new(ValidationMode::Strict);
-        let result = evaluator.evaluate_flag("anyFlag", json!({}));
+        let result = evaluator.evaluate_flag("anyFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
         assert_eq!(result.variant, None);
@@ -1285,7 +1285,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_flag("nonexistentFlag", json!({}));
+        let result = evaluator.evaluate_flag("nonexistentFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::FlagNotFound));
     }
@@ -1326,7 +1326,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_flag("abTestFlag", json!({"targetingKey": "user-123"}));
+        let result = evaluator.evaluate_flag("abTestFlag", &json!({"targetingKey": "user-123"}));
         assert!(
             result.value == json!("control-experience")
                 || result.value == json!("treatment-experience")
@@ -1362,15 +1362,15 @@ mod tests {
         // Missing (or empty) targetingKey: the fractional shorthand has no
         // bucketing input, returns null, and the default variant is used
         // (flagd ADR fractional-non-string-rand-units).
-        let result = evaluator.evaluate_flag("testFlag", json!({}));
+        let result = evaluator.evaluate_flag("testFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Default);
         assert_eq!(result.value, json!("variant-a"));
 
-        let result = evaluator.evaluate_flag("testFlag", json!({"targetingKey": ""}));
+        let result = evaluator.evaluate_flag("testFlag", &json!({"targetingKey": ""}));
         assert_eq!(result.reason, ResolutionReason::Default);
 
         // A non-string targetingKey is rejected the same way.
-        let result = evaluator.evaluate_flag("testFlag", json!({"targetingKey": 42}));
+        let result = evaluator.evaluate_flag("testFlag", &json!({"targetingKey": 42}));
         assert_eq!(result.reason, ResolutionReason::Default);
     }
 
@@ -1399,7 +1399,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_flag("brokenFlag", json!({}));
+        let result = evaluator.evaluate_flag("brokenFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::General));
     }
@@ -1440,21 +1440,21 @@ mod tests {
         // Admin email
         let result_admin = evaluator.evaluate_flag(
             "complexFlag",
-            json!({"email": "admin@example.com", "appVersion": "1.0.0"}),
+            &json!({"email": "admin@example.com", "appVersion": "1.0.0"}),
         );
         assert_eq!(result_admin.value, json!("premium-tier"));
 
         // Non-admin with new version
         let result_standard = evaluator.evaluate_flag(
             "complexFlag",
-            json!({"email": "user@example.com", "appVersion": "2.1.0"}),
+            &json!({"email": "user@example.com", "appVersion": "2.1.0"}),
         );
         assert_eq!(result_standard.value, json!("standard-tier"));
 
         // Non-admin with old version
         let result_basic = evaluator.evaluate_flag(
             "complexFlag",
-            json!({"email": "user@example.com", "appVersion": "1.5.0"}),
+            &json!({"email": "user@example.com", "appVersion": "1.5.0"}),
         );
         assert_eq!(result_basic.value, json!("basic-tier"));
     }
@@ -1490,7 +1490,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_flag("enrichedFlag", json!({}));
+        let result = evaluator.evaluate_flag("enrichedFlag", &json!({}));
         assert_eq!(result.value, json!("properties-present"));
         assert_eq!(result.variant, Some("verified".to_string()));
     }
@@ -1511,7 +1511,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_bool("stringFlag", json!({}));
+        let result = evaluator.evaluate_bool("stringFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::TypeMismatch));
     }
@@ -1532,7 +1532,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_string("stringFlag", json!({}));
+        let result = evaluator.evaluate_string("stringFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
     }
 
@@ -1597,7 +1597,7 @@ mod tests {
         let evaluator = evaluator_with_values(&values);
 
         for (i, (text, expected)) in accepted.iter().enumerate() {
-            let result = evaluator.evaluate_int(&format!("f{i}"), json!({}));
+            let result = evaluator.evaluate_int(&format!("f{i}"), &json!({}));
             assert_eq!(
                 result.error_code, None,
                 "{text}: {:?}",
@@ -1609,7 +1609,7 @@ mod tests {
         }
         for (j, text) in rejected.iter().enumerate() {
             let i = accepted.len() + j;
-            let result = evaluator.evaluate_int(&format!("f{i}"), json!({}));
+            let result = evaluator.evaluate_int(&format!("f{i}"), &json!({}));
             assert_eq!(result.error_code, Some(ErrorCode::TypeMismatch), "{text}");
             assert_eq!(result.reason, ResolutionReason::Error, "{text}");
             assert_eq!(result.value, Value::Null, "{text}");
@@ -1635,32 +1635,32 @@ mod tests {
             "\"x\"",
         ]);
 
-        assert_eq!(evaluator.evaluate_float("f0", json!({})).value, json!(2.0));
+        assert_eq!(evaluator.evaluate_float("f0", &json!({})).value, json!(2.0));
         assert_eq!(
-            evaluator.evaluate_float("f1", json!({})).value,
+            evaluator.evaluate_float("f1", &json!({})).value,
             json!(18446744073709551615u64 as f64)
         );
-        let not_a_number = evaluator.evaluate_float("f2", json!({}));
+        let not_a_number = evaluator.evaluate_float("f2", &json!({}));
         assert_eq!(not_a_number.error_code, Some(ErrorCode::TypeMismatch));
 
-        let array = evaluator.evaluate_object("f3", json!({}));
+        let array = evaluator.evaluate_object("f3", &json!({}));
         assert_eq!(array.error_code, Some(ErrorCode::TypeMismatch));
         assert!(array.flag_metadata.is_some());
         assert_eq!(
-            evaluator.evaluate_object("f4", json!({})).value,
+            evaluator.evaluate_object("f4", &json!({})).value,
             json!({"a": 1})
         );
         assert_eq!(
-            evaluator.evaluate_object("f5", json!({})).error_code,
+            evaluator.evaluate_object("f5", &json!({})).error_code,
             Some(ErrorCode::TypeMismatch)
         );
         // No conversion between strings and booleans.
         assert_eq!(
-            evaluator.evaluate_bool("f5", json!({})).error_code,
+            evaluator.evaluate_bool("f5", &json!({})).error_code,
             Some(ErrorCode::TypeMismatch)
         );
         assert_eq!(
-            evaluator.evaluate_string("f0", json!({})).error_code,
+            evaluator.evaluate_string("f0", &json!({})).error_code,
             Some(ErrorCode::TypeMismatch)
         );
     }
@@ -1685,7 +1685,7 @@ mod tests {
         assert!(!response.success);
 
         // The loaded state is unchanged.
-        assert_eq!(evaluator.evaluate_int("f0", json!({})).value, json!(1));
+        assert_eq!(evaluator.evaluate_int("f0", &json!({})).value, json!(1));
     }
 
     /// The Rust API answers a context over `MAX_CONTEXT_BYTES` with
@@ -1705,39 +1705,39 @@ mod tests {
         let big = "x".repeat(limits::MAX_CONTEXT_BYTES);
 
         // The large value is read by the rule: rejected.
-        let result = evaluator.evaluate_flag("targeted", json!({"role": big}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": big}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
         assert_eq!(result.reason, ResolutionReason::Error);
-        let result = evaluator.evaluate_flag_ref("targeted", &json!({"role": big}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": big}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
         // A pre-enriched context was measured by its host; a context without
         // `$flagd` is measured like in evaluate_flag.
-        let result = evaluator.evaluate_flag_pre_enriched("targeted", json!({"role": big}));
+        let result = evaluator.evaluate_flag_pre_enriched("targeted", &json!({"role": big}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
 
         // Too deeply nested: INVALID_CONTEXT, without recursing past the limit.
         let deep = (0..limits::MAX_JSON_DEPTH).fold(json!(null), |v, _| json!([v]));
-        let result = evaluator.evaluate_flag("targeted", json!({"role": deep}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": deep}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
         assert!(result.error_message.unwrap().contains("depth"));
 
         // Over the limit only after escaping: the exact length decides.
         let escaped = "\n".repeat(limits::MAX_CONTEXT_BYTES / 2 + 1);
-        let result = evaluator.evaluate_flag("targeted", json!({"role": escaped}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": escaped}));
         assert_eq!(result.error_code, Some(ErrorCode::InvalidContext));
 
         // Within the limit even though the upper bound is not: evaluated.
         let near = "\n".repeat(limits::MAX_CONTEXT_BYTES / 4);
-        let result = evaluator.evaluate_flag("targeted", json!({"role": near}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": near}));
         assert_eq!(result.error_code, None, "{:?}", result.error_message);
 
         // The large value is filtered out: evaluated.
-        let result = evaluator.evaluate_flag("targeted", json!({"role": "admin", "other": big}));
+        let result = evaluator.evaluate_flag("targeted", &json!({"role": "admin", "other": big}));
         assert_eq!(result.error_code, None, "{:?}", result.error_message);
         assert_eq!(result.value, json!(true));
 
         // A static flag never reads the context.
-        let result = evaluator.evaluate_flag("static", json!({"role": big}));
+        let result = evaluator.evaluate_flag("static", &json!({"role": big}));
         assert_eq!(result.error_code, None);
 
         // The text form is checked on its length.
@@ -1767,7 +1767,7 @@ mod tests {
         ] {
             let context = json!({"role": "x".repeat(len)});
             let text = serde_json::to_string(&context).unwrap();
-            let native = evaluator.evaluate_flag("a-flag-with-a-long-key-name", context);
+            let native = evaluator.evaluate_flag("a-flag-with-a-long-key-name", &context);
             let wasm = evaluator.evaluate_flag_str("a-flag-with-a-long-key-name", &text, true);
             assert_eq!(native.error_code, expected, "native, {} bytes", text.len());
             assert_eq!(wasm.error_code, expected, "text, {} bytes", text.len());
@@ -1791,7 +1791,7 @@ mod tests {
         evaluator.update_state(config);
 
         // Float evaluation should accept integers via coercion
-        let result = evaluator.evaluate_float("intFlag", json!({}));
+        let result = evaluator.evaluate_float("intFlag", &json!({}));
         assert_eq!(result.value, json!(42.0));
     }
 
@@ -1811,7 +1811,7 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let result = evaluator.evaluate_object("stringFlag", json!({}));
+        let result = evaluator.evaluate_object("stringFlag", &json!({}));
         assert_eq!(result.reason, ResolutionReason::Error);
         assert_eq!(result.error_code, Some(ErrorCode::TypeMismatch));
     }
@@ -1832,19 +1832,19 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let bool_result = evaluator.evaluate_bool("missingFlag", json!({}));
+        let bool_result = evaluator.evaluate_bool("missingFlag", &json!({}));
         assert_eq!(bool_result.reason, ResolutionReason::Error);
 
-        let string_result = evaluator.evaluate_string("missingFlag", json!({}));
+        let string_result = evaluator.evaluate_string("missingFlag", &json!({}));
         assert_eq!(string_result.reason, ResolutionReason::Error);
 
-        let int_result = evaluator.evaluate_int("missingFlag", json!({}));
+        let int_result = evaluator.evaluate_int("missingFlag", &json!({}));
         assert_eq!(int_result.reason, ResolutionReason::Error);
 
-        let float_result = evaluator.evaluate_float("missingFlag", json!({}));
+        let float_result = evaluator.evaluate_float("missingFlag", &json!({}));
         assert_eq!(float_result.reason, ResolutionReason::Error);
 
-        let object_result = evaluator.evaluate_object("missingFlag", json!({}));
+        let object_result = evaluator.evaluate_object("missingFlag", &json!({}));
         assert_eq!(object_result.reason, ResolutionReason::Error);
     }
 
@@ -1869,11 +1869,11 @@ mod tests {
 
         evaluator.update_state(config);
 
-        let bool_result = evaluator.evaluate_bool("disabledBool", json!({}));
+        let bool_result = evaluator.evaluate_bool("disabledBool", &json!({}));
         assert_eq!(bool_result.value, Value::Null);
         assert_eq!(bool_result.reason, ResolutionReason::Disabled);
 
-        let string_result = evaluator.evaluate_string("disabledString", json!({}));
+        let string_result = evaluator.evaluate_string("disabledString", &json!({}));
         assert_eq!(string_result.value, Value::Null);
         assert_eq!(string_result.reason, ResolutionReason::Disabled);
     }
@@ -2588,12 +2588,12 @@ mod optimization_tests {
             json!({"targetingKey": "u3", "$flagd": {"flagKey": "ab", "timestamp": 1}}),
         ] {
             for key in ["t", "ab"] {
-                let by_value = evaluator.evaluate_flag_pre_enriched(key, ctx.clone());
+                let by_value = evaluator.evaluate_flag_pre_enriched(key, &ctx);
                 let by_str = evaluator.evaluate_flag_by_index_str(indices[key], &ctx.to_string());
                 assert_eq!(by_value.value, by_str.value, "{key} {ctx}");
                 assert_eq!(by_value.variant, by_str.variant, "{key} {ctx}");
                 assert_eq!(by_value.reason, by_str.reason, "{key} {ctx}");
-                let always = evaluator.evaluate_flag(key, ctx.clone());
+                let always = evaluator.evaluate_flag(key, &ctx);
                 let always_str = evaluator.evaluate_flag_str(key, &ctx.to_string(), true);
                 assert_eq!(always.variant, always_str.variant, "{key} {ctx}");
             }
@@ -2664,8 +2664,8 @@ mod optimization_tests {
             }
         });
 
-        let result_by_index = evaluator.evaluate_flag_by_index(index, context);
-        let result_by_key = evaluator.evaluate_flag("targetedFlag", json!({"role": "admin"}));
+        let result_by_index = evaluator.evaluate_flag_by_index(index, &context);
+        let result_by_key = evaluator.evaluate_flag("targetedFlag", &json!({"role": "admin"}));
 
         assert_eq!(result_by_index.value, result_by_key.value);
         assert_eq!(result_by_index.variant, result_by_key.variant);
@@ -2704,7 +2704,7 @@ mod optimization_tests {
             }
         });
 
-        let result = evaluator.evaluate_flag_pre_enriched("myFlag", context);
+        let result = evaluator.evaluate_flag_pre_enriched("myFlag", &context);
         assert_eq!(result.value, json!("found-key"));
         assert_eq!(result.reason, ResolutionReason::TargetingMatch);
     }
@@ -2734,7 +2734,7 @@ mod optimization_tests {
 
         // Context without $flagd — should fall back to normal enrichment
         let context = json!({"targetingKey": "user-456"});
-        let result = evaluator.evaluate_flag_pre_enriched("myFlag", context);
+        let result = evaluator.evaluate_flag_pre_enriched("myFlag", &context);
         assert_eq!(result.value, json!("found-key"));
         assert_eq!(result.reason, ResolutionReason::TargetingMatch);
     }

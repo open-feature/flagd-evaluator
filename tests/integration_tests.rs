@@ -306,13 +306,13 @@ fn test_evaluators_simple_ref_evaluation() {
 
     // Test with admin email - should return true
     let context = json!({"email": "admin@example.com"});
-    let eval_result = evaluator.evaluate_flag("adminFeature", context);
+    let eval_result = evaluator.evaluate_flag("adminFeature", &context);
     assert_eq!(eval_result.value, json!(true));
     assert_eq!(eval_result.variant, Some("on".to_string()));
 
     // Test with non-admin email - should return false
     let context = json!({"email": "user@example.com"});
-    let eval_result = evaluator.evaluate_flag("adminFeature", context);
+    let eval_result = evaluator.evaluate_flag("adminFeature", &context);
     assert_eq!(eval_result.value, json!(false));
     assert_eq!(eval_result.variant, Some("off".to_string()));
 }
@@ -362,19 +362,19 @@ fn test_evaluators_nested_ref_evaluation() {
 
     // Test with active admin - should return premium
     let context = json!({"email": "admin@company.com", "status": "active"});
-    let result = evaluator.evaluate_flag("premiumFeature", context);
+    let result = evaluator.evaluate_flag("premiumFeature", &context);
     assert_eq!(result.value, json!("premium"));
     assert_eq!(result.variant, Some("enabled".to_string()));
 
     // Test with non-admin - should return free
     let context = json!({"email": "user@company.com", "status": "active"});
-    let result = evaluator.evaluate_flag("premiumFeature", context);
+    let result = evaluator.evaluate_flag("premiumFeature", &context);
     assert_eq!(result.value, json!("free"));
     assert_eq!(result.variant, Some("disabled".to_string()));
 
     // Test with admin but inactive - should return free
     let context = json!({"email": "admin@company.com", "status": "inactive"});
-    let result = evaluator.evaluate_flag("premiumFeature", context);
+    let result = evaluator.evaluate_flag("premiumFeature", &context);
     assert_eq!(result.value, json!("free"));
     assert_eq!(result.variant, Some("disabled".to_string()));
 }
@@ -416,8 +416,8 @@ fn test_evaluators_with_fractional_operator() {
 
     // Test with specific user ID - should consistently return same variant
     let context = json!({"userId": "user-123"});
-    let result1 = evaluator.evaluate_flag("experimentFlag", context.clone());
-    let result2 = evaluator.evaluate_flag("experimentFlag", context);
+    let result1 = evaluator.evaluate_flag("experimentFlag", &context);
+    let result2 = evaluator.evaluate_flag("experimentFlag", &context);
     assert_eq!(result1.value, result2.value);
     assert!(
         result1.value == json!("control-experience")
@@ -476,22 +476,22 @@ fn test_evaluators_complex_targeting() {
 
     // Premium + active - should get VIP
     let context = json!({"tier": "premium", "lifetime_value": 500, "active": true});
-    let result = evaluator.evaluate_flag("vipFeatures", context);
+    let result = evaluator.evaluate_flag("vipFeatures", &context);
     assert_eq!(result.variant, Some("vip".to_string()));
 
     // High value + active - should get VIP
     let context = json!({"tier": "basic", "lifetime_value": 1500, "active": true});
-    let result = evaluator.evaluate_flag("vipFeatures", context);
+    let result = evaluator.evaluate_flag("vipFeatures", &context);
     assert_eq!(result.variant, Some("vip".to_string()));
 
     // Premium but inactive - should get standard
     let context = json!({"tier": "premium", "lifetime_value": 500, "active": false});
-    let result = evaluator.evaluate_flag("vipFeatures", context);
+    let result = evaluator.evaluate_flag("vipFeatures", &context);
     assert_eq!(result.variant, Some("standard".to_string()));
 
     // Neither premium nor high value - should get standard
     let context = json!({"tier": "basic", "lifetime_value": 100, "active": true});
-    let result = evaluator.evaluate_flag("vipFeatures", context);
+    let result = evaluator.evaluate_flag("vipFeatures", &context);
     assert_eq!(result.variant, Some("standard".to_string()));
 }
 
@@ -574,17 +574,17 @@ fn test_evaluators_multiple_refs_in_single_flag() {
 
     // Admin gets full access
     let context = json!({"email": "admin@company.com"});
-    let result = evaluator.evaluate_flag("accessFlag", context);
+    let result = evaluator.evaluate_flag("accessFlag", &context);
     assert_eq!(result.value, json!("full-access"));
 
     // Manager gets limited access
     let context = json!({"email": "manager@company.com"});
-    let result = evaluator.evaluate_flag("accessFlag", context);
+    let result = evaluator.evaluate_flag("accessFlag", &context);
     assert_eq!(result.value, json!("limited-access"));
 
     // Regular user gets no access
     let context = json!({"email": "user@company.com"});
-    let result = evaluator.evaluate_flag("accessFlag", context);
+    let result = evaluator.evaluate_flag("accessFlag", &context);
     assert_eq!(result.value, json!("no-access"));
 }
 
@@ -870,7 +870,7 @@ fn test_fractional_single_bucket() {
     // Any context should get "on" variant
     for i in 0..10 {
         let context = json!({"targetingKey": format!("user-{}", i)});
-        let result = evaluator.evaluate_flag("singleBucket", context);
+        let result = evaluator.evaluate_flag("singleBucket", &context);
         assert_eq!(
             result.variant,
             Some("on".to_string()),
@@ -911,7 +911,7 @@ fn test_fractional_unequal_weights() {
     // Test with many users
     for i in 0..100 {
         let context = json!({"targetingKey": format!("test-user-{}", i)});
-        let result = evaluator.evaluate_flag("heavyA", context);
+        let result = evaluator.evaluate_flag("heavyA", &context);
         match result.variant.as_deref() {
             Some("a") => a_count += 1,
             Some("b") => b_count += 1,
@@ -946,7 +946,7 @@ fn test_unicode_flag_key() {
     }"#;
 
     evaluator.update_state(config);
-    let result = evaluator.evaluate_bool("日本語フラグ", json!({}));
+    let result = evaluator.evaluate_bool("日本語フラグ", &json!({}));
     assert_eq!(result.value, json!(true));
     assert_eq!(result.variant, Some("オン".to_string()));
 }
@@ -981,11 +981,11 @@ fn test_unicode_in_context() {
     evaluator.update_state(config);
 
     let context = json!({"language": "中文"});
-    let result = evaluator.evaluate_flag("greetingFlag", context);
+    let result = evaluator.evaluate_flag("greetingFlag", &context);
     assert_eq!(result.value, json!("你好"));
 
     let context = json!({"language": "日本語"});
-    let result = evaluator.evaluate_flag("greetingFlag", context);
+    let result = evaluator.evaluate_flag("greetingFlag", &context);
     assert_eq!(result.value, json!("こんにちは"));
 }
 
@@ -1006,7 +1006,7 @@ fn test_emoji_in_variant_values() {
     }"#;
 
     evaluator.update_state(config);
-    let result = evaluator.evaluate_string("emojiFlag", json!({}));
+    let result = evaluator.evaluate_string("emojiFlag", &json!({}));
     assert_eq!(result.value, json!("😀"));
 }
 
@@ -1104,7 +1104,7 @@ fn test_deeply_nested_targeting() {
 
     for level in 0..=5 {
         let context = json!({"level": level});
-        let result = evaluator.evaluate_flag("nestedFlag", context);
+        let result = evaluator.evaluate_flag("nestedFlag", &context);
         assert_eq!(
             result.value,
             json!(level),
@@ -1186,7 +1186,7 @@ fn test_sem_ver_edge_cases() {
 
     for (version, expected) in test_cases {
         let context = json!({"appVersion": version});
-        let result = evaluator.evaluate_flag("versionFlag", context);
+        let result = evaluator.evaluate_flag("versionFlag", &context);
         assert_eq!(
             result.variant,
             Some(expected.to_string()),
@@ -1262,7 +1262,7 @@ flags:
         evaluator.update_state_from_yaml(SIMPLE_YAML);
 
         let ctx = serde_json::json!({"targetingKey": "user-1"});
-        let result = evaluator.evaluate_flag("bool-flag", ctx);
+        let result = evaluator.evaluate_flag("bool-flag", &ctx);
         assert_eq!(result.value, serde_json::json!(true));
         assert_eq!(
             result.reason,
@@ -1276,7 +1276,7 @@ flags:
         evaluator.update_state_from_yaml(SIMPLE_YAML);
 
         let ctx = serde_json::json!({"targetingKey": "user-1"});
-        let result = evaluator.evaluate_flag("string-flag", ctx);
+        let result = evaluator.evaluate_flag("string-flag", &ctx);
         assert_eq!(result.value, serde_json::json!("hello"));
     }
 
@@ -1286,11 +1286,11 @@ flags:
         evaluator.update_state_from_yaml(YAML_WITH_TARGETING);
 
         let ctx = serde_json::json!({"targetingKey": "admin"});
-        let result = evaluator.evaluate_flag("targeted-flag", ctx);
+        let result = evaluator.evaluate_flag("targeted-flag", &ctx);
         assert_eq!(result.value, serde_json::json!(true));
 
         let ctx2 = serde_json::json!({"targetingKey": "regular-user"});
-        let result2 = evaluator.evaluate_flag("targeted-flag", ctx2);
+        let result2 = evaluator.evaluate_flag("targeted-flag", &ctx2);
         assert_eq!(result2.value, serde_json::json!(false));
     }
 
@@ -1460,8 +1460,8 @@ fn test_nested_if_in_bucket_variant_name() {
     let ctx_us = json!({"email": "jon@company.com", "locale": "us"});
     let ctx_de = json!({"email": "jon@company.com", "locale": "de"});
 
-    let res_us = eval.evaluate_flag("color-flag", ctx_us);
-    let res_de = eval.evaluate_flag("color-flag", ctx_de);
+    let res_us = eval.evaluate_flag("color-flag", &ctx_us);
+    let res_de = eval.evaluate_flag("color-flag", &ctx_de);
 
     // Same email → same bucket, but different locale → different resolved variant
     assert_eq!(
@@ -1502,7 +1502,7 @@ fn test_nested_fractional_inside_fractional() {
     for email in ["a@x.com", "b@x.com", "c@x.com", "d@x.com", "e@x.com"] {
         for tier in ["free", "pro", "enterprise"] {
             let ctx = json!({"email": email, "tier": tier});
-            let res = eval.evaluate_flag("experiment", ctx);
+            let res = eval.evaluate_flag("experiment", &ctx);
             assert!(
                 ["red", "blue", "green", "yellow"].contains(&res.variant.as_deref().unwrap_or("")),
                 "email={email} tier={tier} → unexpected variant {:?}",
@@ -1538,8 +1538,8 @@ fn test_nested_var_in_bucket_variant_name() {
     let ctx_dark = json!({"email": "jon@company.com", "preferred_theme": "dark"});
     let ctx_light = json!({"email": "jon@company.com", "preferred_theme": "light"});
 
-    let res_dark = eval.evaluate_flag("theme-flag", ctx_dark);
-    let res_light = eval.evaluate_flag("theme-flag", ctx_light);
+    let res_dark = eval.evaluate_flag("theme-flag", &ctx_dark);
+    let res_light = eval.evaluate_flag("theme-flag", &ctx_light);
 
     assert_eq!(res_dark.variant.as_deref(), Some("dark"));
     assert_eq!(res_light.variant.as_deref(), Some("light"));
@@ -1649,14 +1649,14 @@ fn test_no_default_variant_resolves_fallback_without_value() {
     assert!(evaluator.update_state(&config.to_string()).success);
 
     for (key, context) in [("static", json!({})), ("targeted", json!({"x": 2}))] {
-        let result = evaluator.evaluate_bool(key, context);
+        let result = evaluator.evaluate_bool(key, &context);
         assert_eq!(result.reason, ResolutionReason::Fallback, "{key}");
         assert_eq!(result.value, serde_json::Value::Null, "{key}");
         assert_eq!(result.variant, None, "{key}");
         assert_eq!(result.error_code, None, "{key}");
     }
 
-    let result = evaluator.evaluate_bool("targeted", json!({"x": 1}));
+    let result = evaluator.evaluate_bool("targeted", &json!({"x": 1}));
     assert_eq!(result.reason, ResolutionReason::TargetingMatch);
     assert_eq!(result.value, json!(true));
 }
@@ -1786,8 +1786,8 @@ mod resolve_operator {
                 &flag(json!({"resolve": ["on", reason, [["details", "rule"]]]})),
             );
             for result in [
-                ev.evaluate_flag("f", json!({})),
-                ev.evaluate_string("f", json!({})),
+                ev.evaluate_flag("f", &json!({})),
+                ev.evaluate_string("f", &json!({})),
             ] {
                 assert_eq!(result.value, json!("on"), "{reason}");
                 assert_eq!(result.variant.as_deref(), Some("on"), "{reason}");
@@ -1802,7 +1802,7 @@ mod resolve_operator {
             }
             // The type check still runs for a rule reason spelled DISABLED or
             // FALLBACK.
-            let mismatch = ev.evaluate_bool("f", json!({}));
+            let mismatch = ev.evaluate_bool("f", &json!({}));
             assert_eq!(
                 mismatch.error_code,
                 Some(ErrorCode::TypeMismatch),
@@ -1818,7 +1818,7 @@ mod resolve_operator {
             ValidationMode::Permissive,
             &flag(json!({"resolve": [null, "OFF_BY_POLICY", [["details", "policy"]]]})),
         );
-        let result = ev.evaluate_flag("f", json!({}));
+        let result = ev.evaluate_flag("f", &json!({}));
         assert_eq!(result.value, json!("off"));
         assert_eq!(result.variant.as_deref(), Some("off"));
         assert_eq!(
@@ -1833,7 +1833,7 @@ mod resolve_operator {
             "targeting": {"resolve": [null, "FALLBACK"]}
         }}});
         let ev = load(ValidationMode::Permissive, &no_default);
-        let result = ev.evaluate_flag("f", json!({}));
+        let result = ev.evaluate_flag("f", &json!({}));
         assert_eq!(result.value, Value::Null);
         assert_eq!(result.variant, None);
         assert_eq!(result.error_code, None);
@@ -1855,7 +1855,7 @@ mod resolve_operator {
                     .remove("defaultVariant");
             }
             let ev = load(ValidationMode::Permissive, &config);
-            let result = ev.evaluate_flag("f", json!({}));
+            let result = ev.evaluate_flag("f", &json!({}));
             assert_eq!(result.reason, ResolutionReason::Error, "{targeting}");
             assert_eq!(result.error_code, Some(ErrorCode::General), "{targeting}");
             assert_eq!(result.flag_metadata, None, "{targeting}");
@@ -1872,7 +1872,7 @@ mod resolve_operator {
             ValidationMode::Permissive,
             &flag(json!({"resolve": ["on", {"var": "r"}, [["details", "x"]]]})),
         );
-        let result = ev.evaluate_flag("f", json!({"r": 1}));
+        let result = ev.evaluate_flag("f", &json!({"r": 1}));
         assert_eq!(result.reason, ResolutionReason::Default);
         assert_eq!(result.variant.as_deref(), Some("off"));
         let metadata = result.flag_metadata.unwrap();
@@ -1956,11 +1956,11 @@ mod config_acceptance {
             let response = ev.update_state(config);
             assert!(response.success, "{mode:?}: {:?}", response.error);
             assert_eq!(
-                ev.evaluate_flag("a", json!({"tier": "gold"})).value,
+                ev.evaluate_flag("a", &json!({"tier": "gold"})).value,
                 json!(false)
             );
-            assert_eq!(ev.evaluate_flag("a", json!({})).value, json!(true));
-            assert_eq!(ev.evaluate_flag("b", json!({})).value, json!("y"));
+            assert_eq!(ev.evaluate_flag("a", &json!({})).value, json!(true));
+            assert_eq!(ev.evaluate_flag("b", &json!({})).value, json!("y"));
         }
     }
 
@@ -1971,7 +1971,7 @@ mod config_acceptance {
             let mut ev = FlagEvaluator::new(mode);
             let response = ev.update_state_from_yaml(yaml);
             assert!(response.success, "{mode:?}: {:?}", response.error);
-            assert_eq!(ev.evaluate_flag("a", json!({})).value, json!(true));
+            assert_eq!(ev.evaluate_flag("a", &json!({})).value, json!(true));
         }
     }
 
@@ -1990,7 +1990,7 @@ mod config_acceptance {
             assert!(!response.success, "{mode:?} accepted {config}");
             let error = response.error.unwrap_or_default();
             assert!(error.contains(message), "{mode:?}: {error}");
-            assert_eq!(ev.evaluate_flag("prev", json!({})).value, json!(true));
+            assert_eq!(ev.evaluate_flag("prev", &json!({})).value, json!(true));
         }
     }
 
@@ -2029,7 +2029,7 @@ mod config_acceptance {
             let mut ev = FlagEvaluator::new(mode);
             let response = ev.update_state(config);
             assert!(response.success, "{mode:?}: {:?}", response.error);
-            let result = ev.evaluate_flag("f", json!({}));
+            let result = ev.evaluate_flag("f", &json!({}));
             assert!(result.error_code.is_none(), "{mode:?}: {result:?}");
             assert_eq!(result.variant, None, "{mode:?}");
         }
@@ -2075,7 +2075,7 @@ fn rule_deeper_than_validation_supports() {
             let mut permissive = FlagEvaluator::new(ValidationMode::Permissive);
             assert!(permissive.update_state(&config).success);
             // An even number of negations of x is x.
-            let r = permissive.evaluate_bool("f", serde_json::json!({"x": true}));
+            let r = permissive.evaluate_bool("f", &serde_json::json!({"x": true}));
             assert_eq!(r.value, serde_json::json!(true), "{r:?}");
         })
         .unwrap()

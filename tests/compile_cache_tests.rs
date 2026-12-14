@@ -365,7 +365,7 @@ fn ref_chain_resolving_too_deep_prepares() {
     // The stateful evaluator reports the same.
     let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
     assert!(stateful.update_state(&config).success);
-    let expected = stateful.evaluate_bool("f", json!({"x": true}));
+    let expected = stateful.evaluate_bool("f", &json!({"x": true}));
     assert_eq!(expected.error_message.as_deref(), Some(message.as_str()));
     clear_cache();
 }
