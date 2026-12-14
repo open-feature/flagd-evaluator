@@ -165,6 +165,20 @@ public sealed partial class FlagEvaluator
         }
     }
 
+    /// <summary>The memory of the largest free pool instance, in pages (diagnostics and benchmarks).</summary>
+    internal long MaxFreeInstancePages()
+    {
+        var instances = DrainPool();
+        try
+        {
+            return instances.Count == 0 ? 0 : instances.Max(i => i.MemoryPages);
+        }
+        finally
+        {
+            foreach (var inst in instances) _pool.Return(inst);
+        }
+    }
+
     /// <summary>
     /// Evaluates each flag once on every free pool instance: the worst-case compile-cache fill
     /// (diagnostics and benchmarks).
