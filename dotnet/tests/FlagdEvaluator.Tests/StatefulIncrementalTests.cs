@@ -29,6 +29,40 @@ public class StatefulIncrementalTests
     }
 
     /// <summary>
+    /// A failure in the incremental attempt (here an exception outside the module's own errors)
+    /// leaves the current generation serving while the update goes on, and the update succeeds
+    /// through the whole load; the next update is incremental again.
+    /// </summary>
+    [Fact]
+    public void IncrementalFailureFallsBackToTheWholeLoad()
+    {
+        using var e = New(2, 2);
+        var f = new IncFlags(50);
+        Update(e, f.Config());
+        var served = new List<object?>();
+        e.IncrementalFault = () =>
+        {
+            served.Add(e.EvaluateFlag("flag-12", Contexts[0]).Value);
+            throw new NullReferenceException("injected");
+        };
+        f.Ver[12]++;
+        Update(e, f.Config()).ChangedFlags.Should().Equal("flag-12");
+        served.Should().HaveCount(1);
+        Canonical(served[0]).Should().Be("1", "the current generation serves during the attempt");
+        var stats = e.IncrementalStats;
+        stats.Errors.Should().Be(1);
+        stats.LastError.Should().Be("injected");
+        stats.Loads.Should().Be(0);
+        Canonical(e.EvaluateFlag("flag-12", Contexts[0]).Value).Should().Be("2");
+
+        e.IncrementalFault = null;
+        f.Ver[18]++;
+        Update(e, f.Config()).ChangedFlags.Should().Equal("flag-18");
+        e.IncrementalStats.Loads.Should().Be(1);
+        e.IncrementalStats.Errors.Should().Be(1);
+    }
+
+    /// <summary>
     /// An evaluator updated incrementally reports the changed flags a whole load reports and answers
     /// every flag as a fresh evaluator loaded with the same configuration; a rejected update keeps
     /// the generation serving.
@@ -42,11 +76,19 @@ public class StatefulIncrementalTests
         using var whole = New(2, 2, permissive);
         var r = new Random(330);
         var f = new IncFlags(60);
+        f.Removed.Add(59);
         for (int step = 0; step < 24; step++)
         {
             if (step > 0)
                 f.Mutate(r);
-            var cfg = f.Config();
+            if (step == 10)
+            {
+                // A rename: one flag removed and another added in the same sync.
+                f.Removed.Add(3);
+                f.Removed.Remove(59);
+            }
+            // An empty flag set, and back.
+            var cfg = step == 16 ? """{"flags":{}}""" : f.Config();
             if (step % 7 == 6)
             {
                 // A rejected configuration (an unknown default variant).

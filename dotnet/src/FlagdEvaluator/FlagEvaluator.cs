@@ -57,6 +57,12 @@ public sealed partial class FlagEvaluator : IDisposable
 
     private volatile string? _lastIncrementalError;
 
+    /// <summary>
+    /// Tests only: run in an incremental update after the module loaded the changed flags and
+    /// before the response is merged; an exception it throws is a failed incremental attempt.
+    /// </summary>
+    internal Action? IncrementalFault { get; set; }
+
     /// <summary>Tests only: the next update loads the whole configuration (the generation keeps no tokens).</summary>
     internal void WholeOnly()
     {
@@ -288,6 +294,13 @@ public sealed partial class FlagEvaluator : IDisposable
         {
             _pool.Publish(snapshot, joining);
         }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // The pool serves the snapshot from its first step on; what can fail after it is the
+            // housekeeping (spawning instances for the retired ones), whose slots are released
+            // and refilled on demand, where a persistent failure surfaces. The update is
+            // published: it must not be reported as failed.
+        }
         finally
         {
             _cache = cache;
@@ -321,6 +334,7 @@ public sealed partial class FlagEvaluator : IDisposable
             var cur = _cache;
             loader = Spawn(_pool.Current);
             var loaded = loader.CallLoadFlagsSince(configJson, _tokens);
+            IncrementalFault?.Invoke();
             if (!loaded.Response.Success || !loaded.Incremental)
                 return null;
             // Checked before the memory is copied.
@@ -336,11 +350,11 @@ public sealed partial class FlagEvaluator : IDisposable
             publishing = loader;
             loader = null;
         }
-        catch (Exception e) when (e is Wasmtime.WasmtimeException or EvaluatorException or JsonException
-                                      or KeyNotFoundException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
-            // Not a refusal: a failure the whole load recovers from, but which would otherwise
-            // only show as slower updates.
+            // Not a refusal: a failure the whole load recovers from (a trap, a response that does
+            // not decode or merge, whatever its exception), but which would otherwise only show
+            // as slower updates.
             Interlocked.Increment(ref _incrementalErrors);
             _lastIncrementalError = e.Message;
             return null;
