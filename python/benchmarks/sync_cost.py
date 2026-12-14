@@ -1,20 +1,26 @@
-"""What a sync costs (#330): update_state of the native evaluator for n
+"""What a sync costs (#330, #331): update_state of the native evaluator (or,
+with SYNC_IMPL=wasm, the WASM evaluator) for n
 flags with 1, 10% or 100% of them changed, alternating between two versions
 of the configuration (the configurations of go/sync_cost_test.go). Run one
 case per process for its peak RSS:
 
     SYNC_CASE=20000/10pct .venv/bin/python benchmarks/sync_cost.py
+    PYTHONPATH=. SYNC_IMPL=wasm SYNC_CASE=20000/1 .venv/bin/python benchmarks/sync_cost.py
 
 Prints one Markdown row: flags, changed, median update ms, RSS after the
 syncs and the peak RSS during the syncs (VmHWM, reset after the first load),
-in MiB.
+in MiB; for the WASM evaluator also the snapshot (MiB) and the incremental
+loads.
 """
 
 import gc
 import os
 import time
 
-from flagd_evaluator import FlagEvaluator
+if os.environ.get("SYNC_IMPL") == "wasm":
+    from flagd_evaluator_wasm import WasmFlagEvaluator as FlagEvaluator
+else:
+    from flagd_evaluator import FlagEvaluator
 
 
 def changed(i, every):
@@ -138,7 +144,10 @@ def main():
         assert len(r["changedFlags"]) == want, (len(r["changedFlags"]), want)
     times.sort()
     gc.collect()
-    print(f"| {n} | {change} | {times[len(times) // 2]:.1f} | {mib(status('VmRSS'))} | {mib(status('VmHWM'))} |")
+    row = f"| {n} | {change} | {times[len(times) // 2]:.1f} | {mib(status('VmRSS'))} | {mib(status('VmHWM'))} |"
+    if hasattr(ev, "_snapshot"):
+        row += f" {mib(len(ev._snapshot))} | {ev._incremental_loads} |"
+    print(row)
 
 
 if __name__ == "__main__":

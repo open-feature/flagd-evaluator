@@ -1,7 +1,8 @@
 """Incremental updates (#330): the native evaluator loads only the flags that
 changed since its configuration, and every update gives what a whole load
 gives: the changed flags, every result, the host caches and the flag-set
-metadata. (The WASM evaluator loads whole: the same contract.)"""
+metadata. The WASM evaluator (#331) loads them in a copy of its current
+instance, with a memory bound that makes it load whole now and then."""
 
 import json
 import random
@@ -99,3 +100,54 @@ def test_incremental_updates_equal_whole_loads(make_evaluator):
         assert ev.get_flag_set_metadata() == fresh.get_flag_set_metadata()
         if hasattr(ev, "_host_caches"):
             assert ev._host_caches() == fresh._host_caches()
+    if hasattr(ev, "_incremental_loads"):
+        assert ev._incremental_loads >= 10
+        assert ev._incremental_errors == 0, ev._last_incremental_error
+
+
+def wasm_evaluator(make_evaluator):
+    ev = make_evaluator()
+    if not hasattr(ev, "_incremental_loads"):
+        import pytest
+
+        pytest.skip("WASM evaluator only")
+    return ev
+
+
+def test_wasm_loads_whole_past_the_memory_bound(make_evaluator):
+    ev = wasm_evaluator(make_evaluator)
+    ver = [0] * 50
+    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["success"]
+    ver[7] += 1
+    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["changedFlags"] == ["flag-7"]
+    assert ev._incremental_loads == 1
+    # Pretend the last whole load was smaller than any instance.
+    ev._whole_bytes = 1
+    ver[10] += 1
+    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["changedFlags"] == ["flag-10"]
+    assert ev._incremental_loads == 1
+    assert ev._whole_bytes > 1
+    assert ev.evaluate("flag-10", {})["value"] == 2
+
+
+def test_wasm_shrinking_set_ends_at_a_whole_load(make_evaluator):
+    ev = wasm_evaluator(make_evaluator)
+    n = 3000
+    ver = [0] * n
+    removed = set()
+    assert ev.update_state(json.dumps(config(ver, removed, "admin", "s1")))["success"]
+    big = len(ev._snapshot)
+    removed |= set(range(30))
+    assert len(ev.update_state(json.dumps(config(ver, removed, "admin", "s1")))["changedFlags"]) == 30
+    assert ev._incremental_loads == 1
+    removed |= set(range(300, n))
+    text = json.dumps(config(ver, removed, "admin", "s1"))
+    assert ev.update_state(text)["success"]
+    assert ev._incremental_loads == 1
+    fresh = make_evaluator()
+    assert fresh.update_state(text)["success"]
+    assert len(ev._snapshot) < big
+    assert len(ev._snapshot) <= len(fresh._snapshot)
+    for ctx in CONTEXTS:
+        assert ev.evaluate_all(ctx) == fresh.evaluate_all(ctx)
+    assert ev._incremental_errors == 0, ev._last_incremental_error

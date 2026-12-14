@@ -1030,8 +1030,8 @@ class TestUpdate:
 
         def trapping_spawn(snapshot):
             inst = spawn(snapshot)
-            real = inst.load_flags
-            inst.load_flags = lambda store, _ptr, length: real(store, _OUT_OF_BOUNDS, max(length, 64))
+            real = inst.load_flags_since
+            inst.load_flags_since = lambda store, _ptr, length, *known: real(store, _OUT_OF_BOUNDS, max(length, 64), *known)
             return inst
 
         monkeypatch.setattr(ev, "_spawn", trapping_spawn)
@@ -1057,11 +1057,11 @@ class TestUpdate:
         def garbling_spawn(snapshot):
             inst = spawn(snapshot)
 
-            def garbled(store, _ptr, _length):
+            def garbled(store, _ptr, _length, *_known):
                 ptr, length = inst.write(output)
                 return (ptr << 32) | length
 
-            inst.load_flags = garbled
+            inst.load_flags_since = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
@@ -1082,11 +1082,11 @@ class TestUpdate:
         def garbling_spawn(snapshot):
             inst = spawn(snapshot)
 
-            def garbled(store, _ptr, _length):
+            def garbled(store, _ptr, _length, *_known):
                 ptr, length = inst.write(b'{"success": true, "flags": [{"key": "a", "hash": "0"}]}')
                 return (ptr << 32) | length
 
-            inst.load_flags = garbled
+            inst.load_flags_since = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)
@@ -1266,11 +1266,11 @@ def test_a_failed_validator_warm_up_is_a_failed_update(monkeypatch):
         def garbling_spawn(snapshot):
             inst = spawn(snapshot)
 
-            def garbled(store, _ptr, _length):
+            def garbled(store, _ptr, _length, *_known):
                 ptr, length = inst.write(b'{"success": false, "error": "no"}')
                 return (ptr << 32) | length
 
-            inst.load_flags = garbled
+            inst.load_flags_since = garbled
             return inst
 
         monkeypatch.setattr(ev, "_spawn", garbling_spawn)

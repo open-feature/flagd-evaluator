@@ -138,11 +138,15 @@ of the configuration, or a rejection, loads the whole configuration. After an in
 the wrapper updates its caches (pre-evaluated results, required context keys) for the loaded
 and removed flags only; finding the changed flags still hashes the whole configuration text,
 so an update stays O(configuration size), only with a much smaller constant. The WASM
-evaluator's
-`update_state` loads and validates a configuration (`load_flags`) in a fresh instance spawned
-from the validator snapshot (an instance after setup that has loaded an empty configuration: the
-flag schema is compiled in it, no configuration is), so a generation's memory holds its own load
-only. It swaps the instance in, with its snapshot and the host caches, only on success;
+evaluator's `update_state` does the same (#331) with the module's `load_flags_since`: the
+wrapper keeps the reuse tokens, and loads only the changed flags in an instance spawned from the
+current snapshot, which holds the others, then merges its caches. It loads the whole
+configuration (`load_flags_since` without tokens) in a fresh instance spawned from the validator
+snapshot (an instance after setup that has loaded an empty configuration: the flag schema is
+compiled in it, no configuration is) when the module refuses (the cases above), and when the
+set shrank below 3/4 of the last whole load's flags or the instance's memory grew past the last
+whole load's (scaled up for flags added): WASM memory never shrinks, so this bound keeps a
+generation's snapshot near a whole load's size. It swaps the instance in, with its snapshot and the host caches, only on success;
 evaluations go on with the serving instance while it loads. `changedFlags` is computed on the host
 from each flag's 64-bit definition hash: the flags added, removed or changed since the
 configuration that was serving (every flag on the first load), sorted by Unicode code point (UTF-8
