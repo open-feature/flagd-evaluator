@@ -330,7 +330,7 @@ func TestFilteredContextWalksTheSmallerSide(t *testing.T) {
 // numbers behind minWalkPlan and walkContext. Every context key is a plan
 // key (the context walk's worst case).
 func BenchmarkFilteredContextWalks(b *testing.B) {
-	for _, c := range [][2]int{{9, 8}, {32, 2}, {32, 8}, {32, 16}, {64, 4}, {64, 8}, {64, 16}, {64, 40}, {256, 16}, {256, 32}, {256, 64}, {256, 128}, {4096, 2}, {4096, 512}, {4096, 1024}, {4096, 2048}} {
+	for _, c := range [][2]int{{9, 8}, {32, 2}, {32, 8}, {32, 16}, {64, 4}, {64, 8}, {64, 16}, {64, 40}, {256, 16}, {256, 32}, {256, 64}, {256, 128}, {1024, 64}, {1024, 100}, {1024, 128}, {4096, 2}, {4096, 128}, {4096, 256}, {4096, 315}, {4096, 512}, {4096, 1024}, {4096, 2048}} {
 		keys := make([]string, c[0])
 		for i := range keys {
 			keys[i] = fmt.Sprintf("key%05d", i)
