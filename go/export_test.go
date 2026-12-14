@@ -42,7 +42,7 @@ func (e *FlagEvaluator) EvaluateOnEveryInstance(flagKeys []string, ctx map[strin
 			if err != nil {
 				return err
 			}
-			if err := e.evaluateCached(e.ctx, inst, snap, entry, b, new(EvaluationResult)); err != nil {
+			if err := e.evaluateCached(e.ctx, inst, snap, k, entry, b, new(EvaluationResult)); err != nil {
 				return err
 			}
 		}
@@ -180,7 +180,7 @@ func (e *FlagEvaluator) LoaderStats(config string) (*allocStats, uint32, error) 
 		return nil, 0, err
 	}
 	if e.compileCache {
-		if _, err := prepareInstance(e.ctx, inst, []byte(config)); err != nil {
+		if _, err := prepareInstance(e.ctx, inst, []byte(config), nil); err != nil {
 			return nil, 0, err
 		}
 	} else {

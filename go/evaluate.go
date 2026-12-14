@@ -107,7 +107,7 @@ func (e *FlagEvaluator) evaluateFlagInto(flagKey string, ctx map[string]interfac
 		out = new(EvaluationResult)
 	}
 	if snap.cacheFlags != nil {
-		err = e.evaluateCached(e.ctx, inst, snap, entry, contextBytes, out)
+		err = e.evaluateCached(e.ctx, inst, snap, flagKey, entry, contextBytes, out)
 	} else {
 		flagIndex := snap.flagIndex[flagKey]
 		var flag *binaryFlag

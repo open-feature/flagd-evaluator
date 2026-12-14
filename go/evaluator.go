@@ -45,10 +45,12 @@ type wasmInstance struct {
 	clearCacheFn   api.Function
 	forgetCachedFn api.Function
 	cacheLenFn     api.Function
-	cacheGen       uint64 // UpdateState generation the cache holds (compile-cache mode)
-	cacheLen       int    // flags in the cache (an upper bound after a forget)
-	preparedLen    int    // of those, compiled for prepared flags (see compiledFlagAllowance)
-	forgotEpoch    uint64 // forget log entries applied to the cache (see forgetLog)
+	// Hashes compiled from a snapshot that an update replaced meanwhile,
+	// forgotten on the next tidyCache (see noteCompiled).
+	staleCompiled []uint64
+	cacheLen      int    // flags in the cache (an upper bound after a forget)
+	preparedLen   int    // of those, compiled for prepared flags (see compiledFlagAllowance)
+	forgotEpoch   uint64 // forget log entries applied to the cache (see forgetLog)
 
 	// Batch evaluation (EvaluateAll, EvaluatePreparedFlags): the exports, and
 	// the buffer the flags' ids are written to (allocated on first use,
@@ -67,13 +69,19 @@ type cacheSnapshot struct {
 	preEvaluated   map[string]*sharedResult
 	requiredCtxKey map[string]*contextPlan // flag -> how to write its filtered context; present = filter
 	flagIndex      map[string]uint32
-	binTable       []*binaryFlag          // per flag index
-	cacheFlags     map[string]cacheEntry  // compile-cache mode only
-	hashes         map[string]string      // definition hash per flag: changedFlags of the next update
-	notFoundMeta   map[string]interface{} // flag-set metadata without $ keys: FlagSetMetadata and FLAG_NOT_FOUND
-	notFound       *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
-	loaded         bool                   // built from a successful configuration: unknown flags are answered on the host
-	image          *image                 // the instances' snapshot for this generation
+	binTable       []*binaryFlag         // per flag index
+	cacheFlags     map[string]cacheEntry // compile-cache mode only
+	hashes         map[string]string     // definition hash per flag: changedFlags of the next update
+	reuse          map[string]reuseToken // compile-cache mode: what the next update sends to reuse a flag
+	untokened      []string              // compile-cache mode: flags without a reuse token (prepared on every update)
+	// prepPagesPerFlag is the memory per flag of the last whole prepare
+	// (compile-cache mode), in pages: an incremental update scales it to
+	// its merged set for the recycle reference.
+	prepPagesPerFlag float64
+	notFoundMeta     map[string]interface{} // flag-set metadata without $ keys: FlagSetMetadata and FLAG_NOT_FOUND
+	notFound         *sharedResult          // how to copy a FLAG_NOT_FOUND result's notFoundMeta (nil without any)
+	loaded           bool                   // built from a successful configuration: unknown flags are answered on the host
+	image            *image                 // the instances' snapshot for this generation
 	// recyclePages is the recycle reference in pages: the image's pages
 	// (stateful), or the larger of the setup image's pages and the pages
 	// prepare_flags needed for this generation (compile cache).

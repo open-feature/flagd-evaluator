@@ -77,6 +77,7 @@ func (e *FlagEvaluator) EvaluateAll(ctx map[string]interface{}) map[string]*Eval
 
 // Prepared flags, for hosts with their own flag store (see below).
 func (e *FlagEvaluator) PrepareFlags(configJSON string) (map[string]PreparedFlag, error)
+func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, configJSON string) (map[string]PreparedFlag, error)
 func (e *FlagEvaluator) EvaluatePrepared(p PreparedFlag, ctx map[string]interface{}) *EvaluationResult
 func (e *FlagEvaluator) EvaluatePreparedFlags(flags []PreparedFlag, ctx map[string]interface{}) []*EvaluationResult
 func (e *FlagEvaluator) Forget(flags ...PreparedFlag)
@@ -331,13 +332,19 @@ whole configuration.
 ### Modes
 
 - **Compile cache (default).** `UpdateState` parses the configuration once on one instance
-  (`prepare_flags`), spawned for it while the pool keeps serving and retired afterwards, and keeps a self-contained
+  (`prepare_flags_since`), spawned for it while the pool keeps serving and retired afterwards, and keeps a self-contained
   payload and hash per targeting flag on the host. Instances hold no flag state: each compiles a
   flag on first use (`eval_compile_bin`) and serves later calls from its own cache
-  (`eval_cached_bin`). A new configuration clears an instance's cache on its next use; every
-  generation spawns from the setup snapshot, so instances are kept across updates. Memory stays
-  proportional to the flags actually evaluated, and update time does not grow with the pool
-  size.
+  (`eval_cached_bin`). Updates are incremental: only the flags that changed are prepared again,
+  and the next generation is the current one with those replaced, stored at once, so an
+  evaluation sees one generation or the other. Instances keep their compiled flags across
+  updates and forget only those of flags that changed or went away, on their next use; every
+  generation spawns from the setup snapshot, so instances are kept across updates. Preparing
+  and recompiling cost in proportion to the flags a sync changes; reading the configuration,
+  hashing each flag's text and copying the host-side maps still touch every flag (about 1 ms at
+  20,000 flags). Memory stays proportional to the flags actually evaluated, and update time
+  does not grow with the pool size. Any change to `$evaluators`, the flag-set metadata or another
+  top-level member (even whitespace) prepares every flag again.
 - **Stateful (`WithCompileCache(false)`).** `UpdateState` loads and validates the configuration
   in one instance, spawned for it, while the pool keeps serving. On success the loading
   instance's memory becomes the new generation's snapshot and the pool serves only the new
@@ -359,7 +366,9 @@ uses the evaluator as its rule engine only. It prepares the flags it received an
 prepared, err := e.PrepareFlags(flagSetJSON) // {"flags": {...}, "metadata": {...}}, real keys
 // store prepared[key] with the host's record for key …
 res := e.EvaluatePrepared(record.prepared, evalCtx)
-// when a sync prepares the flag set again: forget only what changed or went away
+// when a sync changes the flag set: prepare only what changed, then forget
+// only what changed or went away
+current, err := e.PrepareFlagsFrom(previous, flagSetJSON)
 for key, old := range previous {
 	if next, ok := current[key]; !ok || !old.Same(next) {
 		e.Forget(old)
@@ -379,8 +388,12 @@ for key, old := range previous {
 - **Fast path.** Static, disabled and context-independent flags are answered from the value
   without a pool instance. A targeting flag sends only the context keys its rule reads, then
   evaluates from the instance's compile cache, compiling from the value on a miss.
-- **Incremental.** Preparing a flag set again gives unchanged flags a `Same` value, which keeps
-  its compiled entry. A small configuration (up to 64 KiB) is prepared on a pool instance, so a
+- **Incremental.** `PrepareFlagsFrom(previous, config)` prepares only the flags that changed
+  since the values in `previous` and returns those very values for the others, so preparing
+  costs in proportion to what a sync changes (the configuration is still read and hashed in
+  full). Any change to `$evaluators`, the flag-set metadata or another top-level member prepares
+  every flag again. Preparing a flag set again with `PrepareFlags` also gives unchanged flags a `Same`
+  value, which keeps its compiled entry, but prepares every flag. A small configuration (up to 64 KiB) is prepared on a pool instance, so a
   call costs about its own size (~60 µs for one flag); a larger one gets a fresh loader instance
   (~10 ms more). `PrepareFlags` changes nothing in the evaluator's own configuration.
 - **Eviction.** `Forget` drops the compiled entries of values the host no longer uses. Forget

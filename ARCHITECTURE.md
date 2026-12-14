@@ -102,6 +102,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
+| `prepare_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | Compile cache, incremental: `prepare_flags` for a host holding earlier results; prepares only the changed flags (see [Incremental prepare](#incremental-prepare)) |
 | `eval_cached_bin` | `(hash: i64, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: evaluate a cached flag, `CACHE_MISS` on a miss |
 | `eval_compile_bin` | `(hash: i64, flag_ptr, flag_len, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Compile cache: compile a payload, cache it and evaluate |
 | `clear_cache` | `() -> u32` | Compile cache: drop every compiled flag, return how many there were |
@@ -271,8 +272,46 @@ targeting flag, and `hashes`, a definition hash per flag the host compares to co
 `changedFlags`. A payload is self-contained (variants, default variant, merged metadata, the
 targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a stale hit is
 impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
-filled on first use; the wrappers clear it with `clear_cache` after a configuration change and
-bound its size.
+filled on first use; the wrappers clear it with `clear_cache` after a configuration change (Go:
+forgets the changed flags' hashes instead, see below) and bound its size.
+
+**Incremental prepare.** A host that already holds a configuration's results calls
+`prepare_flags_since` instead, so a sync costs what the changed flags cost (#274). It passes
+`known`: one 24-byte record per flag it holds, the `reuse` token an earlier response gave it,
+hex-decoded. A token is opaque to the host: a string of 48 hex digits (a 128-bit hash and the
+flag's `$ref` cost, little-endian), so no JSON number loses precision in Java or JS. The module
+splits the configuration into its top-level members and its flags without parsing values, and
+computes each flag's reuse hash: 128-bit FNV-1a over the crate version, the validation mode,
+the source text of every top-level member but `flags` (`$evaluators`, `metadata`, ...) and the
+flag's key and source text. Flags whose hash is known are not prepared again. The others
+(changed or new) are prepared as `prepare_flags` does, from the configuration with only them as
+its flags, so the results are the whole configuration's:
+- validation is flag by flag already (the document without its flags, then each
+  `{"flags": {key: flag}}`);
+- the `$ref` budget is the whole configuration's, less the `cost` of the reused flags. A flag
+  whose resolution stopped at a limit (depth, its own cap, the budget) gets no token and is
+  prepared on every call. When the changed flags run out of the shared budget, the whole
+  configuration is prepared.
+
+The hashes are over source text, not parsed values. A flag whose text changes only in
+whitespace or key order is prepared again (with the same result). **Any change to a top-level
+member other than `flags`** (`$evaluators`, flag-set `metadata`, even in whitespace) changes
+every token, so the whole configuration is prepared: a flag set whose metadata carries a
+changing value (a version, a timestamp) gets no incremental syncs.
+
+The response is `prepare_flags`' for the changed flags only, plus `incremental: true`, `stale`
+(indices of the records that matched no flag: changed or removed) and `reuse` (`{flagKey:
+{hash, cost}}`). The host drops the stale flags and those it holds without a token, and adds the
+response's. Without a match (the first call, a changed `$evaluators` or flag-set metadata), for
+a configuration it does not split (a repeated top-level key, `flags` as an array, over a limit),
+and for a rejected configuration (for the whole configuration's error), the whole configuration
+is prepared: `incremental` is absent, and the response replaces what the host holds.
+
+The Go wrapper uses it for `UpdateState` in compile-cache mode and for `PrepareFlagsFrom`. Since
+payload hashes are content addresses, its instances keep their compile caches across updates. An
+update logs the payload hashes of the flags that changed or went away, as `Forget` does (see
+below). An evaluation that compiled from a snapshot an update replaced meanwhile drops what it
+compiled on its next use. Java and .NET still call `prepare_flags` and clear the caches.
 
 **Prepared flags (Go).** A host that keeps its own flag store (flagd: sources, priorities,
 selectors) uses the same exports without `load_flags`: `PrepareFlags` runs `prepare_flags` and
