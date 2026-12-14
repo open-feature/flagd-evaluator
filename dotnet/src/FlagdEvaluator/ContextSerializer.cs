@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Text.Json;
 
 namespace FlagdEvaluator;
@@ -10,20 +11,20 @@ namespace FlagdEvaluator;
 internal sealed class ContextFilter
 {
     /// <summary>
-    /// The most keys a filter walks without an index: a context smaller than that costs as much to
-    /// walk as the filter.
+    /// The fewest filter keys for which the context is ever walked instead of the filter (#343):
+    /// under it, the filter walk costs well under a microsecond.
     /// </summary>
-    internal const int SmallFilter = 8;
+    internal const int MinWalkFilter = 32;
 
     internal string[] Keys { get; }
     internal JsonEncodedText[] Names { get; }
 
     /// <summary>
-    /// Each of <see cref="Keys"/> with its position, for filters of more than
-    /// <see cref="SmallFilter"/> keys: a context with fewer keys than the filter is walked instead
-    /// of the filter (#343). Null for small filters.
+    /// <see cref="Keys"/> are in ordinal order (the module sends them sorted), so a context much
+    /// smaller than the filter can be walked instead of the filter, binary-searching the keys
+    /// (#343). No index: nothing per key.
     /// </summary>
-    internal Dictionary<string, int>? Index { get; }
+    internal bool Sorted { get; }
 
     internal ContextFilter(IEnumerable<string> requiredKeys)
     {
@@ -34,12 +35,26 @@ internal sealed class ContextFilter
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         Names = Keys.Select(k => JsonEncodedText.Encode(k)).ToArray();
-        if (Keys.Length > SmallFilter)
+        Sorted = Keys.Length >= MinWalkFilter && IsSorted(Keys);
+    }
+
+    /// <summary>
+    /// Whether a context of <paramref name="contextCount"/> keys is cheaper to walk than the
+    /// filter: each context key costs a binary search (about log2 filter comparisons) where each
+    /// filter key costs one dictionary lookup, so the break-even context is about
+    /// filter/log2(filter) keys (see ContextWalkBenchmarks).
+    /// </summary>
+    internal bool WalkContext(int contextCount) =>
+        Sorted && contextCount * (BitOperations.Log2((uint)Keys.Length) + 1) <= Keys.Length;
+
+    private static bool IsSorted(string[] keys)
+    {
+        for (int i = 1; i < keys.Length; i++)
         {
-            Index = new Dictionary<string, int>(Keys.Length, StringComparer.Ordinal);
-            for (int i = 0; i < Keys.Length; i++)
-                Index[Keys[i]] = i;
+            if (string.CompareOrdinal(keys[i - 1], keys[i]) >= 0)
+                return false;
         }
+        return true;
     }
 }
 
@@ -86,25 +101,52 @@ internal static class ContextSerializer
     }
 
     /// <summary>Serializes a filtered context: only the flag's required keys.</summary>
-    internal static ReadOnlySpan<byte> SerializeFiltered(Dictionary<string, object?> context, ContextFilter filter)
+    internal static ReadOnlySpan<byte> SerializeFiltered(Dictionary<string, object?> context, ContextFilter filter) =>
+        filter.WalkContext(context.Count) && IsOrdinal(context.Comparer)
+            ? SerializeContextWalk(context, filter)
+            : SerializeFilterWalk(context, filter);
+
+    /// <summary>The filtered context, looking up each filter key in the context.</summary>
+    internal static ReadOnlySpan<byte> SerializeFilterWalk(Dictionary<string, object?> context, ContextFilter filter)
     {
         var (buffer, writer) = Rent();
         writer.WriteStartObject();
-
         var keys = filter.Keys;
-        if (filter.Index is { } index && context.Count < keys.Length && IsOrdinal(context.Comparer))
+        for (int i = 0; i < keys.Length; i++)
         {
-            // Walk the smaller side (#343): a rule may read thousands of keys of a context that has
-            // two. The filter positions of the context's keys, sorted, write the same document as
-            // the filter walk below. Only for an ordinal dictionary: another comparer (e.g. one
-            // that ignores case) finds keys the filter's own lookup would not.
-            Span<int> stack = stackalloc int[16];
-            int[]? rented = context.Count > stack.Length ? ArrayPool<int>.Shared.Rent(context.Count) : null;
+            if (context.TryGetValue(keys[i], out var value))
+            {
+                writer.WritePropertyName(filter.Names[i]);
+                WriteValue(writer, value);
+            }
+        }
+        writer.WriteEndObject();
+        writer.Flush();
+        return buffer.WrittenSpan;
+    }
+
+    /// <summary>
+    /// The same document as <see cref="SerializeFilterWalk"/>, walking the context (#343): a rule
+    /// may read thousands of keys of a context that has two. The filter positions of the context's
+    /// keys (binary search in the sorted keys), sorted, give the filter walk's order. Needs a
+    /// sorted filter and an ordinal dictionary: another comparer (e.g. one that ignores case)
+    /// finds keys the filter's own lookup would not.
+    /// </summary>
+    internal static ReadOnlySpan<byte> SerializeContextWalk(Dictionary<string, object?> context, ContextFilter filter)
+    {
+        var (buffer, writer) = Rent();
+        writer.WriteStartObject();
+        var keys = filter.Keys;
+        Span<int> stack = stackalloc int[16];
+        int[]? rented = context.Count > stack.Length ? ArrayPool<int>.Shared.Rent(context.Count) : null;
+        try
+        {
             Span<int> found = rented != null ? rented.AsSpan() : stack;
             int n = 0;
             foreach (var key in context.Keys)
             {
-                if (index.TryGetValue(key, out var i))
+                int i = Array.BinarySearch(keys, key, StringComparer.Ordinal);
+                if (i >= 0)
                     found[n++] = i;
             }
             found = found[..n];
@@ -114,21 +156,12 @@ internal static class ContextSerializer
                 writer.WritePropertyName(filter.Names[i]);
                 WriteValue(writer, context[keys[i]]);
             }
+        }
+        finally
+        {
             if (rented != null)
                 ArrayPool<int>.Shared.Return(rented);
         }
-        else
-        {
-            for (int i = 0; i < keys.Length; i++)
-            {
-                if (context.TryGetValue(keys[i], out var value))
-                {
-                    writer.WritePropertyName(filter.Names[i]);
-                    WriteValue(writer, value);
-                }
-            }
-        }
-
         writer.WriteEndObject();
         writer.Flush();
         return buffer.WrittenSpan;
