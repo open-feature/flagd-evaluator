@@ -1455,16 +1455,6 @@ mod tests {
         }
     }
 
-    /// Differential check of the vendored schemas against the schemas at a
-    /// pinned git ref (default: before #342 reshaped them): random
-    /// configurations must get the same verdict and the same reported
-    /// errors, through `validate_flags_config` (so flag by flag, with the
-    /// rule dedupe) against the pinned schemas on the whole document. Run it
-    /// when re-vendoring or editing the schemas (needs the git history):
-    ///
-    /// ```text
-    /// FLAGD_SCHEMA_REF=8b99f4e FLAGD_DIFF_N=200000 cargo test --release --lib schemas_match_a_pinned_ref -- --ignored
-    /// ```
     /// Whether `value` holds a one-item array under `!` or `!!` whose item
     /// is an object that is not a valid operand (checked as `{"!": item}`,
     /// the object form, which was never loose) (#316).
@@ -1481,6 +1471,16 @@ mod tests {
         }
     }
 
+    /// Differential check of the vendored schemas against the schemas at a
+    /// pinned git ref (default: before #342 reshaped them): random
+    /// configurations must get the same verdict and the same reported
+    /// errors, through `validate_flags_config` (so flag by flag, with the
+    /// rule dedupe) against the pinned schemas on the whole document. Run it
+    /// when re-vendoring or editing the schemas (needs the git history):
+    ///
+    /// ```text
+    /// FLAGD_SCHEMA_REF=8b99f4e FLAGD_DIFF_N=200000 cargo test --release --lib schemas_match_a_pinned_ref -- --ignored
+    /// ```
     #[test]
     #[ignore = "needs git history; run when changing the vendored schemas"]
     fn schemas_match_a_pinned_ref() {
