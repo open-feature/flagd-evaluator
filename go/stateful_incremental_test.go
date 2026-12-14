@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"fmt"
 	"math/rand"
 	"reflect"
 	"sync"
@@ -182,9 +183,10 @@ func TestStatefulIncrementalShrinkingSet(t *testing.T) {
 	}
 }
 
-// Evaluations running during incremental syncs see one generation or the
-// other: every result is that of a configuration that was served, and
-// none is an error.
+// Evaluations running during incremental syncs (EvaluateFlag in four
+// goroutines, EvaluateAll in two) see one generation or the other: every
+// result is that of a configuration that was served, none is an error, and
+// EvaluateAll always has every flag.
 func TestStatefulIncrementalConcurrent(t *testing.T) {
 	e, err := NewFlagEvaluator(WithPoolMin(2), WithPoolMax(4), WithCompileCache(false))
 	if err != nil {
@@ -226,6 +228,38 @@ func TestStatefulIncrementalConcurrent(t *testing.T) {
 			}
 		}(g)
 	}
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			ctx := incContexts[g%len(incContexts)]
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				all := e.EvaluateAll(ctx)
+				if len(all) != 200 {
+					select {
+					case errs <- fmt.Sprintf("EvaluateAll: %d flags", len(all)):
+					default:
+					}
+					return
+				}
+				for k, r := range all {
+					if r.Reason == "ERROR" {
+						select {
+						case errs <- "EvaluateAll " + k + ": " + r.ErrorMessage:
+						default:
+						}
+						return
+					}
+				}
+				evals.Add(int64(len(all)))
+			}
+		}(g)
+	}
 	r := rand.New(rand.NewSource(7))
 	for step := 0; step < 40; step++ {
 		f.ver[0]++
@@ -250,3 +284,4 @@ func TestStatefulIncrementalConcurrent(t *testing.T) {
 	}
 	t.Logf("%d evaluations during 40 syncs", evals.Load())
 }
+
