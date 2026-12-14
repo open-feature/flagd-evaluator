@@ -84,16 +84,25 @@ public sealed partial class FlagEvaluator
         }
         finally
         {
-            // Whatever ended the loop, the task goes idle exactly once: the next update starts a
-            // new one, and its reference is released so Dispose can free the pool and runtime.
+            // Whatever ended the loop: a newer job queued meanwhile is not dropped (its hash is
+            // stored, so an identical re-send would never queue it again); a new task takes it
+            // over, with this task's reference. Otherwise the task goes idle exactly once, and its
+            // reference is released so Dispose can free the pool and runtime.
+            bool restart;
             lock (_validationLock)
             {
-                _pending = null;
-                _validating = false;
-                Monitor.PulseAll(_validationLock);
-                // Inside the lock: once a waiter sees the task idle, its reference is released.
-                Exit();
+                restart = _pending != null && Volatile.Read(ref _disposed) == 0;
+                if (!restart)
+                {
+                    _pending = null;
+                    _validating = false;
+                    Monitor.PulseAll(_validationLock);
+                    // Inside the lock: once a waiter sees the task idle, its reference is released.
+                    Exit();
+                }
             }
+            if (restart)
+                Task.Run(RunValidations);
         }
     }
 

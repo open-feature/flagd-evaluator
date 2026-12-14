@@ -250,6 +250,36 @@ public class ValidationModeTests
     }
 
     [Fact]
+    public void AJobQueuedWhileTheWorkerFailsIsStillValidated()
+    {
+        var calls = 0;
+        var ev = Create(true, ValidationMode.Permissive, _ => Interlocked.Increment(ref calls));
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var first = 1;
+        ev.BeforeValidate = () =>
+        {
+            if (Interlocked.Exchange(ref first, 0) != 1)
+                return;
+            entered.Set();
+            release.Wait(Wait);
+            throw new InvalidOperationException("hook failed");
+        };
+
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        entered.Wait(Wait).Should().BeTrue();
+        // Queued while the worker is about to fail: its hash is stored, so it must not be dropped.
+        var newer = Broken.Replace("\"a\"", "\"b\"");
+        ev.UpdateState(newer).Success.Should().BeTrue();
+        release.Set();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+        calls.Should().Be(1);
+
+        ev.Dispose();
+        ev.Freed.Should().BeTrue();
+    }
+
+    [Fact]
     public void OnlyPermissiveRequiresValidateFlags()
     {
         WasmInstance.ModeExports(ValidationMode.Permissive).Should().Equal("validate_flags");
