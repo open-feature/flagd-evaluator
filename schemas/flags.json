@@ -217,18 +217,26 @@
       }
     },
     "anyFlag": {
-      "anyOf": [
+      "$comment": "baseFlag and anyOf the variant types, the same as anyOf booleanFlag, numberFlag, stringFlag and objectFlag (each baseFlag and its variants): baseFlag holds once, the variants pick the type. validators don't stop at the first failing allOf member, so the anyOf of the typed flags validated the targeting rule once per type tried (#342).",
+      "allOf": [
         {
-          "$ref": "#/definitions/booleanFlag"
+          "$ref": "#/definitions/baseFlag"
         },
         {
-          "$ref": "#/definitions/numberFlag"
-        },
-        {
-          "$ref": "#/definitions/stringFlag"
-        },
-        {
-          "$ref": "#/definitions/objectFlag"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/booleanVariants"
+            },
+            {
+              "$ref": "#/definitions/numberVariants"
+            },
+            {
+              "$ref": "#/definitions/stringVariants"
+            },
+            {
+              "$ref": "#/definitions/objectVariants"
+            }
+          ]
         }
       ]
     },

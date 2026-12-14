@@ -4,49 +4,52 @@
   "title": "flagd Targeting",
   "description": "Defines targeting logic for flagd; a extension of JSONLogic, including purpose-built feature-flagging operations. Note that this schema applies to top-level objects; no additional properties are supported, including \"$schema\", which means built-in JSON-schema support is not possible in editors. Please use flags.json (which imports this schema) for a rich editor experience.",
   "type": "object",
-  "anyOf": [
-    {
-      "$comment": "we need this to support empty targeting",
+  "$comment": "if/then/else by key, not anyOf: an object with \"resolve\" can only be a resolveRule, a lone \"if\" is a terminalIfRule (which accepts every if anyRule accepts), and a \"fractional\" a terminalFractionalRule (likewise); anything else is an anyRule, which includes empty targeting ({}). the anyOf checked an if with a resolve as an anyRule first, failing only at the resolve, then again as a terminalIfRule (#342).",
+  "if": {
+    "type": "object",
+    "required": [
+      "resolve"
+    ]
+  },
+  "then": {
+    "$ref": "#/definitions/resolveRule"
+  },
+  "else": {
+    "if": {
       "type": "object",
-      "additionalProperties": false,
-      "properties": {}
+      "required": [
+        "if"
+      ],
+      "maxProperties": 1
     },
-    {
-      "$ref": "#/definitions/anyRule"
-    },
-    {
-      "$ref": "#/definitions/resolveRule"
-    },
-    {
+    "then": {
       "$ref": "#/definitions/terminalIfRule"
     },
-    {
-      "$ref": "#/definitions/terminalFractionalRule"
+    "else": {
+      "if": {
+        "type": "object",
+        "required": [
+          "fractional"
+        ]
+      },
+      "then": {
+        "$ref": "#/definitions/terminalFractionalRule"
+      },
+      "else": {
+        "$ref": "#/definitions/anyRule"
+      }
     }
-  ],
+  },
   "definitions": {
     "primitive": {
-      "oneOf": [
-        {
-          "description": "When returned from rules, a null value \"exits\", the targeting, and the \"defaultValue\" is returned, with the reason indicating the targeting did not match.",
-          "type": "null"
-        },
-        {
-          "description": "When returned from rules, booleans are converted to strings (\"true\"/\"false\"), and used to as keys to retrieve the associated value from the \"variants\" object. Be sure that the returned string is present as a key in the variants!",
-          "type": "boolean"
-        },
-        {
-          "description": "When returned from rules, the behavior of numbers is not defined.",
-          "type": "number"
-        },
-        {
-          "description": "When returned from rules, strings are used to as keys to retrieve the associated value from the \"variants\" object. Be sure that the returned string is present as a key in the variants!.",
-          "type": "string"
-        },
-        {
-          "description": "When returned from rules, the behavior of arrays is not defined.",
-          "type": "array"
-        }
+      "$comment": "a type list, not a oneOf of one type each: the same values, without an error per type tried (#342).",
+      "description": "null: When returned from rules, a null value \"exits\", the targeting, and the \"defaultValue\" is returned, with the reason indicating the targeting did not match. boolean: When returned from rules, booleans are converted to strings (\"true\"/\"false\"), and used to as keys to retrieve the associated value from the \"variants\" object. Be sure that the returned string is present as a key in the variants! number: When returned from rules, the behavior of numbers is not defined. string: When returned from rules, strings are used to as keys to retrieve the associated value from the \"variants\" object. Be sure that the returned string is present as a key in the variants!. array: When returned from rules, the behavior of arrays is not defined.",
+      "type": [
+        "null",
+        "boolean",
+        "number",
+        "string",
+        "array"
       ]
     },
     "varRule": {
@@ -58,17 +61,17 @@
         "var": {
           "anyOf": [
             {
-              "type": "string",
-              "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
-              "pattern": "^\\$flagd\\.((timestamp)|(flagKey))$"
-            },
-            {
               "not": {
                 "$comment": "this is a negated (not) match of \"$flagd.{some-key}\", which is faster and more compatible that a negative lookahead regex",
                 "type": "string",
                 "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
                 "pattern": "^\\$flagd\\..*$"
               }
+            },
+            {
+              "type": "string",
+              "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
+              "pattern": "^\\$flagd\\.((timestamp)|(flagKey))$"
             },
             {
               "type": "array",
@@ -96,7 +99,8 @@
                 ]
               }
             }
-          ]
+          ],
+          "$comment": "the negated match first: most vars aren't $flagd.*, so the anyOf stops at its first branch (#342)."
         }
       }
     },
@@ -140,23 +144,21 @@
       }
     },
     "scalarArg": {
-      "oneOf": [
-        {
-          "$ref": "#/definitions/ruleArg"
-        },
-        {
-          "type": "null"
-        },
-        {
-          "type": "boolean"
-        },
-        {
-          "type": "number"
-        },
-        {
-          "type": "string"
-        }
-      ]
+      "$comment": "if/then/else by type, not oneOf: ruleArg only matches objects, the literals never do (#342).",
+      "if": {
+        "type": "object"
+      },
+      "then": {
+        "$ref": "#/definitions/ruleArg"
+      },
+      "else": {
+        "type": [
+          "null",
+          "boolean",
+          "number",
+          "string"
+        ]
+      }
     },
     "scalarUnaryOrBinaryOp": {
       "type": "array",
@@ -190,14 +192,16 @@
       }
     },
     "integerArg": {
-      "oneOf": [
-        {
-          "$ref": "#/definitions/ruleArg"
-        },
-        {
-          "type": "integer"
-        }
-      ]
+      "$comment": "if/then/else by type, not oneOf: ruleArg only matches objects (#342).",
+      "if": {
+        "type": "object"
+      },
+      "then": {
+        "$ref": "#/definitions/ruleArg"
+      },
+      "else": {
+        "type": "integer"
+      }
     },
     "substrOp": {
       "type": "array",
@@ -664,21 +668,49 @@
       }
     },
     "terminalResultArg": {
-      "$comment": "a terminal position is one whose value becomes the final targeting result. if/fractional are terminal when they're: 1) the root, 2) in a then/else branch of a terminal if, or 3) in a bucket variant of a terminal fractional. this definition is what makes that recursive. anyOf, not oneOf: a plain if/fractional matches both args and the terminal rule, and oneOf would reject it when it's mixed with resolve.",
-      "anyOf": [
-        {
-          "$ref": "#/definitions/args"
+      "$comment": "a terminal position is one whose value becomes the final targeting result. if/fractional are terminal when they're: 1) the root, 2) in a then/else branch of a terminal if, or 3) in a bucket variant of a terminal fractional. this definition is what makes that recursive. if/then/else by key, not anyOf of args and the terminal rules: \"resolve\" can only be a resolveRule, a lone \"if\" a terminalIfRule and \"fractional\" a terminalFractionalRule, each accepting every if/fractional args accepts; an empty object ({}) is valid, as terminalIfRule and terminalFractionalRule accepted it (neither requires its key), and anything else is args. the anyOf checked an if with a resolve as args first, failing only at the resolve, then again as a terminalIfRule (#342).",
+      "if": {
+        "type": "object",
+        "required": [
+          "resolve"
+        ]
+      },
+      "then": {
+        "$ref": "#/definitions/resolveRule"
+      },
+      "else": {
+        "if": {
+          "type": "object",
+          "required": [
+            "if"
+          ],
+          "maxProperties": 1
         },
-        {
-          "$ref": "#/definitions/resolveRule"
-        },
-        {
+        "then": {
           "$ref": "#/definitions/terminalIfRule"
         },
-        {
-          "$ref": "#/definitions/terminalFractionalRule"
+        "else": {
+          "if": {
+            "type": "object",
+            "required": [
+              "fractional"
+            ]
+          },
+          "then": {
+            "$ref": "#/definitions/terminalFractionalRule"
+          },
+          "else": {
+            "if": {
+              "type": "object",
+              "maxProperties": 0
+            },
+            "then": true,
+            "else": {
+              "$ref": "#/definitions/args"
+            }
+          }
         }
-      ]
+      }
     },
     "terminalIfRule": {
       "$comment": "if whose then/else branches are terminal, so resolve is accepted there; the anyRule if uses plain args, so resolve is rejected when the if is consumed (e.g. inside ==). the first condition (index 0) uses plain args, unless it's the only argument, which JSON Logic returns as the result. else-if conditions (index 2, 4, ...) can't be told apart from branches, so they aren't enforced.",
@@ -903,61 +935,791 @@
       }
     },
     "ruleArg": {
-      "oneOf": [
-        {
-          "$ref": "#/definitions/reference"
-        },
-        {
-          "$ref": "#/definitions/anyRule"
-        }
-      ]
+      "$comment": "a non-empty object, a reference if it has \"$ref\", an anyRule if not: the oneOf of reference and anyRule it replaces. no anyRule branch has a \"$ref\" property, and {} matched both, so the oneOf rejected it (#342).",
+      "type": "object",
+      "minProperties": 1,
+      "if": {
+        "required": [
+          "$ref"
+        ]
+      },
+      "then": {
+        "$ref": "#/definitions/reference"
+      },
+      "else": {
+        "$ref": "#/definitions/anyRule"
+      }
     },
     "args": {
-      "oneOf": [
-        {
-          "$ref": "#/definitions/ruleArg"
-        },
-        {
-          "$ref": "#/definitions/primitive"
-        }
-      ]
+      "$comment": "if/then/else by type, not oneOf: ruleArg only matches objects, primitive never does, so exactly one is checked. the oneOf checked a literal against every anyRule branch before primitive, building an error for each (#342).",
+      "if": {
+        "type": "object"
+      },
+      "then": {
+        "$ref": "#/definitions/ruleArg"
+      },
+      "else": {
+        "$ref": "#/definitions/primitive"
+      }
     },
     "anyRule": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/varRule"
+      "$comment": "one of the operations varRule, binaryRule, variadicRule, unaryRule, fractionalRule, stringCompareRule, ruleSemVer, binaryOrTernaryRule, missingRule, missingSomeRule, reduceRule, picked by operator key instead of an anyOf of them: their properties are disjoint and none allows additional properties, so an object with an operator key can only be the operation that has it. propertyNames rejects unknown keys, and each operator key (a dependency) validates its own value and that the other keys are of the same operation (maxProperties 1 for operations with one key); {} stays valid, as it was for every operation. the anyOf checked every operation before the matching one, building an error for each; a chain of if/then/else by key would cost a level of nesting per operation tried, which counts at the rule depth limit (#342).",
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "var",
+          "if",
+          "==",
+          "===",
+          "!=",
+          "!==",
+          ">",
+          ">=",
+          "%",
+          "/",
+          "map",
+          "filter",
+          "all",
+          "none",
+          "some",
+          "in",
+          "or",
+          "and",
+          "+",
+          "*",
+          "-",
+          "max",
+          "min",
+          "merge",
+          "cat",
+          "!",
+          "!!",
+          "fractional",
+          "starts_with",
+          "ends_with",
+          "sem_ver",
+          "substr",
+          "<",
+          "<=",
+          "missing",
+          "missing_some",
+          "reduce"
+        ]
+      },
+      "dependencies": {
+        "var": {
+          "properties": {
+            "var": {
+              "$ref": "#/definitions/varRule/properties/var"
+            }
+          },
+          "maxProperties": 1
         },
-        {
-          "$ref": "#/definitions/missingRule"
+        "if": {
+          "properties": {
+            "if": {
+              "$ref": "#/definitions/binaryRule/properties/if"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/missingSomeRule"
+        "==": {
+          "properties": {
+            "==": {
+              "$ref": "#/definitions/binaryRule/properties/=="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/binaryRule"
+        "===": {
+          "properties": {
+            "===": {
+              "$ref": "#/definitions/binaryRule/properties/==="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/binaryOrTernaryRule"
+        "!=": {
+          "properties": {
+            "!=": {
+              "$ref": "#/definitions/binaryRule/properties/!="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/unaryRule"
+        "!==": {
+          "properties": {
+            "!==": {
+              "$ref": "#/definitions/binaryRule/properties/!=="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/variadicRule"
+        ">": {
+          "properties": {
+            ">": {
+              "$ref": "#/definitions/binaryRule/properties/%3E"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/reduceRule"
+        ">=": {
+          "properties": {
+            ">=": {
+              "$ref": "#/definitions/binaryRule/properties/%3E="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/stringCompareRule"
+        "%": {
+          "properties": {
+            "%": {
+              "$ref": "#/definitions/binaryRule/properties/%25"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/ruleSemVer"
+        "/": {
+          "properties": {
+            "/": {
+              "$ref": "#/definitions/binaryRule/properties/~1"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
         },
-        {
-          "$ref": "#/definitions/fractionalRule"
+        "map": {
+          "properties": {
+            "map": {
+              "$ref": "#/definitions/binaryRule/properties/map"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "filter": {
+          "properties": {
+            "filter": {
+              "$ref": "#/definitions/binaryRule/properties/filter"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "all": {
+          "properties": {
+            "all": {
+              "$ref": "#/definitions/binaryRule/properties/all"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "none": {
+          "properties": {
+            "none": {
+              "$ref": "#/definitions/binaryRule/properties/none"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "some": {
+          "properties": {
+            "some": {
+              "$ref": "#/definitions/binaryRule/properties/some"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "in": {
+          "properties": {
+            "in": {
+              "$ref": "#/definitions/binaryRule/properties/in"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "if",
+              "==",
+              "===",
+              "!=",
+              "!==",
+              ">",
+              ">=",
+              "%",
+              "/",
+              "map",
+              "filter",
+              "all",
+              "none",
+              "some",
+              "in"
+            ]
+          }
+        },
+        "or": {
+          "properties": {
+            "or": {
+              "$ref": "#/definitions/variadicRule/properties/or"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "and": {
+          "properties": {
+            "and": {
+              "$ref": "#/definitions/variadicRule/properties/and"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "+": {
+          "properties": {
+            "+": {
+              "$ref": "#/definitions/variadicRule/properties/+"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "*": {
+          "properties": {
+            "*": {
+              "$ref": "#/definitions/variadicRule/properties/*"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "-": {
+          "properties": {
+            "-": {
+              "$ref": "#/definitions/variadicRule/properties/-"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "max": {
+          "properties": {
+            "max": {
+              "$ref": "#/definitions/variadicRule/properties/max"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "min": {
+          "properties": {
+            "min": {
+              "$ref": "#/definitions/variadicRule/properties/min"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "merge": {
+          "properties": {
+            "merge": {
+              "$ref": "#/definitions/variadicRule/properties/merge"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "cat": {
+          "properties": {
+            "cat": {
+              "$ref": "#/definitions/variadicRule/properties/cat"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "or",
+              "and",
+              "+",
+              "*",
+              "-",
+              "max",
+              "min",
+              "merge",
+              "cat"
+            ]
+          }
+        },
+        "!": {
+          "properties": {
+            "!": {
+              "$ref": "#/definitions/unaryRule/properties/!"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "!",
+              "!!"
+            ]
+          }
+        },
+        "!!": {
+          "properties": {
+            "!!": {
+              "$ref": "#/definitions/unaryRule/properties/!!"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "!",
+              "!!"
+            ]
+          }
+        },
+        "fractional": {
+          "properties": {
+            "fractional": {
+              "$ref": "#/definitions/fractionalRule/properties/fractional"
+            }
+          },
+          "maxProperties": 1
+        },
+        "starts_with": {
+          "properties": {
+            "starts_with": {
+              "$ref": "#/definitions/stringCompareRule/properties/starts_with"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "starts_with",
+              "ends_with"
+            ]
+          }
+        },
+        "ends_with": {
+          "properties": {
+            "ends_with": {
+              "$ref": "#/definitions/stringCompareRule/properties/ends_with"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "starts_with",
+              "ends_with"
+            ]
+          }
+        },
+        "sem_ver": {
+          "properties": {
+            "sem_ver": {
+              "$ref": "#/definitions/ruleSemVer/properties/sem_ver"
+            }
+          },
+          "maxProperties": 1
+        },
+        "substr": {
+          "properties": {
+            "substr": {
+              "$ref": "#/definitions/binaryOrTernaryRule/properties/substr"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "substr",
+              "<",
+              "<="
+            ]
+          }
+        },
+        "<": {
+          "properties": {
+            "<": {
+              "$ref": "#/definitions/binaryOrTernaryRule/properties/%3C"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "substr",
+              "<",
+              "<="
+            ]
+          }
+        },
+        "<=": {
+          "properties": {
+            "<=": {
+              "$ref": "#/definitions/binaryOrTernaryRule/properties/%3C="
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "substr",
+              "<",
+              "<="
+            ]
+          }
+        },
+        "missing": {
+          "properties": {
+            "missing": {
+              "$ref": "#/definitions/missingRule/properties/missing"
+            }
+          },
+          "maxProperties": 1
+        },
+        "missing_some": {
+          "properties": {
+            "missing_some": {
+              "$ref": "#/definitions/missingSomeRule/properties/missing_some"
+            }
+          },
+          "maxProperties": 1
+        },
+        "reduce": {
+          "properties": {
+            "reduce": {
+              "$ref": "#/definitions/reduceRule/properties/reduce"
+            }
+          },
+          "maxProperties": 1
         }
-      ]
+      }
     }
   }
 }
