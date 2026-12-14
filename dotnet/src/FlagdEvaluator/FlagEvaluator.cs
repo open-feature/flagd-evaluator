@@ -75,7 +75,7 @@ public sealed partial class FlagEvaluator : IDisposable
         _cache = new CacheSnapshot();
 
         // Generation 0: one instance runs setup; its memory is the snapshot every other copies.
-        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache);
+        var first = WasmInstance.Create(_runtime, _permissiveValidation, _compileCache, _compileCacheLimit.Bytes > 0);
         var snapshot = first.CaptureSnapshot(0, _cache);
         if (_spawnedOnly)
         {
@@ -86,7 +86,8 @@ public sealed partial class FlagEvaluator : IDisposable
             first, opts.GrowAfter, opts.Clock);
     }
 
-    private WasmInstance Spawn(Snapshot snapshot) => WasmInstance.Spawn(_runtime, snapshot, _compileCache);
+    private WasmInstance Spawn(Snapshot snapshot) =>
+        WasmInstance.Spawn(_runtime, snapshot, _compileCache, _compileCacheLimit.Bytes > 0);
 
     /// <summary>The result of a call whose instance trapped: the instance is retired.</summary>
     private static EvaluationResult Trapped(Exception e) => new()

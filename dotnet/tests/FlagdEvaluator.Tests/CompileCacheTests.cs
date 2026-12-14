@@ -311,6 +311,32 @@ public class CompileCacheTests : IDisposable
         limited.CompileCacheCount().Should().BeLessThanOrEqualTo(4);
     }
 
+    /// <summary>
+    /// A module built before #344 has no <c>cache_bytes</c> export: an instance works without a
+    /// byte budget, and with one fails naming the export.
+    /// </summary>
+    [Fact]
+    public void ModuleWithoutCacheBytesWorksWithoutABudget()
+    {
+        var module = WasmRuntime.EmbeddedModule();
+        var name = System.Text.Encoding.ASCII.GetBytes("cache_bytes");
+        int renamed = 0;
+        for (int i = module.AsSpan().IndexOf(name); i >= 0; i = module.AsSpan().IndexOf(name))
+        {
+            module[i + name.Length - 1] = (byte)'z'; // cache_bytez
+            renamed++;
+        }
+        renamed.Should().BePositive();
+        using var runtime = new WasmRuntime(module);
+
+        using (var inst = WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true))
+        {
+            inst.CompileCacheCount.Should().Be(0);
+        }
+        var act = () => WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true, cacheBytes: true);
+        act.Should().Throw<EvaluatorException>().WithMessage("*cache_bytes*");
+    }
+
     [Fact]
     public void FailedUpdateKeepsPreviousState()
     {

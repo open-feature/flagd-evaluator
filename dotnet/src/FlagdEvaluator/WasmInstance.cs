@@ -69,9 +69,9 @@ internal sealed class WasmInstance : IDisposable
     /// the validation mode. Its memory, captured with <see cref="CaptureSnapshot"/>, is the base
     /// every other instance is spawned from.
     /// </summary>
-    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache)
+    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache, bool cacheBytes = false)
     {
-        var inst = new WasmInstance(runtime, compileCache);
+        var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
         inst.ContextBufferSize = InitialContextBufferSize;
         try
@@ -107,9 +107,9 @@ internal sealed class WasmInstance : IDisposable
     /// The module's only mutable global, <c>__stack_pointer</c>, is back at its initial value
     /// whenever an instance is idle, so the memory is the whole state.
     /// </summary>
-    internal static WasmInstance Spawn(WasmRuntime runtime, Snapshot snapshot, bool compileCache)
+    internal static WasmInstance Spawn(WasmRuntime runtime, Snapshot snapshot, bool compileCache, bool cacheBytes = false)
     {
-        var inst = new WasmInstance(runtime, compileCache);
+        var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         try
         {
             long pages = inst._memory.GetSize();
@@ -171,7 +171,11 @@ internal sealed class WasmInstance : IDisposable
 
     private readonly long _initialMemoryBytes;
 
-    private WasmInstance(WasmRuntime runtime, bool compileCache)
+    /// <param name="cacheBytes">
+    /// Whether a compile-cache byte budget is set: only then is the <c>cache_bytes</c> export
+    /// (#344) looked up, so a module built before it still works without a budget.
+    /// </param>
+    private WasmInstance(WasmRuntime runtime, bool compileCache, bool cacheBytes)
     {
         var (store, instance) = runtime.CreateInstance();
         _store = store;
@@ -207,8 +211,12 @@ internal sealed class WasmInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'clear_cache'");
             _cacheLen = instance.GetFunction<int>("cache_len")
                 ?? throw new EvaluatorException(missing + "'cache_len'");
-            _cacheBytes = instance.GetFunction<int>("cache_bytes")
-                ?? throw new EvaluatorException(missing + "'cache_bytes'");
+            if (cacheBytes)
+            {
+                _cacheBytes = instance.GetFunction<int>("cache_bytes")
+                    ?? throw new EvaluatorException(
+                        "CompileCacheBytes needs a WASM module with the 'cache_bytes' export (#344); this module has none");
+            }
             _forgetCached = instance.GetFunction<int, int, int>("forget_cached")
                 ?? throw new EvaluatorException(missing + "'forget_cached'");
             _evalCachedBatchBin = instance.GetFunction<int, int, int, int, long, long>("eval_cached_batch_bin")
@@ -579,7 +587,8 @@ internal sealed class WasmInstance : IDisposable
     internal int CompileCacheCount => _cacheLen?.Invoke() ?? 0;
 
     /// <summary>Estimated compiled bytes of this instance's cache (0 outside compile-cache mode; tests).</summary>
-    internal long CompileCacheByteCount => _cacheBytes is null ? 0 : (uint)_cacheBytes();
+    internal long CompileCacheByteCount =>
+        (_cacheBytes ?? _instance.GetFunction<int>("cache_bytes")) is { } fn ? (uint)fn() : 0;
 
     /// <summary>
     /// Copies the serialized context into the instance's context buffer, growing it first when
