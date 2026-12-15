@@ -62,48 +62,35 @@
       "additionalProperties": false,
       "properties": {
         "var": {
-          "anyOf": [
-            {
-              "not": {
-                "$comment": "this is a negated (not) match of \"$flagd.{some-key}\", which is faster and more compatible that a negative lookahead regex",
+          "$comment": "if/then/else by type, then the string forms: the negated match first, as most vars aren't $flagd.* (#342). any array was accepted unchecked, as the negated match is true for any non-string, which hid the default's rules (#353); an array is now accepted as before, but the items after the first (the default) are checked as args. ajv strict mode (strictTuples) warns about tuple-form items unless minItems and maxItems both equal the tuple length; the length is intentionally variable here, so the warning is expected and harmless.",
+          "if": {
+            "type": "array"
+          },
+          "then": {
+            "items": [
+              true
+            ],
+            "additionalItems": {
+              "$ref": "#/definitions/args"
+            }
+          },
+          "else": {
+            "anyOf": [
+              {
+                "not": {
+                  "$comment": "this is a negated (not) match of \"$flagd.{some-key}\", which is faster and more compatible that a negative lookahead regex",
+                  "type": "string",
+                  "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
+                  "pattern": "^\\$flagd\\..*$"
+                }
+              },
+              {
                 "type": "string",
                 "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
-                "pattern": "^\\$flagd\\..*$"
+                "pattern": "^\\$flagd\\.((timestamp)|(flagKey))$"
               }
-            },
-            {
-              "type": "string",
-              "description": "flagd automatically injects \"$flagd.timestamp\" (unix epoch) and \"$flagd.flagKey\" (the key of the flag in evaluation) into the context.",
-              "pattern": "^\\$flagd\\.((timestamp)|(flagKey))$"
-            },
-            {
-              "type": "array",
-              "$comment": "this is to support the form of var with a default... there seems to be a bug here, where ajv gives a warning (not an error) because maxItems doesn't equal the number of entries in items, though this is valid in this case",
-              "minItems": 1,
-              "items": [
-                {
-                  "type": "string"
-                }
-              ],
-              "additionalItems": {
-                "anyOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "number"
-                  }
-                ]
-              }
-            }
-          ],
-          "$comment": "the negated match first: most vars aren't $flagd.*, so the anyOf stops at its first branch (#342)."
+            ]
+          }
         }
       }
     },

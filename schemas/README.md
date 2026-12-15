@@ -47,16 +47,18 @@ merges. After it merges, re-vendor `targeting.json` from `main` and drop the loc
   `{"!":{"bogus":1}}` always was (`{"!":[{}]}` too). Keep this change when
   re-vendoring until upstream adopts it (upstream flagd-schemas issue: to be filed);
   `validation::tests::dispatch_keeps_the_results` and the differential test cover it.
-- `primitive`'s `array` type and the `in` haystack's array have `items` of `args` (flagd-evaluator
-  #353): a literal array is looked into, as the evaluator evaluates every item of one (datalogic
-  compiles each item as a rule or a value), so `{"cat":[[{"bogus":1}]]}` and
-  `{"!":[true,{"bogus":1}]}` are rejected like `{"cat":[{"bogus":1}]}`. Upstream's bare `array`
-  accepts anything inside. Validation stays linear (no branching: `args` already picks by type).
-  An array directly inside an array counts as a level at `MAX_RULE_DEPTH` (an operator's own
-  argument array does not): a literal array level costs ~12 KiB of native stack, an object ~33 KiB.
-  The other array shorthands were audited: `var`, `missing`, `missing_some`, the binary, variadic,
-  unary and `fractional` forms already check their items. Keep this change when re-vendoring
-  until upstream adopts it.
+- `primitive`'s `array` type, the `in` haystack's array and the default of `var` (the items after
+  the first) check their items as `args` (flagd-evaluator #353, #316): a literal array is looked
+  into, as the evaluator evaluates every item of one (datalogic compiles each item as a rule or a
+  value), so `{"cat":[[{"bogus":1}]]}`, `{"!":[true,{"bogus":1}]}` and `{"var":["x",{"bogus":1}]}`
+  are rejected like `{"cat":[{"bogus":1}]}`. Upstream's bare `array` accepts anything inside.
+  Validation stays linear (no branching: `args` already picks by type), but a big literal array now
+  costs validation time per item (about 1 ms per 1k items, ~100 ms for 100k, e.g. a large `in`
+  allow-list in every flag). An array directly inside an array counts as a level at
+  `MAX_RULE_DEPTH` (an operator's own argument array does not), data arrays included: a literal
+  array level costs ~12 KiB of native stack, an object ~33 KiB. The other array shorthands were
+  audited: `missing`, `missing_some`, the binary, variadic, unary and `fractional` forms already
+  check their items. Keep this change when re-vendoring until upstream adopts it.
 
 ## Updating
 

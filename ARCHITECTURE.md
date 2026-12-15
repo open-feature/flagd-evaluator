@@ -885,14 +885,14 @@ evaluation and validation mode:
 
 | Path | Bound | High-water |
 |------|-------|-----------:|
-| Schema validation, JSON or YAML, warm or on the instance's first load | `MAX_RULE_DEPTH` (20 operations, `fractional` variant shape) | ~411 KB (78%) |
+| Schema validation, JSON or YAML, warm or on the instance's first load | `MAX_RULE_DEPTH` (20 levels: objects, and arrays inside arrays; the `{"!":[...]}` chain is the worst shape) | ~356 KB (68%) |
 | Compiling the schema (an instance's first load) | none (fixed schema) | ~67 KB (13%) |
 | Loading a `$ref` chain (resolve, serialize, compile) | `MAX_RESOLVED_DEPTH` (256 levels) | ~250 KB (49%) |
 | Loading a rule past the rule depth (permissive) | `MAX_JSON_DEPTH` (128 levels) | ~128 KB (25%) |
 | Compiling and evaluating from the compile-cache payload | `MAX_RESOLVED_DEPTH` | ~110 KB (21%) |
 | Deep contexts and variants | `MAX_JSON_DEPTH` | ≤ 63 KB (12%) |
 
-Validation costs ~20 KB per operation and sets the size. A larger `MAX_RULE_DEPTH` needs a
+Validation costs up to ~20 KB per operation (a literal array level ~12 KB, which counts as a level too) and sets the size. A larger `MAX_RULE_DEPTH` needs a
 larger stack: 40 needed the 1 MiB default.
 
 ## Resource Limits

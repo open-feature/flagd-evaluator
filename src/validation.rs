@@ -881,6 +881,13 @@ mod tests {
             (r#"{"cat":["a",[{"var":"x"},[1,null,"s"]]]}"#, true),
             (r#"{"cat":[[{"var":"x"},{}]]}"#, false),
             (r#"{"in":["a",[{"var":"x"},"b"]]}"#, true),
+            // The default of var (the items after the first) is an argument.
+            (r#"{"var":["x",{"bogus":1}]}"#, false),
+            (r#"{"var":["x",[{"bogus":1}]]}"#, false),
+            (r#"{"cat":[{"var":["zz",{"bogus":1}]}]}"#, false),
+            (r#"{"var":["x",{"var":"y"}]}"#, true),
+            (r#"{"var":["x",null]}"#, true),
+            (r#"{"var":["x",[1,"a"]]}"#, true),
             (r#"{"in":["a",[{"bogus":1}]]}"#, false),
             (r#"{"==":[[{"bogus":1}],1]}"#, false),
             (r#"{"if":[{"var":"x"},[{"bogus":1}],"off"]}"#, false),
@@ -1496,9 +1503,10 @@ mod tests {
     }
 
     /// Whether `value` holds an array with an object item that is not a
-    /// valid argument (checked as `{"cat": [item]}`; `{}` is not) (#353): the pinned schemas take any array as is, the
-    /// vendored ones check its items as `args`. (An item valid only where a
-    /// `resolve` is allowed counts too: it only skips the comparison.)
+    /// valid argument (checked as `{"cat": [item]}`; `{}` is not) (#353):
+    /// the pinned schemas take any array as is, the vendored ones check its
+    /// items as `args`. (An item valid only where a `resolve` is allowed
+    /// counts too: it only skips the comparison.)
     fn has_invalid_array_item(value: &Value) -> bool {
         match value {
             Value::Object(map) => map.values().any(has_invalid_array_item),
@@ -1508,6 +1516,18 @@ mod tests {
             }),
             _ => false,
         }
+    }
+
+    /// Whether a rule of `doc` (a flag's `targeting`, an `$evaluators` entry:
+    /// not the variants or metadata, which the schema leaves open) holds an
+    /// unary shorthand or a literal array the vendored schemas tightened.
+    fn has_tightened_rule(doc: &Value) -> bool {
+        let mut doc = doc.clone();
+        let mut hit = false;
+        for_each_rule(&mut doc, &mut |_, rule| {
+            hit |= has_invalid_unary_shorthand(rule) || has_invalid_array_item(rule);
+        });
+        hit
     }
 
     /// Differential check of the vendored schemas against the schemas at a
@@ -1564,7 +1584,7 @@ mod tests {
                 // invalid rule as an item: the pinned schemas accept it. A document with one may be
                 // rejected now (and list more errors); every other document
                 // must get the pinned verdict and the same errors.
-                if has_invalid_unary_shorthand(&doc) || has_invalid_array_item(&doc) {
+                if has_tightened_rule(&doc) {
                     if want.is_ok() && got.is_err() {
                         tightened += 1;
                     }
@@ -1581,9 +1601,9 @@ mod tests {
                 "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316, #353)"
             );
             assert!(
-                tightened > 0 && tightened * 10 <= valid,
+                tightened > 0 && tightened * 4 <= valid,
                 "{tightened} of {valid} valid configurations now rejected: want some (the generator \
-                 reaches the shorthand) and at most 10%"
+                 reaches the shorthand) and at most 25%"
             );
             assert!(
                 valid * 100 >= n * 10,
