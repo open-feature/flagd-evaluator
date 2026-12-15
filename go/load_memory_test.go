@@ -729,3 +729,73 @@ func TestCloseDoesNotWaitForValidationRelease(t *testing.T) {
 		t.Fatalf("%d validation releases, want 1", n)
 	}
 }
+
+// TestPostRacesWorkerExit posts jobs while the background worker decides
+// to exit (#380 review): a job must start a worker or be taken by the
+// exiting one, never stay pending with none running. First a post that
+// waits on mu while the worker holds it at its empty slot, then a hammer
+// of posts around the end of a validation. (The gap this guards against,
+// an exit that unlocked between finding the slot empty and marking itself
+// gone, is a few instructions wide: Go's mutex lets the unlocking worker
+// take mu again first, so neither part reproduces it reliably.)
+func TestPostRacesWorkerExit(t *testing.T) {
+	e, err := NewFlagEvaluator(WithValidationMode(ValidationPermissive),
+		WithValidationWarningHandler(func(ValidationWarnings) {}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	v := e.validation
+	cfg := func(i int) []byte {
+		return fmt.Appendf(nil, `{"flags":{"f%d":{"state":"ENABLED","variants":{"on":true},"defaultVariant":"on"}}}`, i)
+	}
+	// The first job compiles the validator.
+	v.post(cfg(0))
+	v.wait()
+	for i := 1; i <= 20; i++ {
+		posted := make(chan struct{})
+		v.mu.Lock()
+		v.onEmptySlot = func() {
+			v.onEmptySlot = nil // once; mu is held
+			go func() {
+				v.post(cfg(2 * i))
+				close(posted)
+			}()
+			time.Sleep(5 * time.Millisecond) // the post waits on mu
+		}
+		v.mu.Unlock()
+		v.post(cfg(2*i - 1))
+		<-posted
+		v.wait()
+		v.mu.Lock()
+		lost := v.pending != nil
+		v.mu.Unlock()
+		if lost {
+			t.Fatalf("round %d: a job is pending with no worker running", i)
+		}
+	}
+
+	// Hammer: post the next job around the time the worker finds its
+	// slot empty, anywhere within twice one validation.
+	start := time.Now()
+	v.post(cfg(1000))
+	v.wait()
+	one := time.Since(start)
+	rounds := 1000
+	if testing.Short() {
+		rounds = 100
+	}
+	for i := range rounds {
+		v.post(cfg(2000 + 2*i))
+		for t0, spin := time.Now(), time.Duration(i%64)*2*one/64; time.Since(t0) < spin; {
+		}
+		v.post(cfg(2001 + 2*i))
+		v.wait()
+		v.mu.Lock()
+		lost := v.pending != nil
+		v.mu.Unlock()
+		if lost {
+			t.Fatalf("hammer round %d: a job is pending with no worker running", i)
+		}
+	}
+}

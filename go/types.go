@@ -351,9 +351,10 @@ func WithoutCompilationCache() Option {
 // debug.FreeOSMemory once before it returns (ValidationPermissive: see
 // below), at most once every 10 seconds per evaluator (#345): the load's
 // garbage (the loader's memory, 3 to 8 bytes per configuration byte, the
-// decoded response and the instances the update retired) would otherwise stay resident in an idle process until
-// the forced GC. The caller waits for it: 20 to 60 ms on a 13.5 MiB
-// configuration in a small process, more with a large host heap. Rejected
+// decoded response and the instances the update retired) would otherwise
+// stay resident in an idle process until the forced GC. The caller waits
+// for it: 20 to 60 ms on a 13.5 MiB configuration in a small process,
+// more with a large host heap. Rejected
 // loads and incremental updates do not release. This option turns that
 // off too.
 //

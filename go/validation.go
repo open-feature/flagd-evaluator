@@ -152,6 +152,9 @@ type backgroundValidator struct {
 	// beforeValidate, when set, runs on the worker before each validation
 	// (tests: hold a job in flight).
 	beforeValidate func()
+	// onEmptySlot, when set, runs on the worker, with mu held, when it
+	// finds the slot empty (tests: race a post against its exit).
+	onEmptySlot func()
 	// beforeCompile, when set, runs on the worker before it makes the
 	// validator image (tests: hold the compile in flight).
 	beforeCompile func()
@@ -204,9 +207,15 @@ func (v *backgroundValidator) run() {
 			v.mu.Unlock()
 			continue
 		}
+		if job == nil && v.onEmptySlot != nil {
+			v.onEmptySlot()
+		}
 		if job == nil || v.stopped {
+			// The empty slot and the exit in one hold of mu: a job
+			// posted in between would find the worker running and
+			// stay pending with none (#380 review).
+			v.exitLocked()
 			v.mu.Unlock()
-			v.exit()
 			return
 		}
 		v.mu.Unlock()
@@ -218,8 +227,8 @@ func (v *backgroundValidator) run() {
 			v.mu.Lock()
 			if v.stopped {
 				// Stopped since the job was taken: no compile.
+				v.exitLocked()
 				v.mu.Unlock()
-				v.exit()
 				return
 			}
 			v.compiling = true
@@ -234,11 +243,12 @@ func (v *backgroundValidator) run() {
 			v.compiling = false
 			stopped := v.stopped
 			v.idle.Broadcast()
-			v.mu.Unlock()
 			if stopped {
-				v.exit()
+				v.exitLocked()
+				v.mu.Unlock()
 				return
 			}
+			v.mu.Unlock()
 			if err != nil {
 				slog.Default().Warn("flagd-evaluator: background validation failed", "error", err)
 				continue
@@ -334,12 +344,11 @@ func (v *backgroundValidator) wake() {
 	go v.run()
 }
 
-// exit marks the worker gone.
-func (v *backgroundValidator) exit() {
-	v.mu.Lock()
+// exitLocked marks the worker gone. Called with mu held, in the same hold
+// that found nothing left to do.
+func (v *backgroundValidator) exitLocked() {
 	v.running = false
 	v.idle.Broadcast()
-	v.mu.Unlock()
 }
 
 // report calls the handler, recovering a panic.
