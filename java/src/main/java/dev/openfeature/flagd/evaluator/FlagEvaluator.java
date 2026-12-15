@@ -772,6 +772,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return image;
         }
         synchronized (validatorImageLock) {
+            if (closed) {
+                // close() dropped the image; a closed evaluator builds none (the worker can still
+                // be on its first job).
+                throw new IllegalStateException("evaluator is closed");
+            }
             if (validatorImage == null) {
                 Instance instance = newValidatorInstance();
                 try {
@@ -1445,7 +1450,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             errors = validate(next);
         } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
-            LOGGER.log(System.Logger.Level.WARNING, "Background validation of the flag configuration failed", e);
+            if (!closed) { // after close() the validator is gone: nothing to report
+                LOGGER.log(System.Logger.Level.WARNING, "Background validation of the flag configuration failed", e);
+            }
             return true;
         }
         if (errors.isEmpty() || next.seq != updateSeq || closed) {
@@ -1529,16 +1536,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             byte[] resultBytes = memory.readBytes(ptr(packed), len(packed));
             dealloc.apply(ptr(packed), len(packed));
-            return resultBytes;
-        } catch (RuntimeException e) {
-            throw new EvaluatorException("Failed to validate the flag configuration", e);
-        } finally {
+            // Freed on success only: after a failure (a trap) the instance is discarded, and a
+            // dealloc on it would fail too and mask the original error.
             if (knownPtr != 0) {
                 dealloc.apply(knownPtr, known.length);
             }
-            if (configPtr != 0) {
-                dealloc.apply(configPtr, configBytes.length);
-            }
+            dealloc.apply(configPtr, configBytes.length);
+            return resultBytes;
+        } catch (RuntimeException e) {
+            throw new EvaluatorException("Failed to validate the flag configuration", e);
         }
     }
 
@@ -3525,9 +3531,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         updateLock.lock();
         try {
             loaderBase = null; // a closed evaluator that is still referenced holds no loader memory
-            validatorImage = null; // nor validator memory
         } finally {
             updateLock.unlock();
+        }
+        synchronized (validatorImageLock) {
+            validatorImage = null; // nor validator memory; validatorImage() builds none after close
         }
     }
 
