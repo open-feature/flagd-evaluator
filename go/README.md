@@ -358,7 +358,13 @@ instances spawned from it. Two things keep it down:
   `MemoryAllocator`) for what the evaluator's last whole load needed, scaled to the new
   configuration's size, or a per-byte default for the first one. Growth past the reservation
   goes by half, not by a quarter. Only configurations of 1 MiB or more, and only whole loads:
-  an incremental update reserves nothing.
+  an incremental update reserves nothing. A compile-cache update after the first sends reuse
+  tokens, and the module decides whether it prepares only the changed flags or everything
+  (flag-set metadata or `$evaluators` changed), so its reservation is lazy: the memory grows by
+  half up to what the last incremental prepare needed per configuration byte, plus a quarter
+  (5 bytes per byte before one was measured; one flag changed needs about 1.7 on #336's
+  configuration and 4 on 100,000 tiny flags), and the first growth past that takes the
+  reservation.
 - **A release after a large load.** A whole load of a configuration of 1 MiB or more whose
   loader grew by 16 MiB or more (`UpdateState` in either mode, and `PrepareFlags`) calls
   `debug.FreeOSMemory()` once before it returns, as after a cold compilation, at most once every
@@ -383,9 +389,11 @@ fresh process, median of 3 alternating rounds:
 
 The release brings the RSS after the load to what one GC gives (104 and 203 MiB before this
 change); without it, an idle process gets there at the forced GC, up to two minutes later. The
-reservation alone gives the load time, peak and allocation figures. A compile-cache update after
-the first sends reuse tokens and reserves nothing (it usually prepares a few flags), so a later
-whole prepare there allocates as before.
+reservation alone gives the load time, peak and allocation figures. A later compile-cache update
+that prepares whole (flag-set metadata changed) takes the lazy reservation (#360): on #336's
+configuration it allocates 320 MiB instead of 624 and peaks at 451 MiB instead of 580, on 100,000
+tiny flags 406 MiB instead of 813 and 523 MiB instead of 728. An update that changes one flag takes
+no reservation and costs what it did (allocation 3-12% lower).
 
 To keep the memory down further:
 
