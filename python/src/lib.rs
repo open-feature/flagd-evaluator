@@ -928,17 +928,20 @@ impl FlagEvaluator {
         delta: Option<&::flagd_evaluator::StateDelta>,
     ) {
         let pre_evaluated = response.pre_evaluated.take().unwrap_or_default();
-        // One set per list the core shares, not one per flag.
-        let mut sets: HashMap<*const [String], Arc<HashSet<String>>> = HashMap::new();
+        // One set per list the core shares, not one per flag. The memo holds
+        // each list's Arc, so its address stays its own while the memo lives.
+        #[allow(clippy::type_complexity)]
+        let mut sets: HashMap<*const [String], (Arc<[String]>, Arc<HashSet<String>>)> =
+            HashMap::new();
         let required: Vec<(String, Arc<HashSet<String>>)> = response
             .required_context_keys
             .take()
             .unwrap_or_default()
             .into_iter()
             .map(|(k, v)| {
-                let set = sets
+                let (_, set) = sets
                     .entry(Arc::as_ptr(&v))
-                    .or_insert_with(|| Arc::new(v.iter().cloned().collect()));
+                    .or_insert_with(|| (Arc::clone(&v), Arc::new(v.iter().cloned().collect())));
                 (k, Arc::clone(set))
             })
             .collect();

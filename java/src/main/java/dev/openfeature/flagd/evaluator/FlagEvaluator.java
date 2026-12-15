@@ -1654,6 +1654,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 update.set("flagSetMetadata", response.get("flagSetMetadata"));
             }
             decoded.update = OBJECT_MAPPER.treeToValue(update, UpdateResponse.class);
+            // Non-null and mutable: the node above always has the object, and Jackson decodes it
+            // as a LinkedHashMap. The referring flags get the same List instance (shared sets).
             Map<String, List<String>> lists = decoded.update.getRequiredContextKeys();
             for (Map.Entry<String, String> e : keysOf.entrySet()) {
                 lists.put(e.getKey(), lists.get(e.getValue()));

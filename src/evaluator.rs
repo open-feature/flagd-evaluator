@@ -2895,11 +2895,6 @@ mod tests {
         assert!(differs, "both flags bucketed every key alike");
     }
 
-    /// The WASM load writes what `update_state` and `variant_table` give the
-    /// host, per flag, with the definition hash `prepare_flags` reports; and
-    /// its plans answer as the full state's. Every testbed configuration,
-    /// loaded after the previous one, YAML, the array form, and rejections,
-    /// in both modes (#309).
     /// Each distinct key list is written once (#365): equal rules, and
     /// different rules reading the same keys, refer to the first entry.
     #[test]
@@ -2946,6 +2941,11 @@ mod tests {
         );
     }
 
+    /// The WASM load writes what `update_state` and `variant_table` give the
+    /// host, per flag, with the definition hash `prepare_flags` reports; and
+    /// its plans answer as the full state's. Every testbed configuration,
+    /// loaded after the previous one, YAML, the array form, and rejections,
+    /// in both modes (#309).
     #[test]
     fn the_lean_load_is_the_update_state_response() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testbed/flags");
