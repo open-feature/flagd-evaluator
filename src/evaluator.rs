@@ -176,10 +176,26 @@ enum PlanRule {
         on_null: BinaryResult,
         /// The result when the rule returns an empty variant name.
         on_empty: BinaryResult,
+        /// The context paths the rule reads, as compiled (`Facts::reads`,
+        /// computed paths not counted): what decides whether a batch sorts
+        /// a wide context ([`BATCH_SORT_MIN_READS`]). Counted on the first
+        /// batch with a wide context that needs it, not at load: it walks
+        /// the rule.
+        reads: std::sync::OnceLock<u32>,
     },
 }
 
 impl BinaryPlan {
+    /// The context paths the plan's rule reads (0 for a fixed result),
+    /// counted on the first call.
+    fn reads(&self) -> u32 {
+        match &self.rule {
+            PlanRule::Targeting { logic, reads, .. } => *reads
+                .get_or_init(|| u32::try_from(logic.facts().reads().len()).unwrap_or(u32::MAX)),
+            PlanRule::Fixed(_) => 0,
+        }
+    }
+
     /// The plan of `flag`: every outcome that doesn't depend on the context
     /// is resolved here, with the same decisions as [`FlagEvaluator::resolve_flag`].
     pub(crate) fn new(engine: &Engine, flag: &FeatureFlag, flag_key: &str) -> Self {
@@ -220,6 +236,7 @@ impl BinaryPlan {
                     };
                     match logic {
                         Ok(logic) => PlanRule::Targeting {
+                            reads: std::sync::OnceLock::new(),
                             logic,
                             on_null: encode(FlagEvaluator::resolve_default(
                                 flag,
@@ -2055,12 +2072,14 @@ impl FlagEvaluator {
         let mut message = String::new();
         with_context_arena(|ctx_arena| {
             let unread = context.is_err();
-            let data = context
+            let mut data = context
                 .and_then(|text| parse_context(text, true, ctx_arena))
-                // Sorted once for the whole batch (#357): every plan reads
-                // the same context, sent in full and in the host's order.
-                .map(|(data, _)| sort_wide_object(data, ctx_arena))
+                .map(|(data, _)| data)
                 .map_err(BinaryResult::from_variantless);
+            // The context is sent in full and in the host's order. Sorted
+            // (#357) once the batch's rules read enough of it to pay for the
+            // sort: from then on, every plan probes instead of scanning.
+            let mut reads = 0u32;
             let status = if data.is_ok() {
                 binary_result::BATCH_OK
             } else {
@@ -2075,9 +2094,15 @@ impl FlagEvaluator {
                 };
                 let code = match item {
                     Err(code) => code,
-                    Ok(plan) => match &data {
+                    Ok(plan) => match &mut data {
                         Err(e) => emit(e, &mut message),
                         Ok(data) => with_arena(|arena| {
+                            if reads < BATCH_SORT_MIN_READS && is_wide_object(data) {
+                                reads = reads.saturating_add(plan.reads());
+                                if reads >= BATCH_SORT_MIN_READS {
+                                    *data = sort_wide_object(data, ctx_arena);
+                                }
+                            }
                             self.evaluate_parsed_plan_into(
                                 plan,
                                 data,
@@ -2155,6 +2180,7 @@ impl FlagEvaluator {
                 logic,
                 on_null,
                 on_empty,
+                ..
             } => (logic, on_null, on_empty),
         };
         let data = Self::enrich_data(&plan.key, data, timestamp, arena);
@@ -2521,6 +2547,13 @@ impl KeptWalk {
 /// matter.
 const WIDE_CONTEXT_PAIRS: usize = 32;
 
+/// The fewest context paths a batch's rules read, together, before the batch
+/// sorts a wide context ([`sort_wide_object`]). Measured at 1,000 keys
+/// (#357), a sort costs about what 70 reads of an unsorted context scan, and
+/// both grow linearly with the context: a batch of a few cheap flags is
+/// faster unsorted, one whose rules read many keys much faster sorted.
+const BATCH_SORT_MIN_READS: u32 = 64;
+
 /// `value` with its pairs sorted by key bytes when it is an object of
 /// [`WIDE_CONTEXT_PAIRS`] or more pairs that is not already sorted (#357).
 ///
@@ -2531,7 +2564,8 @@ const WIDE_CONTEXT_PAIRS: usize = 32;
 ///
 /// Used for a batch's context: the host sends it in full and in its map's
 /// order (insertion order for JS, .NET and Python, any order for Java), and
-/// every flag of the batch reads it, so one sort pays for many reads. A
+/// every flag of the batch reads it, so one sort pays for many reads (from
+/// [`BATCH_SORT_MIN_READS`] on). A
 /// single evaluation's context is not sorted: a filtered one comes sorted
 /// already (hosts write the sorted required keys), and an unfiltered rule
 /// (computed paths, custom operators) usually reads a few keys, which scan
@@ -2551,6 +2585,13 @@ fn sort_wide_object<'a>(value: &'a DataValue<'a>, arena: &'a Bump) -> &'a DataVa
         }
         _ => value,
     }
+}
+
+/// Whether `value` is an object of [`WIDE_CONTEXT_PAIRS`] or more pairs.
+fn is_wide_object(value: &DataValue<'_>) -> bool {
+    value
+        .as_object()
+        .is_some_and(|pairs| pairs.len() >= WIDE_CONTEXT_PAIRS)
 }
 
 /// `pairs` stably sorted by key bytes, in `arena`.
@@ -2580,11 +2621,16 @@ fn sorted_pairs<'a>(
         bytes[..n].copy_from_slice(&tail[..n]);
         u64::from_be_bytes(bytes)
     };
-    let mut order: Vec<(u64, u32)> = pairs
-        .iter()
-        .enumerate()
-        .map(|(i, (key, _))| (radix(key), i as u32))
-        .collect();
+    // A context is at most MAX_CONTEXT_BYTES (`check_context_size`), so its
+    // pair count fits a u32 with room to spare.
+    debug_assert!(u32::try_from(pairs.len()).is_ok());
+    let mut order = BumpVec::with_capacity_in(pairs.len(), arena);
+    order.extend(
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (radix(key), i as u32)),
+    );
     order.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| {
