@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -76,5 +78,45 @@ func TestPrecompileWithoutValidator(t *testing.T) {
 func TestPrecompileRequiresDir(t *testing.T) {
 	if err := run(nil, &bytes.Buffer{}); err == nil {
 		t.Fatal("expected an error without -dir")
+	}
+}
+
+// Nothing can be written: wazero falls back to compiling in memory without an
+// error, so the command must notice and fail.
+func TestPrecompileFailsWhenNothingCanBeWritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	dir := t.TempDir()
+	if err := run([]string{"-dir", dir}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := filepath.Glob(filepath.Join(dir, "wazero-*"))
+	if err != nil || len(sub) != 1 {
+		t.Fatalf("cache subdirectory: %v, %v", sub, err)
+	}
+	// Old entries stay (another CPU or version), this run's are gone, and
+	// the directory is read-only.
+	files, _ := os.ReadDir(sub[0])
+	for _, f := range files {
+		if err := os.Rename(filepath.Join(sub[0], f.Name()), filepath.Join(sub[0], "old-"+f.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(sub[0], 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(sub[0], 0o700)
+	if err := run([]string{"-dir", dir}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected an error: old entries must not count")
+	}
+}
+
+func TestPrecompileUnsupportedArchitecture(t *testing.T) {
+	if runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" {
+		t.Skip("supported architecture")
+	}
+	if err := run([]string{"-dir", t.TempDir()}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected an error")
 	}
 }
