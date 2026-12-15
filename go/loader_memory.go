@@ -20,16 +20,42 @@ import (
 // the host before the load would not help: the module's allocator only
 // uses pages it grew itself, so the reservation is in the buffer's
 // capacity, not in its pages.
+//
+// A compile-cache prepare that sends reuse tokens is whole or incremental
+// as the module decides (#360): incremental when the flag-set metadata and
+// $evaluators are unchanged and a flag is, whole otherwise. Its loader's
+// reservation is lazy: taken only once the memory grows past what an
+// incremental prepare reaches (incrementalBytesPerConfigByte), so an
+// incremental prepare grows by half without it, and a whole one copies a
+// memory of that size once more before it reserves.
+
+// reservation is what a loaderMemory reserves: bytes, once the memory
+// grows past from bytes (0: at once).
+type reservation struct {
+	bytes, from uint64
+}
 
 // loaderMemory is a linear memory reserved up front: Reallocate within the
 // reservation only reslices the buffer. Past it, the buffer grows by half
 // (not by a quarter, as append does), so an estimate that falls short
-// costs a few copies, not dozens.
+// costs a few copies, not dozens. With a lazy reservation (from > 0), the
+// buffer grows by half up to from, and the first growth past from takes
+// the reservation.
 type loaderMemory struct {
-	buf     []byte
-	reserve uint64 // bytes reserved by Allocate
-	max     uint64
-	regrows *atomic.Uint64 // counts growths past the capacity (nil: none)
+	buf      []byte
+	reserve  reservation
+	reserved bool // the reservation was taken
+	max      uint64
+	stats    *loaderStats // nil: none
+}
+
+// loaderStats counts what loader memories did. Allocated apart from the
+// evaluator: a loader's memory, which a pool instance keeps, points at it,
+// and must not keep the evaluator reachable (see the cleanup in
+// NewFlagEvaluator).
+type loaderStats struct {
+	regrows  atomic.Uint64 // growths past the reservation
+	reserved atomic.Uint64 // reservations taken
 }
 
 // Reallocate implements experimental.LinearMemory.
@@ -38,15 +64,25 @@ func (m *loaderMemory) Reallocate(size uint64) []byte {
 		return nil
 	}
 	if m.buf == nil {
-		m.buf = make([]byte, 0, min(max(m.reserve, size), m.max))
+		c := size
+		if size > m.reserve.from {
+			c = max(m.reserve.bytes, size)
+			m.take()
+		}
+		m.buf = make([]byte, 0, min(c, m.max))
 	}
 	if c := uint64(cap(m.buf)); size > c {
-		grown := make([]byte, len(m.buf), min(max(size, c+c/2), m.max))
+		want := max(size, c+c/2)
+		switch {
+		case !m.reserved && size > m.reserve.from:
+			want = max(want, m.reserve.bytes)
+			m.take()
+		case m.reserved && m.stats != nil:
+			m.stats.regrows.Add(1)
+		}
+		grown := make([]byte, len(m.buf), min(want, m.max))
 		copy(grown, m.buf)
 		m.buf = grown
-		if m.regrows != nil {
-			m.regrows.Add(1)
-		}
 	}
 	// Bytes past the old length were never handed out: make zeroed them,
 	// and the memory never shrinks.
@@ -54,20 +90,27 @@ func (m *loaderMemory) Reallocate(size uint64) []byte {
 	return m.buf
 }
 
+// take marks the reservation taken.
+func (m *loaderMemory) take() {
+	m.reserved = true
+	if m.stats != nil {
+		m.stats.reserved.Add(1)
+	}
+}
+
 // Free implements experimental.LinearMemory: wazero calls it when the
 // module closes.
 func (m *loaderMemory) Free() { m.buf = nil }
 
-// withLoaderMemory returns ctx with a memory allocator that reserves
-// reserve bytes for the instance instantiated with it and counts its
-// growths past the reservation in regrows (ctx itself when reserve is 0:
-// wazero's own growth).
-func withLoaderMemory(ctx context.Context, reserve uint64, regrows *atomic.Uint64) context.Context {
-	if reserve == 0 {
+// withLoaderMemory returns ctx with a memory allocator that reserves r for
+// the instance instantiated with it and counts in stats (ctx itself when
+// r reserves nothing: wazero's own growth).
+func withLoaderMemory(ctx context.Context, r reservation, stats *loaderStats) context.Context {
+	if r.bytes == 0 {
 		return ctx
 	}
 	return experimental.WithMemoryAllocator(ctx, experimental.MemoryAllocatorFunc(func(_, maxBytes uint64) experimental.LinearMemory {
-		return &loaderMemory{reserve: reserve, max: maxBytes, regrows: regrows}
+		return &loaderMemory{reserve: r, max: maxBytes, stats: stats}
 	}))
 }
 
@@ -131,4 +174,9 @@ const (
 	loadBytesPerConfigByte     = 3.0 // load_flags (stateful mode)
 	prepareBytesPerConfigByte  = 8.0 // prepare_flags (compile-cache mode)
 	validateBytesPerConfigByte = 1.2 // validate_flags (the validator module, #348)
+	// The memory up to which a compile-cache prepare with reuse tokens
+	// grows without its reservation (#360): an incremental prepare of a few
+	// changed flags reaches about 1.7 on #336's configuration (the
+	// configuration, its split and the reduced configuration).
+	incrementalBytesPerConfigByte = 2.0
 )

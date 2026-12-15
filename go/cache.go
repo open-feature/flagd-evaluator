@@ -172,17 +172,18 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 // caller holds (see knownTokens). On an error the loader is retired;
 // otherwise the caller adopts or retires it.
 //
-// Without tokens (a whole prepare), the loader's memory is reserved for
-// what the last whole prepare needed, scaled to this configuration (see
-// loaderMemory); the caller records a successful one that it keeps (after
-// the validation of ValidationStrict) as the next one's reference
-// (recordPrepare). With tokens nothing is reserved: an update that changes a few flags
-// prepares only those, in a fraction of that memory. The caller holds
-// updateMu.
+// The loader's memory is reserved for what the last whole prepare needed,
+// scaled to this configuration (see loaderMemory); the caller records a
+// successful whole one that it keeps (after the validation of
+// ValidationStrict) as the next one's reference (recordPrepare). With
+// tokens, the module decides whether the prepare is whole, so the
+// reservation is lazy (#360): taken only once the memory grows past what
+// an incremental prepare, which prepares only the changed flags, reaches.
+// The caller holds updateMu.
 func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (*wasmInstance, *prepareResult, error) {
-	var reserve uint64
-	if len(known) == 0 {
-		reserve = loaderReserve(e.lastPrepare, img, len(configBytes), prepareBytesPerConfigByte)
+	reserve := reservation{bytes: loaderReserve(e.lastPrepare, img, len(configBytes), prepareBytesPerConfigByte)}
+	if len(known) > 0 && reserve.bytes > 0 {
+		reserve.from = uint64(img.pages)*wasmPageSize + uint64(incrementalBytesPerConfigByte*float64(len(configBytes)))
 	}
 	loader, err := e.spawnReserved(img, reserve)
 	if err != nil {

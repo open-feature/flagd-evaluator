@@ -12,7 +12,7 @@ import (
 // reservation without moving, by half past it, never past the maximum,
 // and Free drops the buffer (#345).
 func TestLoaderMemory(t *testing.T) {
-	m := &loaderMemory{reserve: 10 * wasmPageSize, max: 100 * wasmPageSize}
+	m := &loaderMemory{reserve: reservation{bytes: 10 * wasmPageSize}, max: 100 * wasmPageSize}
 	buf := m.Reallocate(2 * wasmPageSize)
 	if len(buf) != 2*wasmPageSize || cap(buf) != 10*wasmPageSize {
 		t.Fatalf("first allocation: len %d cap %d", len(buf), cap(buf))
@@ -47,6 +47,39 @@ func TestLoaderMemory(t *testing.T) {
 	m.Free()
 	if m.buf != nil {
 		t.Fatal("Free kept the buffer")
+	}
+}
+
+// TestLazyLoaderMemory checks a lazy reservation (#360): the memory grows
+// by half up to from without it, and the first growth past from takes it
+// in one copy; growth past the reservation counts as a regrow.
+func TestLazyLoaderMemory(t *testing.T) {
+	stats := new(loaderStats)
+	m := &loaderMemory{reserve: reservation{bytes: 40 * wasmPageSize, from: 8 * wasmPageSize}, max: 100 * wasmPageSize, stats: stats}
+	buf := m.Reallocate(2 * wasmPageSize)
+	if cap(buf) != 2*wasmPageSize || stats.reserved.Load() != 0 {
+		t.Fatalf("first allocation below from: cap %d, reserved %d", cap(buf), stats.reserved.Load())
+	}
+	buf[0] = 1
+	if buf = m.Reallocate(3 * wasmPageSize); cap(buf) != 3*wasmPageSize {
+		t.Fatalf("growth below from: cap %d, want the size", cap(buf))
+	}
+	if buf = m.Reallocate(8 * wasmPageSize); cap(buf) != 8*wasmPageSize || stats.reserved.Load() != 0 {
+		t.Fatalf("growth to from: cap %d, reserved %d", cap(buf), stats.reserved.Load())
+	}
+	if buf = m.Reallocate(9 * wasmPageSize); cap(buf) != 40*wasmPageSize || stats.reserved.Load() != 1 || buf[0] != 1 {
+		t.Fatalf("growth past from: cap %d, reserved %d, contents %d", cap(buf), stats.reserved.Load(), buf[0])
+	}
+	if stats.regrows.Load() != 0 {
+		t.Fatalf("growths before the reservation counted as regrows: %d", stats.regrows.Load())
+	}
+	if buf = m.Reallocate(41 * wasmPageSize); cap(buf) != 60*wasmPageSize || stats.regrows.Load() != 1 {
+		t.Fatalf("growth past the reservation: cap %d, regrows %d", cap(buf), stats.regrows.Load())
+	}
+	// Past from at once: reserved at once.
+	m = &loaderMemory{reserve: reservation{bytes: 40 * wasmPageSize, from: 8 * wasmPageSize}, max: 100 * wasmPageSize, stats: stats}
+	if buf = m.Reallocate(9 * wasmPageSize); cap(buf) != 40*wasmPageSize || stats.reserved.Load() != 2 {
+		t.Fatalf("first allocation past from: cap %d, reserved %d", cap(buf), stats.reserved.Load())
 	}
 }
 
@@ -152,11 +185,11 @@ func TestShortReservationLoads(t *testing.T) {
 	}
 	want := e.EvaluateFlag("flag-3", map[string]interface{}{"version": "2.2.0"})
 	e.lastLoad = loadEstimate{configLen: 1 << 30, pages: e.loader.pages + 1} // clamped to half the default
-	regrows := e.loaderRegrows.Load()
+	regrows := e.loaderStats.regrows.Load()
 	if r := e.UpdateState(next); !r.Success {
 		t.Fatal(r.Error)
 	}
-	if e.loaderRegrows.Load() == regrows {
+	if e.loaderStats.regrows.Load() == regrows {
 		t.Fatal("the load fit a reservation of half the default per byte; pick a larger configuration")
 	}
 	got := e.EvaluateFlag("flag-3", map[string]interface{}{"version": "2.2.0"})
@@ -273,8 +306,9 @@ func TestReleaseAfterLoad(t *testing.T) {
 // TestLoaderReservedForNextLoad checks that a whole load records what it
 // needed and that the next whole load of a configuration of that size
 // runs within the reservation: its loader's memory is never reallocated
-// (#345). In compile-cache mode an update after the first sends reuse
-// tokens and reserves nothing; PrepareFlags prepares whole.
+// (#345). In compile-cache mode the update after the first sends reuse
+// tokens and prepares whole, so its lazy reservation is taken (#360);
+// PrepareFlags prepares whole without tokens.
 func TestLoaderReservedForNextLoad(t *testing.T) {
 	cfg := footprintConfig(20000)
 	// Changed flag-set metadata: the configuration loads whole.
@@ -286,6 +320,12 @@ func TestLoaderReservedForNextLoad(t *testing.T) {
 		reload func(e *FlagEvaluator) error
 	}{
 		{"cache", nil, func(e *FlagEvaluator) loadEstimate { return e.lastPrepare }, func(e *FlagEvaluator) error {
+			if r := e.UpdateState(next); !r.Success {
+				return errors.New(r.Error)
+			}
+			return nil
+		}},
+		{"prepare", nil, func(e *FlagEvaluator) loadEstimate { return e.lastPrepare }, func(e *FlagEvaluator) error {
 			_, err := e.PrepareFlags(next)
 			return err
 		}},
@@ -309,16 +349,57 @@ func TestLoaderReservedForNextLoad(t *testing.T) {
 			if last.configLen != len(cfg) || last.pages <= e.loader.pages {
 				t.Fatalf("recorded %+v for %d bytes above %d pages", last, len(cfg), e.loader.pages)
 			}
-			regrows := e.loaderRegrows.Load()
+			regrows := e.loaderStats.regrows.Load()
 			if err := mode.reload(e); err != nil {
 				t.Fatal(err)
 			}
-			if n := e.loaderRegrows.Load() - regrows; n != 0 {
+			if n := e.loaderStats.regrows.Load() - regrows; n != 0 {
 				t.Fatalf("the loader's memory grew past its reservation %d times", n)
 			}
 			if got := mode.last(e); got.configLen != len(next) {
 				t.Fatalf("the second load was not recorded: %+v", got)
 			}
 		})
+	}
+}
+
+// TestIncrementalPrepareReservesNothing checks that a compile-cache update
+// changing one flag of a large configuration prepares incrementally
+// without taking its lazy reservation, and that one whose flag-set
+// metadata changed (whole, with tokens) takes it (#360).
+func TestIncrementalPrepareReservesNothing(t *testing.T) {
+	cfg := footprintConfig(20000)
+	e, err := NewFlagEvaluator(WithPoolMin(1), WithPoolMax(1), WithoutMemoryRelease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if r := e.UpdateState(cfg); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if n := e.loaderStats.reserved.Load(); n != 1 {
+		t.Fatalf("first update: %d reservations, want 1", n)
+	}
+	one := strings.Replace(cfg, `"flag-0":{"state":"ENABLED","defaultVariant":"on"`, `"flag-0":{"state":"ENABLED","defaultVariant":"off"`, 1)
+	r := e.UpdateState(one)
+	if !r.Success || !reflect.DeepEqual(r.ChangedFlags, []string{"flag-0"}) {
+		t.Fatalf("one flag changed: %+v", r)
+	}
+	if n := e.loaderStats.reserved.Load(); n != 1 {
+		t.Fatalf("an incremental update took its reservation: %d reservations", n)
+	}
+	if res := e.EvaluateFlag("flag-0", map[string]interface{}{}); res.Value != false {
+		t.Fatalf("flag-0 after the change: %+v", res)
+	}
+	whole := strings.Replace(one, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)
+	regrows := e.loaderStats.regrows.Load()
+	if r := e.UpdateState(whole); !r.Success {
+		t.Fatal(r.Error)
+	}
+	if n := e.loaderStats.reserved.Load(); n != 2 {
+		t.Fatalf("a whole update with tokens: %d reservations, want 2", n)
+	}
+	if n := e.loaderStats.regrows.Load() - regrows; n != 0 {
+		t.Fatalf("the whole update grew past its reservation %d times", n)
 	}
 }

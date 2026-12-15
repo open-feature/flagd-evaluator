@@ -77,14 +77,14 @@ func takeImage(inst *wasmInstance, initialBytes uint32) (*image, error) {
 
 // instantiate creates a module instance and binds its exports.
 func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
-	return e.instantiateReserved(0)
+	return e.instantiateReserved(reservation{})
 }
 
-// instantiateReserved is instantiate with reserve bytes of memory reserved
-// for the instance (see loaderMemory; 0: wazero's own growth).
-func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, error) {
+// instantiateReserved is instantiate with memory reserved for the instance
+// (see loaderMemory; none: wazero's own growth).
+func (e *FlagEvaluator) instantiateReserved(reserve reservation) (*wasmInstance, error) {
 	name := fmt.Sprintf("flagd_evaluator_%d", instanceSeq.Add(1))
-	ctx := withLoaderMemory(e.ctx, reserve, e.loaderRegrows)
+	ctx := withLoaderMemory(e.ctx, reserve, e.loaderStats)
 	en := e.engine.Load()
 	mod, err := en.instantiate(ctx, e.modules, name)
 	if err != nil && en.callerCache {
@@ -161,7 +161,7 @@ func (e *FlagEvaluator) instantiateValidator() (*wasmInstance, error) {
 // growth).
 func (e *FlagEvaluator) instantiateValidatorReserved(reserve uint64) (*wasmInstance, error) {
 	name := fmt.Sprintf("flagd_validator_%d", instanceSeq.Add(1))
-	ctx := withLoaderMemory(e.ctx, reserve, e.validatorRegrows)
+	ctx := withLoaderMemory(e.ctx, reservation{bytes: reserve}, e.validatorStats)
 	en := e.engine.Load()
 	mod, err := e.instantiateValidatorOn(ctx, en, name)
 	if err != nil && en.callerCache && !errors.Is(err, errEngineClosed) {
@@ -197,13 +197,13 @@ func (e *FlagEvaluator) instantiateValidatorOn(ctx context.Context, en *wasmEngi
 // memory to the image's size and copy the image in. No parsing, no
 // validation.
 func (e *FlagEvaluator) spawnFrom(img *image) (*wasmInstance, error) {
-	return e.spawnReserved(img, 0)
+	return e.spawnReserved(img, reservation{})
 }
 
-// spawnReserved is spawnFrom with reserve bytes of memory reserved for the
-// instance: a loader, whose memory grows with the configuration it loads
-// (see loaderMemory; 0: wazero's own growth).
-func (e *FlagEvaluator) spawnReserved(img *image, reserve uint64) (*wasmInstance, error) {
+// spawnReserved is spawnFrom with memory reserved for the instance: a
+// loader, whose memory grows with the configuration it loads (see
+// loaderMemory; none: wazero's own growth).
+func (e *FlagEvaluator) spawnReserved(img *image, reserve reservation) (*wasmInstance, error) {
 	inst, err := e.instantiateReserved(reserve)
 	if err != nil {
 		return nil, err

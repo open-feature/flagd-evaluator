@@ -241,13 +241,10 @@ type FlagEvaluator struct {
 	loadReleases  atomic.Uint64
 	lastRelease   time.Time
 	releaseWanted bool // a load marked a release (releaseAfterLoad)
-	// Growths of a loader's memory past its reservation (#345). Allocated
-	// apart from the evaluator: a loader's memory, which a pool instance
-	// keeps, points at it, and must not keep the evaluator reachable (see
-	// the cleanup in NewFlagEvaluator).
-	loaderRegrows *atomic.Uint64
+	// What loader memories did (#345, #360; see loaderStats).
+	loaderStats *loaderStats
 	// The same for validator module instances (#348).
-	validatorRegrows *atomic.Uint64
+	validatorStats *loaderStats
 
 	// Hashes Forget dropped, applied to each instance's compile cache on its
 	// next use.
@@ -306,8 +303,8 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		compileCacheBytes: cfg.compileCacheBytes,
 		noMemoryRelease:   cfg.noMemoryRelease,
 		modules:           &ownedModules{},
-		loaderRegrows:     new(atomic.Uint64),
-		validatorRegrows:  new(atomic.Uint64),
+		loaderStats:       new(loaderStats),
+		validatorStats:    new(loaderStats),
 	}
 	e.engine.Store(en)
 	e.validatorWanted.Store(strict)
@@ -360,7 +357,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	// engine's runtime, which outlives it (#326), so the GC would not take
 	// them with the evaluator. The cleanup closes them. It must not reach
 	// the evaluator: modules, and everything the runtime keeps of an
-	// instance (its memory allocator: loaderRegrows), is allocated apart.
+	// instance (its memory allocator: loaderStats), is allocated apart.
 	runtime.AddCleanup(e, func(m *ownedModules) { m.closeAll(context.Background()) }, e.modules)
 
 	// After the instances are set up, so their set-up garbage goes too.
@@ -521,7 +518,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// A whole load. The loader's memory is reserved for what the last whole
 	// load needed, scaled to this configuration (see loaderMemory): spawned
 	// only now, so an incremental update reserves nothing.
-	loader, err := e.spawnReserved(base, loaderReserve(e.lastLoad, base, len(configBytes), loadBytesPerConfigByte))
+	loader, err := e.spawnReserved(base, reservation{bytes: loaderReserve(e.lastLoad, base, len(configBytes), loadBytesPerConfigByte)})
 	if err != nil {
 		return nil, err
 	}
