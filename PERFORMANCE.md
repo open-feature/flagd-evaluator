@@ -34,7 +34,7 @@ Merged between the two runs: #323, #325, #328, #332, #333, #334, #337, #339, #34
 - **Go evaluators sharing a process (#326/#367):** one runtime and decoded module per process. 6.5 MiB live heap per further evaluator (was 12.1 MiB in #367's before/after check); see [Go evaluator footprint](#go-evaluator-footprint).
 - **Go large loads (#345/#355, #360/#373):** the loader reserves its memory and returns a large load's garbage. #336's configuration now loads with a 300 MiB peak in compile-cache mode; see [large rules](#very-large-rules-336).
 - **Python native latency:** U2–U5 are 9–16 % faster (U2 707 → 610 ns) while flagd-core moved by 1–4 %. The native context view in the core (#337) is the likely cause; it was not isolated.
-- **Go single-thread latency got slower: U2–U5 +5–9 %** in both modes (stateful U2 640 → 683 ns, U3 635 → 695 ns; flagd/core 2–3 % faster in the same rounds, spread across rounds 1–3 %). The allocation per call is 166 B (was 160 B). This was not isolated to one PR; candidates are the host-side changes of #347, #364 and #366/#369. U6/U7 throughput is unchanged or better (stateful U7 8.45 → 9.23 M/s).
+- **Go single-thread latency got slower: U2–U5 +5–9 %** in both modes (stateful U2 640 → 683 ns, U3 635 → 695 ns; flagd/core 2–3 % faster in the same rounds, spread across rounds 1–3 %). The allocation per call is 166 B (was 160 B). This was not isolated to one PR; candidates are the host-side changes of #347, #364 and #366/#369. Tracked in [#375](https://github.com/open-feature/flagd-evaluator/issues/375). U6/U7 throughput is unchanged or better (stateful U7 8.45 → 9.23 M/s).
 - **.NET compile-cache M1 RSS 62 → 95 MB** with the managed heap at 14.6 → 16.0 MB. The three processes ranged 83–106 MB (0fac558: 58–69 MB), and Flagd.Core itself ranged 58–86 MB in this sweep; the CLR's resident memory varies by 20–60 MB between processes. Not isolated; the heap shows no regression.
 - **Rust:** the harness changed in #337 (the context is borrowed instead of cloned per call), so U1–U7 are not comparable with `0fac558`.
 
@@ -244,7 +244,7 @@ Worst case (every targeting flag compiled on every pool instance, compile-cache 
 
 New in this sweep: the cost of an update in each validation mode, per wrapper, measured with one harness per wrapper against the same generated configurations (the harnesses are not in the repository; the method is in [BENCHMARKS.md](BENCHMARKS.md#updates-by-validation-mode)). Every run is a fresh process with the wrapper's defaults (compile-cache mode in Go, Java and .NET; JS one instance; Python native). **First load** is the first `UpdateState` of a new evaluator (whole load, includes the process's warm-up); **update** is the median of the following updates (30, or 8 for the large configuration); **peak RSS** is the process's high-water mark over the whole run, Strict / Permissive / Off. Medians of 3 rounds, modes alternating; min–max when the spread is over 10 %.
 
-Strict validates before it publishes; Permissive publishes and validates afterwards in the background; Off never validates. **The Permissive update time does not include its validation.** In Go, Java, .NET and Python the validation runs on another thread while the next updates run. Go's Permissive peak RSS on the large configuration (538 MiB against 325 Strict) is free Go heap that the runtime has not returned to the OS, not live memory: the live heap is the same in every mode, and `debug.FreeOSMemory` brings Permissive down to 82–85 MiB, as Strict ([#376](https://github.com/open-feature/flagd-evaluator/issues/376)). A fix that releases memory after a large background validation is in progress. In JS the validation is deferred to the event loop, which this synchronous loop never yields to, so JS Permissive here is effectively Off.
+Strict validates before it publishes; Permissive publishes and validates afterwards in the background; Off never validates. **The Permissive update time does not include its validation.** In Go, Java, .NET and Python the validation runs on another thread while the next updates run. Go's Permissive peak RSS on the large configuration (538 MiB against 325 Strict) is free Go heap that the runtime has not returned to the OS, not live memory: the live heap is the same in every mode, and `debug.FreeOSMemory` brings Permissive down to 82–85 MiB, as Strict ([#376](https://github.com/open-feature/flagd-evaluator/issues/376)). This harness reads RSS without calling `FreeOSMemory`, so the column shows that free heap. A fix that releases memory after a large background validation is in progress. In JS the validation is deferred to the event loop, which this synchronous loop never yields to, so JS Permissive here is effectively Off.
 
 **small**: 100 flags with targeting, every flag changed by each update.
 
@@ -283,7 +283,7 @@ How to read it: Strict against Off is what validation costs on the serving path.
 
 ## Very large rules (#336)
 
-#336's generated configuration (64 × 4,096, 13.5 MiB), Strict, one fresh process per round: the first load, one flag changed (incremental), a second whole load (the flag-set metadata changed), then a GC (Go: `runtime.GC` + `debug.FreeOSMemory`; Python: `gc.collect`). Medians of 3 rounds (the time spread is under 6 %); MiB, peak = the process's high-water mark during the phase.
+#336's generated configuration (64 × 4,096, 13.5 MiB), Strict, one fresh process per round: the first load, one flag changed (incremental), a second whole load (the flag-set metadata changed), then a GC (Go: `runtime.GC` + `debug.FreeOSMemory`; Python: `gc.collect`). Medians of 3 rounds (the time spread is at most 6.4 %, the few-millisecond GC phase aside); MiB, peak = the process's high-water mark during the phase.
 
 | Wrapper | Phase | ms | RSS after | peak | Go heap allocated |
 |---|---|---:|---:|---:|---:|
@@ -341,13 +341,13 @@ compile-cache  10000    11   303    11    46     1.04
 
 ## Go evaluator footprint
 
-**Evaluators per process (#326/#367).** N Permissive evaluators on the shared compilation cache, each with a small configuration loaded and its background validation finished, after `runtime.GC()` + `debug.FreeOSMemory()`; identical in all 3 rounds:
+**Evaluators per process (#326/#367).** N Permissive evaluators on the shared compilation cache, each with a small configuration loaded and its background validation finished, after `runtime.GC()` + `debug.FreeOSMemory()`; the live heap was identical in all 3 rounds, RSS is the median (spread under 1 MiB):
 
 | N | live heap | RSS | per further evaluator (heap) |
 |---:|---:|---:|---:|
-| 1 | 12.7 MiB | 49.5 MiB | – |
-| 8 | 58.4 MiB | 95.0 MiB | 6.5 MiB |
-| 16 | 110.7 MiB | 150.0 MiB | 6.5 MiB |
+| 1 | 12.7 MiB | 49.6 MiB | – |
+| 8 | 58.4 MiB | 95.2 MiB | 6.5 MiB |
+| 16 | 110.7 MiB | 150.7 MiB | 6.5 MiB |
 
 Before #367 every evaluator had its own runtime and decoded module: 18.2 MiB for one and 12.1 MiB per further evaluator (#367's check on `b24b7eb`).
 
@@ -373,7 +373,9 @@ Before #367 every evaluator had its own runtime and decoded module: 18.2 MiB for
 | S2 | update 50 flags | 10.59 | 1.54 | **0.29** |
 | S3 | update 200 flags | 11.75 | 3.03 | **0.53** |
 | S4 | update no change | 10.88 | 2.08 | **0.39** |
-| S5 | update 1 changed | 10.76 | 2.03 | **0.57** |
+| S5 | update 1 changed² | 10.76 | 2.03 | **0.58** |
+
+² S5's changed configuration gives one flag a string and a boolean variant, which fails the schema's `oneOf`. In Permissive every S5 update loads it and starts a background validation that finds errors and logs a warning, so S5 also measures that validation's allocation (3.2 MB/op against 1.7 MB/op for S4) and is not the same path as S1–S4.
 
 ## What changed over time
 
@@ -413,12 +415,12 @@ Measured on #317's head (2026-12-13, JDK 21), **not re-measured since**: a local
 ## Method and conditions
 
 - **Commit and build:** main at `c4944dd`. Both WASM modules were built with `scripts/build-wasm.sh` and are byte-identical to the committed `flagd_evaluator.wasm`, `flagd_validator.wasm` and their `go/` copies (sha256 `2265b5d0…` evaluator, `a1b1d785…` validator). The Java jar was built once and run with `SKIP_BUILD=1`; Endive 1.3.0 (release) only.
-- **Hardware:** Intel Core Ultra X9 388H laptop, 16 cores, 62 GiB RAM, Arch Linux (Omarchy), kernel 7.3.6, AC power, power profile `performance`. The package reaches 100 °C within about 20 s under load in every round; that is the machine's steady state.
+- **Hardware:** Intel Core Ultra X9 388H, 16 cores, Arch Linux, kernel 7.3.6.
 - **Runtimes (unchanged since `0fac558`):** Go 1.27.4 (wazero 1.12.0, flagd/core v0.19.3), Temurin 21.0.13.1 (Endive 1.3.0, flagd-core 3.0.0), Node 26.14.0 (@openfeature/flagd-core 5.0.0), .NET 8.0.34 (SDK 8.0.428, Flagd.Core 2.0.3), Python 3.14 (wasmtime-py 51.0.0, flagd-core 2.0.0), rustc 1.100.1.
 - **Rounds:** 3 rounds for every language in the unified suite; each value is the mean of the per-round harness means. M1 is the median of 3 fresh processes. Go allocation is a separate `-benchmem` run (3 counts); Java allocation and GC come from the rounds' `-prof gc`; .NET B/op and Gen counts from one extra BenchmarkDotNet run. The validation-mode, large-rules, footprint and spawn measurements ran 3 rounds each in fresh processes, modes alternating.
 - **Gate:** one language and one measurement at a time; each round started after cool-down (package below 60 °C or 3 minutes) with the 1-minute load below 3 on 16 cores and no other build or benchmark running, in its own systemd scope. The CPU used outside the benchmark averaged 0.44–0.8 cores; thermals were logged for every round.
 - **Harness settings:** Go `-benchtime 2s -count 5`; JMH 3×2 s warmup, 5×3 s measurement, 1 fork; BenchmarkDotNet default job; JS `--time 2000`; Python pytest-benchmark; Rust Criterion with a 10 s measurement.
-- **Spread** across rounds, (max − min) / mean:
+- **Spread** across rounds, (max − min) / mean; U2–U5 of the per-call ns/op, U6/U7 of the aggregate ops/s (computed from the per-thread ns/op instead, Go stateful U7 is 20.5 %):
 
 | | U2 | U3 | U4 | U5 | U6 | U7 | U2 per round (ns) |
 |---|---:|---:|---:|---:|---:|---:|---|
