@@ -348,14 +348,28 @@ func WithoutCompilationCache() Option {
 //
 // A whole load of a configuration of 1 MiB or more whose loader grew by
 // 16 MiB or more (UpdateState in either mode, and PrepareFlags) calls
-// debug.FreeOSMemory once before it returns, at most once every 10 seconds
-// per evaluator (#345): the load's garbage (the loader's memory, 3 to 8
-// bytes per configuration byte, the decoded response and the instances the
-// update retired) would otherwise stay resident in an idle process until
-// the forced GC. The caller waits for it: 20 to 60 ms on a 13.5 MiB
-// configuration in a small process, more with a large host heap. Rejected
+// debug.FreeOSMemory once before it returns (ValidationPermissive: see
+// below), at most once every 10 seconds per evaluator (#345): the load's
+// garbage (the loader's memory, 3 to 8 bytes per configuration byte, the
+// decoded response and the instances the update retired) would otherwise
+// stay resident in an idle process until the forced GC. The caller waits
+// for it: 20 to 60 ms on a 13.5 MiB configuration in a small process,
+// more with a large host heap. Rejected
 // loads and incremental updates do not release. This option turns that
 // off too.
+//
+// With ValidationPermissive, the background validation does the same for
+// its own garbage (#376): once the validator instances of jobs on
+// configurations of 1 MiB or more grew by 16 MiB or more in all, the
+// background goroutine calls debug.FreeOSMemory when it has no job left (a
+// release due within the 10 seconds runs when they are over). Each such
+// update validates the whole configuration, so back-to-back large updates
+// otherwise left hundreds of MiB of free heap resident. A large load then
+// leaves its own release to the validation of its configuration, so
+// UpdateState does not wait for it, and loads and validations together
+// release at most once every 10 seconds per evaluator. Neither UpdateState
+// nor Close waits for the background release. This option turns that off
+// too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true

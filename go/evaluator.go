@@ -239,11 +239,15 @@ type FlagEvaluator struct {
 	// validator instance's memory (#348; under updateMu).
 	lastValidate loadEstimate
 
-	// Loads that returned their garbage to the OS (#345), and when the
-	// last one did (under updateMu).
+	// Loads that returned their garbage to the OS (#345).
 	loadReleases  atomic.Uint64
-	lastRelease   time.Time
-	releaseWanted bool // a load marked a release (releaseAfterLoad)
+	releaseWanted bool // a load marked a release (releaseAfterLoad; under updateMu)
+	// When the last release of a load or of the background validation
+	// ran: they share one releaseInterval (#376).
+	releases releaseClock
+	// Background validations (ValidationPermissive) that returned their
+	// garbage to the OS (#376; see backgroundValidator.releaseDue).
+	validationReleases atomic.Uint64
 	// What loader memories did (#345, #360; see loaderStats).
 	loaderStats *loaderStats
 	// The same for validator module instances (#348).
@@ -451,12 +455,14 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	}
 	configBytes := []byte(configJSON)
 	res, err := e.updateState(configBytes)
+	// Posted before the release, which the validation then takes over
+	// (see releasePending).
+	if err == nil && res.Success && e.validation != nil {
+		e.validation.post(configBytes)
+	}
 	e.releasePending()
 	if err != nil {
 		return failedUpdate(err.Error())
-	}
-	if res.Success && e.validation != nil {
-		e.validation.post(configBytes)
 	}
 	return res
 }
@@ -700,7 +706,7 @@ func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
 	if pages <= base || uint64(pages-base)*wasmPageSize < releaseGrowth {
 		return
 	}
-	if !e.lastRelease.IsZero() && time.Since(e.lastRelease) < releaseInterval {
+	if e.releases.wait() > 0 {
 		return
 	}
 	e.releaseWanted = true
@@ -710,16 +716,59 @@ func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
 // PrepareFlags call it once the load's frames returned, so the GC also
 // finds the decoded response and the load's other locals unreachable
 // (released inside them, RSS stayed 15-30 MiB above a GC after the call).
-// Called under updateMu.
+// With ValidationPermissive, while a background validation is pending or
+// running (the one UpdateState just posted), it leaves the release to it
+// (#376): that validation of the same configuration leaves garbage of its
+// own, so one release after it returns both, off the update path, instead
+// of two full GCs within a second. Called under updateMu.
 func (e *FlagEvaluator) releasePending() {
 	if !e.releaseWanted {
 		return
 	}
 	e.releaseWanted = false
+	if e.validation != nil && e.validation.takeOverRelease() {
+		return
+	}
+	if e.releases.take() > 0 {
+		return
+	}
 	releaseMemory()
-	e.lastRelease = time.Now()
 	e.loadReleases.Add(1)
 	e.retiredSinceGC = 0 // what earlier updates retired is collected too
+}
+
+// releaseClock is when an evaluator last returned garbage to the OS:
+// loads (releaseAfterLoad) and the background validation (releaseDue)
+// share it, so together they release at most once per releaseInterval.
+type releaseClock struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// wait is the time until the next release may run (0: now).
+func (c *releaseClock) wait() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.waitLocked()
+}
+
+func (c *releaseClock) waitLocked() time.Duration {
+	if c.last.IsZero() {
+		return 0
+	}
+	return max(0, releaseInterval-time.Since(c.last))
+}
+
+// take records a release now and returns 0 if one may run, else the time
+// until one may.
+func (c *releaseClock) take() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if w := c.waitLocked(); w > 0 {
+		return w
+	}
+	c.last = time.Now()
+	return 0
 }
 
 // retiredGCShare is the share of the live heap (in percent) incremental
