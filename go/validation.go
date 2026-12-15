@@ -123,6 +123,10 @@ type backgroundValidator struct {
 	hashed  bool
 	running bool
 	stopped bool
+	// compiling: the worker is making the validator image, which compiles
+	// the validator module (a second or more, #348). stop does not wait
+	// for it: the worker exits afterwards without validating.
+	compiling bool
 
 	// What the last validation needed (the worker's; see validateOnSpawn).
 	last loadEstimate
@@ -130,6 +134,9 @@ type backgroundValidator struct {
 	// beforeValidate, when set, runs on the worker before each validation
 	// (tests: hold a job in flight).
 	beforeValidate func()
+	// beforeCompile, when set, runs on the worker before it makes the
+	// validator image (tests: hold the compile in flight).
+	beforeCompile func()
 }
 
 func newBackgroundValidator(e *FlagEvaluator, handler func(ValidationWarnings)) *backgroundValidator {
@@ -169,18 +176,48 @@ func (v *backgroundValidator) run() {
 		job := v.pending
 		v.pending = nil
 		if job == nil || v.stopped {
-			v.running = false
-			v.idle.Broadcast()
 			v.mu.Unlock()
+			v.exit()
 			return
 		}
 		v.mu.Unlock()
 
+		// The first job compiles the validator module and makes its
+		// image, here, off the update path, and outside what stop waits
+		// for: Close does not wait for the compile.
+		if v.e.readyValidatorImage() == nil {
+			v.mu.Lock()
+			if v.stopped {
+				// Stopped since the job was taken: no compile.
+				v.mu.Unlock()
+				v.exit()
+				return
+			}
+			v.compiling = true
+			// A stop waiting since the job was taken returns now.
+			v.idle.Broadcast()
+			v.mu.Unlock()
+			if v.beforeCompile != nil {
+				v.beforeCompile()
+			}
+			_, err := v.e.validatorImage()
+			v.mu.Lock()
+			v.compiling = false
+			stopped := v.stopped
+			v.idle.Broadcast()
+			v.mu.Unlock()
+			if stopped {
+				v.exit()
+				return
+			}
+			if err != nil {
+				slog.Default().Warn("flagd-evaluator: background validation failed", "error", err)
+				continue
+			}
+		}
 		if v.beforeValidate != nil {
 			v.beforeValidate()
 		}
-		// The first job compiles the validator module and makes its
-		// image, here, off the update path.
 		res, _, err := v.e.validateOnSpawn(job.config, nil, false, &v.last)
 
 		v.mu.Lock()
@@ -196,6 +233,14 @@ func (v *backgroundValidator) run() {
 	}
 }
 
+// exit marks the worker gone.
+func (v *backgroundValidator) exit() {
+	v.mu.Lock()
+	v.running = false
+	v.idle.Broadcast()
+	v.mu.Unlock()
+}
+
 // report calls the handler, recovering a panic.
 func (v *backgroundValidator) report(w ValidationWarnings) {
 	defer func() {
@@ -206,16 +251,20 @@ func (v *backgroundValidator) report(w ValidationWarnings) {
 	v.handler(w)
 }
 
-// stop drops the pending job and waits for the worker to exit; the handler
-// is not called afterwards. Idempotent.
-func (v *backgroundValidator) stop() {
+// stop drops the pending job and waits for the worker to exit, or to be
+// compiling the validator module, after which it exits without validating;
+// the handler is not called afterwards. It reports whether the worker still
+// runs (compiling): the caller closes what it uses once wait returns.
+// Idempotent.
+func (v *backgroundValidator) stop() (running bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.stopped = true
 	v.pending = nil
-	for v.running {
+	for v.running && !v.compiling {
 		v.idle.Wait()
 	}
+	return v.running
 }
 
 // wait blocks until the worker is idle: every posted job is validated or
@@ -269,15 +318,43 @@ func (e *FlagEvaluator) strictCheck(config, known []byte) (*UpdateStateResult, e
 // schema is compiled in its memory and no validation compiles it again.
 // Made on the first call, which compiles the validator module if the
 // engine has not yet.
+//
+// The image is built outside validatorMu: the first build compiles the
+// validator module (a second or more), and Close takes validatorMu. Two
+// first calls at once (Strict construction is over before any other) would
+// each build one; the first stored wins.
 func (e *FlagEvaluator) validatorImage() (*image, error) {
-	e.validatorMu.Lock()
-	defer e.validatorMu.Unlock()
-	if e.validator != nil {
-		return e.validator, nil
+	if img := e.readyValidatorImage(); img != nil {
+		return img, nil
 	}
 	if e.closed.Load() {
 		return nil, errEngineClosed
 	}
+	img, err := e.buildValidatorImage()
+	if err != nil {
+		return nil, err
+	}
+	e.validatorMu.Lock()
+	defer e.validatorMu.Unlock()
+	if e.closed.Load() {
+		// Closed meanwhile: a closed evaluator holds no image.
+		return nil, errEngineClosed
+	}
+	if e.validator == nil {
+		e.validator = img
+	}
+	return e.validator, nil
+}
+
+// readyValidatorImage is the validator image if it is made, else nil.
+func (e *FlagEvaluator) readyValidatorImage() *image {
+	e.validatorMu.Lock()
+	defer e.validatorMu.Unlock()
+	return e.validator
+}
+
+// buildValidatorImage makes a validator image (see validatorImage).
+func (e *FlagEvaluator) buildValidatorImage() (*image, error) {
 	inst, err := e.instantiateValidator()
 	if err != nil {
 		return nil, err
@@ -299,7 +376,6 @@ func (e *FlagEvaluator) validatorImage() (*image, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.validator = img
 	return img, nil
 }
 

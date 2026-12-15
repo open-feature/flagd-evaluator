@@ -485,19 +485,22 @@ func TestStrictPrepareFlagsValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Values a Permissive evaluator prepared were not validated: a Strict
-	// evaluator neither reuses them nor passes their tokens.
-	permissive := newValidationEvaluator(t, WithValidationMode(ValidationPermissive))
-	unvalidated, err := permissive.PrepareFlags(incConfig("BROKEN", "on"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got = nil
-	if _, err := e.PrepareFlagsFrom(unvalidated, incConfig("BROKEN", "on")); err == nil {
-		t.Fatal("strict reused permissive values and accepted an invalid configuration")
-	}
-	if len(got) != 1 || len(got[0]) != 0 {
-		t.Fatalf("validation of permissive values got %v, want no records", got)
+	// Values a Permissive or Off evaluator prepared were not validated
+	// before they were prepared: a Strict evaluator neither reuses them nor
+	// passes their tokens (the trust boundary of validate_flags_since).
+	for _, mode := range []ValidationMode{ValidationPermissive, ValidationOff} {
+		other := newValidationEvaluator(t, WithValidationMode(mode))
+		unvalidated, err := other.PrepareFlags(incConfig("BROKEN", "on"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = nil
+		if _, err := e.PrepareFlagsFrom(unvalidated, incConfig("BROKEN", "on")); err == nil {
+			t.Fatalf("strict reused %v values and accepted an invalid configuration", mode)
+		}
+		if len(got) != 1 || len(got[0]) != 0 {
+			t.Fatalf("validation of %v values got %v, want no records", mode, got)
+		}
 	}
 }
 
@@ -572,5 +575,57 @@ func TestValidationHandlerPanicIsRecovered(t *testing.T) {
 func TestInvalidValidationMode(t *testing.T) {
 	if _, err := NewFlagEvaluator(WithValidationMode(ValidationMode(7))); err == nil {
 		t.Fatal("NewFlagEvaluator accepted validation mode 7")
+	}
+}
+
+// TestPermissiveCloseDoesNotWaitForTheValidatorCompile: Close does not wait
+// for the background worker's first job compiling the validator module
+// (#348, a second or more cold); the handler is not called, and the engines
+// are closed once the worker exits.
+func TestPermissiveCloseDoesNotWaitForTheValidatorCompile(t *testing.T) {
+	var calls atomic.Int32
+	e, err := NewFlagEvaluator(WithValidationMode(ValidationPermissive),
+		WithValidationWarningHandler(func(ValidationWarnings) { calls.Add(1) }))
+	if err != nil {
+		t.Fatalf("NewFlagEvaluator: %v", err)
+	}
+	v := e.validation
+	compiling, release := make(chan struct{}, 1), make(chan struct{})
+	v.beforeCompile = func() {
+		compiling <- struct{}{}
+		<-release
+	}
+	if res := e.UpdateState(brokenFlagConfig); !res.Success {
+		t.Fatalf("UpdateState: %s", res.Error)
+	}
+	<-compiling // the worker is about to compile the validator module
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- e.Close() }()
+	if err := <-closeDone; err != nil { // returns without the release
+		t.Fatalf("Close: %v", err)
+	}
+	e.engineMu.Lock()
+	closedEarly := e.enginesClosed
+	e.engineMu.Unlock()
+	if closedEarly {
+		t.Fatal("the engines were closed while the worker was compiling on them")
+	}
+	close(release)
+	v.wait()
+	// The engines are closed once the worker exits.
+	for {
+		e.engineMu.Lock()
+		closed := e.enginesClosed
+		e.engineMu.Unlock()
+		if closed {
+			break
+		}
+		runtime.Gosched()
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("handler calls after Close = %d, want 0", n)
+	}
+	if e.readyValidatorImage() != nil {
+		t.Fatal("a closed evaluator holds a validator image")
 	}
 }

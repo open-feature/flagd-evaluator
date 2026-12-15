@@ -360,16 +360,23 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 // Close releases all resources associated with the evaluator. It is
 // idempotent: later calls do nothing and return nil. It waits for a running
 // UpdateState and a running background validation (ValidationPermissive),
-// drops a pending one, and no warning handler is called afterwards. Afterwards every evaluation, also of a flag answered on the
+// drops a pending one, and no warning handler is called afterwards. It does
+// not wait for the background worker's first job while that compiles the
+// validator module (a second or more, #348): Close returns, the worker
+// exits after the compile without validating, and the engines are closed
+// then, in the background. Afterwards every evaluation, also of a flag answered on the
 // host, is an ERROR/GENERAL result with an "evaluator is closed" message, and
 // every UpdateState returns Success false with that message. An evaluation
 // already running finishes, or fails as a GENERAL result when its instance is
 // closed under it; one waiting for an instance stops waiting.
 func (e *FlagEvaluator) Close() error {
 	// Before updateMu, so a handler calling UpdateState does not deadlock
-	// it; the worker spawns from the engines closed below.
+	// it; the worker spawns from the engines closed below. A worker still
+	// compiling the validator module (its first job, #348) is not waited
+	// for: the engines are closed once it exits.
+	compiling := false
 	if e.validation != nil {
-		e.validation.stop()
+		compiling = e.validation.stop()
 	}
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
@@ -385,6 +392,13 @@ func (e *FlagEvaluator) Close() error {
 	e.validatorMu.Lock()
 	e.validator = nil
 	e.validatorMu.Unlock()
+	if compiling {
+		go func() {
+			e.validation.wait()
+			_ = e.closeEngines()
+		}()
+		return nil
+	}
 	return e.closeEngines()
 }
 
