@@ -357,13 +357,13 @@ fn load_flags_since_to<S: JsonSink>(
     known_ptr: *const u8,
     known_len: u32,
 ) -> S::Out {
+    // Tokens and the reduced configuration of an earlier load that the
+    // host did not take are dropped, whatever this load does.
+    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
+    LOAD_REDUCED.with(|r| *r.borrow_mut() = String::new());
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return sink.text(&rejected_json(error));
     }
-    // Tokens and the reduced configuration of an earlier load that the
-    // host did not take are dropped.
-    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
-    LOAD_REDUCED.with(|r| *r.borrow_mut() = String::new());
     // SAFETY: The caller guarantees known_len readable bytes at known_ptr
     // (or a null pointer).
     let known: Vec<compile_cache::ReuseToken> =
@@ -2283,6 +2283,7 @@ mod wasm_tests {
             ["b"]
         );
         assert_eq!(reduced["metadata"], serde_json::json!({"v": 1}));
+        #[cfg(feature = "validation")]
         assert!(validation::validate_config(&text).valid);
         assert!(take().is_empty(), "taken once");
     }
@@ -2290,6 +2291,7 @@ mod wasm_tests {
     /// `validate_flags` validates without loading, in every mode (#341),
     /// and an Off- or Permissive-mode `load_flags` loads what it would reject.
     #[test]
+    #[cfg(feature = "validation")]
     fn test_wasm_validate_flags_export() {
         let _guard = reset_wasm_evaluator();
         let validate = |config: &str| -> Value {
@@ -3187,6 +3189,104 @@ mod adversarial_wasm_tests {
         assert_eq!(since, prepare);
     }
 
+    /// Schema-invalid configurations reach the evaluator module's loader in
+    /// Strict since #362 (it loads, then the host validates), as they reach
+    /// it in Permissive and Off: `load_flags_since` and `prepare_flags_since`,
+    /// whole and incremental, answer each with JSON (loaded, or an error),
+    /// and never panic, which traps in the WASM build (`panic = "abort"`).
+    /// Run in Off, which loads without the schema as the evaluator module
+    /// does.
+    #[test]
+    fn schema_invalid_input_is_an_answer_not_a_trap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(set_validation_mode_wasm(2), 0);
+        const OK: &str =
+            r#"{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}"#;
+        let flags: &[&str] = &[
+            r#"{"state":"BROKEN","variants":{"a":true},"defaultVariant":"a"}"#,
+            r#"{"variants":{"a":true},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"missing"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":7}"#,
+            r#"{"state":"ENABLED","variants":[true,false],"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true,"b":"x","c":1},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":[1,2]}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"bogus":1}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"if":[]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"var":{}}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"fractional":"x"}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"fractional":[["a",-5],["b","x"]]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"sem_ver":1}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"starts_with":[]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"cat":[[{"bogus":1}]]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"$ref":"missing"}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","metadata":{"x":{"y":1}}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","metadata":[1]}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","unknown":1}"#,
+            r#"[1,2]"#,
+            r#""flag""#,
+            r#"7"#,
+            r#"null"#,
+        ];
+        let config = |f: &str, rest: &str| {
+            format!(r#"{{"flags":{{"a":{OK},"b":{OK},"c":{OK},"f":{f}}}{rest}}}"#)
+        };
+        let mut configs: Vec<String> = flags.iter().map(|f| config(f, "")).collect();
+        for rest in [
+            r#","$evaluators":[]"#,
+            r#","$evaluators":{"e":"x"}"#,
+            r#","metadata":{"x":[1]}"#,
+            r#","unknown":true"#,
+        ] {
+            configs.push(config(OK, rest));
+        }
+        configs.extend(
+            [r#"{"flags":[]}"#, r#"{}"#, r#"[]"#, r#"{"flags":{"":{}}}"#].map(String::from),
+        );
+
+        let answer = |what: &str, c: &str, text: String| -> serde_json::Value {
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{what} {c}: {e}: {text}"))
+        };
+        let tokens = || LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let prepare = |c: &str, known: &[u8]| {
+            prepare_flags_since_to(
+                ToText,
+                c.as_ptr(),
+                c.len() as u32,
+                known.as_ptr(),
+                known.len() as u32,
+            )
+        };
+        let base = config(OK, "");
+        for c in &configs {
+            // Whole.
+            answer("load", c, load_flags_since_internal(c, &[]));
+            answer("prepare", c, prepare(c, &[]));
+            // Incremental, from a valid configuration's tokens.
+            let r = answer("load", &base, load_flags_since_internal(&base, &[]));
+            assert_eq!(r["success"], true);
+            let known: Vec<compile_cache::ReuseToken> = tokens()
+                .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
+                .0
+                .iter()
+                .map(|record| compile_cache::ReuseToken::from_record(record))
+                .collect();
+            answer("incremental load", c, load_flags_since_internal(c, &known));
+            let records: Vec<u8> =
+                compile_cache::prepare_flags_since(&base, ValidationMode::Off, &[])
+                    .reuse
+                    .values()
+                    .flat_map(|t| t.record())
+                    .collect();
+            answer("incremental prepare", c, prepare(c, &records));
+            LOAD_REDUCED.with(|r| r.borrow_mut().clear());
+            tokens();
+        }
+        assert_eq!(set_validation_mode_wasm(0), 0);
+    }
+
     /// After an incremental `load_flags_since`, `take_load_reduced` hands
     /// the host the configuration it loaded: the changed flag only, which a
     /// Strict host validates (#362); nothing after a whole load or a
@@ -3237,6 +3337,7 @@ mod adversarial_wasm_tests {
             ["k05"]
         );
         assert!(v["$evaluators"]["e"].is_object());
+        #[cfg(feature = "validation")]
         assert!(validation::validate_config(&text).valid);
         assert!(reduced().is_empty(), "taken once");
 
