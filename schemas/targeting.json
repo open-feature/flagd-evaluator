@@ -50,7 +50,10 @@
         "number",
         "string",
         "array"
-      ]
+      ],
+      "items": {
+        "$ref": "#/definitions/args"
+      }
     },
     "varRule": {
       "title": "Var Operation",
@@ -297,7 +300,10 @@
               "type": "string"
             },
             {
-              "type": "array"
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/args"
+              }
             }
           ]
         }

@@ -44,11 +44,19 @@ merges. After it merges, re-vendor `targeting.json` from `main` and drop the loc
   checked as `args`; anything else is `args`. With the `anyOf`, a one-item array whose item was
   invalid fell through to the second branch, which took the whole array as a literal, so strict
   mode accepted `{"!":[{"bogus":1}]}`. This changes the verdict: those rules are now rejected, as
-  `{"!":{"bogus":1}}` always was (`{"!":[{}]}` too). Literal arrays elsewhere (`primitive`'s
-  `array` type, e.g. `{"cat":[[{"bogus":1}]]}`) are still not looked into: descending costs stack
-  per array level, which `MAX_RULE_DEPTH` does not count (follow-up: #353). Keep this change when
+  `{"!":{"bogus":1}}` always was (`{"!":[{}]}` too). Keep this change when
   re-vendoring until upstream adopts it (upstream flagd-schemas issue: to be filed);
   `validation::tests::dispatch_keeps_the_results` and the differential test cover it.
+- `primitive`'s `array` type and the `in` haystack's array have `items` of `args` (flagd-evaluator
+  #353): a literal array is looked into, as the evaluator evaluates every item of one (datalogic
+  compiles each item as a rule or a value), so `{"cat":[[{"bogus":1}]]}` and
+  `{"!":[true,{"bogus":1}]}` are rejected like `{"cat":[{"bogus":1}]}`. Upstream's bare `array`
+  accepts anything inside. Validation stays linear (no branching: `args` already picks by type).
+  An array directly inside an array counts as a level at `MAX_RULE_DEPTH` (an operator's own
+  argument array does not): a literal array level costs ~12 KiB of native stack, an object ~33 KiB.
+  The other array shorthands were audited: `var`, `missing`, `missing_some`, the binary, variadic,
+  unary and `fractional` forms already check their items. Keep this change when re-vendoring
+  until upstream adopts it.
 
 ## Updating
 
