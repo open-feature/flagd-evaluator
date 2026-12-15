@@ -75,8 +75,9 @@ describe("edge entry", () => {
     const evaluator = await edgeEntry.FlagEvaluator.fromModule(wasmBytes, { validator: validatorBytes });
     expect(evaluator.updateState(config).success).toBe(true);
     expect(evaluator.evaluateBoolean("static", {}, false).value).toBe(true);
-    // Strict validates with the validator module.
-    expect(JSON.parse(evaluator.updateState('{"flags":{"x":{"state":"BROKEN"}}}').error!).valid).toBe(false);
+    // Strict validates with the validator module (a flag the core loads, the schema rejects).
+    const broken = '{"flags":{"x":{"state":"BROKEN","variants":{"a":true},"defaultVariant":"a"}}}';
+    expect(JSON.parse(evaluator.updateState(broken).error!).valid).toBe(false);
     evaluator.dispose();
   });
 

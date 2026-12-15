@@ -16,7 +16,7 @@ function internals(ev: FlagEvaluator) {
     validatorModule: WebAssembly.Module | undefined;
     validatorBytes: Uint8Array | undefined;
     validatorBase: unknown;
-    lastValidationRecords: Uint8Array | undefined;
+    strictValidated: ((configBytes: Uint8Array) => void) | undefined;
     tokens: Uint8Array;
   };
 }
@@ -122,6 +122,7 @@ describe("validation mode", () => {
       dealloc: fn,
       load_flags_since: fn,
       take_load_tokens: fn,
+      take_load_reduced: fn,
       load_flags_since_possible: fn,
       evaluate_by_index_bin: fn,
       evaluate_by_index_batch_bin: fn,
@@ -130,11 +131,13 @@ describe("validation mode", () => {
     expect(missingExports(exports)).toEqual([]);
     const { alloc: _alloc, ...withoutAlloc } = exports;
     expect(missingExports(withoutAlloc)).toEqual(["alloc"]);
+    const { take_load_reduced: _reduced, ...withoutReduced } = exports;
+    expect(missingExports(withoutReduced)).toEqual(["take_load_reduced"]);
   });
 
-  it("the validator module must export memory, alloc, dealloc, validate_flags and validate_flags_since", async () => {
+  it("the validator module must export memory, alloc, dealloc and validate_flags", async () => {
     expect(missingValidatorExports(await compileWasm(VALIDATOR_PATH))).toEqual([]);
-    expect(missingValidatorExports(await compileWasm(WASM_PATH))).toEqual(["validate_flags", "validate_flags_since"]);
+    expect(missingValidatorExports(await compileWasm(WASM_PATH))).toEqual(["validate_flags"]);
   });
 
   it("strict rejects via the validator with its JSON as the error, and keeps serving", async () => {
@@ -152,25 +155,49 @@ describe("validation mode", () => {
     ev.dispose();
   });
 
-  it("strict incremental: validates with the held token records, rejects an invalid change and loads a valid one", async () => {
+  it("strict incremental: validates only what the update loaded, rejects an invalid change without a whole load and loads a valid one", async () => {
     const ev = await FlagEvaluator.create(WASM_PATH);
-    expect(ev.updateState(twenty()).success).toBe(true);
-    // The first load had no records: the whole configuration was validated.
-    expect(internals(ev).lastValidationRecords?.byteLength).toBe(0);
+    const validated: string[] = [];
+    internals(ev).strictValidated = (bytes) => validated.push(new TextDecoder().decode(bytes));
+    const first = twenty();
+    expect(ev.updateState(first).success).toBe(true);
+    // The first load is whole: the whole configuration was validated.
+    expect(validated).toEqual([first]);
     const held = internals(ev).tokens.slice();
     expect(held.byteLength).toBe(20 * 24);
 
+    validated.length = 0;
     const bad = ev.updateState(twenty({ state: "BROKEN", variants: { a: true }, defaultVariant: "a" }));
     expect(bad.success).toBe(false);
-    expect(JSON.parse(bad.error!).valid).toBe(false);
-    expect(internals(ev).lastValidationRecords).toEqual(held);
+    expect(bad.changedFlags).toEqual([]);
+    const verdict = JSON.parse(bad.error!) as { valid: boolean; errors: { path: string }[] };
+    expect(verdict.valid).toBe(false);
+    expect(verdict.errors.some((e) => e.path.startsWith("/flags"))).toBe(true);
+    // One validation, of the changed flag only: no whole load after the rejection.
+    expect(validated).toHaveLength(1);
+    expect(Object.keys((JSON.parse(validated[0]) as { flags: object }).flags)).toEqual(["f0"]);
+    // The old generation keeps serving, with its tokens.
+    expect(internals(ev).tokens).toEqual(held);
+    expect(ev.incrementalStats()).toEqual({ loads: 0, errors: 0, lastError: undefined });
     expect(ev.evaluateFlag("f0").value).toBe(true);
 
+    validated.length = 0;
     const good = ev.updateState(twenty({ state: "ENABLED", variants: { a: true, b: false }, defaultVariant: "b" }));
     expect(good).toEqual({ success: true, error: null, changedFlags: ["f0"] });
-    expect(internals(ev).lastValidationRecords).toEqual(held);
+    expect(validated).toHaveLength(1);
+    expect(Object.keys((JSON.parse(validated[0]) as { flags: object }).flags)).toEqual(["f0"]);
     expect(ev.incrementalStats().loads).toBe(1);
     expect(ev.evaluateFlag("f0").value).toBe(false);
+    ev.dispose();
+  });
+
+  it("strict reports a load error before validating", async () => {
+    const ev = await FlagEvaluator.create(WASM_PATH);
+    const validated: Uint8Array[] = [];
+    internals(ev).strictValidated = (bytes) => validated.push(bytes);
+    const r = ev.updateState("{not json");
+    expect(r.success).toBe(false);
+    expect(validated).toHaveLength(0);
     ev.dispose();
   });
 
@@ -206,7 +233,7 @@ describe("validation mode", () => {
     ).rejects.toThrow(/flagd_validator\.wasm/);
     // The evaluator module as the validator: compiled, but lacking the exports.
     await expect(FlagEvaluator.create(WASM_PATH, { validatorPath: WASM_PATH })).rejects.toThrow(
-      /flagd_validator\.wasm: the validator module lacks validate_flags, validate_flags_since/,
+      /flagd_validator\.wasm: the validator module lacks validate_flags:/,
     );
   });
 

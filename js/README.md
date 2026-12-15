@@ -76,7 +76,7 @@ evaluator.dispose();
 
 | Mode | `updateState` | Schema errors |
 |------|---------------|---------------|
-| `strict` (default) | Validates before the load, in the validator module | Reject the configuration (`success: false`, `error` the validator's `{"valid":false,"errors":[...]}` JSON) |
+| `strict` (default) | Validates what it loaded before publishing, in the validator module; an incremental update validates only the changed flags (`take_load_reduced`) | Reject the configuration (`success: false`, `error` the validator's `{"valid":false,"errors":[...]}` JSON); the current configuration keeps serving |
 | `permissive` | Loads at once, without validation; validates afterwards, deferred with `setTimeout(0)` on a throwaway validator instance | Reported to `onValidationWarnings`; the configuration stays loaded |
 | `off` | Loads without validation | Not checked: for configurations validated upstream |
 
@@ -85,7 +85,7 @@ module `flagd_evaluator.wasm` loads and evaluates only. Which mode loads which:
 
 | Mode | `flagd_validator.wasm` |
 |------|------------------------|
-| `strict` | Compiled at creation (`create` compiles both modules at once); creation fails when it is missing or lacks an export. Every update validates in a fresh instance of it before loading: after the first load with `validate_flags_since` and the 24-byte reuse token records of the loaded flags, so only new or changed flags (and everything that is not a flag) are validated |
+| `strict` | Compiled at creation (`create` compiles both modules at once); creation fails when it is missing or lacks an export. Every update validates what it loaded with `validate_flags` in a fresh instance of it, before publishing: the whole configuration after a whole load; after an incremental load only what it loaded (`take_load_reduced`: the changed and new flags and everything that is not a flag). Load errors are reported first; an invalid update is rejected without a whole-load retry |
 | `permissive` | Read at creation (`create` fails when it is missing), compiled on the first background validation; a module that fails to compile or lacks an export is logged with `console.warn` and the update stands. Each validation runs `validate_flags` on the whole configuration |
 | `off` | Never read, compiled or instantiated |
 
@@ -210,8 +210,8 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
 
 ## How It Works
 
-- `updateState` validates the configuration (in `strict` mode, see [Validation modes](#validation-modes))
-  and loads it (`load_flags_since`) in a spawned instance,
+- `updateState` loads the configuration (`load_flags_since`) in a spawned instance, validates
+  what it loaded (in `strict` mode, see [Validation modes](#validation-modes)),
   and swaps it in (with a new snapshot and host-side cache) only on success:
   - after the first load, only the flags that changed are loaded (#330), in an instance spawned
     from the current snapshot, which holds the others; the host keeps a 24-byte reuse token per

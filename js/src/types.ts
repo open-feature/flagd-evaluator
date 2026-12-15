@@ -62,6 +62,12 @@ export interface LoadFlagsResponse {
    */
   records?: Uint8Array;
   /**
+   * After an incremental load, what it loaded (take_load_reduced, #362): the
+   * changed and new flags and every non-flag member, as JSON (set by the
+   * host, not part of the JSON). Absent after a whole load.
+   */
+  reduced?: Uint8Array;
+  /**
    * An incremental load (#330): `flags` are the loaded flags only, the flags
    * held at the `stale` indices are not kept, `at` is the index of each of
    * `flags` and `count` the number of flags; the kept flags take the other

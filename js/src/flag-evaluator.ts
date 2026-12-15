@@ -107,6 +107,7 @@ const REQUIRED_EXPORTS = [
   "dealloc",
   "load_flags_since",
   "take_load_tokens",
+  "take_load_reduced",
   "load_flags_since_possible",
   "evaluate_by_index_bin",
   "evaluate_by_index_batch_bin",
@@ -114,7 +115,7 @@ const REQUIRED_EXPORTS = [
 ] as const;
 
 /** The functions the validator module (flagd_validator.wasm) must export, besides `memory`. */
-const VALIDATOR_EXPORTS = ["alloc", "dealloc", "validate_flags", "validate_flags_since"] as const;
+const VALIDATOR_EXPORTS = ["alloc", "dealloc", "validate_flags"] as const;
 
 /**
  * The evaluator exports `wasm` lacks.
@@ -212,11 +213,13 @@ export function fnv1a64(bytes: Uint8Array): string {
  * that module that has validated an empty configuration, so the schema is
  * compiled in it):
  *
- * - `strict` validates before every load, with `validate_flags_since` and the
- *   reuse token records of the flags that are loaded (each passed validation),
- *   so only new or changed flags are validated; an invalid configuration is
- *   rejected with the validator's JSON as the error. The validator module is
- *   compiled at creation.
+ * - `strict` validates what each update loaded before publishing it (#362):
+ *   the whole configuration after a whole load; after an incremental load
+ *   only what it loaded (`take_load_reduced`: the changed and new flags and
+ *   every non-flag member), since every kept flag passed validation when it
+ *   was loaded. An invalid configuration is rejected with the validator's JSON
+ *   as the error; the loading instance is dropped and the current generation
+ *   keeps serving. The validator module is compiled at creation.
  * - `permissive` loads without validation: each successful update schedules
  *   one deferred validation (`setTimeout(0)`, at most one at a time, latest
  *   wins) of the whole configuration. The validator module is compiled on the
@@ -236,8 +239,8 @@ export class FlagEvaluator {
   private validatorBytes: Uint8Array<ArrayBuffer> | undefined;
   /** A validator-module instance's memory after a warm-up validation: every validation spawns from it. */
   private validatorBase: MemorySnapshot | undefined;
-  /** The token records the last strict validation passed to validate_flags_since. @internal Test hook. */
-  private lastValidationRecords: Uint8Array | undefined;
+  /** Receives the bytes each strict validation validates. @internal Test hook. */
+  private strictValidated: ((configBytes: Uint8Array) => void) | undefined;
   /** Memory size in bytes above which the instance is recycled: twice the snapshot. */
   private recycleAbove: number;
   private cache: CacheSnapshot;
@@ -388,8 +391,9 @@ export class FlagEvaluator {
    * (#330). Otherwise, or when that is not possible (most flags or a top-level
    * member changed, a rejection, the instance's memory grew past the last
    * whole load's), the whole configuration is loaded in a fresh
-   * instance spawned from the loader snapshot. In `strict` mode the
-   * configuration is validated first (see the class comment). On success, that instance
+   * instance spawned from the loader snapshot. In `strict` mode what was
+   * loaded is validated before it is published (see the class comment); an
+   * invalid incremental update is rejected, not loaded whole. On success, that instance
    * and its snapshot replace the current ones; on failure (a rejected
    * configuration, or a trap while loading), the current instance keeps
    * serving and the result reports the error. The changed flags are those
@@ -405,11 +409,6 @@ export class FlagEvaluator {
         error: `Config exceeds maximum size of ${MAX_CONFIG_SIZE} bytes`,
         changedFlags: [],
       };
-    }
-
-    if (this.validationMode === "strict") {
-      const rejected = this.validateStrict(configBytes);
-      if (rejected) return rejected;
     }
 
     let wasm: WasmExports;
@@ -429,8 +428,9 @@ export class FlagEvaluator {
       // not in `wasm`, whose memory would keep the question's garbage.
       if (this.loaded && this.tokens.byteLength > 0 && loadPossible(this.wasm, configBytes, this.tokens)) {
         const incremental = this.updateIncremental(configBytes);
+        // Done, or rejected by strict validation: no whole load either way.
         if (incremental) {
-          this.scheduleValidation(configBytes);
+          if (incremental.success) this.scheduleValidation(configBytes);
           return incremental;
         }
       }
@@ -446,6 +446,10 @@ export class FlagEvaluator {
       // The loading instance is dropped; the current one keeps serving.
       return { success: false, error: `load_flags failed: ${errorMessage(e)}`, changedFlags: [] };
     }
+    // Strict: validate the whole configuration before publishing; a rejection
+    // drops the loading instance.
+    const rejected = this.validateStrict(configBytes);
+    if (rejected) return rejected;
 
     const changedFlags = diffHashes(this.loaded ? this.cache.hashes : undefined, loaded.cache.hashes);
     // The loader never evaluated: its context buffer is the one of the
@@ -464,20 +468,20 @@ export class FlagEvaluator {
   }
 
   /**
-   * Validate `configBytes` before a strict load, in a validator instance:
-   * with the token records of the loaded flags (every one passed validation),
-   * so the validator checks only new or changed flags and everything that is
-   * not a flag. The rejection to return, or `undefined` when it is valid.
+   * In `strict` mode, validate what a load loaded before it is published, in
+   * a validator instance: the whole configuration, or what an incremental
+   * load loaded. The rejection to return, or `undefined` when it is valid or
+   * the mode is not strict. Never throws.
    */
   private validateStrict(configBytes: Uint8Array): UpdateStateResult | undefined {
-    const known = this.loaded ? this.tokens : new Uint8Array(0);
+    if (this.validationMode !== "strict") return undefined;
     let verdict: { json: string; valid: boolean };
     try {
-      verdict = validateConfig(this.spawnValidator(), configBytes, known);
+      this.strictValidated?.(configBytes);
+      verdict = validateConfig(this.spawnValidator(), configBytes);
     } catch (e) {
       return { success: false, error: `schema validation failed: ${errorMessage(e)}`, changedFlags: [] };
     }
-    this.lastValidationRecords = known;
     // The validator's JSON, as the core put it in `error` before #348.
     if (!verdict.valid) return { success: false, error: verdict.json, changedFlags: [] };
     return undefined;
@@ -576,24 +580,27 @@ export class FlagEvaluator {
    * `undefined`, with nothing changed, when that is not possible: no tokens,
    * the module refuses (it then loads nothing), the instance's memory is over
    * `incrementalLimit`, or anything failed (counted in `incrementalErrors`).
-   * The caller then loads the whole configuration.
+   * The caller then loads the whole configuration. In `strict` mode what it
+   * loaded is validated before the swap (#362): an invalid one is returned as
+   * the rejection (success false), with nothing changed, and the caller must
+   * not load the whole configuration.
    */
   private updateIncremental(configBytes: Uint8Array): UpdateStateResult | undefined {
     if (!this.loaded || this.tokens.byteLength === 0) return undefined;
+    let wasm: WasmExports;
+    let reduced: Uint8Array | undefined;
+    let merged: ReturnType<typeof mergeCacheSnapshot>;
+    let changedFlags: string[];
+    let snapshot: MemorySnapshot;
     try {
-      const wasm = spawn(this.module, this.snapshot);
+      wasm = spawn(this.module, this.snapshot);
       const result = loadFlags(wasm, configBytes, this.tokens);
       if (!result.success || !result.incremental) return undefined;
       if (wasm.memory.buffer.byteLength > this.incrementalLimit(result.count ?? 0)) return undefined;
-      const merged = mergeCacheSnapshot(this.cache, this.binaryTable, this.tokens, result);
-      const changedFlags = diffHashes(this.cache.hashes, merged.cache.hashes);
-      const snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
-      this.attach(wasm, snapshot);
-      this.cache = merged.cache;
-      this.binaryTable = merged.binaryTable;
-      this.tokens = merged.tokens;
-      this.incrementalLoads++;
-      return { success: true, error: null, changedFlags };
+      reduced = result.reduced;
+      merged = mergeCacheSnapshot(this.cache, this.binaryTable, this.tokens, result);
+      changedFlags = diffHashes(this.cache.hashes, merged.cache.hashes);
+      snapshot = takeSnapshot(wasm.memory, this.snapshot.contextPtr, this.snapshot.contextSize);
     } catch (e) {
       // Not a refusal: a failure the whole load recovers from, but which
       // would otherwise only show as slower updates.
@@ -601,6 +608,18 @@ export class FlagEvaluator {
       this.lastIncrementalError = errorMessage(e);
       return undefined;
     }
+    // Strict, outside the try: a rejection is the update's answer, not a
+    // failure to fall back from. The spawned instance is dropped.
+    // An incremental load always reports what it loaded; without it, the
+    // whole configuration, rather than publish unvalidated flags.
+    const rejected = this.validateStrict(reduced ?? configBytes);
+    if (rejected) return rejected;
+    this.attach(wasm, snapshot);
+    this.cache = merged.cache;
+    this.binaryTable = merged.binaryTable;
+    this.tokens = merged.tokens;
+    this.incrementalLoads++;
+    return { success: true, error: null, changedFlags };
   }
 
   /**
@@ -1053,6 +1072,14 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
       result.records = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
       wasm.dealloc(ptr, len);
     }
+    // What an incremental load loaded (#362), taken in every mode so no
+    // snapshot holds it; only strict validates it.
+    const reduced = wasm.take_load_reduced();
+    if (reduced !== 0n) {
+      const [rPtr, rLen] = unpackPtrLen(reduced);
+      result.reduced = new Uint8Array(wasm.memory.buffer, rPtr, rLen).slice();
+      wasm.dealloc(rPtr, rLen);
+    }
   }
   return result;
 }
@@ -1060,33 +1087,21 @@ function loadFlags(wasm: WasmExports, configBytes: Uint8Array, known?: Uint8Arra
 const EMPTY_CONFIG = new TextEncoder().encode('{"flags":{}}');
 
 /**
- * Validate a configuration on a validator-module instance: `validate_flags`,
- * or with `known` (the reuse token records of flags that passed validation
- * before; may be empty) `validate_flags_since`. The result's JSON as the
- * module returned it, and its parsed verdict.
+ * Validate a configuration on a validator-module instance with
+ * `validate_flags`. The result's JSON as the module returned it, and its
+ * parsed verdict.
  */
 function validateConfig(
   wasm: ValidatorExports,
   configBytes: Uint8Array,
-  known?: Uint8Array,
 ): { json: string; valid: boolean; errors: ValidationError[] } {
   const configPtr = wasm.alloc(configBytes.byteLength);
   if (configPtr === 0) throw new Error("Failed to allocate WASM memory for config");
   new Uint8Array(wasm.memory.buffer).set(configBytes, configPtr);
-  let knownPtr = 0;
-  const knownLen = known?.byteLength ?? 0;
-  if (known && knownLen > 0) {
-    knownPtr = wasm.alloc(knownLen);
-    if (knownPtr === 0) throw new Error("Failed to allocate WASM memory for reuse tokens");
-    new Uint8Array(wasm.memory.buffer).set(known, knownPtr);
-  }
-  const packed = known
-    ? wasm.validate_flags_since(configPtr, configBytes.byteLength, knownPtr, knownLen)
-    : wasm.validate_flags(configPtr, configBytes.byteLength);
+  const packed = wasm.validate_flags(configPtr, configBytes.byteLength);
   const [resultPtr, resultLen] = unpackPtrLen(packed);
   const json = readString(wasm.memory, resultPtr, resultLen);
   wasm.dealloc(resultPtr, resultLen);
-  if (knownPtr !== 0) wasm.dealloc(knownPtr, knownLen);
   wasm.dealloc(configPtr, configBytes.byteLength);
   const parsed = JSON.parse(json) as { valid: boolean; errors?: ValidationError[] };
   return { json, valid: parsed.valid === true, errors: parsed.errors ?? [] };
