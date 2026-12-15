@@ -178,14 +178,11 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 // ValidationStrict) as the next one's reference (recordPrepare). With
 // tokens, the module decides whether the prepare is whole, so the
 // reservation is lazy (#360): taken only once the memory grows past what
-// an incremental prepare, which prepares only the changed flags, reaches.
-// The caller holds updateMu.
+// the last incremental prepare, which prepares only the changed flags,
+// needed (lazyFrom; recordPrepare records it too). A lazy threshold at or
+// past the reservation reserves at once. The caller holds updateMu.
 func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (*wasmInstance, *prepareResult, error) {
-	reserve := reservation{bytes: loaderReserve(e.lastPrepare, img, len(configBytes), prepareBytesPerConfigByte)}
-	if len(known) > 0 && reserve.bytes > 0 {
-		reserve.from = uint64(img.pages)*wasmPageSize + uint64(incrementalBytesPerConfigByte*float64(len(configBytes)))
-	}
-	loader, err := e.spawnReserved(img, reserve)
+	loader, err := e.spawnReserved(img, e.prepareReservation(img, len(configBytes), len(known) > 0))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,11 +198,29 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 	return loader, res, nil
 }
 
-// recordPrepare makes a whole prepare of configLen bytes that needed pages
-// of memory the next one's reference (see prepareOnLoader), once it
-// succeeded and passed the validation of ValidationStrict.
+// prepareReservation is the reservation of a prepare's loader, spawned from
+// img, for configLen bytes, with or without reuse tokens (see
+// prepareOnLoader).
+func (e *FlagEvaluator) prepareReservation(img *image, configLen int, tokens bool) reservation {
+	r := reservation{bytes: loaderReserve(e.lastPrepare, img, configLen, prepareBytesPerConfigByte)}
+	if tokens && r.bytes > 0 {
+		if r.from = lazyFrom(e.lastIncremental, img, configLen); r.from >= r.bytes {
+			r.from = 0
+		}
+	}
+	return r
+}
+
+// recordPrepare makes a prepare of configLen bytes that needed pages of
+// memory the next one's reference (see prepareOnLoader), once it succeeded
+// and passed the validation of ValidationStrict: a whole one for the
+// reservation, an incremental one for when a prepare with tokens takes it.
 func (e *FlagEvaluator) recordPrepare(res *prepareResult, configLen int, pages uint32) {
-	if res.Success && !res.Incremental {
+	switch {
+	case !res.Success:
+	case res.Incremental:
+		e.lastIncremental.record(configLen, pages)
+	default:
 		e.lastPrepare.record(configLen, pages)
 	}
 }

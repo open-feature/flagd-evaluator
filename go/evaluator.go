@@ -232,6 +232,9 @@ type FlagEvaluator struct {
 	// (compile-cache mode, and large PrepareFlags) needed, for reserving
 	// the next loader's memory (under updateMu; see loaderMemory).
 	lastLoad, lastPrepare loadEstimate
+	// What the last incremental prepare needed, for the threshold of a
+	// prepare with reuse tokens (#360; under updateMu; see lazyFrom).
+	lastIncremental loadEstimate
 	// What the last Strict validation needed, for reserving the next
 	// validator instance's memory (#348; under updateMu).
 	lastValidate loadEstimate

@@ -24,10 +24,10 @@ import (
 // A compile-cache prepare that sends reuse tokens is whole or incremental
 // as the module decides (#360): incremental when the flag-set metadata and
 // $evaluators are unchanged and a flag is, whole otherwise. Its loader's
-// reservation is lazy: taken only once the memory grows past what an
-// incremental prepare reaches (incrementalBytesPerConfigByte), so an
-// incremental prepare grows by half without it, and a whole one copies a
-// memory of that size once more before it reserves.
+// reservation is lazy: taken only once the memory grows past what the last
+// incremental prepare needed, scaled to this configuration (lazyFrom), so
+// an incremental prepare grows by half without it, and a whole one copies
+// a memory of that size once more before it reserves.
 
 // reservation is what a loaderMemory reserves: bytes, once the memory
 // grows past from bytes (0: at once).
@@ -67,7 +67,7 @@ func (m *loaderMemory) Reallocate(size uint64) []byte {
 		c := size
 		if size > m.reserve.from {
 			c = max(m.reserve.bytes, size)
-			m.take()
+			m.take(size)
 		}
 		m.buf = make([]byte, 0, min(c, m.max))
 	}
@@ -76,7 +76,7 @@ func (m *loaderMemory) Reallocate(size uint64) []byte {
 		switch {
 		case !m.reserved && size > m.reserve.from:
 			want = max(want, m.reserve.bytes)
-			m.take()
+			m.take(size)
 		case m.reserved && m.stats != nil:
 			m.stats.regrows.Add(1)
 		}
@@ -90,11 +90,15 @@ func (m *loaderMemory) Reallocate(size uint64) []byte {
 	return m.buf
 }
 
-// take marks the reservation taken.
-func (m *loaderMemory) take() {
+// take marks the reservation taken by a growth to size: a size past the
+// reservation counts as a growth past it too.
+func (m *loaderMemory) take(size uint64) {
 	m.reserved = true
 	if m.stats != nil {
 		m.stats.reserved.Add(1)
+		if size > m.reserve.bytes {
+			m.stats.regrows.Add(1)
+		}
 	}
 }
 
@@ -162,6 +166,29 @@ func loaderReserve(last loadEstimate, base *image, configLen int, defaultBytesPe
 	return uint64(basePages)*wasmPageSize + uint64(perByte*float64(configLen))
 }
 
+// lazyFrom is the memory, in bytes, up to which a compile-cache prepare
+// with reuse tokens of configLen bytes, from a loader spawned from base,
+// grows without its reservation (see reservation): base, plus what the
+// last incremental prepare needed above base per configuration byte times
+// configLen, plus a quarter (an update may change more flags than the
+// last); without last, incrementalBytesPerConfigByte per byte. The
+// measured ratio is clamped to 1 to twice the default, so a whole prepare
+// with tokens grows by half at most to base and 12.5 bytes per byte before
+// it reserves.
+func lazyFrom(last loadEstimate, base *image, configLen int) uint64 {
+	var basePages uint32
+	if base != nil {
+		basePages = base.pages
+	}
+	perByte := incrementalBytesPerConfigByte
+	if last.configLen > 0 && last.pages > basePages {
+		perByte = float64(last.pages-basePages) * wasmPageSize / float64(last.configLen)
+		perByte = min(max(perByte, 1), 2*incrementalBytesPerConfigByte)
+		perByte += perByte / 4
+	}
+	return uint64(basePages)*wasmPageSize + uint64(perByte*float64(configLen))
+}
+
 // The memory a loader needs per configuration byte, above the loader (or,
 // validating, the validator) image, when no earlier load of the evaluator
 // measured it (#336's 64 flags of 4096-branch chains: load 2.6, prepare
@@ -175,8 +202,10 @@ const (
 	prepareBytesPerConfigByte  = 8.0 // prepare_flags (compile-cache mode)
 	validateBytesPerConfigByte = 1.2 // validate_flags (the validator module, #348)
 	// The memory up to which a compile-cache prepare with reuse tokens
-	// grows without its reservation (#360): an incremental prepare of a few
-	// changed flags reaches about 1.7 on #336's configuration (the
-	// configuration, its split and the reduced configuration).
-	incrementalBytesPerConfigByte = 2.0
+	// grows without its reservation before an incremental prepare was
+	// measured (#360; lazyFrom). An incremental prepare of one flag needs
+	// about 1.7 on #336's configuration, 2.3 on 20,000 small flags and 4.0
+	// on 100,000 tiny flags (the configuration, its split and the reduced
+	// configuration).
+	incrementalBytesPerConfigByte = 5.0
 )
