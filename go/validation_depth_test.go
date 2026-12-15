@@ -8,7 +8,8 @@ import (
 )
 
 // maxRuleDepth mirrors the core's MAX_RULE_DEPTH: the deepest nesting of
-// objects in a targeting rule that schema validation accepts.
+// objects in a targeting rule that schema validation accepts. An array
+// directly inside an array counts as a level too (#353).
 const maxRuleDepth = 20
 
 // ruleShape nests an operation `n` times around a leaf: pre*n leaf post*n.
@@ -36,17 +37,38 @@ var deepRuleShapes = []ruleShape{
 	{"fractional-variant-resolve", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"resolve":["on"]}`},
 	{"fractional-variant-invalid-leaf", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"bogus":1}`},
 	{"if-else-resolve", `{"if":[{"var":"x"},"on",`, `]}`, `{"resolve":["on"]}`},
+	// Literal arrays (#353): each is looked into, an object and an array
+	// inside the arguments array per step.
+	{"cat-literal-array", `{"cat":[[`, `]]}`, `{"var":"x"}`},
+	{"not-array-cat-literal-array", `{"!":[{"cat":[[`, `]]}]}`, `{"var":"x"}`},
+	{"cat-literal-array-invalid-leaf", `{"cat":[[`, `]]}`, `{"bogus":1}`},
 }
 
-// rule nests the shape so that it holds `objects` objects (the leaf's
-// included when it is one).
+// extraLevels is, per shape, the arrays inside arrays a step holds besides
+// its objects (a fractional bucket inside the arguments array): each counts
+// as a level at maxRuleDepth.
+var extraLevels = map[string]int{
+	"fractional-bucket":               1,
+	"fractional-variant":              1,
+	"not-fractional-variant":          1,
+	"not-array-fractional-variant":    1,
+	"fractional-variant-resolve":      1,
+	"fractional-variant-invalid-leaf": 1,
+	"cat-literal-array":               1,
+	"not-array-cat-literal-array":     1,
+	"cat-literal-array-invalid-leaf":  1,
+}
+
+// rule nests the shape so that it holds `objects` levels (the leaf's
+// included when it is an object): objects, and the arrays inside arrays
+// that extraLevels counts.
 func (s ruleShape) rule(objects int) string {
 	n := objects
 	if strings.HasPrefix(s.leaf, "{") {
 		n--
 	}
 	// Each step nests the objects `pre` leaves open: two for `{"!":{"fractional":...`.
-	n /= strings.Count(s.pre, "{") - strings.Count(s.pre, "}")
+	n /= strings.Count(s.pre, "{") - strings.Count(s.pre, "}") + extraLevels[s.name]
 	return strings.Repeat(s.pre, n) + s.leaf + strings.Repeat(s.post, n)
 }
 
