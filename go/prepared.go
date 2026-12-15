@@ -36,6 +36,11 @@ type PreparedFlag struct {
 	entry cacheEntry    // targeting flag: payload, its hash and variant table
 	plan  *contextPlan  // the context keys the rule reads; nil = the whole context
 	reuse *reuseToken   // lets PrepareFlagsFrom reuse the value; nil = never reused
+	// mode is the validation mode of the evaluator that prepared the value:
+	// PrepareFlagsFrom reuses only values of its own mode, and a
+	// ValidationStrict evaluator passes their tokens to the validator as
+	// validated (#348).
+	mode ValidationMode
 }
 
 // Key returns the flag key the value was prepared under: the key of the
@@ -130,7 +135,7 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 	held := make([]PreparedFlag, 0, len(previous))
 	tokens := make(map[string]reuseToken, len(previous))
 	for _, p := range previous {
-		if p.reuse != nil {
+		if p.reuse != nil && p.mode == e.validationMode {
 			if _, dup := tokens[p.key]; !dup {
 				tokens[p.key] = *p.reuse
 				held = append(held, p)
@@ -138,6 +143,13 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 		}
 	}
 	keys, known := knownTokens(tokens)
+	reject, err := e.strictCheck([]byte(configJSON), known)
+	if err != nil {
+		return nil, fmt.Errorf("flag configuration not prepared: %w", err)
+	}
+	if reject != nil {
+		return nil, fmt.Errorf("flag configuration not prepared: %s", reject.Error)
+	}
 	res, err := e.prepare([]byte(configJSON), known)
 	if err != nil {
 		return nil, fmt.Errorf("flag configuration not prepared: %w", err)
@@ -167,14 +179,14 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 		return nil
 	}
 	for key, pr := range res.PreEvaluated {
-		flags[key] = PreparedFlag{key: key, pre: newSharedResult(&pr.EvaluationResult), reuse: token(key)}
+		flags[key] = PreparedFlag{key: key, pre: newSharedResult(&pr.EvaluationResult), reuse: token(key), mode: e.validationMode}
 	}
 	for key, f := range res.CacheFlags {
 		entry := cacheEntry{hash: f.Hash, payload: []byte(f.Payload)}
 		if entry.bin, err = binaryFlagFromPayload(entry.payload); err != nil {
 			return nil, fmt.Errorf("flag configuration not prepared: invalid payload for flag %q: %w", key, err)
 		}
-		p := PreparedFlag{key: key, entry: entry, reuse: token(key)}
+		p := PreparedFlag{key: key, entry: entry, reuse: token(key), mode: e.validationMode}
 		if keys, ok := res.RequiredContextKeys[key]; ok {
 			p.plan = contextPlanFor(keys)
 		}
@@ -187,21 +199,20 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 // pool instance; larger ones get a loader of their own.
 const maxPooledPrepare = 64 << 10
 
-// prepare runs prepare_flags (PrepareFlags holds updateMu). prepare_flags
-// keeps no state in the instance it runs on (it reads only the validation
-// mode), so a small configuration runs on a pool instance: no spawn, no copy
-// of the image, and its memory grows by little (the recycle check retires
-// it otherwise). A large one runs on a loader spawned from the validator
-// image, as UpdateState does (the schema is compiled there already), which is
-// retired afterwards: it holds the schema and prepare_flags' peak, none of
-// which evaluating uses (#309).
+// prepare runs prepare_flags (PrepareFlags holds updateMu), after the
+// validation of ValidationStrict. prepare_flags keeps no state in the
+// instance it runs on, so a small configuration runs on a pool instance: no
+// spawn, no copy of the image, and its memory grows by little (the recycle
+// check retires it otherwise). A large one runs on a loader spawned from the
+// loader image, as UpdateState does, which is retired afterwards: it holds
+// prepare_flags' peak, which evaluating does not use (#309).
 func (e *FlagEvaluator) prepare(configBytes, known []byte) (*prepareResult, error) {
 	if len(configBytes) > maxPooledPrepare {
-		validator, err := e.validatorImage()
+		base, err := e.loaderImage()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create WASM instance: %w", err)
 		}
-		loader, res, err := e.prepareOnLoader(validator, configBytes, known)
+		loader, res, err := e.prepareOnLoader(base, configBytes, known)
 		if err != nil {
 			return nil, err
 		}

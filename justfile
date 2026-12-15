@@ -6,7 +6,8 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-wasm_built := "target/wasm32-unknown-unknown/release/flagd_evaluator.wasm"
+wasm_out := "target/wasm32-unknown-unknown/release"
+wasm_modules := "flagd_evaluator.wasm flagd_validator.wasm"
 
 # List the recipes.
 default:
@@ -16,11 +17,10 @@ default:
 build:
     cargo build
 
-# Reproducible WASM build, copied to flagd_evaluator.wasm and go/flagd_evaluator.wasm (run after Rust changes).
+# Reproducible build of both WASM modules (evaluator and validator), copied to the root and go/ (run after Rust changes).
 build-wasm:
     ./scripts/build-wasm.sh
-    cp {{wasm_built}} flagd_evaluator.wasm
-    cp {{wasm_built}} go/flagd_evaluator.wasm
+    for m in {{wasm_modules}}; do cp {{wasm_out}}/$m $m; cp {{wasm_out}}/$m go/$m; done
 
 # Fail when the committed WASM binaries are not the build of this checkout.
 check-wasm:
@@ -29,13 +29,11 @@ check-wasm:
 # build-wasm, plus the git-ignored copies the JS, .NET and Python wrappers read.
 [private]
 wasm-local: build-wasm
-    cp {{wasm_built}} js/flagd_evaluator.wasm
-    cp {{wasm_built}} dotnet/src/FlagdEvaluator/flagd_evaluator.wasm
     mkdir -p python/flagd_evaluator_wasm
-    cp {{wasm_built}} python/flagd_evaluator_wasm/flagd_evaluator.wasm
+    for m in {{wasm_modules}}; do for d in js dotnet/src/FlagdEvaluator python/flagd_evaluator_wasm; do cp {{wasm_out}}/$m $d/$m; done; done
 
 # Note: the test-* recipes that need the WASM module rebuild it and overwrite the committed
-# flagd_evaluator.wasm and go/flagd_evaluator.wasm, so `git status` shows them modified after an
+# modules at the root and in go/, so `git status` shows them modified after an
 # uncommitted Rust edit.
 
 # Every test suite.
@@ -81,11 +79,13 @@ test-python:
 # Python: the WASM evaluator.
 test-python-wasm: wasm-local
     cd python && uv sync --group dev --group wasm
-    cd python && FLAGD_REQUIRE_WASM=1 .venv/bin/pytest tests/test_wasm_evaluator.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
+    cd python && FLAGD_REQUIRE_WASM=1 .venv/bin/pytest tests/test_wasm_evaluator.py tests/test_validation_mode.py tests/test_incremental.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 
 # Lint: clippy (whole workspace), go vet (go, benchmarks/go, the conformance module), tsc.
 lint: js-deps
     cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --lib --no-default-features --features evaluator -- -D warnings
+    cargo clippy --lib --no-default-features --features validation -- -D warnings
     cd go && go vet ./...
     cd benchmarks/go && go vet ./...
     cd go/internal/conformance && go vet ./...

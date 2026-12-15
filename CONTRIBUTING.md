@@ -73,13 +73,13 @@ just build-wasm        # or ./scripts/build-wasm.sh, then the two copies below b
 
 The script runs `cargo build --target wasm32-unknown-unknown --release --lib`
 and remaps `$CARGO_HOME` and the checkout path out of the binary, so the same commit builds a
-byte-identical WASM on every machine. The output is
-`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm`.
+byte-identical WASM on every machine. The outputs are
+`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm` and `flagd_validator.wasm` beside it.
 
 After changing Rust code, a dependency, the build flags or the toolchain in `rust-toolchain.toml`,
-copy it to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` in the same PR
-(`just build-wasm` builds and copies). The
-`wasm-staleness` job of the CI workflow fails when either differs from its own build; check
+copy both modules to the committed `flagd_evaluator.wasm`, `flagd_validator.wasm` and their `go/`
+copies in the same PR (`just build-wasm` builds and copies). The
+`wasm-staleness` job of the CI workflow fails when any of them differs from its own build; check
 locally with `just check-wasm` (or `./scripts/check-wasm-staleness.sh`).
 
 ## Testing

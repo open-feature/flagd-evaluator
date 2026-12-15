@@ -2,9 +2,8 @@ package evaluator
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/tetratelabs/wazero/api"
 )
@@ -19,11 +18,10 @@ const wasmPageSize = 65536
 const recycleFactor = 2
 
 // validationAllowance is the memory an instance may grow by, on top of the
-// recycle reference, for the compiled flag schema: the first
-// prepare_flags or load_flags on an instance compiles it (~1 MiB live,
-// ~27 pages at its peak). Without it, an instance running a small
-// PrepareFlags (on a pool instance, see maxPooledPrepare) would be retired
-// each time and the next one would compile the schema again.
+// recycle reference, for a small PrepareFlags' peak (on a pool instance, see
+// maxPooledPrepare). It was sized for the flag schema the evaluator module
+// compiled before #348 (~27 pages at its peak); the evaluator module no
+// longer validates, so it is now slack that keeps such an instance pooled.
 const validationAllowance = 2 << 20
 
 // compiledFlagAllowance is the memory an instance may grow by per prepared
@@ -41,7 +39,8 @@ const compiledFlagAllowance = 4 << 10
 // the linear memory of an idle instance right after a successful
 // load_flags (stateful mode) or after setup (compile-cache mode, and
 // stateful mode before the first configuration). UpdateState's loaders are
-// spawned from a third kind, the validator image (validatorImage).
+// spawned from a third kind, the loader image (loaderImage). Validator
+// module instances are spawned from the validator image (validatorImage).
 //
 // It is all the state an instance has between calls. The module's only
 // mutable global is __stack_pointer, which is back at its initial value
@@ -107,8 +106,6 @@ func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, erro
 		possibleFn:       mod.ExportedFunction("load_flags_since_possible"),
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
-		setValidationFn:  mod.ExportedFunction("set_validation_mode"),
-		validateFn:       mod.ExportedFunction("validate_flags"),
 		// The compile cache: UpdateState in compile-cache mode, and prepared
 		// flags (PrepareFlags) in both modes.
 		prepareFn:        mod.ExportedFunction("prepare_flags_since"),
@@ -123,10 +120,6 @@ func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, erro
 		// Its cache is empty: nothing of the forget log applies to it.
 		forgotEpoch: e.forgets.epoch.Load(),
 	}
-	if err := inst.checkExports(e.validationMode); err != nil {
-		mod.Close(e.ctx)
-		return nil, err
-	}
 	// cache_bytes (#344) only with a byte budget: a module built before it
 	// still works without one.
 	if e.compileCacheBytes > 0 {
@@ -138,38 +131,8 @@ func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, erro
 	return inst, nil
 }
 
-// checkExports fails when inst lacks an export the evaluator calls in mode:
-// validate_flags is required only in ValidationPermissive, whose background
-// validation calls it.
-func (inst *wasmInstance) checkExports(mode ValidationMode) error {
-	required := map[string]api.Function{
-		"alloc": inst.allocFn, "dealloc": inst.deallocFn, "load_flags_since": inst.loadFlagsFn,
-		"take_load_tokens": inst.takeTokensFn, "load_flags_since_possible": inst.possibleFn,
-		"evaluate_by_index_bin": inst.evalByIndexBinFn, "binary_result_message": inst.binMessageFn,
-		"set_validation_mode": inst.setValidationFn, "prepare_flags_since": inst.prepareFn,
-		"eval_cached_bin": inst.evalCachedBinFn, "eval_compile_bin": inst.evalCompileBinFn,
-		"clear_cache": inst.clearCacheFn, "forget_cached": inst.forgetCachedFn,
-		"eval_cached_batch_bin": inst.evalCachedBatchFn, "evaluate_by_index_batch_bin": inst.evalIndexBatchFn,
-	}
-	if mode == ValidationPermissive {
-		required["validate_flags"] = inst.validateFn
-	}
-	var missing []string
-	for name, fn := range required {
-		if fn == nil {
-			missing = append(missing, name)
-		}
-	}
-	if len(missing) > 0 {
-		slices.Sort(missing)
-		return fmt.Errorf("WASM module missing required exports for validation mode %v: %s", mode, strings.Join(missing, ", "))
-	}
-	return nil
-}
-
-// setupInstance creates the first instance: it allocates the context buffer
-// and sets the validation mode. Every later instance is spawned from its
-// image.
+// setupInstance creates the first instance: it allocates the context
+// buffer. Every later instance is spawned from its image.
 func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 	inst, err := e.instantiate()
 	if err != nil {
@@ -181,26 +144,52 @@ func (e *FlagEvaluator) setupInstance() (*wasmInstance, error) {
 		return nil, fmt.Errorf("failed to allocate context buffer: %w", err)
 	}
 	inst.contextBufPtr, inst.contextBufSize = uint32(results[0]), contextBufSize
-
-	// The export takes the mode's value: 0 strict, 1 permissive, 2 off.
-	if err := setValidationMode(e.ctx, inst.setValidationFn, uint64(e.validationMode)); err != nil {
-		inst.module.Close(e.ctx)
-		return nil, err
-	}
 	return inst, nil
 }
 
-// setValidationMode calls the set_validation_mode export, which returns a
-// status: 0 when the mode is set, 1 when the mode is invalid.
-func setValidationMode(ctx context.Context, fn api.Function, mode uint64) error {
-	results, err := fn.Call(ctx, mode)
+// instantiateValidator creates a validator module instance (#348),
+// compiling the module on the engine's first call (see validatorModule)
+// and releasing that compilation's garbage. Its fields other than the
+// validator exports are unused.
+func (e *FlagEvaluator) instantiateValidator() (*wasmInstance, error) {
+	return e.instantiateValidatorReserved(0)
+}
+
+// instantiateValidatorReserved is instantiateValidator with reserve bytes
+// of memory reserved for the instance (see loaderMemory; 0: wazero's own
+// growth).
+func (e *FlagEvaluator) instantiateValidatorReserved(reserve uint64) (*wasmInstance, error) {
+	name := fmt.Sprintf("flagd_validator_%d", e.instanceSeq.Add(1))
+	ctx := withLoaderMemory(e.ctx, reserve, &e.validatorRegrows)
+	en := e.engine.Load()
+	mod, err := e.instantiateValidatorOn(ctx, en, name)
+	if err != nil && en.callerCache && !errors.Is(err, errEngineClosed) {
+		// As in instantiate: the caller's cache stopped working.
+		if cur, rerr := e.replaceEngine(en); rerr == nil {
+			mod, err = e.instantiateValidatorOn(ctx, cur, name)
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("failed to set validation mode: %w", err)
+		return nil, fmt.Errorf("failed to instantiate the validator module %q: %w", name, err)
 	}
-	if len(results) == 0 || results[0] != 0 {
-		return fmt.Errorf("failed to set validation mode %d: invalid mode", mode)
+	return &wasmInstance{
+		module:          mod,
+		allocFn:         mod.ExportedFunction("alloc"),
+		deallocFn:       mod.ExportedFunction("dealloc"),
+		validateFn:      mod.ExportedFunction("validate_flags"),
+		validateSinceFn: mod.ExportedFunction("validate_flags_since"),
+	}, nil
+}
+
+func (e *FlagEvaluator) instantiateValidatorOn(ctx context.Context, en *wasmEngine, name string) (api.Module, error) {
+	compiled, info, err := en.validatorModule(e.ctx)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if info.garbage() && !e.noMemoryRelease {
+		releaseMemory()
+	}
+	return en.instantiateCompiled(ctx, compiled, name)
 }
 
 // spawnFrom creates an instance at img's generation: instantiate, grow the
@@ -218,6 +207,28 @@ func (e *FlagEvaluator) spawnReserved(img *image, reserve uint64) (*wasmInstance
 	if err != nil {
 		return nil, err
 	}
+	return e.copyImage(inst, img)
+}
+
+// spawnValidator is spawnFrom for the validator module: an instance of the
+// validator image (see validatorImage).
+func (e *FlagEvaluator) spawnValidator(img *image) (*wasmInstance, error) {
+	return e.spawnValidatorReserved(img, 0)
+}
+
+// spawnValidatorReserved is spawnValidator with reserve bytes of memory
+// reserved (see spawnReserved).
+func (e *FlagEvaluator) spawnValidatorReserved(img *image, reserve uint64) (*wasmInstance, error) {
+	inst, err := e.instantiateValidatorReserved(reserve)
+	if err != nil {
+		return nil, err
+	}
+	return e.copyImage(inst, img)
+}
+
+// copyImage grows inst's memory to img's size and copies img in; on a
+// failure it closes inst.
+func (e *FlagEvaluator) copyImage(inst *wasmInstance, img *image) (*wasmInstance, error) {
 	mem := inst.module.Memory()
 	if have := mem.Size() / wasmPageSize; have < img.pages {
 		if _, ok := mem.Grow(img.pages - have); !ok {

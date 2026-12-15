@@ -17,7 +17,42 @@ import (
 // exports the mutable one from a rewritten copy of the module and reads it
 // after every kind of call the evaluator makes.
 func TestSnapshotGlobals(t *testing.T) {
-	globals := parseGlobals(t, wasmBytes)
+	t.Run("evaluator", func(t *testing.T) {
+		snapshotGlobals(t, wasmBytes, func(call func(string, ...uint64) uint64, write func([]byte) (uint64, uint64)) {
+			cfg, cfgLen := write([]byte(flagConfig("A")))
+			packed := call("load_flags", cfg, cfgLen)
+			call("dealloc", cfg, cfgLen)
+			call("dealloc", packed>>32, packed&0xffffffff)
+			c, cLen := write([]byte(`{"tier":"premium"}`))
+			call("evaluate_by_index_bin", 0, c, cLen, 0)
+			call("evaluate_by_index_bin", 99, c, cLen, 0) // error result
+			call("binary_result_message")
+			p, pLen := write([]byte(flagConfig("B")))
+			packed = call("prepare_flags", p, pLen)
+			call("dealloc", packed>>32, packed&0xffffffff)
+			call("eval_cached_bin", 1, c, cLen, 0)
+			call("clear_cache")
+		})
+	})
+	// The validator module's image (#348) is a snapshot too.
+	t.Run("validator", func(t *testing.T) {
+		snapshotGlobals(t, validatorBytes, func(call func(string, ...uint64) uint64, write func([]byte) (uint64, uint64)) {
+			for _, config := range []string{`{"flags":{}}`, flagConfig("A"), brokenFlagConfig} {
+				cfg, cfgLen := write([]byte(config))
+				packed := call("validate_flags", cfg, cfgLen)
+				call("dealloc", packed>>32, packed&0xffffffff)
+				packed = call("validate_flags_since", cfg, cfgLen, 0, 0)
+				call("dealloc", packed>>32, packed&0xffffffff)
+				call("dealloc", cfg, cfgLen)
+			}
+		})
+	})
+}
+
+// snapshotGlobals checks module bin's globals, then runs calls on an
+// instance and checks the stack pointer after each.
+func snapshotGlobals(t *testing.T, bin []byte, calls func(call func(string, ...uint64) uint64, write func([]byte) (uint64, uint64))) {
+	globals := parseGlobals(t, bin)
 	var mutable []int
 	for i, g := range globals {
 		if g.mutable {
@@ -33,7 +68,7 @@ func TestSnapshotGlobals(t *testing.T) {
 	ctx := context.Background()
 	r := wazero.NewRuntime(ctx)
 	defer r.Close(ctx)
-	mod, err := r.Instantiate(ctx, exportGlobal(t, wasmBytes, "__test_sp", sp))
+	mod, err := r.Instantiate(ctx, exportGlobal(t, bin, "__test_sp", sp))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,22 +99,7 @@ func TestSnapshotGlobals(t *testing.T) {
 		return ptr, uint64(len(b))
 	}
 
-	if status := call("set_validation_mode", 1); status != 0 {
-		t.Fatalf("set_validation_mode: status %d", status)
-	}
-	cfg, cfgLen := write([]byte(flagConfig("A")))
-	packed := call("load_flags", cfg, cfgLen)
-	call("dealloc", cfg, cfgLen)
-	call("dealloc", packed>>32, packed&0xffffffff)
-	c, cLen := write([]byte(`{"tier":"premium"}`))
-	call("evaluate_by_index_bin", 0, c, cLen, 0)
-	call("evaluate_by_index_bin", 99, c, cLen, 0) // error result
-	call("binary_result_message")
-	p, pLen := write([]byte(flagConfig("B")))
-	packed = call("prepare_flags", p, pLen)
-	call("dealloc", packed>>32, packed&0xffffffff)
-	call("eval_cached_bin", 1, c, cLen, 0)
-	call("clear_cache")
+	calls(call, write)
 }
 
 type wasmGlobal struct {

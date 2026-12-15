@@ -121,8 +121,8 @@ func TestSmallThenLargeLoad(t *testing.T) {
 		t.Fatalf("a small load recorded %+v", e.lastLoad)
 	}
 	large := footprintConfig(20000)
-	want := uint64(e.validator.pages)*wasmPageSize + uint64(loadBytesPerConfigByte*float64(len(large)))
-	if r := loaderReserve(e.lastLoad, e.validator, len(large), loadBytesPerConfigByte); r != want {
+	want := uint64(e.loader.pages)*wasmPageSize + uint64(loadBytesPerConfigByte*float64(len(large)))
+	if r := loaderReserve(e.lastLoad, e.loader, len(large), loadBytesPerConfigByte); r != want {
 		t.Fatalf("reserve %d after a small load, want the default %d", r, want)
 	}
 	if r := e.UpdateState(large); !r.Success {
@@ -151,7 +151,7 @@ func TestShortReservationLoads(t *testing.T) {
 		t.Fatal(r.Error)
 	}
 	want := e.EvaluateFlag("flag-3", map[string]interface{}{"version": "2.2.0"})
-	e.lastLoad = loadEstimate{configLen: 1 << 30, pages: e.validator.pages + 1} // clamped to half the default
+	e.lastLoad = loadEstimate{configLen: 1 << 30, pages: e.loader.pages + 1} // clamped to half the default
 	regrows := e.loaderRegrows.Load()
 	if r := e.UpdateState(next); !r.Success {
 		t.Fatal(r.Error)
@@ -306,8 +306,8 @@ func TestLoaderReservedForNextLoad(t *testing.T) {
 				t.Fatal(r.Error)
 			}
 			last := mode.last(e)
-			if last.configLen != len(cfg) || last.pages <= e.validator.pages {
-				t.Fatalf("recorded %+v for %d bytes above %d pages", last, len(cfg), e.validator.pages)
+			if last.configLen != len(cfg) || last.pages <= e.loader.pages {
+				t.Fatalf("recorded %+v for %d bytes above %d pages", last, len(cfg), e.loader.pages)
 			}
 			regrows := e.loaderRegrows.Load()
 			if err := mode.reload(e); err != nil {

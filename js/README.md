@@ -54,8 +54,8 @@ evaluator.dispose();
 
 | Member | Description |
 |--------|-------------|
-| `static create(wasmPath: string, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`. Rejects if the module lacks a required export (a `.wasm` of another version) |
-| `static fromModule(source: WebAssembly.Module \| BufferSource, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Create an evaluator from a precompiled module or the module's bytes, without `node:fs` (available from both entries; see [Edge runtimes](#edge-runtimes-cloudflare-workers)) |
+| `static create(wasmPath: string, options?: CreateOptions): Promise<FlagEvaluator>` | Compile and instantiate the module at `wasmPath`, and per the [validation mode](#validation-modes) the validator module `flagd_validator.wasm` beside it (or at `options.validatorPath`). Rejects if a module is missing or lacks a required export (a `.wasm` of another version) |
+| `static fromModule(source: WebAssembly.Module \| BufferSource, options?: FlagEvaluatorOptions): Promise<FlagEvaluator>` | Create an evaluator from a precompiled module or the module's bytes, without `node:fs` (available from both entries; see [Edge runtimes](#edge-runtimes-cloudflare-workers)). In `strict` and `permissive` mode, pass the validator module as `options.validator` |
 | `updateState(configJson: string): UpdateStateResult` | Load a flag configuration, validated per the [validation mode](#validation-modes); the new state is used only on success |
 | `evaluateFlag(flagKey: string, context?: Record<string, unknown>): EvaluationResult` | Evaluate a flag, returns the full result with the raw JSON value |
 | `evaluateBoolean` / `evaluateString` / `evaluateNumber` / `evaluateObject` `(flagKey, context, defaultValue): EvaluationResult<T>` | Typed details; `evaluateObject<T>` takes the default's type as `T`. `flagKey` must be a string (a `TypeError` otherwise). A value of another type (an array for `evaluateObject`, or a number JavaScript cannot represent, such as `1e999`) is `ERROR` / `TYPE_MISMATCH` with the default and the flag's metadata; an error result or a flag without a value returns `defaultValue`. JavaScript has one number type, so there is no integer method |
@@ -68,15 +68,29 @@ evaluator.dispose();
 |--------|---------|-------------|
 | `validationMode` | `"strict"` | `"strict"`, `"permissive"` or `"off"`: how `updateState` validates against the flagd schema (see [Validation modes](#validation-modes)) |
 | `permissiveValidation` | `false` | Same as `validationMode: "permissive"`; an explicit `validationMode` wins |
+| `validator` | none | The validator module (`flagd_validator.wasm`) as a `WebAssembly.Module` or bytes: required by `fromModule` in `strict` and `permissive` mode, ignored in `off`. `create` sets it from `validatorPath` unless given |
+| `validatorPath` (`create` only) | `flagd_validator.wasm` beside `wasmPath` | Where `create` reads the validator module; never read in `off` mode |
 | `onValidationWarnings` | `console.warn` | `(warnings: ValidationWarnings) => void`, called in `permissive` mode when the background validation finds schema errors; `warnings.errors` is a list of `{ path, message }` (`path` a JSON pointer, `""` for the root). An exception it throws is caught and logged with `console.warn` |
 
 ### Validation modes
 
 | Mode | `updateState` | Schema errors |
 |------|---------------|---------------|
-| `strict` (default) | Validates during the load | Reject the configuration (`success: false`) |
-| `permissive` | Loads at once, without validation; validates afterwards, deferred with `setTimeout(0)` on a throwaway instance | Reported to `onValidationWarnings`; the configuration stays loaded |
+| `strict` (default) | Validates before the load, in the validator module | Reject the configuration (`success: false`, `error` the validator's `{"valid":false,"errors":[...]}` JSON) |
+| `permissive` | Loads at once, without validation; validates afterwards, deferred with `setTimeout(0)` on a throwaway validator instance | Reported to `onValidationWarnings`; the configuration stays loaded |
 | `off` | Loads without validation | Not checked: for configurations validated upstream |
+
+Schema validation lives in its own WASM module, `flagd_validator.wasm` (#348); the evaluator
+module `flagd_evaluator.wasm` loads and evaluates only. Which mode loads which:
+
+| Mode | `flagd_validator.wasm` |
+|------|------------------------|
+| `strict` | Compiled at creation (`create` compiles both modules at once); creation fails when it is missing or lacks an export. Every update validates in a fresh instance of it before loading: after the first load with `validate_flags_since` and the 24-byte reuse token records of the loaded flags, so only new or changed flags (and everything that is not a flag) are validated |
+| `permissive` | Read at creation (`create` fails when it is missing), compiled on the first background validation; a module that fails to compile or lacks an export is logged with `console.warn` and the update stands. Each validation runs `validate_flags` on the whole configuration |
+| `off` | Never read, compiled or instantiated |
+
+Validator instances are spawned from a snapshot of one that validated an empty configuration, so
+the schema is compiled once per evaluator.
 
 Every other check applies in every mode: the size limit, the JSON depth limit, the parse, the
 `$ref` budget and the resolved depth. In `permissive` mode, one validation runs at a time and only
@@ -94,14 +108,17 @@ for very large configurations, about 4 s for 13.5 MiB). `permissive` moves that 
 
 `dispose()` never waits for a validation: JavaScript runs one thread, so a validation in progress
 has finished before `dispose()` can run, and a scheduled one is dropped. While a validation runs,
-it holds a copy of the configuration and a throwaway instance spawned from the validator snapshot,
+it holds a copy of the configuration and a throwaway validator-module instance,
 on top of the serving instance; for a very large configuration that instance can be several times
 the configuration's size.
 
 > **Breaking:** in `permissive` mode, `updateState` no longer validates synchronously; schema
-> errors arrive later through `onValidationWarnings` (by default a `console.warn`). The module's
-> `validate_flags` export is required only in `permissive` mode: `create` rejects a module without
-> it there, and accepts one in `strict` and `off`.
+> errors arrive later through `onValidationWarnings` (by default a `console.warn`).
+>
+> **Breaking (#348):** validation needs the second module, `flagd_validator.wasm`. `create` finds
+> it beside `wasmPath`, so ship both files. `fromModule` without `options.validator` throws in
+> `strict` (the default) and `permissive` mode; only `off` works with the evaluator module alone.
+> The evaluator module no longer exports `validate_flags` or `set_validation_mode`.
 
 ### `EvaluationResult`
 
@@ -130,14 +147,16 @@ array values and metadata are copies), so callers may modify results.
 
 The `./edge` entry (`@openfeature/flagd-wasm-evaluator/edge`, `src/edge.ts`) imports no Node
 built-ins. It exports the same `FlagEvaluator` without `create(wasmPath)`; build it with
-`FlagEvaluator.fromModule(module)` from a precompiled `WebAssembly.Module`. Workers forbid
-compiling bytes at runtime, so import the `.wasm` file and let the runtime compile it:
+`FlagEvaluator.fromModule(module, { validator })` from precompiled `WebAssembly.Module`s. Workers
+forbid compiling bytes at runtime, so import both `.wasm` files and let the runtime compile them
+(in `off` mode the validator is not needed):
 
 ```typescript
 import { FlagEvaluator } from "@openfeature/flagd-wasm-evaluator/edge";
 import wasmModule from "./flagd_evaluator.wasm"; // a WebAssembly.Module under wrangler
+import validator from "./flagd_validator.wasm";
 
-const evaluator = await FlagEvaluator.fromModule(wasmModule);
+const evaluator = await FlagEvaluator.fromModule(wasmModule, { validator });
 evaluator.updateState(flagConfigJson);
 const result = evaluator.evaluateFlag("my-flag", { targetingKey: "user-1" });
 ```
@@ -191,7 +210,8 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
 
 ## How It Works
 
-- `updateState` loads and validates the configuration (`load_flags_since`) in a spawned instance,
+- `updateState` validates the configuration (in `strict` mode, see [Validation modes](#validation-modes))
+  and loads it (`load_flags_since`) in a spawned instance,
   and swaps it in (with a new snapshot and host-side cache) only on success:
   - after the first load, only the flags that changed are loaded (#330), in an instance spawned
     from the current snapshot, which holds the others; the host keeps a 24-byte reuse token per
@@ -201,9 +221,8 @@ Thrown errors are caller misuse only: `create` for a missing file or a module wi
   - the first load, and any update where that is not possible (most flags or a top-level member
     changed, a rejection, the flag count fell below 3/4 of the last whole load's, or that
     instance's memory is over the last whole load's snapshot, scaled up for flags added), loads
-    the whole configuration in an instance spawned from the validator snapshot (an instance
-    after setup that has loaded an empty configuration: the flag schema is compiled in it, no
-    configuration is). WASM memory never shrinks, so a generation's snapshot is so at most a
+    the whole configuration in an instance spawned from the loader snapshot (an instance
+    after setup that has loaded an empty configuration, with no flags in it). WASM memory never shrinks, so a generation's snapshot is so at most a
     whole load's of 4/3 of its flags. `incrementalStats()` counts the incremental updates and
     the attempts that failed with an error (each then loaded the whole configuration).
 - Static and disabled flags are answered from `preEvaluated`; unknown flags from the host. Only targeting flags call WASM.
@@ -217,7 +236,7 @@ There is **no instance pool and no compile cache** (unlike Java, Go and .NET): o
 
 ```bash
 cd js
-make wasm    # build the WASM module and copy it to js/flagd_evaluator.wasm
+make wasm    # build the WASM modules and copy them to js/flagd_evaluator.wasm and js/flagd_validator.wasm
 make build   # make wasm, then tsc --noEmit
 make test    # make wasm, then vitest run
 make bench   # make wasm, then the unified benchmark

@@ -17,7 +17,7 @@ type stackPath struct {
 	flag       string
 	ctx        map[string]interface{}
 	permissive bool // only permissive and off modes load it (deeper than MAX_RULE_DEPTH)
-	cold       bool // the instance's first load, which compiles the schema
+	cold       bool // the instance's first call (the validator's compiles the schema)
 }
 
 // refChain nests wraps copies of open...close around leaf, spread over
@@ -109,8 +109,9 @@ func stackPaths() []stackPath {
 		stackPath{name: "variant/static", config: `{"flags":{"f":{"state":"ENABLED","defaultVariant":"on","variants":{"on":` + string(deep) + `,"off":{}}}}}`, flag: "f", ctx: x},
 		stackPath{name: "variant/targeted", config: `{"flags":{"f":{"state":"ENABLED","defaultVariant":"off","variants":{"on":` + string(deep) + `,"off":{}},"targeting":{"if":[{"var":"x"},"on","off"]}}}}`, flag: "f", ctx: x},
 	)
-	// The first load of an instance compiles the schema, then validates: a
-	// separate call, so its peak is the larger of the two, not their sum.
+	// The first validation of a validator module instance compiles the
+	// schema, then validates: its peak is the larger of the two, not their
+	// sum. The evaluator module's first load is measured cold too.
 	var worst ruleShape // the deepest for validation
 	for _, shape := range deepRuleShapes {
 		if shape.name == "fractional-variant" {
@@ -141,12 +142,13 @@ func yamlConfig(rule string) string {
 		"    targeting: " + rule + "\n"
 }
 
-// stackSize is the module's shadow stack size; it checks the stack lies
-// first in memory, below the data, so zeroing [0, size) clears only it.
-func stackSize(t *testing.T) int {
+// stackSize is the shadow stack size of the module bin; it checks the
+// stack lies first in memory, below the data, so zeroing [0, size) clears
+// only it.
+func stackSize(t *testing.T, bin []byte) int {
 	t.Helper()
 	var size int64
-	for _, g := range parseGlobals(t, wasmBytes) {
+	for _, g := range parseGlobals(t, bin) {
 		if g.mutable {
 			size = g.init // __stack_pointer starts at the top of the stack, which starts at 0
 		}
@@ -154,7 +156,7 @@ func stackSize(t *testing.T) int {
 	if size <= 0 {
 		t.Fatal("no stack pointer global")
 	}
-	if lowest := lowestDataOffset(t, wasmBytes); lowest < size {
+	if lowest := lowestDataOffset(t, bin); lowest < size {
 		t.Fatalf("data segment at %d, below the stack top %d: the stack is not first", lowest, size)
 	}
 	return int(size)
@@ -183,12 +185,14 @@ func used(t *testing.T, inst *wasmInstance, size int) int {
 	return 0
 }
 
-// stackUse loads p on a fresh instance (after a warm-up load that compiles
-// the schema, unless p.cold) and evaluates its flag there, and returns the stack
+// stackUse loads p on a fresh evaluator module instance (after a warm-up
+// load, unless p.cold) and evaluates its flag there, and returns the stack
 // high-water mark of the load and of the evaluation, with what went wrong.
-func stackUse(t *testing.T, p stackPath, cache bool, mode ValidationMode, size int) (load, eval int, problem string) {
+// The evaluator module never validates (#348): its loads are the same in
+// every validation mode.
+func stackUse(t *testing.T, p stackPath, cache bool, size int) (load, eval int, problem string) {
 	t.Helper()
-	e, err := NewFlagEvaluator(WithCompileCache(cache), WithPoolMin(1), WithValidationMode(mode))
+	e, err := NewFlagEvaluator(WithCompileCache(cache), WithPoolMin(1), WithValidationMode(ValidationOff))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,90 +278,110 @@ func stackUse(t *testing.T, p stackPath, cache bool, mode ValidationMode, size i
 	return load, eval, problem
 }
 
-// validateStackUse runs ValidationPermissive's background validation of
-// p.config (validate_flags) on a spawn of the validator image, as the worker
-// does, and returns its stack high-water mark, with what went wrong.
-func validateStackUse(t *testing.T, p stackPath, size int) (int, string) {
+// validateStackUse validates p.config on the validator module (#348), as
+// ValidationStrict (validate_flags_since, no records) and the background
+// validation of ValidationPermissive (validate_flags) do: on a spawn of the
+// validator image, or on a fresh instance for p.cold (its first call
+// compiles the schema). It returns each call's stack high-water mark, with
+// what went wrong.
+func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, since bool, size int) (int, string) {
 	t.Helper()
-	e, err := NewFlagEvaluator(WithPoolMin(1), WithValidationMode(ValidationPermissive))
-	if err != nil {
-		t.Fatal(err)
+	var inst *wasmInstance
+	var err error
+	if p.cold {
+		inst, err = e.instantiateValidator()
+	} else {
+		var img *image
+		if img, err = e.validatorImage(); err == nil {
+			inst, err = e.spawnValidator(img)
+		}
 	}
-	defer e.Close()
-	e.updateMu.Lock()
-	img, err := e.validatorImage() // compiles the schema: the validation below is warm
-	e.updateMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	inst, err := e.spawnFrom(img)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.closeInstance(inst)
 	paint(t, inst, size)
-	res, err := validateInstance(e.ctx, inst, []byte(p.config))
+	// validate_flags_since with a record that matches no flag: the module
+	// splits the configuration and validates the reduced one, as a Strict
+	// update with held tokens does (no records would validate it whole).
+	var known []byte
+	if since {
+		known = make([]byte, len(reuseToken{}))
+		known[0] = 1
+	}
+	res, _, err := validateInstance(e.ctx, inst, []byte(p.config), known, since)
 	n := used(t, inst, size)
 	if err != nil {
 		return n, "validate failed: " + err.Error()
 	}
-	return n, fmt.Sprintf("valid=%v errors=%d", res.Valid, len(res.Errors))
+	msgs := make([]string, 0, len(res.Errors))
+	for _, ve := range res.Errors {
+		msgs = append(msgs, ve.Message)
+	}
+	return n, fmt.Sprintf("valid=%v errors=%d %s", res.Valid, len(res.Errors), strings.Join(msgs, "; "))
 }
 
 // Every code path, driven to the limits that bound its recursion, stays
-// under 85% of the shadow stack: schema validation at MAX_RULE_DEPTH,
-// parsing (in every mode) and the background validate_flags at
-// MAX_JSON_DEPTH, $ref resolution, compilation and evaluation at
-// MAX_RESOLVED_DEPTH, deep contexts and variants. A boon, schema, compiler
-// or toolchain change that makes frames larger fails here before it brings
-// back a trap (#303, #309).
+// under 85% of its module's shadow stack. On the validator module: schema
+// validation (validate_flags and validate_flags_since) at MAX_RULE_DEPTH
+// and, past it, at MAX_JSON_DEPTH, and the first validation, which
+// compiles the schema. On the evaluator module: parsing at MAX_JSON_DEPTH,
+// $ref resolution, compilation and evaluation at MAX_RESOLVED_DEPTH, deep
+// contexts and variants. A boon, schema, compiler or toolchain change that
+// makes frames larger fails here before it brings back a trap (#303, #309).
 func TestStackHeadroom(t *testing.T) {
-	size := stackSize(t)
+	size := stackSize(t, wasmBytes)
+	valSize := stackSize(t, validatorBytes)
+	t.Logf("shadow stack: evaluator module %d bytes, validator module %d bytes", size, valSize)
+	val, err := NewFlagEvaluator(WithPoolMin(1)) // strict: compiles the validator module
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer val.Close()
 	worst := map[string]int{}
 	for _, p := range stackPaths() {
-		modes := []ValidationMode{ValidationStrict, ValidationPermissive}
-		if p.permissive {
-			// Off loads past MAX_RULE_DEPTH like permissive; strict rejects.
-			modes = []ValidationMode{ValidationPermissive, ValidationOff}
-			n, problem := validateStackUse(t, p, size)
-			t.Logf("%-46s background validate_flags         %7d (%3.0f%%) %s", p.name, n, pct(n, size), problem)
-			if !strings.HasPrefix(problem, "valid=") {
-				t.Errorf("%s background validation: %s", p.name, problem)
+		for _, since := range []bool{false, true} {
+			what := "validate_flags"
+			if since {
+				what = "validate_flags_since"
 			}
-			worst["validate_flags"] = max(worst["validate_flags"], n)
-			if pct(n, size) > 85 {
-				t.Errorf("%s background validation: %d of %d bytes of stack (%.0f%%), want at most 85%%",
-					p.name, n, size, pct(n, size))
+			n, problem := validateStackUse(t, val, p, since, valSize)
+			t.Logf("%-46s %-20s                  %7d (%3.0f%%) %.120s", p.name, what, n, pct(n, valSize), problem)
+			// No call fails (a trap would); within MAX_RULE_DEPTH no error
+			// is a depth limit's.
+			if !strings.HasPrefix(problem, "valid=") ||
+				!p.permissive && (strings.Contains(problem, "deeper than") || strings.Contains(problem, "nesting depth")) {
+				t.Errorf("%s %s: %s", p.name, what, problem)
+			}
+			worst[what] = max(worst[what], n)
+			if pct(n, valSize) > 85 {
+				t.Errorf("%s %s: %d of %d bytes of stack (%.0f%%), want at most 85%%", p.name, what, n, valSize, pct(n, valSize))
 			}
 		}
 		for _, cache := range []bool{false, true} {
-			for _, mode := range modes {
-				load, eval, problem := stackUse(t, p, cache, mode, size)
-				t.Logf("%-46s cache=%-5v %-10v load %7d (%3.0f%%) eval %7d (%3.0f%%) %s",
-					p.name, cache, mode, load, pct(load, size), eval, pct(eval, size), problem)
-				// No call fails (a trap would): a load is accepted, or
-				// rejected by the schema (the invalid shapes, in strict
-				// mode) but not by a depth limit, and an evaluation returns
-				// a result (a flag resolved too deep is a PARSE_ERROR).
-				rejected := strings.HasPrefix(problem, "rejected: ")
-				if rejected && (mode != ValidationStrict || strings.Contains(problem, "deeper than") || strings.Contains(problem, "nesting depth")) ||
-					!rejected && problem != "" && !strings.HasPrefix(problem, "variant ") && !strings.HasPrefix(problem, "eval: ") {
-					t.Errorf("%s cache=%v %v: %s", p.name, cache, mode, problem)
-				}
-				group := p.name[:strings.Index(p.name, "/")]
-				worst[group+"/load"] = max(worst[group+"/load"], load)
-				worst[group+"/eval"] = max(worst[group+"/eval"], eval)
-				for what, n := range map[string]int{"load": load, "eval": eval} {
-					if pct(n, size) > 85 {
-						t.Errorf("%s cache=%v %v %s: %d of %d bytes of stack (%.0f%%), want at most 85%%",
-							p.name, cache, mode, what, n, size, pct(n, size))
-					}
+			load, eval, problem := stackUse(t, p, cache, size)
+			t.Logf("%-46s cache=%-5v load %7d (%3.0f%%) eval %7d (%3.0f%%) %s",
+				p.name, cache, load, pct(load, size), eval, pct(eval, size), problem)
+			// No call fails (a trap would): a load is accepted (the
+			// evaluator module does not validate), and an evaluation
+			// returns a result (a flag resolved too deep is a
+			// PARSE_ERROR).
+			if problem != "" && !strings.HasPrefix(problem, "variant ") && !strings.HasPrefix(problem, "eval: ") {
+				t.Errorf("%s cache=%v: %s", p.name, cache, problem)
+			}
+			group := p.name[:strings.Index(p.name, "/")]
+			worst[group+"/load"] = max(worst[group+"/load"], load)
+			worst[group+"/eval"] = max(worst[group+"/eval"], eval)
+			for what, n := range map[string]int{"load": load, "eval": eval} {
+				if pct(n, size) > 85 {
+					t.Errorf("%s cache=%v %s: %d of %d bytes of stack (%.0f%%), want at most 85%%",
+						p.name, cache, what, n, size, pct(n, size))
 				}
 			}
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(worst)) {
-		t.Logf("worst %-18s %7d bytes (%.0f%% of %d)", k, worst[k], pct(worst[k], size), size)
+		t.Logf("worst %-20s %7d bytes", k, worst[k])
 	}
 }
 

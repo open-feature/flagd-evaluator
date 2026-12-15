@@ -329,11 +329,11 @@ public class CompileCacheTests : IDisposable
         renamed.Should().BePositive();
         using var runtime = new WasmRuntime(module);
 
-        using (var inst = WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true))
+        using (var inst = WasmInstance.Create(runtime, compileCache: true))
         {
             inst.CompileCacheCount.Should().Be(0);
         }
-        var act = () => WasmInstance.Create(runtime, permissiveValidation: true, compileCache: true, cacheBytes: true);
+        var act = () => WasmInstance.Create(runtime, compileCache: true, cacheBytes: true);
         act.Should().Throw<EvaluatorException>().WithMessage("*cache_bytes*");
     }
 

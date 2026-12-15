@@ -24,6 +24,13 @@
 //! - `load_flags`, `load_flags_since`, `set_validation_mode`: load the flag configuration
 //! - `validate_flags`: validate a configuration against the flagd schema without loading it
 //!   (the background validation of Permissive mode)
+//! - `validate_flags_since`: `validate_flags` for a Strict host, skipping the flags whose reuse
+//!   token it knows
+//!
+//! The crate builds two WASM modules (#348, `scripts/build-wasm.sh`): `flagd_evaluator.wasm`
+//! (feature `evaluator`: every export but the validation ones, and no `set_validation_mode`)
+//! and `flagd_validator.wasm` (feature `validation`: `alloc`, `dealloc`, `validate_flags`,
+//! `validate_flags_since`). A host validates with the second before it loads into the first.
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
 //! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
@@ -113,6 +120,7 @@ pub(crate) mod memory;
 pub mod model;
 pub mod operators;
 pub mod types;
+#[cfg(feature = "validation")]
 pub mod validation;
 pub mod yaml;
 
@@ -145,7 +153,11 @@ use memory::{
 pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
-pub use validation::{validate_config, validate_flags_config, ValidationError, ValidationResult};
+#[cfg(feature = "validation")]
+pub use validation::{
+    validate_config, validate_config_since, validate_flags_config, ValidationError,
+    ValidationResult,
+};
 
 /// Allocates `len` bytes in WASM linear memory for the host to write into.
 ///
@@ -182,7 +194,10 @@ pub extern "C" fn dealloc(ptr: *mut u8, len: u32) {
 /// long status = instance.export("set_validation_mode").apply(1L)[0];
 /// if (status != 0) throw new IllegalStateException("invalid validation mode");
 /// ```
-#[export_name = "set_validation_mode"]
+#[cfg_attr(
+    all(feature = "evaluator", feature = "validation"),
+    export_name = "set_validation_mode"
+)]
 pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
     let validation_mode = match mode {
         0 => ValidationMode::Strict,
@@ -241,7 +256,7 @@ pub extern "C" fn set_validation_mode_wasm(mode: u32) -> u32 {
 /// - `config_ptr` points to valid memory
 /// - The memory region is valid UTF-8
 /// - The caller will free the returned memory using `dealloc`
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn load_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     alloc_stats::phase("entry");
     let packed = load_flags_to(ToMemory, config_ptr, config_len);
@@ -280,7 +295,7 @@ pub extern "C" fn load_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 /// # Safety
 /// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
 /// to `known_len` (or be null with a length of 0).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn load_flags_since(
     config_ptr: *const u8,
@@ -306,7 +321,7 @@ pub extern "C" fn load_flags_since(
 ///
 /// # Safety
 /// As [`load_flags_since`].
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn load_flags_since_possible(
     config_ptr: *const u8,
@@ -402,7 +417,7 @@ thread_local! {
 /// `dealloc` (0 when there are none). Kept apart from the response so its
 /// buffer stays the size `load_flags` gives it. A host takes them before it
 /// snapshots the instance, so the instance holds none.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn take_load_tokens() -> u64 {
     let tokens = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     if tokens.is_empty() {
@@ -568,7 +583,7 @@ fn emit_binary(result: &binary_result::BinaryResult, message: &mut String) -> u3
 /// # Safety
 /// The caller must ensure `context_ptr` points to `context_len` readable bytes
 /// (or is null with `context_len` = 0). Input buffers are not freed.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn evaluate_by_index_bin(
     flag_index: u32,
@@ -609,7 +624,7 @@ pub extern "C" fn evaluate_by_index_bin(
 /// the UTF-8 message, in a buffer the module owns: do **not** `dealloc` it.
 /// It stays valid until the next binary evaluation call. Length 0 when the
 /// last binary result had no message.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn binary_result_message() -> u64 {
     BINARY_MESSAGE.with(|m| {
         let m = m.borrow();
@@ -628,7 +643,7 @@ pub extern "C" fn binary_result_message() -> u64 {
 ///
 /// # Safety
 /// `config_ptr` must point to `config_len` readable bytes.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     alloc_stats::phase("entry");
@@ -652,7 +667,7 @@ pub extern "C" fn prepare_flags(config_ptr: *const u8, config_len: u32) -> u64 {
 /// # Safety
 /// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
 /// to `known_len` (or be null with a length of 0).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn prepare_flags_since(
     config_ptr: *const u8,
@@ -742,7 +757,7 @@ fn prepare_flags_to<S: JsonSink>(sink: S, config_ptr: *const u8, config_len: u32
 ///
 /// # Safety
 /// `context_ptr` must point to `context_len` readable bytes (or be null).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn eval_cached_bin(
     hash: u64,
@@ -769,7 +784,7 @@ pub extern "C" fn eval_cached_bin(
 ///
 /// # Safety
 /// `flag_ptr` / `context_ptr` must point to readable bytes of the given lengths.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn eval_compile_bin(
     hash: u64,
@@ -880,7 +895,7 @@ fn le_u32(word: &[u8]) -> u32 {
 /// # Safety
 /// `hashes_ptr` / `context_ptr` must point to readable bytes of the given
 /// lengths (or be null with a length of 0).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn eval_cached_batch_bin(
     hashes_ptr: *const u8,
@@ -915,7 +930,7 @@ pub extern "C" fn eval_cached_batch_bin(
 /// # Safety
 /// `indices_ptr` / `context_ptr` must point to readable bytes of the given
 /// lengths (or be null with a length of 0).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn evaluate_by_index_batch_bin(
     indices_ptr: *const u8,
@@ -966,7 +981,7 @@ fn broadcast_error(e: EvaluationResult, n: usize, out: &mut Vec<u8>) {
 }
 
 /// Drops every cached flag in this instance; returns how many there were.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn clear_cache() -> u32 {
     compile_cache::clear_cache() as u32
 }
@@ -978,7 +993,7 @@ pub extern "C" fn clear_cache() -> u32 {
 /// # Safety
 /// `hashes_ptr` must point to `hashes_len` readable bytes (or be null with
 /// a length of 0).
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
     // SAFETY: The caller guarantees hashes_len readable bytes at hashes_ptr
@@ -988,7 +1003,7 @@ pub extern "C" fn forget_cached(hashes_ptr: *const u8, hashes_len: u32) -> u32 {
 }
 
 /// Number of flags cached in this instance.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn cache_len() -> u32 {
     compile_cache::cache_len() as u32
 }
@@ -996,7 +1011,7 @@ pub extern "C" fn cache_len() -> u32 {
 /// Estimated compiled size in bytes of this instance's compile cache (each
 /// cached flag plus each distinct rule once, see
 /// [`compile_cache::cache_bytes`]), saturating at `u32::MAX`.
-#[no_mangle]
+#[cfg_attr(feature = "evaluator", no_mangle)]
 pub extern "C" fn cache_bytes() -> u32 {
     u32::try_from(compile_cache::cache_bytes()).unwrap_or(u32::MAX)
 }
@@ -1030,12 +1045,71 @@ pub extern "C" fn alloc_stats_reset() {
 ///
 /// # Safety
 /// `config_ptr` must point to `config_len` readable bytes.
+#[cfg(feature = "validation")]
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn validate_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     string_to_memory(&validate_flags_internal(config_ptr, config_len))
 }
 
+/// [`validate_flags`] for a Strict host that holds the reuse tokens of the
+/// configuration its evaluator module loaded last (#348): only the flags
+/// whose token is unknown are validated, with everything that is not a flag
+/// ([`validation::validate_config_since`]). `known_ptr` holds `known_len`
+/// bytes of 24-byte records, as `load_flags_since` and `prepare_flags_since`
+/// take them (trailing bytes short of a record are ignored). The tokens must
+/// be of flags this module validated: an invalid flag whose token is passed
+/// is not reported.
+///
+/// # Returns
+/// As [`validate_flags`].
+///
+/// # Safety
+/// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
+/// to `known_len` (or be null with a length of 0).
+#[cfg(feature = "validation")]
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn validate_flags_since(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> u64 {
+    string_to_memory(&validate_flags_since_internal(
+        config_ptr, config_len, known_ptr, known_len,
+    ))
+}
+
+#[cfg(feature = "validation")]
+fn validate_flags_since_internal(
+    config_ptr: *const u8,
+    config_len: u32,
+    known_ptr: *const u8,
+    known_len: u32,
+) -> String {
+    if let Err(e) = limits::check_config_size("Config", config_len as usize) {
+        return ValidationResult::failure(vec![ValidationError::new("", e)]).to_json_string();
+    }
+    // SAFETY: the caller guarantees `known_len` readable bytes at
+    // `known_ptr` (or a null pointer).
+    let known: Vec<compile_cache::ReuseToken> =
+        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
+            .map(compile_cache::ReuseToken::from_record)
+            .collect();
+    // SAFETY: the caller guarantees `config_len` readable bytes at
+    // `config_ptr`, unchanged until `validate_flags_since` returns.
+    match unsafe { memory::str_from_memory(config_ptr, config_len) } {
+        Ok(config) => validation::validate_config_since(config, &known).to_json_string(),
+        Err(e) => ValidationResult::failure(vec![ValidationError::new(
+            "",
+            format!("Failed to read configuration: {e}"),
+        )])
+        .to_json_string(),
+    }
+}
+
+#[cfg(feature = "validation")]
 fn validate_flags_internal(config_ptr: *const u8, config_len: u32) -> String {
     let failure = |message: String| {
         ValidationResult::failure(vec![ValidationError::new("", message)]).to_json_string()
@@ -2177,6 +2251,48 @@ mod wasm_tests {
         assert_eq!(mode(), ValidationMode::Strict);
     }
 
+    /// `validate_flags_since` takes the token records of the evaluator's
+    /// incremental exports: a flag whose token is known is not validated
+    /// again, a changed one is (#348).
+    #[test]
+    fn test_wasm_validate_flags_since_export() {
+        let call = |config: &str, known: &[u8]| -> Value {
+            serde_json::from_str(&validate_flags_since_internal(
+                config.as_ptr(),
+                config.len() as u32,
+                known.as_ptr(),
+                known.len() as u32,
+            ))
+            .unwrap()
+        };
+        let bad = r#"{"flags":{"b":{"state":"ON","variants":{"on":true},"defaultVariant":"on"}}}"#;
+        let prepared = compile_cache::prepare_flags_since(bad, ValidationMode::Off, &[]);
+        assert!(prepared.prepare.update.success);
+        // Off and Strict hash alike only if the modes match: Off tokens are
+        // not the evaluator module's (Strict), so nothing is skipped.
+        let off: Vec<u8> = prepared.reuse.values().flat_map(|t| t.record()).collect();
+        assert_eq!(call(bad, &off)["valid"], false);
+        assert_eq!(call(bad, &[])["valid"], false);
+        // A trailing partial record is ignored; a null pointer is no tokens.
+        assert_eq!(call(bad, &[0u8; 5])["valid"], false);
+        let r: Value = serde_json::from_str(&validate_flags_since_internal(
+            bad.as_ptr(),
+            bad.len() as u32,
+            std::ptr::null(),
+            0,
+        ))
+        .unwrap();
+        assert_eq!(r["valid"], false);
+        let good =
+            r#"{"flags":{"g":{"state":"ENABLED","variants":{"on":true},"defaultVariant":"on"}}}"#;
+        let strict = compile_cache::prepare_flags_since(good, ValidationMode::Strict, &[]);
+        let known: Vec<u8> = strict.reuse.values().flat_map(|t| t.record()).collect();
+        assert_eq!(known.len(), compile_cache::ReuseToken::RECORD);
+        assert_eq!(call(good, &known)["valid"], true);
+        let changed = good.replace("ENABLED", "ON");
+        assert_eq!(call(&changed, &known)["valid"], false);
+    }
+
     /// `validate_flags` validates without loading, in every mode (#341),
     /// and an Off- or Permissive-mode `load_flags` loads what it would reject.
     #[test]
@@ -3075,6 +3191,71 @@ mod adversarial_wasm_tests {
         let since = prepare_flags_since_internal(bad_yaml, &known);
         let prepare = prepare_flags_internal(bad_yaml.as_ptr(), bad_yaml.len() as u32);
         assert_eq!(since, prepare);
+    }
+
+    /// The records `load_flags_since` hands the host, after a whole and
+    /// after an incremental load, are the ones the validator module hashes
+    /// (#348): `validate_flags_since` with them validates none of the loaded
+    /// flags again, and a flag changed afterwards is validated (and
+    /// rejected as the whole validation rejects it).
+    #[test]
+    fn test_load_tokens_are_the_validators() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = |k: &str, v: &str| {
+            format!(
+                r#""{k}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":{v},"off":0}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}"#
+            )
+        };
+        let config = |b: &str| {
+            let flags: Vec<String> = (0..12)
+                .map(|i| flag(&format!("k{i:02}"), if i == 5 { b } else { "1" }))
+                .collect();
+            format!(r#"{{"flags":{{{}}}}}"#, flags.join(","))
+        };
+        let take = || -> Vec<compile_cache::ReuseToken> {
+            let bytes = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            bytes
+                .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
+                .0
+                .iter()
+                .map(|record| compile_cache::ReuseToken::from_record(record))
+                .collect()
+        };
+        let revalidated = |c: &str, known: &[compile_cache::ReuseToken]| -> Vec<String> {
+            let reduced = compile_cache::unknown_flags_config(c, known).expect("splits");
+            let v: serde_json::Value = serde_json::from_str(&reduced).unwrap();
+            v["flags"].as_object().unwrap().keys().cloned().collect()
+        };
+
+        let whole: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("2"), &[])).unwrap();
+        assert_eq!(whole["success"], true);
+        let known = take();
+        assert_eq!(known.len(), 12);
+        assert!(revalidated(&config("2"), &known).is_empty());
+
+        let incremental: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("9"), &known)).unwrap();
+        assert_eq!(incremental["success"], true);
+        assert_eq!(incremental["incremental"], true, "{incremental}");
+        // The records of the loaded flag (k05) only; the host replaces its
+        // record (index 5, keys in order) in those it holds.
+        let loaded = take();
+        assert_eq!(loaded.len(), 1);
+        let mut after = known.clone();
+        after[5] = loaded[0];
+        assert!(revalidated(&config("9"), &after).is_empty());
+        assert_eq!(revalidated(&config("3"), &after), ["k05"]);
+
+        // A string among number variants: the schema rejects it, with held
+        // tokens as without.
+        let bad = config(r#""x""#);
+        let since = validation::validate_config_since(&bad, &after);
+        assert!(!since.valid);
+        assert_eq!(
+            since.to_json_string(),
+            validation::validate_config(&bad).to_json_string()
+        );
     }
 
     /// `load_flags_since` (#330): without records, `load_flags`' response

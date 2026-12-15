@@ -19,14 +19,6 @@ export interface WasmExports {
    * flags, would load rather than refuse at once: 1 or 0. Any instance answers.
    */
   load_flags_since_possible: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => number;
-  /** Status: 0 when the mode is set, 1 when the mode is invalid. */
-  set_validation_mode: (mode: number) => number;
-  /**
-   * Validates a configuration against the flagd schema without loading it:
-   * packed ptr/len to `{"valid":bool,"errors":[{"path","message"}]}`, which
-   * the host frees. Touches no instance state.
-   */
-  validate_flags: (configPtr: number, configLen: number) => bigint;
   /** Binary evaluation result (see "Binary Evaluation Result" in ARCHITECTURE.md). */
   evaluate_by_index_bin: (
     flagIndex: number,
@@ -47,6 +39,24 @@ export interface WasmExports {
     timestamp: bigint,
   ) => bigint;
   binary_result_message: () => bigint;
+}
+
+/** WASM exports from the flagd-validator module (flagd_validator.wasm, #348). */
+export interface ValidatorExports {
+  memory: WebAssembly.Memory;
+  alloc: (len: number) => number;
+  dealloc: (ptr: number, len: number) => void;
+  /**
+   * Validates a configuration against the flagd schema: packed ptr/len to
+   * `{"valid":bool,"errors":[{"path","message"}]}`, which the host frees.
+   */
+  validate_flags: (configPtr: number, configLen: number) => bigint;
+  /**
+   * Same as validate_flags, but skips the flags whose 24-byte reuse token
+   * record is in `known` (records of flags that passed validation before);
+   * no records: the whole configuration.
+   */
+  validate_flags_since: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => bigint;
 }
 
 const encoder = new TextEncoder();
@@ -115,22 +125,14 @@ export class WasmBuffer {
   }
 }
 
-/** Set the validation mode (0 strict, 1 permissive, 2 off); throws if the module rejects it. */
-export function setValidationMode(wasm: WasmExports, mode: number): void {
-  const status = wasm.set_validation_mode(mode);
-  if (status !== 0) {
-    throw new Error(`Failed to set validation mode ${mode}: invalid mode (status ${status})`);
-  }
-}
-
 /**
  * Instantiate the compiled module: a fresh instance at the module's initial memory.
  *
  * The module imports nothing, so the import object is empty: a module that did
  * import something would fail to instantiate.
  */
-export function instantiate(module: WebAssembly.Module): WasmExports {
-  return new WebAssembly.Instance(module, {}).exports as unknown as WasmExports;
+export function instantiate<T = WasmExports>(module: WebAssembly.Module): T {
+  return new WebAssembly.Instance(module, {}).exports as unknown as T;
 }
 
 /** WASM page size in bytes. */
@@ -171,11 +173,11 @@ export function takeSnapshot(
  * Spawn an instance at a snapshot: instantiate the module, grow its memory to
  * the snapshot's page count and write the snapshot's bytes into it.
  */
-export function spawn(
+export function spawn<T extends { memory: WebAssembly.Memory } = WasmExports>(
   module: WebAssembly.Module,
   snapshot: MemorySnapshot,
-): WasmExports {
-  const wasm = instantiate(module);
+): T {
+  const wasm = instantiate<T>(module);
   const pages = snapshot.bytes.byteLength / WASM_PAGE;
   const current = wasm.memory.buffer.byteLength / WASM_PAGE;
   if (pages > current) wasm.memory.grow(pages - current);

@@ -22,6 +22,8 @@ __pycache__/
 *.wasm
 !/flagd_evaluator.wasm
 !/go/flagd_evaluator.wasm
+!/flagd_validator.wasm
+!/go/flagd_validator.wasm
 
 # Backup files
 *.bak

@@ -509,11 +509,11 @@ func BenchmarkIncrementalMerge(b *testing.B) {
 			old := e.cache.Load()
 			f.ver[1]++
 			keys, known := knownTokens(old.reuse)
-			validator, err := e.validatorImage()
+			base, err := e.loaderImage()
 			if err != nil {
 				b.Fatal(err)
 			}
-			loader, res, err := e.prepareOnLoader(validator, []byte(f.config()), known)
+			loader, res, err := e.prepareOnLoader(base, []byte(f.config()), known)
 			if err != nil {
 				b.Fatal(err)
 			}

@@ -514,6 +514,31 @@ pub(crate) fn tokens_of<'k>(
     )
 }
 
+/// The JSON configuration `json` with only the flags whose reuse token is
+/// not in `known`, everything else as is: what a Strict host validates
+/// before an update after a validated one (#348, see
+/// [`crate::validation::validate_config_since`]). The tokens are hashed as
+/// the evaluator module hashes them, in [`ValidationMode::Strict`] (the mode
+/// of a WASM evaluator module, which has no `set_validation_mode`). `None`
+/// when no token is known or the configuration does not split: validate it
+/// whole.
+#[cfg(feature = "validation")]
+pub(crate) fn unknown_flags_config(json: &str, known: &[ReuseToken]) -> Option<String> {
+    // A zero hash is the record of a flag without a token: it matches nothing.
+    let known: std::collections::HashSet<u128> =
+        known.iter().map(|t| t.hash).filter(|h| *h != 0).collect();
+    if known.is_empty() {
+        return None;
+    }
+    let split = Split::of(json, ValidationMode::Strict)?;
+    let unknown = split
+        .flags
+        .iter()
+        .filter(|(key, raw)| !known.contains(&split.flag_hash(key, raw)))
+        .map(|(key, raw)| (key.as_str(), *raw));
+    Some(split.reduced(unknown))
+}
+
 /// A JSON configuration split into its top-level members and its flags,
 /// without parsing any value.
 struct Split<'a> {
@@ -1535,5 +1560,161 @@ mod prepare_since_tests {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
         assert_eq!(ReuseToken::from_record(&bytes), t);
+    }
+}
+
+/// `validate_config_since` (#348): the validator module validates only the
+/// flags whose evaluator-module token it does not know, plus everything that
+/// is not a flag.
+#[cfg(all(test, feature = "validation"))]
+mod validate_since_tests {
+    use super::*;
+    use crate::validation::{validate_config, validate_config_since};
+
+    const GOOD: &str =
+        r#"{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}"#;
+    const BAD: &str = r#"{"state":"ON","variants":{"on":true},"defaultVariant":"on"}"#;
+
+    fn config(flags: &[(&str, &str)], rest: &str) -> String {
+        let flags: Vec<String> = flags.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        format!("{{\"flags\":{{{}}}{rest}}}", flags.join(","))
+    }
+
+    /// The tokens of every flag, as the evaluator module (Strict) hashes them.
+    fn tokens(json: &str) -> Vec<ReuseToken> {
+        let split = Split::of(json, ValidationMode::Strict).unwrap();
+        split
+            .flags
+            .iter()
+            .map(|(k, raw)| ReuseToken {
+                hash: split.flag_hash(k, raw),
+                cost: 0,
+            })
+            .collect()
+    }
+
+    /// The tokens a whole prepare gives the host are the ones the validator
+    /// matches: a changed flag is validated and reported as a whole
+    /// validation reports it.
+    #[test]
+    fn evaluator_tokens_match() {
+        let before = config(&[("a", GOOD), ("b", GOOD)], "");
+        let prepared = prepare_flags_since(&before, ValidationMode::Strict, &[]);
+        let known: Vec<ReuseToken> = prepared.reuse.values().copied().collect();
+        assert_eq!(known.len(), 2);
+        let mut sorted = known.clone();
+        sorted.sort_by_key(|t| t.hash);
+        let mut ours = tokens(&before);
+        ours.sort_by_key(|t| t.hash);
+        assert_eq!(
+            sorted.iter().map(|t| t.hash).collect::<Vec<_>>(),
+            ours.iter().map(|t| t.hash).collect::<Vec<_>>()
+        );
+
+        let after = config(&[("a", GOOD), ("b", BAD)], "");
+        let since = validate_config_since(&after, &known);
+        let whole = validate_config(&after);
+        assert!(!since.valid);
+        assert_eq!(since.errors, whole.errors);
+        assert!(validate_config_since(&before, &known).valid);
+    }
+
+    /// A known flag is not validated again: an invalid flag whose token is
+    /// passed is not reported (hosts pass only tokens of validated flags).
+    #[test]
+    fn known_flags_are_skipped() {
+        let json = config(&[("a", GOOD), ("bad", BAD)], "");
+        assert!(!validate_config(&json).valid);
+        assert!(validate_config_since(&json, &tokens(&json)).valid);
+        // A flag that is new beside the known ones is validated.
+        let more = config(&[("a", GOOD), ("bad", BAD), ("new", BAD)], "");
+        let r = validate_config_since(&more, &tokens(&json));
+        assert!(!r.valid);
+        let fixed = config(&[("a", GOOD), ("bad", BAD), ("new", GOOD)], "");
+        assert!(validate_config_since(&fixed, &tokens(&json)).valid);
+    }
+
+    /// Everything that is not a flag is validated on every call, and a change
+    /// of it changes every token, so the whole configuration is validated.
+    #[test]
+    fn the_rest_is_always_validated() {
+        let json = config(&[("a", GOOD)], r#","metadata":5"#);
+        let r = validate_config_since(&json, &tokens(&json));
+        assert!(!r.valid);
+
+        let with_bad = config(&[("a", GOOD), ("bad", BAD)], r#","metadata":{"v":1}"#);
+        let known = tokens(&with_bad);
+        let changed = config(&[("a", GOOD), ("bad", BAD)], r#","metadata":{"v":2}"#);
+        assert!(validate_config_since(&with_bad, &known).valid);
+        assert!(!validate_config_since(&changed, &known).valid);
+    }
+
+    /// A changed flag nested to MAX_JSON_DEPTH (an object variant) is split
+    /// out and validated with held tokens; one level deeper the
+    /// configuration does not split and is rejected as the whole validation
+    /// rejects it. Go's TestStackHeadroom measures the module's stack on
+    /// this path (#348).
+    #[test]
+    fn nesting_at_the_json_depth_limit() {
+        let max = crate::limits::MAX_JSON_DEPTH;
+        // The document, flags, the flag and variants are 4 levels; the
+        // variant's objects the rest.
+        let flag = |levels: usize| {
+            format!(
+                r#"{{"state":"ENABLED","variants":{{"on":{}1{},"off":{{}}}},"defaultVariant":"off"}}"#,
+                r#"{"v":"#.repeat(levels),
+                "}".repeat(levels)
+            )
+        };
+        let known = tokens(&config(&[("a", GOOD), ("f", GOOD)], ""));
+        let at = config(&[("a", GOOD), ("f", &flag(max - 4))], "");
+        assert!(crate::limits::check_json_depth(&at).is_ok());
+        assert!(
+            unknown_flags_config(&at, &known).is_some(),
+            "splits at the limit"
+        );
+        let since = validate_config_since(&at, &known);
+        assert!(since.valid, "{}", since.to_json_string());
+        assert_eq!(
+            since.to_json_string(),
+            validate_config(&at).to_json_string()
+        );
+
+        let over = config(&[("a", GOOD), ("f", &flag(max - 3))], "");
+        assert!(crate::limits::check_json_depth(&over).is_err());
+        let since = validate_config_since(&over, &known);
+        assert!(!since.valid);
+        assert_eq!(
+            since.to_json_string(),
+            validate_config(&over).to_json_string()
+        );
+    }
+
+    /// No known token, a configuration that does not split, YAML and the
+    /// limits: as `validate_config`.
+    #[test]
+    fn falls_back_to_whole() {
+        let json = config(&[("bad", BAD)], "");
+        assert_eq!(
+            validate_config_since(&json, &[]).to_json_string(),
+            validate_config(&json).to_json_string()
+        );
+        let none = [ReuseToken::NONE];
+        assert_eq!(
+            validate_config_since(&json, &none).to_json_string(),
+            validate_config(&json).to_json_string()
+        );
+        for odd in ["{not json", "[]", r#"{"flags":{},"flags":{}}"#] {
+            assert_eq!(
+                validate_config_since(odd, &tokens(&json)).to_json_string(),
+                validate_config(odd).to_json_string()
+            );
+        }
+        let yaml = "flags:\n  bad:\n    state: ON\n    variants:\n      on: true\n    defaultVariant: on\n";
+        let known = tokens(&json);
+        assert_eq!(
+            validate_config_since(yaml, &known).to_json_string(),
+            validate_config(yaml).to_json_string()
+        );
     }
 }

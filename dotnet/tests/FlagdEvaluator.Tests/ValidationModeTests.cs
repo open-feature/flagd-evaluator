@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using FluentAssertions;
 using Xunit;
 
@@ -279,12 +280,91 @@ public class ValidationModeTests
         ev.Freed.Should().BeTrue();
     }
 
-    [Fact]
-    public void OnlyPermissiveRequiresValidateFlags()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StrictRejectionIsTheValidatorJsonAndTheOldConfigurationKeepsServing(bool compileCache)
     {
-        WasmInstance.ModeExports(ValidationMode.Permissive).Should().Equal("validate_flags");
-        WasmInstance.ModeExports(ValidationMode.Strict).Should().BeEmpty();
-        WasmInstance.ModeExports(ValidationMode.Off).Should().BeEmpty();
+        using var ev = Create(compileCache);
+        ev.ValidatorCreated.Should().BeTrue("Strict compiles the validator module at construction");
+
+        ev.UpdateState(Valid).Success.Should().BeTrue();
+        var result = ev.UpdateState(Broken);
+
+        result.Success.Should().BeFalse();
+        using var doc = JsonDocument.Parse(result.Error!);
+        doc.RootElement.GetProperty("valid").GetBoolean().Should().BeFalse();
+        var errors = doc.RootElement.GetProperty("errors");
+        errors.GetArrayLength().Should().BeGreaterThan(0);
+        errors.EnumerateArray().Should().Contain(e => e.GetProperty("path").GetString()!.StartsWith("/flags"));
+        ev.EvaluateFlag("ok").Value!.Value.GetBoolean().Should().BeTrue();
+        ev.EvaluateFlag("broken").ErrorCode.Should().Be("FLAG_NOT_FOUND");
+    }
+
+    private const string TwoFlags = """
+        {"flags":{
+          "keep":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",
+                  "targeting":{"if":[{"==":[{"var":"tier"},"gold"]},"off","on"]}},
+          "edit":{"state":"ENABLED","variants":{"a":"x","b":"y"},"defaultVariant":"a",
+                  "targeting":{"if":[{"==":[{"var":"tier"},"gold"]},"b","a"]}}
+        }}
+        """;
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StrictIncrementalRejectsAnInvalidChangeAndLoadsAValidOne(bool compileCache)
+    {
+        using var ev = Create(compileCache);
+        var records = new ConcurrentQueue<int>();
+        ev.StrictValidated = known => records.Enqueue(known.Length);
+
+        ev.UpdateState(TwoFlags).Success.Should().BeTrue();
+        // One flag changed to an unknown state: invalid by the schema only.
+        var invalid = ev.UpdateState(TwoFlags.Replace("\"edit\":{\"state\":\"ENABLED\"", "\"edit\":{\"state\":\"BROKEN\""));
+        invalid.Success.Should().BeFalse();
+        invalid.Error.Should().Contain("\"valid\":false");
+        invalid.Error.Should().Contain("\"path\":\"/flags");
+
+        var changed = ev.UpdateState(TwoFlags.Replace("\"b\":\"y\"", "\"b\":\"z\""));
+        changed.Success.Should().BeTrue(changed.Error);
+        changed.ChangedFlags.Should().Equal("edit");
+        ev.EvaluateFlag("edit", new() { ["tier"] = "gold" }).Value!.Value.GetString().Should().Be("z");
+
+        var sizes = records.ToArray();
+        sizes.Should().HaveCount(3);
+        sizes[0].Should().Be(0, "nothing is held before the first load");
+        // validate_flags_since got the records held for the loaded configuration (24 bytes each):
+        // reuse tokens in compile-cache mode, load tokens in stateful mode. Both flags are held
+        // after the first load, and the rejection left them alone.
+        sizes[1].Should().Be(2 * 24);
+        sizes[2].Should().Be(2 * 24);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OffNeverCreatesAValidator(bool compileCache)
+    {
+        using var ev = Create(compileCache, ValidationMode.Off);
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.UpdateState(Valid).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+        ev.ValidatorCreated.Should().BeFalse();
+    }
+
+    [Fact]
+    public void PermissiveCompilesTheValidatorOnTheWorkersFirstJob()
+    {
+        var calls = new ConcurrentQueue<ValidationWarnings>();
+        using var ev = Create(true, ValidationMode.Permissive, calls.Enqueue);
+        ev.ValidatorCreated.Should().BeFalse("Permissive compiles the validator lazily");
+
+        ev.UpdateState(Broken).Success.Should().BeTrue();
+        ev.WaitForValidation(Wait).Should().BeTrue();
+
+        ev.ValidatorCreated.Should().BeTrue();
+        calls.Should().ContainSingle();
     }
 
     [Fact]

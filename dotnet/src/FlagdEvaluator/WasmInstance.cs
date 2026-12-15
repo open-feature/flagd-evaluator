@@ -69,28 +69,18 @@ internal sealed class WasmInstance : IDisposable
     private long _cacheByteCount;
 
     /// <summary>
-    /// Creates an instance by running the module's setup: allocates the context buffer and sets
-    /// the validation mode. Its memory, captured with <see cref="CaptureSnapshot"/>, is the base
-    /// every other instance is spawned from.
+    /// Creates an instance by running the module's setup: allocates the context buffer. Its
+    /// memory, captured with <see cref="CaptureSnapshot"/>, is the base every other instance is
+    /// spawned from. The evaluator module never validates (#348): schema validation runs on the
+    /// validator module (<see cref="ValidatorInstance"/>).
     /// </summary>
-    internal static WasmInstance Create(WasmRuntime runtime, bool permissiveValidation, bool compileCache, bool cacheBytes = false) =>
-        Create(runtime, permissiveValidation ? ValidationMode.Permissive : ValidationMode.Strict, compileCache, cacheBytes);
-
-    /// <inheritdoc cref="Create(WasmRuntime, bool, bool, bool)"/>
-    internal static WasmInstance Create(WasmRuntime runtime, ValidationMode mode, bool compileCache, bool cacheBytes = false)
+    internal static WasmInstance Create(WasmRuntime runtime, bool compileCache, bool cacheBytes = false)
     {
         var inst = new WasmInstance(runtime, compileCache, cacheBytes);
-        inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
-        inst.ContextBufferSize = InitialContextBufferSize;
         try
         {
-            inst.SetValidationMode((int)mode);
-            foreach (var name in ModeExports(mode))
-            {
-                if (inst._instance.GetFunction(name) == null)
-                    throw new EvaluatorException(
-                        $"WASM module missing '{name}' export, required by ValidationMode.{mode}");
-            }
+            inst.ContextBufferPtr = inst._alloc(InitialContextBufferSize);
+            inst.ContextBufferSize = InitialContextBufferSize;
         }
         catch
         {
@@ -98,29 +88,6 @@ internal sealed class WasmInstance : IDisposable
             throw;
         }
         return inst;
-    }
-
-    /// <summary>
-    /// The exports a validation mode needs beyond the ones every instance resolves: only
-    /// <see cref="ValidationMode.Permissive"/> calls <c>validate_flags</c> (in the background), so a
-    /// module without it still works in Strict and Off.
-    /// </summary>
-    internal static IReadOnlyList<string> ModeExports(ValidationMode mode) =>
-        mode == ValidationMode.Permissive ? new[] { "validate_flags" } : Array.Empty<string>();
-
-    /// <summary>
-    /// Calls the <c>set_validation_mode</c> export, which returns a status: 0 when the mode is
-    /// set, 1 when the mode is invalid.
-    /// </summary>
-    /// <exception cref="EvaluatorException">The module lacks the export or rejects the mode.</exception>
-    internal void SetValidationMode(int mode)
-    {
-        var setValidationFn = _instance.GetFunction<int, int>("set_validation_mode")
-            ?? throw new EvaluatorException("WASM module lacks the set_validation_mode export");
-        var status = setValidationFn(mode);
-        if (status != 0)
-            throw new EvaluatorException(
-                $"Failed to set validation mode {mode}: invalid mode (status {status})");
     }
 
     /// <summary>
@@ -134,15 +101,7 @@ internal sealed class WasmInstance : IDisposable
         var inst = new WasmInstance(runtime, compileCache, cacheBytes);
         try
         {
-            long pages = inst._memory.GetSize();
-            if (snapshot.Pages > pages)
-                inst._memory.Grow(snapshot.Pages - pages);
-            var bytes = snapshot.Bytes;
-            for (int offset = 0; offset < bytes.Length; offset += CopyChunk)
-            {
-                int len = Math.Min(CopyChunk, bytes.Length - offset);
-                bytes.AsSpan(offset, len).CopyTo(inst._memory.GetSpan(offset, len));
-            }
+            MemoryImage.Restore(inst._memory, snapshot);
         }
         catch
         {
@@ -156,8 +115,6 @@ internal sealed class WasmInstance : IDisposable
         return inst;
     }
 
-    private const int CopyChunk = 1 << 30;
-
     /// <summary>
     /// Captures this idle instance's memory as the snapshot of generation
     /// <paramref name="generation"/>, and makes it this instance's origin. Trailing zero bytes are
@@ -166,12 +123,7 @@ internal sealed class WasmInstance : IDisposable
     /// </summary>
     internal Snapshot CaptureSnapshot(ulong generation, object? state)
     {
-        long length = _memory.GetLength();
-        if (length > Array.MaxLength)
-            throw new EvaluatorException($"WASM memory of {length} bytes is too large to snapshot");
-        var span = _memory.GetSpan(0, (int)length);
-        int used = Math.Max(span.LastIndexOfAnyExcept((byte)0) + 1, (int)Math.Min(length, _initialMemoryBytes));
-        var snapshot = new Snapshot(generation, span[..used].ToArray(), _memory.GetSize(), ContextBufferPtr, ContextBufferSize, state);
+        var snapshot = MemoryImage.Capture(_memory, _initialMemoryBytes, generation, ContextBufferPtr, ContextBufferSize, state);
         Origin = snapshot;
         Spawned = false; // its state is its own now, not a copy
         return snapshot;
@@ -298,8 +250,9 @@ internal sealed class WasmInstance : IDisposable
 
     /// <summary>
     /// Loads the whole configuration on this WASM instance (load_flags_since without records, which
-    /// is load_flags): validates and loads it, and returns the per-flag entries the host builds its
-    /// caches from (or the rejection), with the flags' reuse tokens.
+    /// is load_flags): loads it without schema validation (which the host runs on the validator
+    /// module first in Strict), and returns the per-flag entries the host builds its caches from
+    /// (or the rejection), with the flags' reuse tokens.
     /// </summary>
     internal LoadedConfig CallLoadFlags(string configJson) => CallLoadFlagsSince(configJson, Array.Empty<byte>());
 
@@ -383,20 +336,8 @@ internal sealed class WasmInstance : IDisposable
     }
 
     /// <summary>
-    /// Calls validate_flags: checks the configuration against the flag schema without touching
-    /// this instance's state, and returns the module's <c>{"valid":…,"errors":[…]}</c> JSON.
-    /// </summary>
-    internal string CallValidateFlags(string configJson)
-    {
-        var validateFlags = _validateFlags ??= _instance.GetFunction<int, int, long>("validate_flags")
-            ?? throw new EvaluatorException("WASM module missing 'validate_flags' export");
-        return CallConfigExport(validateFlags, configJson);
-    }
-
-    private Func<int, int, long>? _validateFlags;
-
-    /// <summary>
-    /// Calls prepare_flags_since (compile-cache mode): validates, parses and compiles the
+    /// Calls prepare_flags_since (compile-cache mode): parses and compiles (without schema
+    /// validation, which the host runs on the validator module first in Strict) the
     /// configuration's flags that <paramref name="known"/> (the 24-byte reuse-token records of the
     /// flags the host holds; empty: none) does not cover, and returns their payloads. Leaves this
     /// instance's own flag state untouched.

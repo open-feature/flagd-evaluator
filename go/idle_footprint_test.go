@@ -29,7 +29,9 @@ import (
 //   - warm: every flag prepared (one PrepareFlags per flag, as the relay
 //     does) and evaluated once, as after the rpc and ofrep scenarios;
 //   - update: one UpdateState of the whole configuration, the only path
-//     that builds the validator image and a loader (the relay never calls it).
+//     that builds the loader image and a loader, and whose background
+//     validation compiles the validator module (flagd_validator.wasm) and
+//     builds its image (the relay never calls it).
 //
 // A third field, as in 10:idle:norelease, creates the evaluator with
 // WithoutMemoryRelease: the picture before #324. Pick cases with
@@ -56,7 +58,8 @@ import (
 //   - alloc: bytes allocated on the heap since process start (cumulative);
 //   - inst: pool instances; lin: their linear memory (Go heap, wazero
 //     allocates it with make); img: the generation image; val: the
-//     validator image (UpdateState only).
+//     validator module's image (#348; update only: PrepareFlags does not
+//     validate in ValidationPermissive).
 func TestIdleFootprint(t *testing.T) {
 	if os.Getenv("FLAGD_IDLE_FOOTPRINT") == "" {
 		t.Skip("set FLAGD_IDLE_FOOTPRINT=1 to run")
@@ -309,9 +312,11 @@ func sampleIdle(e *FlagEvaluator) (string, smapsClasses) {
 			lin += int64(in.module.Memory().Size())
 		}
 		img = int64(len(e.cache.Load().image.mem))
+		e.validatorMu.Lock()
 		if e.validator != nil {
 			val = int64(len(e.validator.mem))
 		}
+		e.validatorMu.Unlock()
 	}
 	m := func(b int64) string { return fmt.Sprintf("%.1f", float64(b)/(1<<20)) }
 	return strings.Join([]string{

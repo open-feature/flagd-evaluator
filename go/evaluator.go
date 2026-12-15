@@ -36,8 +36,6 @@ type wasmInstance struct {
 	binMessageFn     api.Function
 	evalCachedBinFn  api.Function // compile cache (see prepareFn)
 	evalCompileBinFn api.Function // compile cache (see prepareFn)
-	setValidationFn  api.Function // set_validation_mode, required in every mode
-	validateFn       api.Function // validate_flags (background validation), required only in ValidationPermissive
 	contextBufPtr    uint32       // the context buffer (see writeContext)
 	contextBufSize   uint32
 	image            *image      // the generation's snapshot this instance was spawned from
@@ -74,6 +72,10 @@ type wasmInstance struct {
 	batchCap          uint32
 
 	calls uint64 // WASM calls made through call (tests: no-WASM-call checks)
+
+	// A validator module instance (#348) binds only alloc, dealloc and these.
+	validateFn      api.Function // validate_flags (ValidationPermissive)
+	validateSinceFn api.Function // validate_flags_since (ValidationStrict)
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -181,8 +183,17 @@ type FlagEvaluator struct {
 	updateMu sync.Mutex
 
 	// The image every UpdateState loader is spawned from (see
-	// validatorImage), made on the first update; under updateMu.
-	validator *image
+	// loaderImage), made on the first update; under updateMu.
+	loader *image
+
+	// The validator module's image (see validatorImage), made on the first
+	// validation; under validatorMu (the background validation of
+	// ValidationPermissive runs outside updateMu).
+	validatorMu sync.Mutex
+	validator   *image
+	// validateHook, when set, is called with the token records of each
+	// ValidationStrict validation (tests).
+	validateHook func(known []byte)
 
 	// Set by Close: evaluations and updates fail as results from then on.
 	closed atomic.Bool
@@ -213,6 +224,9 @@ type FlagEvaluator struct {
 	// (compile-cache mode, and large PrepareFlags) needed, for reserving
 	// the next loader's memory (under updateMu; see loaderMemory).
 	lastLoad, lastPrepare loadEstimate
+	// What the last Strict validation needed, for reserving the next
+	// validator instance's memory (#348; under updateMu).
+	lastValidate loadEstimate
 
 	// Loads that returned their garbage to the OS (#345), and when the
 	// last one did (under updateMu).
@@ -221,6 +235,8 @@ type FlagEvaluator struct {
 	releaseWanted bool // a load marked a release (releaseAfterLoad)
 	// Growths of a loader's memory past its reservation (#345).
 	loaderRegrows atomic.Uint64
+	// The same for validator module instances (#348).
+	validatorRegrows atomic.Uint64
 
 	// Hashes Forget dropped, applied to each instance's compile cache on its
 	// next use.
@@ -261,7 +277,11 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 
 	ctx := context.Background()
 
-	en, compiled, err := newEngine(ctx, cfg)
+	// ValidationStrict compiles the validator module (#348) with the
+	// evaluator module, at once; ValidationPermissive compiles it on the
+	// background validation's first job, ValidationOff never.
+	strict := cfg.mode() == ValidationStrict
+	en, compiled, err := newEngine(ctx, cfg, strict)
 	if err != nil {
 		return nil, err
 	}
@@ -310,10 +330,20 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		}
 		insts = append(insts, inst)
 	}
+	garbage := compiled.garbage()
+	if strict {
+		// Compiled meanwhile; a failure fails the evaluator.
+		_, info, err := en.validatorModule(ctx)
+		if err != nil {
+			e.closeEngines()
+			return nil, err
+		}
+		garbage = garbage || info.garbage()
+	}
 	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
 
 	// After the instances are set up, so their set-up garbage goes too.
-	if compiled.garbage() && !e.noMemoryRelease {
+	if garbage && !e.noMemoryRelease {
 		releaseMemory()
 	}
 	return e, nil
@@ -330,16 +360,23 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 // Close releases all resources associated with the evaluator. It is
 // idempotent: later calls do nothing and return nil. It waits for a running
 // UpdateState and a running background validation (ValidationPermissive),
-// drops a pending one, and no warning handler is called afterwards. Afterwards every evaluation, also of a flag answered on the
+// drops a pending one, and no warning handler is called afterwards. It does
+// not wait for the background worker's first job while that compiles the
+// validator module (a second or more, #348): Close returns, the worker
+// exits after the compile without validating, and the engines are closed
+// then, in the background. Afterwards every evaluation, also of a flag answered on the
 // host, is an ERROR/GENERAL result with an "evaluator is closed" message, and
 // every UpdateState returns Success false with that message. An evaluation
 // already running finishes, or fails as a GENERAL result when its instance is
 // closed under it; one waiting for an instance stops waiting.
 func (e *FlagEvaluator) Close() error {
 	// Before updateMu, so a handler calling UpdateState does not deadlock
-	// it; the worker spawns from the engines closed below.
+	// it; the worker spawns from the engines closed below. A worker still
+	// compiling the validator module (its first job, #348) is not waited
+	// for: the engines are closed once it exits.
+	compiling := false
 	if e.validation != nil {
-		e.validation.stop()
+		compiling = e.validation.stop()
 	}
 	e.updateMu.Lock()
 	defer e.updateMu.Unlock()
@@ -350,7 +387,18 @@ func (e *FlagEvaluator) Close() error {
 	for _, inst := range e.pool.takeIdle() {
 		e.closeInstance(inst)
 	}
-	e.validator = nil // a closed evaluator that is still referenced holds no image
+	// A closed evaluator that is still referenced holds no image.
+	e.loader = nil
+	e.validatorMu.Lock()
+	e.validator = nil
+	e.validatorMu.Unlock()
+	if compiling {
+		go func() {
+			e.validation.wait()
+			_ = e.closeEngines()
+		}()
+		return nil
+	}
 	return e.closeEngines()
 }
 
@@ -380,8 +428,8 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	if err != nil {
 		return failedUpdate(err.Error())
 	}
-	if res.Success && e.validation != nil && e.validator != nil {
-		e.validation.post(configBytes, e.validator)
+	if res.Success && e.validation != nil {
+		e.validation.post(configBytes)
 	}
 	return res
 }
@@ -414,13 +462,26 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		return e.updateStateCached(configBytes)
 	}
 
-	// One instance loads and validates the configuration, outside the pool,
-	// so the pool keeps serving the current generation meanwhile. It is a
-	// copy of the validator image, not of the current generation: its
-	// memory, the next generation's image, then holds this configuration's
-	// load and no remains of the previous ones (#309).
+	// ValidationStrict validates first, on the validator module, with the
+	// token records of the flags cur holds: each passed this validation
+	// when it was loaded, so only the changed flags (and everything that is
+	// not a flag) are validated again, whether the load below is
+	// incremental or whole.
 	cur := e.cache.Load()
-	validator, err := e.validatorImage()
+	var held []byte
+	if cur.loaded {
+		held = cur.tokens
+	}
+	if reject, err := e.strictCheck(configBytes, held); err != nil || reject != nil {
+		return reject, err
+	}
+
+	// One instance loads the configuration, outside the pool, so the pool
+	// keeps serving the current generation meanwhile. It is a copy of the
+	// loader image, not of the current generation: its memory, the next
+	// generation's image, then holds this configuration's load and no
+	// remains of the previous ones (#309).
+	base, err := e.loaderImage()
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +492,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// update that loads whole (most flags or a top-level member changed)
 	// copies no image for nothing.
 	if cur.loaded && len(cur.tokens) > 0 {
-		possible, err := e.loadPossible(validator, configBytes, cur.tokens)
+		possible, err := e.loadPossible(base, configBytes, cur.tokens)
 		if err != nil {
 			return nil, err
 		}
@@ -445,7 +506,7 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	// A whole load. The loader's memory is reserved for what the last whole
 	// load needed, scaled to this configuration (see loaderMemory): spawned
 	// only now, so an incremental update reserves nothing.
-	loader, err := e.spawnReserved(validator, loaderReserve(e.lastLoad, validator, len(configBytes), loadBytesPerConfigByte))
+	loader, err := e.spawnReserved(base, loaderReserve(e.lastLoad, base, len(configBytes), loadBytesPerConfigByte))
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +580,7 @@ func (e *FlagEvaluator) serve(snap *cacheSnapshot, loader *wasmInstance) {
 // It returns nil, with cur serving, when it does not: no tokens, the module
 // refuses (a rejection: the whole load reports it), the copy's memory is
 // over pageLimit, or anything failed. The caller then loads the whole
-// configuration in the validator loader it asked loadPossible.
+// configuration in the loader it asked loadPossible.
 func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte) *UpdateStateResult {
 	if !cur.loaded || len(cur.tokens) == 0 || len(cur.tokens) != len(reuseToken{})*len(cur.binTable) {
 		return nil
@@ -568,7 +629,7 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	return &UpdateStateResult{Success: true, ChangedFlags: changed}
 }
 
-// releaseGrowth is the loader growth (memory above the validator image)
+// releaseGrowth is the loader growth (memory above the loader image)
 // from which a whole load returns its garbage to the OS (#345). A load's
 // garbage on the Go heap is a few times its loader's growth: the memory
 // itself (copied as it grew past a reservation), the image, the decoded
@@ -585,7 +646,7 @@ var releaseInterval = 10 * time.Second
 // releaseAfterLoad marks a whole load's garbage for return to the OS
 // (debug.FreeOSMemory, by releasePending) after it applied: a
 // configuration of at least minEstimatedConfig bytes whose loader ended
-// with pages of memory, at least releaseGrowth above the validator image,
+// with pages of memory, at least releaseGrowth above the loader image,
 // at most once per releaseInterval, unless WithoutMemoryRelease. The gate
 // is the load itself, not the process's allocation meanwhile, so the
 // host's own allocation never triggers it. Incremental updates leave
@@ -597,8 +658,8 @@ func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
 		return
 	}
 	var base uint32
-	if e.validator != nil {
-		base = e.validator.pages
+	if e.loader != nil {
+		base = e.loader.pages
 	}
 	if pages <= base || uint64(pages-base)*wasmPageSize < releaseGrowth {
 		return
@@ -673,7 +734,7 @@ func liveHeap() uint64 {
 // may leave (0 when it must load whole). WASM memory never shrinks, so a
 // load that removes flags keeps the copy's size: below 3/4 of the last
 // whole load's flag count the update loads whole, and otherwise the limit
-// is that load's image, scaled up above the validator image (which every
+// is that load's image, scaled up above the loader image (which every
 // load starts from) for flags added since. A generation so holds at most
 // the image of a whole load of 4/3 of its flags.
 func (e *FlagEvaluator) pageLimit(cur *cacheSnapshot, count int) uint32 {
@@ -681,8 +742,8 @@ func (e *FlagEvaluator) pageLimit(cur *cacheSnapshot, count int) uint32 {
 		return 0
 	}
 	var base uint32
-	if e.validator != nil {
-		base = e.validator.pages
+	if e.loader != nil {
+		base = e.loader.pages
 	}
 	if count <= cur.wholeFlags || cur.wholeFlags <= 0 || cur.wholePages <= base {
 		return cur.wholePages
@@ -769,16 +830,16 @@ func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
 	return snap, nil
 }
 
-// validatorImage returns the image UpdateState loaders (and the background
-// validation's instances) are spawned from (the caller holds updateMu): a
-// set-up instance that has loaded an empty configuration, so the flag
-// schema is compiled in it and no loader compiles it again. In
-// ValidationPermissive the load does not validate: one validate_flags call
-// compiles the schema instead. Made on the first call from the setup image; until a
-// configuration is loaded that is the current generation's image.
-func (e *FlagEvaluator) validatorImage() (*image, error) {
-	if e.validator != nil {
-		return e.validator, nil
+// loaderImage returns the image UpdateState loaders (and large
+// PrepareFlags calls) are spawned from (the caller holds updateMu): a
+// set-up instance that has loaded an empty configuration, so a loader
+// starts with the module's one-time set-up done. Made on the first call
+// from the setup image; until a configuration is loaded that is the current
+// generation's image. The evaluator module does not validate (#348): the
+// schema is compiled in the validator image instead (validatorImage).
+func (e *FlagEvaluator) loaderImage() (*image, error) {
+	if e.loader != nil {
+		return e.loader, nil
 	}
 	inst, err := e.spawnFrom(e.cache.Load().image)
 	if err != nil {
@@ -792,16 +853,7 @@ func (e *FlagEvaluator) validatorImage() (*image, error) {
 			return err
 		}
 		if !res.Success {
-			return fmt.Errorf("failed to prepare the validator image: %s", res.Error)
-		}
-		if e.validationMode == ValidationPermissive {
-			v, err := validateInstance(e.ctx, inst, []byte(`{"flags":{}}`))
-			if err != nil {
-				return err
-			}
-			if !v.Valid {
-				return fmt.Errorf("failed to prepare the validator image: %v", v.Errors)
-			}
+			return fmt.Errorf("failed to prepare the loader image: %s", res.Error)
 		}
 		img, err = takeImage(inst, e.initialMem)
 		return err
@@ -809,7 +861,7 @@ func (e *FlagEvaluator) validatorImage() (*image, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.validator = img
+	e.loader = img
 	return img, nil
 }
 

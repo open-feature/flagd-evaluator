@@ -8,8 +8,16 @@ import (
 	"github.com/tetratelabs/wazero/api"
 )
 
+// The two modules (#348): the evaluator module loads and evaluates; the
+// validator module checks a configuration against the flagd schema
+// (ValidationStrict before each load, ValidationPermissive in the
+// background) and is never compiled in ValidationOff.
+//
 //go:embed flagd_evaluator.wasm
 var wasmBytes []byte
+
+//go:embed flagd_validator.wasm
+var validatorBytes []byte
 
 const (
 	maxContextSize = 1024 * 1024       // 1MB

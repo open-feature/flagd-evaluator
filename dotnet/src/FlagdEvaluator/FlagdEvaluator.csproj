@@ -22,6 +22,9 @@
     <EmbeddedResource Include="flagd_evaluator.wasm">
       <LogicalName>flagd_evaluator.wasm</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="flagd_validator.wasm">
+      <LogicalName>flagd_validator.wasm</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
 </Project>

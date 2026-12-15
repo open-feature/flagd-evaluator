@@ -101,7 +101,7 @@ cargo build && cargo test                  # dev build and tests (the testbed su
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings   # lint, required before commit
 ```
 
-When the Rust code changes, copy the new module to the committed `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (CI checks both). [CONTRIBUTING.md](CONTRIBUTING.md) covers the wrappers' tests and the commit and PR process.
+When the Rust code changes, copy both new modules to the committed `flagd_evaluator.wasm`, `flagd_validator.wasm` and their `go/` copies (`just build-wasm`; CI checks all four). [CONTRIBUTING.md](CONTRIBUTING.md) covers the wrappers' tests and the commit and PR process.
 
 ## Documentation
 

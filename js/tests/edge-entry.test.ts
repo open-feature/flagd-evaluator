@@ -9,6 +9,7 @@ import * as nodeEntry from "../src/evaluator.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(__dirname, "../src");
 const wasmBytes = readFileSync(resolve(__dirname, "../flagd_evaluator.wasm"));
+const validatorBytes = readFileSync(resolve(__dirname, "../flagd_validator.wasm"));
 
 const config = JSON.stringify({
   flags: {
@@ -54,7 +55,8 @@ describe("edge entry", () => {
 
   it("creates an evaluator from a precompiled module", async () => {
     const module = await WebAssembly.compile(wasmBytes);
-    const evaluator = await edgeEntry.FlagEvaluator.fromModule(module);
+    const validator = await WebAssembly.compile(validatorBytes);
+    const evaluator = await edgeEntry.FlagEvaluator.fromModule(module, { validator });
     expect(evaluator.updateState(config).success).toBe(true);
 
     expect(evaluator.evaluateFlag("static", {})).toMatchObject({ value: true, reason: "STATIC" });
@@ -70,18 +72,42 @@ describe("edge entry", () => {
   });
 
   it("creates an evaluator from bytes", async () => {
-    const evaluator = await edgeEntry.FlagEvaluator.fromModule(wasmBytes);
+    const evaluator = await edgeEntry.FlagEvaluator.fromModule(wasmBytes, { validator: validatorBytes });
     expect(evaluator.updateState(config).success).toBe(true);
     expect(evaluator.evaluateBoolean("static", {}, false).value).toBe(true);
+    // Strict validates with the validator module.
+    expect(JSON.parse(evaluator.updateState('{"flags":{"x":{"state":"BROKEN"}}}').error!).valid).toBe(false);
+    evaluator.dispose();
+  });
+
+  it("strict needs the validator module; off does not", async () => {
+    await expect(edgeEntry.FlagEvaluator.fromModule(wasmBytes)).rejects.toThrow(/flagd_validator\.wasm/);
+    const off = await edgeEntry.FlagEvaluator.fromModule(wasmBytes, { validationMode: "off" });
+    expect(off.updateState(config).success).toBe(true);
+    off.dispose();
+  });
+
+  it("permissive takes the validator as bytes and compiles it on the first validation", async () => {
+    const warnings: unknown[] = [];
+    const evaluator = await edgeEntry.FlagEvaluator.fromModule(wasmBytes, {
+      validationMode: "permissive",
+      validator: validatorBytes,
+      onValidationWarnings: (w) => warnings.push(w),
+    });
+    expect(evaluator.updateState('{"flags":{"x":{"state":"BROKEN","variants":{"a":1},"defaultVariant":"a"}}}').success).toBe(true);
+    await evaluator.waitForValidation();
+    expect(warnings).toHaveLength(1);
     evaluator.dispose();
   });
 
   it("accepts a module made in another realm", async () => {
     const { runInNewContext } = await import("node:vm");
-    const foreign = runInNewContext("WebAssembly.compile(bytes)", { bytes: wasmBytes }) as Promise<WebAssembly.Module>;
-    const module = await foreign;
+    const compileForeign = (bytes: Uint8Array) =>
+      runInNewContext("WebAssembly.compile(bytes)", { bytes }) as Promise<WebAssembly.Module>;
+    const module = await compileForeign(wasmBytes);
+    const validator = await compileForeign(validatorBytes);
     expect(module instanceof WebAssembly.Module).toBe(false);
-    const evaluator = await edgeEntry.FlagEvaluator.fromModule(module);
+    const evaluator = await edgeEntry.FlagEvaluator.fromModule(module, { validator });
     expect(evaluator.updateState(config).success).toBe(true);
     evaluator.dispose();
   });
@@ -92,12 +118,12 @@ describe("edge entry", () => {
       0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 9, 1, 5, 97, 108, 108, 111,
       99, 0, 0, 10, 4, 1, 2, 0, 11,
     ]);
-    await expect(edgeEntry.FlagEvaluator.fromModule(other)).rejects.toThrow(/lacks the exports/);
+    await expect(edgeEntry.FlagEvaluator.fromModule(other, { validator: validatorBytes })).rejects.toThrow(/lacks the exports/);
   });
 
   it("gives the same results as the Node entry, which builds Node instances", async () => {
-    const a = await edgeEntry.FlagEvaluator.fromModule(wasmBytes);
-    const b = await nodeEntry.FlagEvaluator.fromModule(wasmBytes);
+    const a = await edgeEntry.FlagEvaluator.fromModule(wasmBytes, { validator: validatorBytes });
+    const b = await nodeEntry.FlagEvaluator.fromModule(wasmBytes, { validator: validatorBytes });
     expect(b).toBeInstanceOf(nodeEntry.FlagEvaluator);
     a.updateState(config);
     b.updateState(config);

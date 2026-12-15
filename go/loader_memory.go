@@ -119,9 +119,10 @@ func loaderReserve(last loadEstimate, base *image, configLen int, defaultBytesPe
 	return uint64(basePages)*wasmPageSize + uint64(perByte*float64(configLen))
 }
 
-// The memory a loader needs per configuration byte, above the validator
-// image, when no earlier load of the evaluator measured it (#336's 64
-// flags of 4096-branch chains: load 2.6, prepare 7.4, validate 1.3;
+// The memory a loader needs per configuration byte, above the loader (or,
+// validating, the validator) image, when no earlier load of the evaluator
+// measured it (#336's 64 flags of 4096-branch chains: load 2.6, prepare
+// 7.4, validate 1.3;
 // 20,000 small flags: load 4.5, prepare 11). A stateful loader becomes a
 // pool instance, capacity included, so its reservation errs short and
 // growth covers the rest; a compile-cache loader is retired after the
@@ -129,5 +130,5 @@ func loaderReserve(last loadEstimate, base *image, configLen int, defaultBytesPe
 const (
 	loadBytesPerConfigByte     = 3.0 // load_flags (stateful mode)
 	prepareBytesPerConfigByte  = 8.0 // prepare_flags (compile-cache mode)
-	validateBytesPerConfigByte = 1.2 // validate_flags (permissive background validation)
+	validateBytesPerConfigByte = 1.2 // validate_flags (the validator module, #348)
 )

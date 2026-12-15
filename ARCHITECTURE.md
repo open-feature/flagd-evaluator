@@ -2,7 +2,7 @@
 
 flagd-evaluator is a Rust feature flag evaluation engine that replaces per-language JSON Logic implementations with a single core: one implementation, one test suite, the same behavior in every language. It ships as:
 
-- **WASM module** (`flagd_evaluator.wasm`): for Java ([Endive](https://github.com/bytecodealliance/endive)), Go ([wazero](https://wazero.io/)), .NET ([Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet)) and JavaScript (Node.js `WebAssembly`)
+- **WASM modules** (`flagd_evaluator.wasm`, and `flagd_validator.wasm` for schema validation): for Java ([Endive](https://github.com/bytecodealliance/endive)), Go ([wazero](https://wazero.io/)), .NET ([Wasmtime](https://github.com/bytecodealliance/wasmtime-dotnet)) and JavaScript (Node.js `WebAssembly`)
 - **Native bindings**: Python (PyO3)
 - **Rust library**: `FlagEvaluator`, for Rust consumers
 
@@ -10,11 +10,11 @@ The integration per language is chosen by benchmark (see [BENCHMARKS.md](BENCHMA
 
 ## Design Principles
 
-1. **One WASM file, no imports**: the module imports no host functions, so every runtime instantiates it with an empty import object. No JNI, no wasm-bindgen.
+1. **Two WASM modules, no imports**: the evaluator module serves every pool instance and carries no schema validator; the validator module validates and is compiled only when a mode needs it (see [Validation](#validation)). Neither imports host functions, so every runtime instantiates them with an empty import object. No JNI, no wasm-bindgen.
 2. **Pure runtimes**: works with pure-Java (Endive) and pure-Go (wazero) runtimes; no SIMD instructions (`-simd128` in `.cargo/config.toml`).
 3. **Few boundary crossings**: the host answers static, disabled and unknown flags itself and sends only the context keys a flag reads; a targeting evaluation is one call returning one `i32`.
 4. **Errors as values**: exports return JSON error responses or binary error codes; `unsafe` blocks carry `// SAFETY:` comments.
-5. **Reproducible builds**: `scripts/build-wasm.sh` and the pinned toolchain in `rust-toolchain.toml` produce a byte-identical module on every machine; CI checks the committed copies against it.
+5. **Reproducible builds**: `scripts/build-wasm.sh` and the pinned toolchain in `rust-toolchain.toml` produce byte-identical modules on every machine; CI checks the committed copies against one build.
 
 ## Module Organization
 
@@ -118,7 +118,7 @@ cost. The two sorted flag lists are then merged.
   response so its buffer stays the size `load_flags` reserves for it, and the host takes them
   before it snapshots the instance.
   - Without records it is `load_flags` (and its tokens; none for a configuration no load can
-    reuse). Hosts run it in a fresh instance (the validator image), as before.
+    reuse). Hosts run it in a fresh instance (the loader image), as before.
   - With records it runs in an instance that holds those flags: a copy of the current
     generation. It drops the plans of the flags not kept before it loads the changed ones, so
     their memory is reused, and merges the plans in place (a new vector of every plan would
@@ -139,7 +139,7 @@ cost. The two sorted flag lists are then merged.
     load would load (1) or refuse at once (0: nothing reused, most of the configuration
     changed). The hosts ask it before they copy the current generation, so an update that
     loads whole copies nothing for nothing: Go, Java, .NET and Python WASM in a throwaway
-    instance spawned from the validator image, JS (single-threaded) in the serving instance,
+    instance spawned from the loader image, JS (single-threaded) in the serving instance,
     which the update replaces.
     Not in the whole load's own instance: the question's garbage would raise its image, by 41
     pages for 20,000 flags shrinking to 2,000.
@@ -147,7 +147,7 @@ cost. The two sorted flag lists are then merged.
     The hosts (the stateful mode of Go, Java and .NET, JS, Python WASM) bound it, before they
     copy the memory: below 3/4 of the last whole load's flag count the update loads the whole
     configuration, and otherwise the copy's memory may not exceed the last whole load's image,
-    scaled up above the validator image for flags added since. A generation's image is so at
+    scaled up above the loader image for flags added since. A generation's image is so at
     most a whole load's of 4/3 of its flags; in the sync-cost benchmark it stays at the whole
     load's size.
 
@@ -177,8 +177,6 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `load_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `load_flags` with reuse tokens: loads only the changed flags (see [Incremental load](#incremental-load)) |
 | `load_flags_since_possible` | `(config_ptr, config_len, known_ptr, known_len) -> i32` | Whether `load_flags_since` with these tokens would load rather than refuse at once (see [Incremental load](#incremental-load)) |
 | `take_load_tokens` | `() -> u64` | The reuse token records of the last successful `load_flags_since` (24 bytes per flag), packed ptr/len for the host to free; 0 when none |
-| `set_validation_mode` | `(mode) -> u32` | Strict (0, default), permissive (1) or off (2); only strict validates during a load (see [Validation](#validation)); returns status 0, or 1 for an invalid mode |
-| `validate_flags` | `(config_ptr, config_len) -> u64` | Validate a configuration (JSON or YAML) against the schema without loading it: `{"valid", "errors": [{"path", "message"}]}`, packed ptr/len for the host to free; a load limit is one error with an empty path. Leaves the instance's state alone |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
@@ -226,6 +224,18 @@ in `lib.rs`); `datalogic-rs` is built without default features, so no wasm-bindg
 imported. Every runtime instantiates the module without imports, so a module that imported
 something would fail to instantiate, and every wrapper's tests check that the module has no
 imports (Java `WasmRuntimeTest`, JS `wasm-runtime.test.ts`, .NET `WasmRuntimeTests`, Python).
+
+### Validator module exports
+
+`flagd_validator.wasm` exports only `memory`, `alloc`, `dealloc` and:
+
+| Export | Signature | Description |
+|--------|-----------|-------------|
+| `validate_flags` | `(config_ptr, config_len) -> u64` | Validate a configuration (JSON or YAML) against the schema: `{"valid", "errors": [{"path", "message"}]}`, packed ptr/len for the host to free; a load limit is one error with an empty path |
+| `validate_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `validate_flags` for a Strict host that holds the reuse-token records of the evaluator module's last load or prepare (the records `load_flags_since` and `prepare_flags_since` take): only flags with an unknown token are validated, with everything that is not a flag (see [Validation](#validation)) |
+
+The Rust API with default features (and the Python native bindings) has both halves, plus
+`set_validation_mode` in a WASM build with both features; the committed modules have one each.
 
 ## Binary Evaluation Result
 
@@ -523,9 +533,9 @@ configuration over 100 MB is refused before it):
 
 ```mermaid
 flowchart TD
-    U["UpdateState"] --> V["validatorImage"]
+    U["UpdateState"] --> V["loaderImage"]
     V --> K["knownTokens of old.reuse"]
-    K --> LD["loader = spawnFrom validator"]
+    K --> LD["loader = spawnFrom loaderImage"]
     LD --> PF["prepare_flags_since on the loader"]
     PF --> OK{"success?"}
     OK -->|no| RJ["retire loader, old generation serves"]
@@ -545,7 +555,7 @@ flowchart TD
     AD --> FIN
 ```
 
-- The loader is a fresh copy of the validator image and is retired in every branch: pool
+- The loader is a fresh copy of the loader image and is retired in every branch: pool
   instances spawn from the setup image, so no instance changes and none is retired for being old.
 - "Nothing changed" is an incremental response without `stale` or flags, and no flag held without
   a token. Then the snapshot and the generation stay, and `changedFlags` is empty.
@@ -734,11 +744,12 @@ allocate the result; the host frees it with `dealloc`. The one exception is
 `binary_result_message`, which points into a module-owned buffer. WASM memory may grow between
 calls, so the host re-reads the memory view after every call that can allocate.
 
-**Generations and the validator image.** WASM memory never shrinks, so an instance's memory is
+**Generations and the loader image.** WASM memory never shrinks, so an instance's memory is
 the peak of everything it ran. The wrappers spawn instances from images (copies of an idle
 instance's memory) and load every configuration in a fresh **loader** spawned from a
-**validator image**: an instance after setup that has loaded an empty configuration, so the
-flag schema is compiled in it and no configuration is. It is made on the first update and kept
+**loader image**: an instance after setup that has loaded an empty configuration (the evaluator
+module holds no schema since #348; validation runs in validator-module instances, spawned from
+their own warm image). It is made on the first update and kept
 for the evaluator's lifetime. In stateful mode the loader's memory after `load_flags` becomes
 the new generation's image, so it holds one load and nothing of the previous state or earlier
 loads; a reload costs what a first load costs (#309). In compile-cache mode the loader is
@@ -759,8 +770,8 @@ and the whole configuration otherwise:
 
 ```mermaid
 flowchart TD
-    U["updateState"] --> V["validatorImage"]
-    V --> LD["loader = spawnFrom validator"]
+    U["updateState"] --> V["loaderImage"]
+    V --> LD["loader = spawnFrom loaderImage"]
     LD --> T{"current has tokens?"}
     T -->|no| LF
     T -->|yes| LP["loadPossible"]
@@ -795,11 +806,11 @@ flowchart TD
     H --> I["collectRetired"]
 ```
 
-- `validatorImage` is made on the first update (a set-up instance that loaded `{"flags":{}}`) and
+- `loaderImage` is made on the first update (a set-up instance that loaded `{"flags":{}}`) and
   kept. The whole load runs in a copy of it, so the new image holds this load and nothing of
   earlier ones.
 - `loadPossible` calls `load_flags_since_possible` in a throwaway instance spawned from the
-  validator image, so an update that loads whole copies no image for nothing. Its answer `false`
+  loader image, so an update that loads whole copies no image for nothing. Its answer `false`
   loads whole; an error from it fails the update. The whole load's loader is spawned before the
   question and discarded when the incremental load serves.
 - The incremental load runs in a copy of the current generation's image, holding its flags. The
@@ -936,10 +947,12 @@ All limit violations return deterministic errors — no panics, no crashes:
 ## WASM Build
 
 ```bash
-./scripts/build-wasm.sh   # -> target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
+./scripts/build-wasm.sh   # -> target/wasm32-unknown-unknown/release/flagd_{evaluator,validator}.wasm
 ```
 
-The script runs `cargo build --target wasm32-unknown-unknown --release --lib`
+The script runs `cargo build --target wasm32-unknown-unknown --release --lib` twice, with
+`--no-default-features --features validation` (copied to `flagd_validator.wasm`) and then
+`--features evaluator` (left as `flagd_evaluator.wasm`),
 and remaps the checkout and `$CARGO_HOME` paths, so every machine builds the same bytes with the
 toolchain pinned in `rust-toolchain.toml`. The release profile in `Cargo.toml` uses `opt-level = 3`,
 `lto = true`, `codegen-units = 1`, `strip = true` and `panic = "abort"`; releases ship this output
@@ -951,10 +964,10 @@ which inherits `release` but sets `panic = "unwind"`, so a panic in the core rai
 `PanicException` instead of aborting the interpreter. `maturin develop` and `maturin build` use it
 without extra flags; do not pass `--release`, which would select the WASM profile.
 
-`flagd_evaluator.wasm` (repository root) and `go/flagd_evaluator.wasm` are committed; the
-`wasm-staleness` job of the CI workflow fails when they differ from a fresh build. Rebuild and
-copy both whenever the Rust code, a dependency, the build flags or the pinned toolchain changes;
-releases ship the committed file. The other wrappers build or copy the module themselves (see their READMEs).
+Both modules are committed at the repository root and in `go/`; the `wasm-staleness` job of
+the CI workflow fails when any of the four differs from one fresh build, so the two modules always
+come from the same build. Rebuild and copy them (`just build-wasm`) whenever the Rust code, a dependency, the build flags or the pinned toolchain changes;
+releases ship the committed files. The other wrappers build or copy the modules themselves (see their READMEs).
 
 ## Custom Operators
 
@@ -971,13 +984,39 @@ never folds a literal call into an owned copy, which would lose the marker's add
 
 ## Validation
 
-`boon` validates configurations against the [flagd schemas](https://github.com/open-feature/flagd-schemas):
+`boon` validates configurations against the [flagd schemas](https://github.com/open-feature/flagd-schemas).
+In WASM it lives in its own module, `flagd_validator.wasm` (#348): boon and the schemas were 1.6 MB of
+the 4.04 MB module that held both, and their data segment is copied into every instance's
+linear memory, so the evaluator module that every pool instance runs leaves them out. Both
+modules are this crate built with one Cargo feature each (`evaluator`, `validation`) in one
+`scripts/build-wasm.sh` run. The host picks the module by mode and passes the configuration bytes
+as they are:
 
-| Mode | During the load | Invalid configuration |
-|---|---|---|
-| **Strict** (0, default) | schema validation | rejected |
-| **Permissive** (1) | none | loaded at once; the host validates it afterwards and reports the errors as warnings |
-| **Off** (2) | none | loaded; for configurations validated upstream |
+| Mode | Validator module | During the load | Invalid configuration |
+|---|---|---|---|
+| **Strict** (default) | compiled at construction (concurrently where the runtime allows) | validated by the host on the validator module first | rejected with the validator's JSON as `error`; the loaded state keeps serving |
+| **Permissive** | compiled lazily by the background worker | none | loaded at once; validated afterwards and reported as warnings |
+| **Off** | never compiled | none | loaded; for configurations validated upstream |
+
+A Strict host that holds reuse tokens (an incremental load host, or a compile-cache host) calls
+`validate_flags_since` with the records of the configuration it serves: the validator module
+splits and hashes the configuration as the evaluator does (`compile_cache::Split`, the Strict mode
+byte, the crate version), and validates only the flags whose token it does not know, plus
+everything that is not a flag (`$evaluators`, the flag-set `metadata`, the document's shape), the
+reduced configuration a Strict incremental load validated inside the core before the split. A
+change of anything but the flags changes every token, so the whole configuration is validated.
+
+**Trust boundary.** `validate_flags_since` trusts its records: a flag whose token is passed is not
+validated again. Its soundness rests on the host passing only tokens of flags that passed Strict
+validation, which every wrapper holds by construction: the tokens of its own Strict loads and
+prepares, and none before the first. A token says what was loaded, not that it was validated: a
+Permissive or Off load yields the same token for the same flag. So a token must not cross into a
+Strict validation from anything that did not validate: Go's `PreparedFlag` records the mode that
+prepared it and `PrepareFlagsFrom` reuses only its own mode's values (a Permissive or Off value
+passes no token); a wrapper that gains a way to carry prepared values or load tokens across
+evaluators, or to change an evaluator's mode at runtime, must drop the tokens of loads that were
+not validated. A token the module does not know only costs a validation: a mismatch (another
+build, another configuration) is the safe direction.
 
 Schema validation dominates the load of large rules (#336: 3.5 s of a 3.5 s native load of a
 13.5 MiB configuration), so only Strict pays it on the load path (#341). Permissive and Off load
@@ -990,17 +1029,17 @@ schema would reject but that parses surfaces at evaluation (pinned in
 A Permissive host validates after the swap, off the load path: each successful update puts its
 configuration into one latest-wins slot; at most one worker per evaluator (Go, Java, .NET and
 Python: one goroutine, thread or task; JS: one deferred `setTimeout`) calls `validate_flags` with
-the bytes as given, in a throwaway instance spawned from the validator image (Python native:
+the bytes as given, in a throwaway validator-module instance spawned from its warm image, whose
+schema is compiled (Python native:
 `validation::validate_config`), and reports the errors through the wrapper's warnings handler only
 if that update is still the latest and the evaluator is open. A newer update supersedes a pending
 or in-flight validation; close/dispose drops a pending one and waits for one in flight (up to
 one validation: seconds for a very large configuration). An update whose configuration bytes
 hash to the last one posted is neither validated nor reported again. Each in-flight validation
-holds one copy of the configuration and one throwaway instance spawned from the validator image,
+holds one copy of the configuration and one throwaway validator-module instance,
 outside the pool's accounting: for a very large configuration that can be several times its
 size. The host never parses the configuration. JS validates on the event loop (deferred, not
-parallel), so it blocks the loop for the validation's duration. `validate_flags` is a required
-export only in Permissive mode.
+parallel), so it blocks the loop for the validation's duration.
 
 Strict mode validates against the schema's `flagdConfig` definition, not its root
 (`providerConfig`), so `flags` may be an object keyed by flag key or an array of flags that each

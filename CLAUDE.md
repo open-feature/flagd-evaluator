@@ -10,7 +10,7 @@ flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces
 
 ```bash
 just                                                                     # list every recipe (one entry point for all languages, see CONTRIBUTING.md)
-just build-wasm                                                          # reproducible WASM build, copied to both committed locations
+just build-wasm                                                          # reproducible build of both WASM modules (evaluator, validator), copied to both committed locations
 just lint && just fmt                                                    # clippy, go vet, tsc; rustfmt, gofmt, dotnet format
 just test-rust                                                           # also: test-go, test-js, test-dotnet, test-java, test-python (native bindings), test-python-wasm, test
 cargo build                                                              # dev build
@@ -32,11 +32,12 @@ src/
 ├── operators/          # Custom operators: fractional, sem_ver, starts_with, ends_with, resolve (+ cbor.rs for fractional hashing input)
 ├── model/              # Flag configuration data structures
 ├── types.rs            # EvaluationResult, ResolutionReason, ErrorCode
-├── validation.rs       # JSON Schema validation (boon crate)
+├── validation.rs       # JSON Schema validation (boon crate); the separate flagd_validator.wasm
 └── yaml.rs             # YAML configuration support
 ```
 
 **Key concepts:**
+- **Two modules** — `flagd_evaluator.wasm` (feature `evaluator`, no schema validation) and `flagd_validator.wasm` (feature `validation`: `validate_flags`, `validate_flags_since`), one build; hosts validate with the second (Strict: before the load; Permissive: in the background; Off: never loaded)
 - **No imports** — The module imports no host functions; the host passes the Unix time as the `timestamp` argument of the evaluation exports
 - **Binary results** — Evaluation exports return one `i32` code that the host rebuilds with the variant table; JSON-returning exports return a packed u64 (pointer upper 32 bits, length lower 32 bits)
 - **Host-side answers** — Static, disabled and unknown flags are answered by the wrappers without WASM; the host sends only each flag's `requiredContextKeys`
@@ -106,7 +107,7 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 - Never panic — return JSON error responses or binary error codes; the WASM build uses `panic = "abort"`, so a panic traps and the host retires the instance
 - Always validate UTF-8 via `str_from_memory()`
 - All `unsafe` blocks require `// SAFETY:` comments
-- Build WASM with `./scripts/build-wasm.sh`; after Rust changes, copy the result to `flagd_evaluator.wasm` and `go/flagd_evaluator.wasm` (CI checks both)
+- Build WASM with `./scripts/build-wasm.sh` (both modules); after Rust changes, copy `flagd_evaluator.wasm` and `flagd_validator.wasm` to the root and `go/` (`just build-wasm`; CI checks all four)
 
 **Testing:**
 - Run tests after behavior changes and before PRs

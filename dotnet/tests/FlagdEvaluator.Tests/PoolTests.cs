@@ -38,7 +38,7 @@ public class PoolTests
 
         internal TestPool(int min, int max, TimeSpan idleTimeout)
         {
-            var first = WasmInstance.Create(Runtime, false, false);
+            var first = WasmInstance.Create(Runtime, false);
             Pool = new InstancePool(first.CaptureSnapshot(0, null), s => WasmInstance.Spawn(Runtime, s, false),
                 min, max, idleTimeout, first, clock: () => Interlocked.Read(ref Now));
         }
@@ -56,18 +56,6 @@ public class PoolTests
         PoolMax = max,
         UseCompileCache = cache,
     });
-
-    [Fact]
-    public void InvalidValidationModeIsRejected()
-    {
-        using var runtime = new WasmRuntime();
-        using var inst = WasmInstance.Create(runtime, false, false);
-        inst.SetValidationMode(1);
-        inst.SetValidationMode(2);
-        inst.SetValidationMode(0);
-        var act = () => inst.SetValidationMode(3);
-        act.Should().Throw<EvaluatorException>().WithMessage("*invalid mode*");
-    }
 
     [Fact]
     public void DefaultsToTwoInstancesGrowingToTheProcessorCount()

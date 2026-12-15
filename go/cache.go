@@ -135,12 +135,17 @@ func (e *FlagEvaluator) readCacheBytes(ctx context.Context, inst *wasmInstance) 
 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	old := e.cache.Load()
-	validator, err := e.validatorImage()
+	keys, known := knownTokens(old.reuse)
+	// ValidationStrict validates first, with the reuse tokens held: each
+	// flag behind one passed this validation when it was prepared.
+	if reject, err := e.strictCheck(configBytes, known); err != nil || reject != nil {
+		return reject, err
+	}
+	base, err := e.loaderImage()
 	if err != nil {
 		return nil, err
 	}
-	keys, known := knownTokens(old.reuse)
-	loader, res, err := e.prepareOnLoader(validator, configBytes, known)
+	loader, res, err := e.prepareOnLoader(base, configBytes, known)
 	if err != nil {
 		return nil, err
 	}
@@ -281,8 +286,8 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	} else {
 		e.forgets.add(forget)
 	}
-	// The loader holds the compiled schema and what prepare_flags needed,
-	// none of which evaluating uses: pool instances spawn from the setup
+	// The loader holds what prepare_flags needed, which evaluating does
+	// not use: pool instances spawn from the setup
 	// image instead (#309).
 	evaluatorSource{e}.retire(loader)
 	_ = e.pool.fill() // a failed spawn is retried on demand
@@ -298,21 +303,21 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 const defaultPreparePagesPerFlag = float64(compiledFlagAllowance) / wasmPageSize
 
 // preparePagesPerFlag is what a whole prepare of n flags needed per flag, in
-// pages, above the validator image it ran on.
+// pages, above the loader image it ran on.
 func (e *FlagEvaluator) preparePagesPerFlag(preparedPages uint32, n int) float64 {
-	if n < 100 || e.validator == nil {
+	if n < 100 || e.loader == nil {
 		// Too few flags to tell the per-flag memory from the fixed part.
 		return defaultPreparePagesPerFlag
 	}
-	return float64(preparedPages-min(preparedPages, e.validator.pages)) / float64(n)
+	return float64(preparedPages-min(preparedPages, e.loader.pages)) / float64(n)
 }
 
 // preparePagesFor estimates the pages a whole prepare of n flags needs at
 // perFlag pages a flag: the recycle reference of an incremental update.
 func (e *FlagEvaluator) preparePagesFor(perFlag float64, n int) uint32 {
 	var base uint32
-	if e.validator != nil {
-		base = e.validator.pages
+	if e.loader != nil {
+		base = e.loader.pages
 	}
 	return base + uint32(math.Ceil(perFlag*float64(n)))
 }

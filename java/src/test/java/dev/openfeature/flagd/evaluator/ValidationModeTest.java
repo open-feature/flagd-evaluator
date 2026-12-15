@@ -2,6 +2,8 @@ package dev.openfeature.flagd.evaluator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openfeature.sdk.MutableContext;
 import java.time.Duration;
 import java.util.List;
@@ -15,8 +17,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 /**
- * The validation modes (#341): STRICT validates during the load, PERMISSIVE loads at once and
- * validates in the background, OFF does not validate against the schema.
+ * The validation modes (#341, #348): STRICT validates on the validator module before the load,
+ * PERMISSIVE loads at once and validates in the background, OFF does not validate against the
+ * schema and never creates a validator.
  */
 class ValidationModeTest {
 
@@ -174,11 +177,88 @@ class ValidationModeTest {
         }
     }
 
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void offNeverCreatesAValidator(boolean compileCache) throws Exception {
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.OFF, compileCache, warnings)) {
+            assertThat(evaluator.updateState(VALID).isSuccess()).isTrue();
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(evaluator.validatorInstances()).isZero();
+        }
+    }
+
     @Test
-    void onlyPermissiveNeedsValidateFlags() {
-        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.STRICT)).doesNotContain("validate_flags");
-        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.OFF)).doesNotContain("validate_flags");
-        assertThat(FlagEvaluator.modeExports(FlagEvaluator.ValidationMode.PERMISSIVE)).contains("validate_flags");
+    void permissiveCreatesTheValidatorOnTheFirstBackgroundValidation() throws Exception {
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.PERMISSIVE, true, warnings)) {
+            assertThat(evaluator.validatorInstances()).isZero();
+            assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            // The warm-up instance and one throwaway instance for the validation.
+            assertThat(evaluator.validatorInstances()).isEqualTo(2);
+            assertThat(warnings).hasSize(1);
+        }
+    }
+
+    @Test
+    void strictCreatesTheValidatorAtConstruction() {
+        try (FlagEvaluator evaluator = FlagEvaluator.builder().build()) {
+            assertThat(evaluator.validatorInstances()).isEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void strictRejectsWithTheValidatorResultAndKeepsServing(boolean compileCache) throws Exception {
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.STRICT, compileCache, warnings)) {
+            assertThat(evaluator.updateState(VALID).isSuccess()).isTrue();
+            UpdateStateResult result = evaluator.updateState(BROKEN);
+            assertThat(result.isSuccess()).isFalse();
+            JsonNode error = new ObjectMapper().readTree(result.getError());
+            assertThat(error.path("valid").isBoolean()).isTrue();
+            assertThat(error.path("valid").asBoolean()).isFalse();
+            assertThat(error.path("errors")).isNotEmpty()
+                    .anySatisfy(e -> assertThat(e.path("path").asText()).startsWith("/flags"));
+            // The previous configuration keeps serving.
+            assertThat(evaluator.evaluateFlag(Boolean.class, "ok", new MutableContext()).getValue()).isTrue();
+            assertThat(evaluator.evaluateFlag(Boolean.class, "broken", new MutableContext()).getErrorCode())
+                    .isEqualTo("FLAG_NOT_FOUND");
+        }
+    }
+
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void strictValidatesIncrementallyWithTheHeldTokens(boolean compileCache) throws Exception {
+        String two = "{\"flags\":{"
+                + "\"a\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"on\"},"
+                + "\"b\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"off\","
+                + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"x\"},1]},\"on\",\"off\"]}}}}";
+        String bInvalid = two.replace("\"defaultVariant\":\"off\"", "\"defaultVariant\":\"off\",\"state\":\"NOPE\"")
+                .replace("\"b\":{\"state\":\"ENABLED\",", "\"b\":{");
+        String bChanged = two.replace("[{\"var\":\"x\"},1]", "[{\"var\":\"x\"},2]");
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.STRICT, compileCache, warnings)) {
+            assertThat(evaluator.updateState(two).isSuccess()).isTrue();
+            assertThat(evaluator.lastValidatedKnownRecords()).isZero();
+
+            UpdateStateResult rejected = evaluator.updateState(bInvalid);
+            assertThat(rejected.isSuccess()).as(rejected.getError()).isFalse();
+            assertThat(rejected.getError()).startsWith("{\"valid\":false").contains("\"path\":\"/flags");
+            // Both modes send the records of both held flags (reuse or load records); the rejection
+            // leaves them as they are, so the next update sends them again.
+            assertThat(evaluator.lastValidatedKnownRecords()).isEqualTo(2);
+
+            UpdateStateResult accepted = evaluator.updateState(bChanged);
+            assertThat(accepted.isSuccess()).as(accepted.getError()).isTrue();
+            assertThat(accepted.getChangedFlags()).containsExactly("b");
+            assertThat(evaluator.lastValidatedKnownRecords()).isEqualTo(2);
+            MutableContext ctx = new MutableContext();
+            ctx.add("x", 2);
+            assertThat(evaluator.evaluateFlag(Boolean.class, "b", ctx).getValue()).isTrue();
+        }
     }
 
     @Test

@@ -21,6 +21,9 @@ import wasmtime
 __all__ = ["WasmFlagEvaluator"]
 
 _WASM_PATH = Path(__file__).parent / "flagd_evaluator.wasm"
+# The schema validation module (#348): Strict validates in it before a load,
+# Permissive in the background; Off never compiles it.
+_VALIDATOR_PATH = Path(__file__).parent / "flagd_validator.wasm"
 
 # Pre-allocated context buffer size (same as Go/Java)
 _MAX_CONTEXT_SIZE = 1024 * 1024  # 1 MB
@@ -366,72 +369,127 @@ class _BatchAllocError(wasmtime.WasmtimeError):
     """The module could not allocate the batch ids buffer (handled like a trap)."""
 
 
-def _set_validation_mode(inst: "_Instance", mode: int) -> None:
-    """Call the set_validation_mode export, which returns a status: 0 when the
-    mode is set, 1 when the mode is invalid."""
-    status = inst.set_validation_mode(inst.store, mode)
-    if status != 0:
-        raise RuntimeError(f"Failed to set validation mode {mode}: invalid mode (status {status})")
+class _ModuleInstance:
+    """One instance of a module, in its own store, with the exports the
+    wrapper calls and a view over its linear memory. Subclasses name the
+    module's file (``_path``) and the exports they bind (``_exports``)."""
 
+    __slots__ = ("store", "instance", "memory", "alloc", "dealloc", "view", "_mem_len")
+    _exports: tuple = ("memory", "alloc", "dealloc")
 
-class _Instance:
-    """One instance of the module, in its own store, with the exports the
-    wrapper calls and a view over its linear memory."""
-
-    __slots__ = (
-        "store",
-        "instance",
-        "memory",
-        "alloc",
-        "dealloc",
-        "load_flags_since",
-        "load_flags_since_possible",
-        "take_load_tokens",
-        "set_validation_mode",
-        "validate_flags",
-        "evaluate_by_index_bin",
-        "evaluate_by_index_batch_bin",
-        "batch_ptr",
-        "batch_cap",
-        "binary_result_message",
-        "view",
-        "_mem_len",
-    )
+    @classmethod
+    def _path(cls) -> Path:
+        raise NotImplementedError
 
     def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module):
         self.store = wasmtime.Store(engine)
         self.instance = wasmtime.Instance(self.store, module, [])
         exports = self.instance.exports(self.store)
         try:
-            self.memory = exports["memory"]
-            self.alloc = exports["alloc"]
-            self.dealloc = exports["dealloc"]
-            self.load_flags_since = exports["load_flags_since"]
-            self.load_flags_since_possible = exports["load_flags_since_possible"]
-            self.take_load_tokens = exports["take_load_tokens"]
-            self.set_validation_mode = exports["set_validation_mode"]
-            # Binary evaluation result (see ARCHITECTURE.md)
-            self.evaluate_by_index_bin = exports["evaluate_by_index_bin"]
-            self.evaluate_by_index_batch_bin = exports["evaluate_by_index_batch_bin"]
-            self.binary_result_message = exports["binary_result_message"]
+            for name in self._exports:
+                setattr(self, name, exports[name])
         except KeyError as e:
+            path = self._path()
             raise RuntimeError(
-                f"WASM module {_WASM_PATH} lacks the export {e}: "
-                "use the flagd_evaluator.wasm of this package version"
+                f"WASM module {path} lacks the export {e}: "
+                f"use the {path.name} of this package version"
             ) from None
-        # Needed by Permissive mode only (see _check_exports).
-        try:
-            self.validate_flags = exports["validate_flags"]
-        except KeyError:
-            self.validate_flags = None
-        # The batch ids buffer, allocated on first use and grown on demand.
-        self.batch_ptr = 0
-        self.batch_cap = 0
         # Cached view over linear memory; refreshed after export calls that
         # may grow memory (see refresh_view).
         self._mem_len = -1
         self.view = memoryview(b"")
         self.refresh_view()
+
+    def refresh_view(self) -> int:
+        """Re-create the memory view if linear memory has grown; returns the
+        memory size in bytes.
+
+        Must be called after every export call that can grow memory (alloc,
+        load_flags_since, evaluate_*, validate_*) before the view is used again.
+        Memory never shrinks, so an unchanged size means the view is still
+        valid.
+        """
+        size = self.memory.data_len(self.store)
+        if size != self._mem_len:
+            self.view = memoryview(self.memory.get_buffer_ptr(self.store, size)).cast("B")
+            self._mem_len = size
+        return size
+
+    def write(self, data: bytes) -> tuple:
+        """Allocate memory and write data. Returns (ptr, len). Caller must dealloc."""
+        data_len = len(data)
+        ptr = self.alloc(self.store, data_len)
+        self.refresh_view()
+        self.view[ptr : ptr + data_len] = data
+        return ptr, data_len
+
+    def take_text(self, packed: int) -> str:
+        """Decode a packed (ptr, len) UTF-8 result straight from memory, then
+        free it."""
+        self.refresh_view()
+        ptr, length = _unpack_ptr_len(packed)
+        try:
+            return str(self.view[ptr : ptr + length], "utf-8")
+        finally:
+            self.dealloc(self.store, ptr, length)
+
+    def take_result(self, packed: int):
+        """Decode and parse a packed (ptr, len) JSON result, then free it."""
+        return json.loads(self.take_text(packed))
+
+    def snapshot(self) -> bytes:
+        """A copy of the whole linear memory. Taken only while no call runs.
+
+        Both modules import nothing and their only mutable global,
+        ``__stack_pointer``, is back at its initial value whenever no call
+        runs, so the memory is the instance's whole state.
+        """
+        self.refresh_view()
+        return bytes(self.view)
+
+    def restore(self, snapshot: bytes) -> None:
+        """Bring a fresh instance to a snapshot: grow its memory to the
+        snapshot's page count and write the snapshot's bytes into it."""
+        pages = len(snapshot) // _PAGE_SIZE
+        current = self.memory.size(self.store)
+        if pages > current:
+            self.memory.grow(self.store, pages - current)
+        self.refresh_view()
+        self.view[: len(snapshot)] = snapshot
+
+
+class _Instance(_ModuleInstance):
+    """An instance of the evaluator module (flagd_evaluator.wasm)."""
+
+    __slots__ = (
+        "load_flags_since",
+        "load_flags_since_possible",
+        "take_load_tokens",
+        "evaluate_by_index_bin",
+        "evaluate_by_index_batch_bin",
+        "binary_result_message",
+        "batch_ptr",
+        "batch_cap",
+    )
+    _exports = _ModuleInstance._exports + (
+        "load_flags_since",
+        "load_flags_since_possible",
+        "take_load_tokens",
+        # Binary evaluation result (see ARCHITECTURE.md)
+        "evaluate_by_index_bin",
+        "evaluate_by_index_batch_bin",
+        "binary_result_message",
+    )
+
+    @classmethod
+    def _path(cls) -> Path:
+        return _WASM_PATH
+
+    def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module):
+        # The batch ids buffer, allocated on first use and grown on demand.
+        self.batch_ptr = 0
+        self.batch_cap = 0
+        super().__init__(engine, module)
 
     def write_batch_ids(self, ids: bytes) -> int:
         """Write a batch's ids into the batch buffer, allocating or growing it
@@ -449,39 +507,6 @@ class _Instance:
             self.refresh_view()
         self.view[self.batch_ptr : self.batch_ptr + len(ids)] = ids
         return self.batch_ptr
-
-    def refresh_view(self) -> int:
-        """Re-create the memory view if linear memory has grown; returns the
-        memory size in bytes.
-
-        Must be called after every export call that can grow memory (alloc,
-        load_flags_since, evaluate_*) before the view is used again. Memory never
-        shrinks, so an unchanged size means the view is still valid.
-        """
-        size = self.memory.data_len(self.store)
-        if size != self._mem_len:
-            self.view = memoryview(self.memory.get_buffer_ptr(self.store, size)).cast("B")
-            self._mem_len = size
-        return size
-
-    def write(self, data: bytes) -> tuple:
-        """Allocate memory and write data. Returns (ptr, len). Caller must dealloc."""
-        data_len = len(data)
-        ptr = self.alloc(self.store, data_len)
-        self.refresh_view()
-        self.view[ptr : ptr + data_len] = data
-        return ptr, data_len
-
-    def take_result(self, packed: int):
-        """Decode and parse a packed (ptr, len) result straight from memory,
-        then free it."""
-        self.refresh_view()
-        ptr, length = _unpack_ptr_len(packed)
-        try:
-            text = str(self.view[ptr : ptr + length], "utf-8")
-        finally:
-            self.dealloc(self.store, ptr, length)
-        return json.loads(text)
 
     def read_binary_message(self) -> str:
         """The error message of the last binary result. The buffer is
@@ -532,54 +557,92 @@ class _Instance:
         finally:
             self.dealloc(self.store, config_ptr, config_len)
 
-    def validate(self, config_bytes: bytes):
-        """Call validate_flags with a configuration; the parsed result:
-        ``{"valid": bool, "errors": [{"path", "message"}]}``."""
+
+class _ValidatorInstance(_ModuleInstance):
+    """An instance of the validation module (flagd_validator.wasm)."""
+
+    __slots__ = ("validate_flags", "validate_flags_since")
+    _exports = _ModuleInstance._exports + ("validate_flags", "validate_flags_since")
+
+    @classmethod
+    def _path(cls) -> Path:
+        return _VALIDATOR_PATH
+
+    def validate(self, config_bytes: bytes, known: bytes = b"") -> str:
+        """Call validate_flags with a configuration, or validate_flags_since
+        with the reuse token records ``known`` (24 bytes each, as the
+        evaluator module's load_flags_since takes them): only the flags whose
+        token is not among them are validated, with everything that is not a
+        flag. The result is the JSON text the module returns: ``{"valid":
+        bool, "errors": [{"path", "message"}]}``."""
         config_ptr, config_len = self.write(config_bytes)
-        packed = self.validate_flags(self.store, config_ptr, config_len)
-        self.dealloc(self.store, config_ptr, config_len)
-        return self.take_result(packed)
+        try:
+            if known:
+                known_ptr, known_len = self.write(known)
+                try:
+                    packed = self.validate_flags_since(self.store, config_ptr, config_len, known_ptr, known_len)
+                finally:
+                    self.dealloc(self.store, known_ptr, known_len)
+            else:
+                packed = self.validate_flags(self.store, config_ptr, config_len)
+        finally:
+            self.dealloc(self.store, config_ptr, config_len)
+        return self.take_text(packed)
 
-    def snapshot(self) -> bytes:
-        """A copy of the whole linear memory. Taken only while no call runs.
 
-        The module imports nothing and its only mutable global,
-        ``__stack_pointer``, is back at its initial value whenever no call
-        runs, so the memory is the instance's whole state.
-        """
-        self.refresh_view()
-        return bytes(self.view)
+def _check_no_imports(module: wasmtime.Module, path: Path) -> None:
+    """Refuse a module that imports anything ($flagd.timestamp is an export
+    argument; the validator needs no host)."""
+    for imp in module.imports:
+        raise RuntimeError(
+            f"WASM module {path} imports {imp.module}::{imp.name}: "
+            f"use the {path.name} of this package version"
+        )
 
-    def restore(self, snapshot: bytes) -> None:
-        """Bring a fresh instance to a snapshot: grow its memory to the
-        snapshot's page count and write the snapshot's bytes into it."""
-        pages = len(snapshot) // _PAGE_SIZE
-        current = self.memory.size(self.store)
-        if pages > current:
-            self.memory.grow(self.store, pages - current)
-        self.refresh_view()
-        self.view[: len(snapshot)] = snapshot
+
+class _Validator:
+    """The compiled validation module and a snapshot of an instance that has
+    validated an empty configuration, so the flag schema is compiled in its
+    memory. Each validation runs in a throwaway instance spawned from the
+    snapshot, so validations on several threads never share a store.
+    Immutable once built."""
+
+    __slots__ = ("_engine", "_module", "_snapshot")
+
+    def __init__(self, engine: wasmtime.Engine):
+        """Compile flagd_validator.wasm on ``engine`` and warm it up. Raises
+        RuntimeError (naming the file) for a module with imports or without
+        an export the wrapper calls."""
+        self._engine = engine
+        self._module = wasmtime.Module.from_file(engine, str(_VALIDATOR_PATH))
+        _check_no_imports(self._module, _VALIDATOR_PATH)
+        inst = _ValidatorInstance(engine, self._module)
+        warm_up = json.loads(inst.validate(b'{"flags":{}}'))
+        if not isinstance(warm_up, dict) or not warm_up.get("valid"):
+            raise RuntimeError(f"WASM module {_VALIDATOR_PATH}: validating an empty configuration failed: {warm_up}")
+        self._snapshot = inst.snapshot()
+
+    def spawn(self) -> _ValidatorInstance:
+        """A fresh instance at the warm snapshot."""
+        inst = _ValidatorInstance(self._engine, self._module)
+        inst.restore(self._snapshot)
+        return inst
+
+    def validate(self, config_bytes: bytes, known: bytes = b"") -> str:
+        """The validation result of a configuration, as the module's JSON
+        text; with ``known`` token records, of the flags not among them (see
+        :meth:`_ValidatorInstance.validate`)."""
+        return self.spawn().validate(config_bytes, known)
 
 
 # WASM page size in bytes.
 _PAGE_SIZE = 65536
 
-# The modes of set_validation_mode.
-_VALIDATION_MODES = {"strict": 0, "permissive": 1, "off": 2}
-_PERMISSIVE = 1
+_STRICT = "strict"
+_PERMISSIVE = "permissive"
+_VALIDATION_MODES = (_STRICT, _PERMISSIVE, "off")
 
 _logger = logging.getLogger("flagd_evaluator")
-
-
-def _check_exports(inst: "_Instance", mode: int) -> None:
-    """Refuse a module that lacks an export the mode needs: ``validate_flags``
-    is required in Permissive mode only."""
-    if mode == _PERMISSIVE and inst.validate_flags is None:
-        raise RuntimeError(
-            f"WASM module {_WASM_PATH} lacks the export 'validate_flags', which "
-            'validation_mode="permissive" needs: use the flagd_evaluator.wasm of '
-            "this package version"
-        )
 
 
 def _log_warnings(errors: list) -> None:
@@ -605,16 +668,20 @@ class _BackgroundValidator:
     """The background schema validation of Permissive mode (#341).
 
     One daemon thread, started on the first update, and one latest-wins
-    pending slot. The thread validates in its own instance, spawned from the
-    validator snapshot (wasmtime stores are not shared across threads), and
+    pending slot. The thread compiles the validation module on its first job
+    (off the update path; a failure is logged and retried on the next job),
+    validates each job in a throwaway instance spawned from the validator's
+    warm snapshot (wasmtime stores are not shared across threads), and
     reports errors only if the update is still the latest and the evaluator
     is open. It holds no reference to the evaluator, reaches the handler
     weakly, and holds no configuration while idle.
     """
 
-    def __init__(self, engine: wasmtime.Engine, module: wasmtime.Module, holder: _HandlerHolder):
+    def __init__(self, engine: wasmtime.Engine, holder: _HandlerHolder):
         self._engine = engine
-        self._module = module
+        # The compiled validation module, made by the thread on its first job.
+        # Immutable, so a forked child keeps it.
+        self._validator = None
         self._holder = weakref.ref(holder)
         self._init_state()
         self._stop = False
@@ -622,7 +689,7 @@ class _BackgroundValidator:
 
     def _init_state(self) -> None:
         self._cond = threading.Condition()
-        self._pending = None  # (seq, config bytes, validator snapshot)
+        self._pending = None  # (seq, config bytes)
         self._latest = 0  # the seq of the latest successful update
         self._last_hash = None  # the hash of the latest submitted configuration
         self._busy = False
@@ -634,7 +701,7 @@ class _BackgroundValidator:
         stopped validator stays stopped."""
         self._init_state()
 
-    def submit(self, config_bytes: bytes, snapshot: bytes) -> None:
+    def submit(self, config_bytes: bytes) -> None:
         """Queue a successful update's configuration, replacing a pending one;
         a validation in flight becomes stale. An update identical to the
         latest one is skipped: a pending or running validation of the same
@@ -645,7 +712,7 @@ class _BackgroundValidator:
                 return
             self._last_hash = digest
             self._latest += 1
-            self._pending = (self._latest, config_bytes, snapshot)
+            self._pending = (self._latest, config_bytes)
             self._cond.notify_all()
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, name="flagd-validator", daemon=True)
@@ -687,19 +754,18 @@ class _BackgroundValidator:
             except Exception:  # noqa: BLE001 - the thread must survive
                 _logger.exception("background validation failed")
             finally:
-                # Hold no configuration (or snapshot) while idle.
+                # Hold no configuration while idle.
                 job = None
                 with self._cond:
                     self._busy = False
                     self._cond.notify_all()
 
-    def _validate(self, seq: int, config_bytes: bytes, snapshot: bytes) -> None:
-        inst = _Instance(self._engine, self._module)
-        inst.restore(snapshot)
-        result = inst.validate(config_bytes)
-        # The throwaway instance goes before the handler runs. The bytes and
-        # the snapshot stay referenced by _run's job until its finally.
-        del inst
+    def _validate(self, seq: int, config_bytes: bytes) -> None:
+        if self._validator is None:
+            self._validator = _Validator(self._engine)
+        # The throwaway instance is gone before the handler runs. The bytes
+        # stay referenced by _run's job until its finally.
+        result = json.loads(self._validator.validate(config_bytes))
         if result.get("valid"):
             return
         with self._cond:
@@ -758,9 +824,12 @@ class WasmFlagEvaluator:
     the snapshot's size and the snapshot written in), with no parse and no
     validation:
 
-    - **update:** ``update_state`` loads and validates the configuration in a
-      fresh instance spawned from the validator snapshot (set up, with the
-      flag schema compiled, and no configuration), so a generation's memory
+    - **update:** in Strict mode, ``update_state`` first validates the
+      configuration in the validation module (flagd_validator.wasm, a
+      throwaway instance per update; only the flags whose reuse token the
+      evaluator does not hold, once a configuration is loaded). It then loads
+      it in a fresh instance spawned from the loader snapshot (set up, warmed
+      up with an empty load, and no configuration), so a generation's memory
       holds its own load only; once a configuration is loaded, it loads only
       the changed flags, in an instance spawned from the current snapshot
       (#330), when it can. On success, that
@@ -813,24 +882,40 @@ class WasmFlagEvaluator:
             raise ValueError(f"permissive=True conflicts with validation_mode={validation_mode!r}")
         if on_validation_warnings is not None and not callable(on_validation_warnings):
             raise TypeError("on_validation_warnings must be callable")
-        self._mode = _VALIDATION_MODES[validation_mode]
+        self._mode = validation_mode
 
         self._engine = wasmtime.Engine()
-        self._module = wasmtime.Module.from_file(self._engine, str(_WASM_PATH))
+        # Strict validates every update in the validation module: compile it
+        # now, on its own thread while this one compiles the evaluator
+        # module, joined before the constructor returns. Permissive compiles
+        # it in the background worker on its first job; Off never does.
+        self._validator = None
+        compiled = {}
+        compiler = None
+        if self._mode == _STRICT:
 
-        # The module imports nothing ($flagd.timestamp is an export argument).
-        for imp in self._module.imports:
-            raise RuntimeError(
-                f"WASM module imports {imp.module}::{imp.name}: "
-                "use the flagd_evaluator.wasm of this package version"
-            )
+            def compile_validator():
+                try:
+                    compiled["validator"] = _Validator(self._engine)
+                except BaseException as e:  # noqa: BLE001 - re-raised below
+                    compiled["error"] = e
 
-        inst = _Instance(self._engine, self._module)
-        # Pre-allocate the context buffer before the first snapshot: it has the
-        # same address in every instance spawned from it.
-        self._context_buf_ptr = inst.alloc(inst.store, _MAX_CONTEXT_SIZE)
-        _check_exports(inst, self._mode)
-        _set_validation_mode(inst, self._mode)
+            compiler = threading.Thread(target=compile_validator, name="flagd-validator-compile", daemon=True)
+            compiler.start()
+        try:
+            self._module = wasmtime.Module.from_file(self._engine, str(_WASM_PATH))
+            _check_no_imports(self._module, _WASM_PATH)
+
+            inst = _Instance(self._engine, self._module)
+            # Pre-allocate the context buffer before the first snapshot: it has the
+            # same address in every instance spawned from it.
+            self._context_buf_ptr = inst.alloc(inst.store, _MAX_CONTEXT_SIZE)
+        finally:
+            if compiler is not None:
+                compiler.join()
+        if "error" in compiled:
+            raise compiled["error"]
+        self._validator = compiled.get("validator")
 
         # The setup is done: the first generation, without a configuration.
         self._attach(inst, inst.snapshot())
@@ -848,10 +933,11 @@ class WasmFlagEvaluator:
         self._binary_table: list = []
         # Whether a configuration was loaded: before, no flag has an index.
         self._loaded = False
-        # The snapshot updates load in (see _validator_snapshot); made on the first update.
-        self._validator = None
+        # The snapshot updates load in (see _loader_snapshot); made on the first update.
+        self._loader = None
         # The reuse token record of each flag by index (24 bytes each), for
-        # incremental updates (#330); empty when the module gave none.
+        # incremental updates (#330) and Strict validation (#348); empty when
+        # the module gave none.
         self._tokens = b""
         # The snapshot size (bytes) and flag count of the last whole load:
         # they bound an incremental load's memory (see _incremental_limit).
@@ -876,7 +962,7 @@ class WasmFlagEvaluator:
         self._handler_holder = None
         if self._mode == _PERMISSIVE:
             self._handler_holder = _HandlerHolder(on_validation_warnings or _log_warnings)
-            self._background = _BackgroundValidator(self._engine, self._module, self._handler_holder)
+            self._background = _BackgroundValidator(self._engine, self._handler_holder)
             weakref.finalize(self, self._background.signal_stop)
 
     # ------------------------------------------------------------------
@@ -897,28 +983,21 @@ class WasmFlagEvaluator:
         inst.restore(snapshot)
         return inst
 
-    def _validator_snapshot(self) -> bytes:
+    def _loader_snapshot(self) -> bytes:
         """The snapshot every update loads in: an instance at setup that has
-        loaded an empty configuration, so the flag schema is compiled in it
-        and no update compiles it again, while no configuration is in it.
-        In Permissive mode a load does not compile the schema, so the
-        instance validates an empty configuration instead: the background
-        validation spawns from this snapshot too. Made on the first update
-        (under the update lock) from the current snapshot, which is the setup
-        one until then."""
-        if self._validator is None:
+        loaded an empty configuration (the evaluator module's one-time setup
+        of a load is done in it, and no configuration is in it). It never
+        validates: the schema lives in the validation module. Made on the
+        first update (under the update lock) from the current snapshot,
+        which is the setup one until then."""
+        if self._loader is None:
             inst = self._spawn(self._snapshot)
+            warm_up, _ = inst.load(b'{"flags":{}}')
             # A ValueError: update_state reports it as a failed update.
-            if self._mode == _PERMISSIVE:
-                warm_up = inst.validate(b'{"flags":{}}')
-                if not isinstance(warm_up, dict) or not warm_up.get("valid"):
-                    raise ValueError(f"validating an empty configuration failed: {warm_up}")
-            else:
-                warm_up, _ = inst.load(b'{"flags":{}}')
-                if not isinstance(warm_up, dict) or not warm_up.get("success"):
-                    raise ValueError(f"loading an empty configuration failed: {warm_up}")
-            self._validator = inst.snapshot()
-        return self._validator
+            if not isinstance(warm_up, dict) or not warm_up.get("success"):
+                raise ValueError(f"loading an empty configuration failed: {warm_up}")
+            self._loader = inst.snapshot()
+        return self._loader
 
     def _respawn(self) -> None:
         """Replace the instance with one spawned from the current snapshot.
@@ -974,13 +1053,20 @@ class WasmFlagEvaluator:
         A ``config`` that is not a ``str`` raises ``TypeError``; after
         ``close()``, ``RuntimeError``.
 
+        In Strict mode the configuration is first validated in the validation
+        module, with the reuse token records of the configuration loaded now
+        (``validate_flags_since``: only the flags that changed are validated,
+        with everything that is not a flag), or whole (``validate_flags``)
+        before the first load. An invalid one is rejected with the module's
+        JSON result (``{"valid": false, "errors": [...]}``) as ``error``.
+
         When a configuration is loaded, only the flags that changed are
         loaded, in an instance spawned from the current snapshot, which holds
         the others (#330). Otherwise, or when that is not possible (most flags
         or a top-level member changed, a rejection, the instance's memory
         grew past the last whole load's, the set shrank below 3/4 of it), the
-        configuration is loaded and validated in a fresh instance spawned
-        from the validator snapshot. Both give the same result. On success,
+        configuration is loaded in a fresh instance spawned from the loader
+        snapshot. Both give the same result. On success,
         that instance, its snapshot and the host-side caches (pre-evaluated
         flags, required context keys, flag indices, variant table, definition
         hashes) replace the current ones together. On failure (a rejected
@@ -1000,11 +1086,21 @@ class WasmFlagEvaluator:
             # one keeps serving.
             try:
                 config_bytes = config.encode("utf-8")
-                validator = self._validator_snapshot()
-                incremental = self._update_incremental(config_bytes, validator)
+                if self._validator is not None:
+                    # Strict: validate before any load, with the token records
+                    # of the configuration loaded now (every one of its flags
+                    # passed Strict validation), or whole without them.
+                    report = self._validator.validate(config_bytes, self._tokens if self._loaded else b"")
+                    verdict = json.loads(report)
+                    if not isinstance(verdict, dict):
+                        raise TypeError("the validation result is not a JSON object")
+                    if not verdict.get("valid"):
+                        return self._update_failed(report)
+                loader = self._loader_snapshot()
+                incremental = self._update_incremental(config_bytes, loader)
                 if incremental is not None:
                     return incremental
-                inst = self._spawn(validator)
+                inst = self._spawn(loader)
                 result, records = inst.load(config_bytes)
                 if not isinstance(result, dict):
                     raise TypeError("the update result is not a JSON object")
@@ -1044,7 +1140,7 @@ class WasmFlagEvaluator:
             self._whole_flags = len(binary_table)
             # Permissive: validate in the background, as given (#341).
             if self._background is not None:
-                self._background.submit(config_bytes, validator)
+                self._background.submit(config_bytes)
 
             return {"success": True, "error": None, "changedFlags": changed}
 
@@ -1080,7 +1176,7 @@ class WasmFlagEvaluator:
             [k for k, h in hashes.items() if old.get(k) != h] + [k for k in old if k not in hashes]
         )
 
-    def _update_incremental(self, config_bytes: bytes, validator: bytes):
+    def _update_incremental(self, config_bytes: bytes, loader: bytes):
         """Load only the flags that changed since the current generation, in
         an instance spawned from its snapshot (#330), and swap the generation;
         or None, with nothing changed, when that is not possible: no tokens,
@@ -1090,7 +1186,7 @@ class WasmFlagEvaluator:
         configuration. Caller holds the update lock.
 
         Whether the module would load is asked first, in a throwaway instance
-        spawned from the validator snapshot: not in the whole load's instance,
+        spawned from the loader snapshot: not in the whole load's instance,
         whose snapshot would keep the question's garbage, and not in the
         serving one, which would hold the evaluation lock meanwhile. So an
         update that loads whole (most flags or a top-level member changed)
@@ -1098,14 +1194,14 @@ class WasmFlagEvaluator:
         if not self._loaded or not self._tokens:
             return None
         try:
-            if not self._spawn(validator).load_possible(config_bytes, self._tokens):
+            if not self._spawn(loader).load_possible(config_bytes, self._tokens):
                 return None
             inst = self._spawn(self._snapshot)
             result, records = inst.load(config_bytes, self._tokens)
             if not isinstance(result, dict) or not result.get("success") or not result.get("incremental"):
                 return None
             count = result.get("count")
-            if not isinstance(count, int) or inst.refresh_view() > self._incremental_limit(count, len(validator)):
+            if not isinstance(count, int) or inst.refresh_view() > self._incremental_limit(count, len(loader)):
                 return None
             merged = self._merge_load(result, records)
             snapshot = inst.snapshot()
@@ -1133,7 +1229,7 @@ class WasmFlagEvaluator:
         self._incremental_loads += 1
         # Permissive: validate in the background, as given (#341).
         if self._background is not None:
-            self._background.submit(config_bytes, validator)
+            self._background.submit(config_bytes)
         return {"success": True, "error": None, "changedFlags": changed}
 
     def _incremental_limit(self, count: int, base: int) -> int:
@@ -1141,7 +1237,7 @@ class WasmFlagEvaluator:
         leave (0: load whole). WASM memory never shrinks, so a load that
         removes flags keeps the spawned snapshot's size: below 3/4 of the last
         whole load's flag count the update loads whole, and otherwise the
-        limit is that load's memory, scaled up above the validator snapshot
+        limit is that load's memory, scaled up above the loader snapshot
         (``base`` bytes) for flags added since. A generation so holds at most
         the memory of a whole load of 4/3 of its flags."""
         whole_flags, whole_bytes = self._whole_flags, self._whole_bytes
@@ -1397,6 +1493,7 @@ class WasmFlagEvaluator:
             self._required_context_keys = {}
             self._flag_indices = {}
             self._hashes = {}
+            self._loader = None
             self._validator = None
             self._batch_layout = None
             self._not_found_metadata = None

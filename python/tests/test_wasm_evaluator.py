@@ -441,20 +441,29 @@ class TestFlagdEnrichment:
         assert host_evaluator.evaluate_boolean("dynamic-timestamp", {}, True)["value"] is False
         _assert_host_evaluator_usable(host_evaluator)
 
-    def test_the_module_imports_nothing(self):
+    @pytest.mark.parametrize("attr", ["_WASM_PATH", "_VALIDATOR_PATH"])
+    def test_the_modules_import_nothing(self, attr):
         engine = wasmtime.Engine()
-        module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
+        module = wasmtime.Module.from_file(engine, str(getattr(flagd_evaluator_wasm, attr)))
         assert list(module.imports) == []
 
-    def test_an_invalid_validation_mode_is_rejected(self):
+    def test_the_evaluator_module_does_not_validate(self):
+        """#348: the schema lives in flagd_validator.wasm only."""
         engine = wasmtime.Engine()
         module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._WASM_PATH))
-        inst = flagd_evaluator_wasm._Instance(engine, module)
-        flagd_evaluator_wasm._set_validation_mode(inst, 0)
-        flagd_evaluator_wasm._set_validation_mode(inst, 1)
-        flagd_evaluator_wasm._set_validation_mode(inst, 2)
-        with pytest.raises(RuntimeError, match="invalid mode"):
-            flagd_evaluator_wasm._set_validation_mode(inst, 3)
+        exports = {e.name for e in module.exports}
+        assert "validate_flags" not in exports
+        assert "set_validation_mode" not in exports
+        assert "validate_flags_since" not in exports
+        assert {"memory", "alloc", "dealloc", "load_flags", "evaluate_by_index_bin"} <= exports
+
+    def test_the_validator_module_exports(self):
+        engine = wasmtime.Engine()
+        module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._VALIDATOR_PATH))
+        exports = {e.name for e in module.exports}
+        assert {"memory", "alloc", "dealloc", "validate_flags", "validate_flags_since"} <= exports
+        # No evaluation export: it only validates.
+        assert not exports & {"load_flags", "evaluate_by_index_bin", "set_validation_mode"}
 
     def test_replaces_a_callers_flagd_on_the_filtered_path(self):
         evaluator = WasmFlagEvaluator()
@@ -909,6 +918,19 @@ def _export_global(module: bytes, index: int, name: str) -> bytes:
 
 
 class TestSnapshotAssumption:
+    @staticmethod
+    def _exported_stack_pointer(attr, tmp_path, monkeypatch) -> int:
+        """Point the wrapper's ``attr`` path at a copy of the module that
+        exports its only mutable global; returns the global's initial value."""
+        module = getattr(flagd_evaluator_wasm, attr).read_bytes()
+        mutable = _mutable_globals(module)
+        assert len(mutable) == 1, mutable
+        index, initial = mutable[0]
+        path = tmp_path / f"exported-stack-pointer-{attr}.wasm"
+        path.write_bytes(_export_global(module, index, "__stack_pointer"))
+        monkeypatch.setattr(flagd_evaluator_wasm, attr, path)
+        return initial
+
     def test_the_stack_pointer_is_the_only_mutable_global_and_back_at_its_initial_value(
         self, tmp_path, monkeypatch
     ):
@@ -916,16 +938,10 @@ class TestSnapshotAssumption:
         nothing, and its only mutable global (``__stack_pointer``, not
         exported) is at its initial value whenever no call runs. Checked on a
         copy of the module that exports the global."""
-        module = flagd_evaluator_wasm._WASM_PATH.read_bytes()
-        mutable = _mutable_globals(module)
-        assert len(mutable) == 1, mutable
-        index, initial = mutable[0]
-        path = tmp_path / "exported-stack-pointer.wasm"
-        path.write_bytes(_export_global(module, index, "__stack_pointer"))
-        monkeypatch.setattr(flagd_evaluator_wasm, "_WASM_PATH", path)
+        initial = self._exported_stack_pointer("_WASM_PATH", tmp_path, monkeypatch)
 
-        # Permissive: the edge-case fixture below has flags without a default variant.
-        evaluator = WasmFlagEvaluator(permissive=True)
+        # Off: the edge-case fixture below has flags without a default variant.
+        evaluator = WasmFlagEvaluator(validation_mode="off")
         instances = []
         spawn = evaluator._spawn
 
@@ -948,7 +964,7 @@ class TestSnapshotAssumption:
         assert_idle()
         assert evaluator.evaluate("t", {"x": True})["value"] == "v1"
         assert evaluator.evaluate("t", {})["value"] == "off"
-        # Rejected in both validation modes.
+        # Rejected by the load itself, without the schema.
         assert update(evaluator, {"flags": {"t": "not a flag"}})["success"] is False
         assert_idle()
         config = json.loads(
@@ -959,6 +975,21 @@ class TestSnapshotAssumption:
             evaluator.evaluate(key, {"color": "blue", "tier": "premium"})
         assert_idle()
         evaluator.close()
+
+    def test_the_validator_stack_pointer_is_back_at_its_initial_value(self, tmp_path, monkeypatch):
+        """The same for flagd_validator.wasm, whose warm snapshot every
+        validation spawns from."""
+        initial = self._exported_stack_pointer("_VALIDATOR_PATH", tmp_path, monkeypatch)
+        validator = flagd_evaluator_wasm._Validator(wasmtime.Engine())
+
+        def stack_pointer(inst) -> int:
+            return inst.instance.exports(inst.store)["__stack_pointer"].value(inst.store)
+
+        inst = validator.spawn()
+        assert stack_pointer(inst) == initial
+        for config in (b'{"flags":{}}', b'{"flags":{"f":{"state":"BROKEN"}}}', b"{not json"):
+            inst.validate(config)
+            assert stack_pointer(inst) == initial
 
 
 class TestSpawn:
@@ -1256,8 +1287,8 @@ def test_changed_flags_are_exact_across_a_rejected_update():
         ev.close()
 
 
-def test_a_failed_validator_warm_up_is_a_failed_update(monkeypatch):
-    """The warm-up that makes the validator snapshot failing gives success
+def test_a_failed_loader_warm_up_is_a_failed_update(monkeypatch):
+    """The warm-up that makes the loader snapshot failing gives success
     False, not an exception, and the next update tries again."""
     ev = WasmFlagEvaluator()
     try:

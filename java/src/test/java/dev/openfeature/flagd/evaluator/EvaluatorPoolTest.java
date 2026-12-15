@@ -84,7 +84,6 @@ class EvaluatorPoolTest {
             assertThat(instance.module().importSection().importCount()).isZero();
             long initial = instance.global(0).getValue();
 
-            FlagEvaluator.setValidationMode(instance, 1);
             byte[] config = CONFIG_A.getBytes(StandardCharsets.UTF_8);
             long ptr = instance.export("alloc").apply(config.length)[0];
             instance.memory().write((int) ptr, config);
@@ -92,21 +91,6 @@ class EvaluatorPoolTest {
             assertThat(instance.global(0).getValue()).isEqualTo(initial);
             instance.export("evaluate_by_index_bin").apply(0, 0, 0, 0);
             assertThat(instance.global(0).getValue()).isEqualTo(initial);
-        } finally {
-            instance.close();
-        }
-    }
-
-    @Test
-    void anInvalidValidationModeIsRejected() {
-        Instance instance = WasmRuntime.createInstance();
-        try {
-            FlagEvaluator.setValidationMode(instance, 0);
-            FlagEvaluator.setValidationMode(instance, 1);
-            FlagEvaluator.setValidationMode(instance, 2); // Off (#341)
-            assertThatThrownBy(() -> FlagEvaluator.setValidationMode(instance, 3))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("invalid mode");
         } finally {
             instance.close();
         }
