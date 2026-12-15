@@ -144,6 +144,44 @@ type loadedFlag struct {
 	FlagMetadata        map[string]interface{} `json:"flagMetadata"`
 	PreEvaluated        *preEvaluatedResult    `json:"preEvaluated"`
 	RequiredContextKeys []string               `json:"requiredContextKeys"`
+	// RequiredContextKeysOf: the flag reads the keys of the entry at this
+	// position of the response's Flags, which lists them (each distinct list
+	// is written once, #365). resolveKeyRefs makes it share that list.
+	RequiredContextKeysOf *int `json:"requiredContextKeysOf"`
+}
+
+// resolveKeyRefs gives each flag with RequiredContextKeysOf the list of the
+// entry it refers to: the same slice, so the plans built from it are shared
+// (planCache).
+func (r *loadResponse) resolveKeyRefs() error {
+	for i := range r.Flags {
+		f := &r.Flags[i]
+		if f.RequiredContextKeysOf == nil {
+			continue
+		}
+		at := *f.RequiredContextKeysOf
+		if at < 0 || at >= i || r.Flags[at].RequiredContextKeys == nil {
+			return fmt.Errorf("load_flags: flag %q refers to the keys of entry %d", f.Key, at)
+		}
+		f.RequiredContextKeys = r.Flags[at].RequiredContextKeys
+	}
+	return nil
+}
+
+// planCache builds one context plan per key list the response shares
+// (resolveKeyRefs), not one per flag.
+type planCache map[*string]*contextPlan
+
+func (c planCache) planFor(keys []string) *contextPlan {
+	if len(keys) == 0 {
+		return contextPlanFor(keys)
+	}
+	if plan, ok := c[&keys[0]]; ok {
+		return plan
+	}
+	plan := contextPlanFor(keys)
+	c[&keys[0]] = plan
+	return plan
 }
 
 // caches splits a successful load_flags output into the update response the

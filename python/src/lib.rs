@@ -529,7 +529,9 @@ struct FlagEvaluator {
     /// Per-flag required context keys for host-side filtering.
     /// When present, only serialize these keys (plus $flagd enrichment and targetingKey)
     /// instead of the full context dict.
-    required_context_keys: HashMap<String, HashSet<String>>,
+    /// Flags whose rules read the same keys share one set (the core shares
+    /// their lists).
+    required_context_keys: HashMap<String, Arc<HashSet<String>>>,
 
     /// Flag key to numeric index mapping for evaluate_by_index_bin.
     /// Allows using O(1) Vec lookup on the Rust side instead of HashMap lookup.
@@ -926,12 +928,25 @@ impl FlagEvaluator {
         delta: Option<&::flagd_evaluator::StateDelta>,
     ) {
         let pre_evaluated = response.pre_evaluated.take().unwrap_or_default();
-        let required = response
+        // One set per list the core shares, not one per flag. The memo holds
+        // each list's Arc, so its address stays its own while the memo lives.
+        #[allow(clippy::type_complexity)]
+        let mut sets: HashMap<*const [String], (Arc<[String]>, Arc<HashSet<String>>)> =
+            HashMap::new();
+        let required: Vec<(String, Arc<HashSet<String>>)> = response
             .required_context_keys
             .take()
             .unwrap_or_default()
             .into_iter()
-            .map(|(k, v)| (k, v.into_iter().collect::<HashSet<String>>()));
+            .map(|(k, v)| {
+                let (_, set) = sets
+                    .entry(Arc::as_ptr(&v))
+                    .or_insert_with(|| (Arc::clone(&v), Arc::new(v.iter().cloned().collect())));
+                (k, Arc::clone(set))
+            })
+            .collect();
+        drop(sets);
+        let required = required.into_iter();
         let Some(delta) = delta else {
             self.pre_evaluated_cache = pre_evaluated;
             self.required_context_keys = required.collect();

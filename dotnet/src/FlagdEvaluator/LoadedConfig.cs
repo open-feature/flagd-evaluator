@@ -81,6 +81,9 @@ internal sealed class LoadedConfig
         var indices = new Dictionary<string, uint>(count);
         var preEvaluated = new Dictionary<string, EvaluationResult>();
         var required = new Dictionary<string, List<string>>();
+        // Each entry's list by position: an entry with requiredContextKeysOf
+        // shares the list of the earlier entry that wrote it (#365).
+        var lists = new List<string>?[count];
         uint index = 0;
         foreach (var flag in flags.EnumerateArray())
         {
@@ -95,7 +98,14 @@ internal sealed class LoadedConfig
                 preEvaluated[key] = pre.Deserialize<EvaluationResult>()
                     ?? throw new EvaluatorException($"load_flags: no pre-evaluated result for {key}");
             if (flag.TryGetProperty("requiredContextKeys", out var keys))
-                required[key] = keys.Deserialize<List<string>>() ?? new List<string>();
+                required[key] = lists[index] = keys.Deserialize<List<string>>() ?? new List<string>();
+            else if (flag.TryGetProperty("requiredContextKeysOf", out var of))
+            {
+                int at = of.GetInt32();
+                if (at < 0 || at >= index || lists[at] is not { } list)
+                    throw new EvaluatorException($"load_flags: flag {key} refers to the keys of entry {at}");
+                required[key] = list;
+            }
             index++;
         }
 
@@ -175,6 +185,7 @@ internal sealed class LoadedConfig
             filters.Remove(keys[i]);
             hashes.Remove(keys[i]);
         }
+        var shared = new SharedFilters();
         for (int j = 0; j < Keys.Length; j++)
         {
             var key = Keys[j];
@@ -191,7 +202,7 @@ internal sealed class LoadedConfig
                 preEvaluated[key] = pre.Copy();
             }
             if (Response.RequiredContextKeys!.TryGetValue(key, out var required))
-                filters[key] = new ContextFilter(required);
+                filters[key] = shared.For(required);
         }
         int slot = 0;
         for (int i = 0; i < n; i++)

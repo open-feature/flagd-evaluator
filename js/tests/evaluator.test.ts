@@ -205,6 +205,38 @@ describe("FlagEvaluator", () => {
     expect([...keys!]).toContain("tier");
   });
 
+  it("shares one context plan between flags that read the same keys (#365)", () => {
+    const rule = (want: string) => ({
+      state: "ENABLED",
+      defaultVariant: "off",
+      variants: { on: "on", off: "off" },
+      targeting: { if: [{ "==": [{ var: "tier" }, want] }, "on", "off"] },
+    });
+    const config = (changed?: string) => {
+      const flags: Record<string, unknown> = {
+        email: { ...rule("x"), targeting: { if: [{ "==": [{ var: "email" }, "a@b.c"] }, "on", "off"] } },
+      };
+      for (let i = 0; i < 8; i++) flags[`f${i}`] = rule("gold");
+      if (changed) {
+        flags.f0 = rule(changed);
+        flags.f1 = rule(changed);
+      }
+      return JSON.stringify({ flags });
+    };
+    evaluator.updateState(config());
+    let keys = cacheOf(evaluator).requiredContextKeys;
+    for (let i = 1; i < 8; i++) expect(keys.get(`f${i}`)).toBe(keys.get("f0"));
+    expect(keys.get("email")).not.toBe(keys.get("f0"));
+    expect([...keys.get("f7")!].sort()).toEqual(["targetingKey", "tier"]);
+    // f0 and f1 change: the incremental response lists their keys once.
+    evaluator.updateState(config("silver"));
+    keys = cacheOf(evaluator).requiredContextKeys;
+    expect(keys.get("f1")).toBe(keys.get("f0"));
+    expect([...keys.get("f1")!].sort()).toEqual(["targetingKey", "tier"]);
+    expect(evaluator.evaluateFlag("f1", { targetingKey: "u", tier: "silver" }).value).toBe("on");
+    expect(evaluator.evaluateFlag("f7", { targetingKey: "u", tier: "silver" }).value).toBe("off");
+  });
+
   it("should report flagIndices for targeting flags", () => {
     evaluator.updateState(targetingFlagConfig);
     expect(typeof cacheOf(evaluator).flagIndices.get("targeting-flag")).toBe("number");

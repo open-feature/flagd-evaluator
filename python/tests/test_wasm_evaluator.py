@@ -81,6 +81,41 @@ class TestOptimizations:
         assert "tier" in evaluator._required_context_keys["targetedFlag"]
         evaluator.close()
 
+    def test_shared_required_context_keys(self):
+        """Flags that read the same keys share one context plan (#365), after
+        a whole load and after an incremental one."""
+
+        def rule(want):
+            return {
+                "state": "ENABLED",
+                "variants": {"on": "on", "off": "off"},
+                "defaultVariant": "off",
+                "targeting": {"if": [{"==": [{"var": "tier"}, want]}, "on", "off"]},
+            }
+
+        def config(changed=None):
+            flags = {f"f{i}": rule("gold") for i in range(8)}
+            flags["email"] = {**rule("x"), "targeting": {"if": [{"==": [{"var": "email"}, "a@b.c"]}, "on", "off"]}}
+            if changed:
+                flags["f0"] = rule(changed)
+                flags["f1"] = rule(changed)
+            return {"flags": flags}
+
+        evaluator = WasmFlagEvaluator()
+        assert update(evaluator, config())["success"]
+        keys = evaluator._required_context_keys
+        assert all(keys[f"f{i}"] is keys["f0"] for i in range(8))
+        assert keys["email"] is not keys["f0"]
+        assert "tier" in keys["f7"]
+        # f0 and f1 change: the incremental response lists their keys once.
+        assert update(evaluator, config("silver"))["success"]
+        keys = evaluator._required_context_keys
+        assert keys["f1"] is keys["f0"]
+        assert "tier" in keys["f1"]
+        assert evaluator.evaluate_string("f1", {"targetingKey": "u", "tier": "silver"}, "x")["value"] == "on"
+        assert evaluator.evaluate_string("f7", {"targetingKey": "u", "tier": "silver"}, "x")["value"] == "off"
+        evaluator.close()
+
     def test_flag_indices(self):
         """Flag indices should be returned by update_state."""
         evaluator = WasmFlagEvaluator()

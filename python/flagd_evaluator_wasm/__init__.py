@@ -1166,9 +1166,12 @@ class WasmFlagEvaluator:
     def _loaded_caches(flags):
         """The host-side caches of a load_flags_since response's entries, in
         their order: pre-evaluated results, required context keys, indices
-        (an entry's position), hashes and the variant table."""
+        (an entry's position), hashes and the variant table. An entry with
+        ``requiredContextKeysOf`` shares the plan of the earlier entry that
+        lists its keys: each distinct list is written once (#365)."""
         pre_evaluated = {}
         required_context_keys = {}
+        plans = {}
         flag_indices = {}
         hashes = {}
         binary_table = []
@@ -1182,7 +1185,14 @@ class WasmFlagEvaluator:
             if "preEvaluated" in flag:
                 pre_evaluated[key] = _report_fallback_as_default(flag["preEvaluated"])
             if "requiredContextKeys" in flag:
-                required_context_keys[key] = _ContextPlan(flag["requiredContextKeys"])
+                plan = _ContextPlan(flag["requiredContextKeys"])
+                plans[index] = plan
+                required_context_keys[key] = plan
+            elif "requiredContextKeysOf" in flag:
+                at = flag["requiredContextKeysOf"]
+                if at not in plans or at >= index:
+                    raise ValueError(f"load_flags: flag {key} refers to the keys of entry {at}")
+                required_context_keys[key] = plans[at]
         return pre_evaluated, required_context_keys, flag_indices, hashes, binary_table
 
     def _changed_flags(self, hashes: dict) -> list:

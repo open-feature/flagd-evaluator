@@ -42,8 +42,9 @@ pub struct UpdateStateResponse {
     /// When present, the host should only serialize the listed context keys
     /// (plus `$flagd.*` enrichment and `targetingKey`) before calling evaluate.
     /// `None` for a flag means "send all context" (e.g., the rule uses `{"var": ""}`).
+    /// Flags whose rules read the same keys share one list.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub required_context_keys: Option<HashMap<String, Vec<String>>>,
+    pub required_context_keys: Option<HashMap<String, std::sync::Arc<[String]>>>,
 
     /// Flag key to numeric index mapping for `evaluate_by_index_bin`.
     ///

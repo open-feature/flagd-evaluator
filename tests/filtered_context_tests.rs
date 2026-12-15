@@ -646,15 +646,18 @@ fn ref_evaluator_keys_are_required() {
     let resp = evaluator.update_state(&config(|rule| rule));
     let keys = resp.required_context_keys.unwrap();
     assert_eq!(
-        keys["ref_evaluator"],
+        keys["ref_evaluator"].to_vec(),
         vec!["country", "email", "targetingKey", "tier"]
     );
-    assert_eq!(keys["missing"], vec!["targetingKey", "x", "y"]);
+    assert_eq!(keys["missing"].to_vec(), vec!["targetingKey", "x", "y"]);
     assert_eq!(
-        keys["missing_nested"],
+        keys["missing_nested"].to_vec(),
         vec!["items", "targetingKey", "user"]
     );
-    assert_eq!(keys["val_literal_key"], vec!["targetingKey", "user.tier"]);
+    assert_eq!(
+        keys["val_literal_key"].to_vec(),
+        vec!["targetingKey", "user.tier"]
+    );
 }
 
 #[test]

@@ -30,6 +30,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -1623,6 +1624,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Decoded decoded = new Decoded();
         try {
             int index = 0;
+            // Flags whose keys an earlier entry lists ({@code requiredContextKeysOf}, #365): decoded
+            // once, then shared.
+            Map<String, String> keysOf = new HashMap<>();
             for (JsonNode flag : response.path("flags")) {
                 String key = flag.path("key").asText();
                 if (decoded.hashes.put(key, flag.path("hash").asText()) != null) {
@@ -1635,6 +1639,14 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 }
                 if (flag.has("requiredContextKeys")) {
                     requiredContextKeys.set(key, flag.get("requiredContextKeys"));
+                } else if (flag.has("requiredContextKeysOf")) {
+                    int at = flag.get("requiredContextKeysOf").asInt(-1);
+                    String of = at >= 0 && at < decoded.keys.size() - 1 ? decoded.keys.get(at) : null;
+                    if (of == null || !requiredContextKeys.has(of)) {
+                        throw new EvaluatorException(
+                                "load_flags: flag " + key + " refers to the keys of entry " + at);
+                    }
+                    keysOf.put(key, of);
                 }
                 decoded.binaryFlags.put(key, BinaryResult.Flag.fromTableEntry(OBJECT_MAPPER, flag));
             }
@@ -1642,6 +1654,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 update.set("flagSetMetadata", response.get("flagSetMetadata"));
             }
             decoded.update = OBJECT_MAPPER.treeToValue(update, UpdateResponse.class);
+            // Non-null and mutable: the node above always has the object, and Jackson decodes it
+            // as a LinkedHashMap. The referring flags get the same List instance (shared sets).
+            Map<String, List<String>> lists = decoded.update.getRequiredContextKeys();
+            for (Map.Entry<String, String> e : keysOf.entrySet()) {
+                lists.put(e.getKey(), lists.get(e.getValue()));
+            }
         } catch (EvaluatorException e) {
             throw e;
         } catch (Exception e) {
@@ -1790,6 +1808,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         }
         Map<String, EvaluationResult<Object>> loadedPre = loaded.update.getPreEvaluated();
         Map<String, List<String>> loadedRequired = loaded.update.getRequiredContextKeys();
+        Map<List<String>, Set<String>> sets = new IdentityHashMap<>();
         for (int j = 0; j < m; j++) {
             String key = loaded.keys.get(j);
             int i = at[j];
@@ -1807,7 +1826,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             List<String> keysRead = loadedRequired != null ? loadedRequired.get(key) : null;
             if (keysRead != null) {
-                required.put(key, new HashSet<>(keysRead));
+                required.put(key, sets.computeIfAbsent(keysRead, HashSet::new));
             }
         }
         int slot = 0;
@@ -2027,8 +2046,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Map<String, List<String>> reqKeys = result.getRequiredContextKeys();
         if (reqKeys != null) {
             keySets = new HashMap<>(reqKeys.size());
+            // One set per list the response shares (flags reading the same keys, #365).
+            Map<List<String>, Set<String>> sets = new IdentityHashMap<>();
             for (Map.Entry<String, List<String>> entry : reqKeys.entrySet()) {
-                keySets.put(entry.getKey(), new HashSet<>(entry.getValue()));
+                keySets.put(entry.getKey(), sets.computeIfAbsent(entry.getValue(), HashSet::new));
             }
         } else {
             keySets = Collections.emptyMap();

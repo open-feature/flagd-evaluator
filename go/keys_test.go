@@ -379,3 +379,68 @@ func BenchmarkContextPlans20kFlags(b *testing.B) {
 		}
 	}
 }
+
+// TestSharedKeyLists: the module writes each distinct key list once (#365);
+// flags whose rules read the same keys share one context plan, after a
+// whole load and after an incremental one.
+func TestSharedKeyLists(t *testing.T) {
+	rule := func(key, want string) map[string]any {
+		return map[string]any{
+			"state": "ENABLED", "defaultVariant": "off",
+			"variants":  map[string]any{"on": "on", "off": "off"},
+			"targeting": map[string]any{"if": []any{map[string]any{"==": []any{map[string]any{"var": key}, want}}, "on", "off"}},
+		}
+	}
+	config := func(changed string) string {
+		flags := map[string]any{"email": rule("email", "a@b.c")}
+		for i := 0; i < 8; i++ {
+			flags[fmt.Sprintf("f%d", i)] = rule("tier", "gold")
+		}
+		if changed != "" {
+			flags["f0"] = rule("tier", changed)
+			flags["f1"] = rule("tier", changed)
+		}
+		b, err := json.Marshal(map[string]any{"flags": flags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// Flags of one response share a plan: f0's group, from first on.
+	check := func(t *testing.T, e *FlagEvaluator, first int, tier string, want map[string]string) {
+		t.Helper()
+		snap := e.cache.Load()
+		share := func(from, to int) {
+			plan := snap.requiredCtxKey[fmt.Sprintf("f%d", from)]
+			if plan == nil {
+				t.Fatalf("f%d: no context plan", from)
+			}
+			for i := from + 1; i < to; i++ {
+				if snap.requiredCtxKey[fmt.Sprintf("f%d", i)] != plan {
+					t.Fatalf("f%d: a plan of its own, not f%d's", i, from)
+				}
+			}
+			if snap.requiredCtxKey["email"] == plan {
+				t.Fatal("email shares the tier plan")
+			}
+		}
+		share(0, first)
+		if first < 8 {
+			share(first, 8)
+		}
+		for key, v := range want {
+			res := e.EvaluateFlag(key, map[string]any{"targetingKey": "u", "tier": tier})
+			if res.ErrorCode != "" || res.Value != v {
+				t.Fatalf("%s: %+v, want %s", key, res, v)
+			}
+		}
+	}
+	e := newKeyEvaluator(t, keyModes[0].opts, config(""))
+	check(t, e, 8, "gold", map[string]string{"f0": "on", "f7": "on"})
+	// f0 and f1 change: the incremental response holds them only, the
+	// second referring to the first's list; f2..f7 keep their shared plan.
+	if err := e.SetFlags(config("silver")); err != nil {
+		t.Fatal(err)
+	}
+	check(t, e, 2, "silver", map[string]string{"f0": "on", "f1": "on", "f7": "off"})
+}

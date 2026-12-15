@@ -199,6 +199,14 @@ struct Caches {
 }
 
 impl Caches {
+    fn keys(r: &UpdateStateResponse) -> HashMap<String, Vec<String>> {
+        r.required_context_keys
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.to_vec()))
+            .collect()
+    }
+
     fn whole(r: &UpdateStateResponse) -> Self {
         Caches {
             pre_evaluated: r
@@ -207,7 +215,7 @@ impl Caches {
                 .flatten()
                 .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap()))
                 .collect(),
-            required: r.required_context_keys.clone().unwrap_or_default(),
+            required: Self::keys(r),
             indices: r.flag_indices.clone().unwrap_or_default(),
         }
     }
@@ -222,8 +230,7 @@ impl Caches {
             self.required.remove(key);
         }
         self.pre_evaluated.extend(Self::whole(r).pre_evaluated);
-        self.required
-            .extend(r.required_context_keys.clone().unwrap_or_default());
+        self.required.extend(Self::keys(r));
         if delta.keys_changed {
             self.indices = r.flag_indices.clone().unwrap_or_default();
         }
@@ -296,7 +303,7 @@ fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
                 reduced.is_none(),
                 "a whole load has no reduced configuration"
             );
-            let entries = r["flags"].as_array().unwrap().clone();
+            let entries = crate::evaluator::resolve_key_refs(r["flags"].as_array().unwrap());
             let tokens = decode_tokens(&tokens);
             assert_eq!(tokens.len(), entries.len());
             Ok(Host {
@@ -368,7 +375,7 @@ fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Val
                 .map(|v| v.as_u64().unwrap() as usize)
                 .collect();
             let count = r["count"].as_u64().unwrap() as usize;
-            let new = r["flags"].as_array().unwrap();
+            let new = crate::evaluator::resolve_key_refs(r["flags"].as_array().unwrap());
             let tokens = decode_tokens(&tokens);
             assert_eq!((at.len(), tokens.len()), (new.len(), new.len()));
             let mut entries: Vec<Option<Value>> = vec![None; count];

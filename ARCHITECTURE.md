@@ -77,6 +77,7 @@ The `load_flags` response:
 | `flags[].variants`, `flags[].flagMetadata` | The flag's [variant table](#variant-table) entry |
 | `flags[].preEvaluated` | The result of a static or disabled flag, for the host to answer without WASM |
 | `flags[].requiredContextKeys` | The context keys the flag's rule reads (absent: send the full context) |
+| `flags[].requiredContextKeysOf` | Instead of `requiredContextKeys` when an earlier entry of this response lists the same keys: that entry's position in `flags` (not its flag index; they differ in an incremental response). Each distinct list is written once (#365); hosts share one context plan per list |
 | `flagSetMetadata` | The configuration's top-level `metadata` (absent when empty) |
 
 The response has no changed flags: hosts compute `changedFlags` themselves, in both modes, from
