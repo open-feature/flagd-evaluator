@@ -150,7 +150,7 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		evaluatorSource{e}.retire(loader)
 		return res.public(), nil
 	}
-	return e.commitPrepared(old, loader, res, keys)
+	return e.commitPrepared(old, loader, res, keys, configBytes)
 }
 
 // prepareOnLoader runs prepare_flags on a loader: a fresh copy of img, so its
@@ -158,8 +158,19 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 // what an earlier compile cache left. known are the reuse tokens the
 // caller holds (see knownTokens). On an error the loader is retired;
 // otherwise the caller adopts or retires it.
+//
+// Without tokens (a whole prepare), the loader's memory is reserved for
+// what the last whole prepare needed, scaled to this configuration (see
+// loaderMemory), and a successful one becomes the next one's reference.
+// With tokens nothing is reserved: an update that changes a few flags
+// prepares only those, in a fraction of that memory. The caller holds
+// updateMu.
 func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (*wasmInstance, *prepareResult, error) {
-	loader, err := e.spawnFrom(img)
+	var reserve uint64
+	if len(known) == 0 {
+		reserve = loaderReserve(e.lastPrepare, img, len(configBytes), prepareBytesPerConfigByte)
+	}
+	loader, err := e.spawnReserved(img, reserve)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,6 +183,9 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 		evaluatorSource{e}.retire(loader)
 		return nil, nil, err
 	}
+	if res.Success && !res.Incremental {
+		e.lastPrepare.record(len(configBytes), loader.module.Memory().Size()/wasmPageSize)
+	}
 	return loader, res, nil
 }
 
@@ -180,11 +194,12 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 // (incremental), or a snapshot of the response alone. keys are the flags of
 // the tokens sent, in order. It stores the snapshot, logs the compiled
 // hashes no flag uses any more for the instances to forget, and retires the
-// loader. An update that changes nothing keeps the current snapshot and
-// generation. When a payload does not parse it retires the loader and
-// returns an error; the current generation keeps serving and the
-// generation counter is untouched.
-func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult, keys []string) (*UpdateStateResult, error) {
+// loader; after a whole prepare of configBytes it may release the garbage
+// (releaseAfterLoad). An update that changes nothing keeps the current
+// snapshot and generation. When a payload does not parse it retires the
+// loader and returns an error; the current generation keeps serving and
+// the generation counter is untouched.
+func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance, res *prepareResult, keys []string, configBytes []byte) (*UpdateStateResult, error) {
 	if res.Incremental && len(res.Stale) == 0 && len(res.Hashes) == 0 && len(old.untokened) == 0 {
 		// Every flag held is unchanged (and so are the flag-set metadata and
 		// $evaluators, which every token covers): nothing to store.
@@ -271,6 +286,9 @@ func (e *FlagEvaluator) commitPrepared(old *cacheSnapshot, loader *wasmInstance,
 	// image instead (#309).
 	evaluatorSource{e}.retire(loader)
 	_ = e.pool.fill() // a failed spawn is retried on demand
+	if !res.Incremental {
+		e.releaseAfterLoad(len(configBytes), preparedPages)
+	}
 	return res.public(), nil
 }
 

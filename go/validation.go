@@ -121,6 +121,9 @@ type backgroundValidator struct {
 	running bool
 	stopped bool
 
+	// What the last validation needed (the worker's; see validateOnSpawn).
+	last loadEstimate
+
 	// beforeValidate, when set, runs on the worker before each validation
 	// (tests: hold a job in flight).
 	beforeValidate func()
@@ -173,7 +176,7 @@ func (v *backgroundValidator) run() {
 		if v.beforeValidate != nil {
 			v.beforeValidate()
 		}
-		res, err := v.e.validateOnSpawn(job.img, job.config)
+		res, err := v.e.validateOnSpawn(job.img, job.config, &v.last)
 
 		v.mu.Lock()
 		current := !v.stopped && job.seq == v.latest
@@ -236,8 +239,12 @@ type validationResponse struct {
 // validateOnSpawn validates config on a throwaway instance spawned from img
 // (the validator image), closed afterwards. Not counted as a retired pool
 // instance.
-func (e *FlagEvaluator) validateOnSpawn(img *image, config []byte) (*validationResponse, error) {
-	inst, err := e.spawnFrom(img)
+//
+// Its memory is reserved for what last needed, scaled to config (see
+// loaderMemory), and last is updated after a validation. The background
+// validator's worker owns last: one job runs at a time.
+func (e *FlagEvaluator) validateOnSpawn(img *image, config []byte, last *loadEstimate) (*validationResponse, error) {
+	inst, err := e.spawnReserved(img, loaderReserve(*last, img, len(config), validateBytesPerConfigByte))
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +254,9 @@ func (e *FlagEvaluator) validateOnSpawn(img *image, config []byte) (*validationR
 		res, err = validateInstance(e.ctx, inst, config)
 		return err
 	})
+	if err == nil {
+		last.record(len(config), inst.module.Memory().Size()/wasmPageSize)
+	}
 	return res, err
 }
 

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -206,7 +207,20 @@ type FlagEvaluator struct {
 	compileCacheLimit int
 	compileCacheBytes int64
 
-	noMemoryRelease bool // WithoutMemoryRelease (replaceEngine)
+	noMemoryRelease bool // WithoutMemoryRelease (replaceEngine, UpdateState)
+
+	// What the last whole load (stateful mode) and the last whole prepare
+	// (compile-cache mode, and large PrepareFlags) needed, for reserving
+	// the next loader's memory (under updateMu; see loaderMemory).
+	lastLoad, lastPrepare loadEstimate
+
+	// Loads that returned their garbage to the OS (#345), and when the
+	// last one did (under updateMu).
+	loadReleases  atomic.Uint64
+	lastRelease   time.Time
+	releaseWanted bool // a load marked a release (releaseAfterLoad)
+	// Growths of a loader's memory past its reservation (#345).
+	loaderRegrows atomic.Uint64
 
 	// Hashes Forget dropped, applied to each instance's compile cache on its
 	// next use.
@@ -221,7 +235,8 @@ type FlagEvaluator struct {
 // or with WithoutCompilationCache), NewFlagEvaluator then runs one
 // process-wide GC and returns the free heap to the OS (debug.FreeOSMemory),
 // so the compiler's ~120 MB of garbage does not stay resident. Its cost grows
-// with the host's live heap; WithoutMemoryRelease turns it off.
+// with the host's live heap; WithoutMemoryRelease turns it off. A large
+// UpdateState releases its garbage the same way (see WithoutMemoryRelease).
 func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 	cfg := &evaluatorConfig{compileCache: true}
 	for _, opt := range opts {
@@ -361,6 +376,7 @@ func (e *FlagEvaluator) UpdateState(configJSON string) *UpdateStateResult {
 	}
 	configBytes := []byte(configJSON)
 	res, err := e.updateState(configBytes)
+	e.releasePending()
 	if err != nil {
 		return failedUpdate(err.Error())
 	}
@@ -408,12 +424,6 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	if err != nil {
 		return nil, err
 	}
-	loader, err := e.spawnFrom(validator)
-	if err != nil {
-		return nil, err
-	}
-	discard := func() { evaluatorSource{e}.retire(loader) }
-
 	// Only the changed flags, in a copy of the current image (#330), when
 	// the module would load them: asked first in another small instance
 	// (not the loader: the question's garbage would raise the whole load's
@@ -423,16 +433,23 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	if cur.loaded && len(cur.tokens) > 0 {
 		possible, err := e.loadPossible(validator, configBytes, cur.tokens)
 		if err != nil {
-			discard()
 			return nil, err
 		}
 		if possible {
 			if res := e.updateIncremental(cur, configBytes); res != nil {
-				discard()
 				return res, nil
 			}
 		}
 	}
+
+	// A whole load. The loader's memory is reserved for what the last whole
+	// load needed, scaled to this configuration (see loaderMemory): spawned
+	// only now, so an incremental update reserves nothing.
+	loader, err := e.spawnReserved(validator, loaderReserve(e.lastLoad, validator, len(configBytes), loadBytesPerConfigByte))
+	if err != nil {
+		return nil, err
+	}
+	discard := func() { evaluatorSource{e}.retire(loader) }
 
 	var result *loadResponse
 	err = loaderStep(loader, func() (err error) {
@@ -478,7 +495,9 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 	snap.tokens = result.tokens()
 	snap.wholePages = img.pages
 	snap.wholeFlags = len(binTable)
+	e.lastLoad.record(len(configBytes), img.pages)
 	e.serve(snap, loader)
+	e.releaseAfterLoad(len(configBytes), img.pages)
 	return update.public(), nil
 }
 
@@ -547,6 +566,63 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	e.collectRetired(retired)
 	e.incrementalLoads.Add(1)
 	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+}
+
+// releaseGrowth is the loader growth (memory above the validator image)
+// from which a whole load returns its garbage to the OS (#345). A load's
+// garbage on the Go heap is a few times its loader's growth: the memory
+// itself (copied as it grew past a reservation), the image, the decoded
+// response and, in stateful mode, the instances the update retired. An
+// idle process would keep it resident until the forced GC two minutes
+// later, as with the compiler's (releaseAfterCompile). Lowered in tests.
+var releaseGrowth uint64 = 16 << 20
+
+// releaseInterval is the least time between two load releases of an
+// evaluator: a host loading large configurations back to back pays the
+// full GC at most this often. Lowered in tests.
+var releaseInterval = 10 * time.Second
+
+// releaseAfterLoad marks a whole load's garbage for return to the OS
+// (debug.FreeOSMemory, by releasePending) after it applied: a
+// configuration of at least minEstimatedConfig bytes whose loader ended
+// with pages of memory, at least releaseGrowth above the validator image,
+// at most once per releaseInterval, unless WithoutMemoryRelease. The gate
+// is the load itself, not the process's allocation meanwhile, so the
+// host's own allocation never triggers it. Incremental updates leave
+// little garbage (collectRetired covers what they retire); a rejected or
+// failed load releases nothing, so a host retrying a bad configuration
+// pays no GC. Called under updateMu (UpdateState, PrepareFlags).
+func (e *FlagEvaluator) releaseAfterLoad(configLen int, pages uint32) {
+	if e.noMemoryRelease || configLen < minEstimatedConfig {
+		return
+	}
+	var base uint32
+	if e.validator != nil {
+		base = e.validator.pages
+	}
+	if pages <= base || uint64(pages-base)*wasmPageSize < releaseGrowth {
+		return
+	}
+	if !e.lastRelease.IsZero() && time.Since(e.lastRelease) < releaseInterval {
+		return
+	}
+	e.releaseWanted = true
+}
+
+// releasePending runs the release releaseAfterLoad marked. UpdateState and
+// PrepareFlags call it once the load's frames returned, so the GC also
+// finds the decoded response and the load's other locals unreachable
+// (released inside them, RSS stayed 15-30 MiB above a GC after the call).
+// Called under updateMu.
+func (e *FlagEvaluator) releasePending() {
+	if !e.releaseWanted {
+		return
+	}
+	e.releaseWanted = false
+	releaseMemory()
+	e.lastRelease = time.Now()
+	e.loadReleases.Add(1)
+	e.retiredSinceGC = 0 // what earlier updates retired is collected too
 }
 
 // retiredGCShare is the share of the live heap (in percent) incremental
