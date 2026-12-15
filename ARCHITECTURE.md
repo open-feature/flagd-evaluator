@@ -1005,7 +1005,18 @@ byte, the crate version), and validates only the flags whose token it does not k
 everything that is not a flag (`$evaluators`, the flag-set `metadata`, the document's shape), the
 reduced configuration a Strict incremental load validated inside the core before the split. A
 change of anything but the flags changes every token, so the whole configuration is validated.
-The tokens a Strict host holds are of flags this module validated.
+
+**Trust boundary.** `validate_flags_since` trusts its records: a flag whose token is passed is not
+validated again. Its soundness rests on the host passing only tokens of flags that passed Strict
+validation, which every wrapper holds by construction: the tokens of its own Strict loads and
+prepares, and none before the first. A token says what was loaded, not that it was validated: a
+Permissive or Off load yields the same token for the same flag. So a token must not cross into a
+Strict validation from anything that did not validate: Go's `PreparedFlag` records the mode that
+prepared it and `PrepareFlagsFrom` reuses only its own mode's values (a Permissive or Off value
+passes no token); a wrapper that gains a way to carry prepared values or load tokens across
+evaluators, or to change an evaluator's mode at runtime, must drop the tokens of loads that were
+not validated. A token the module does not know only costs a validation: a mismatch (another
+build, another configuration) is the safe direction.
 
 Schema validation dominates the load of large rules (#336: 3.5 s of a 3.5 s native load of a
 13.5 MiB configuration), so only Strict pays it on the load path (#341). Permissive and Off load
