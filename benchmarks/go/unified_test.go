@@ -22,6 +22,7 @@ import (
 	"strings"
 	gosync "sync"
 	"testing"
+	"time"
 )
 
 const flagsPath = "../shared/flags.json"
@@ -156,11 +157,39 @@ func newLoaded(tb testing.TB, f implFactory, config string) impl {
 	if err != nil {
 		tb.Fatalf("%s: create: %v", f.name, err)
 	}
+	before := runtime.NumGoroutine()
 	if err := im.load(config); err != nil {
 		im.close()
 		tb.Fatalf("%s: load: %v", f.name, err)
 	}
+	awaitBackground(tb, f.name, before)
 	return im
+}
+
+// awaitBackground waits until the goroutines the load started have exited, then runs
+// a GC, so no setup work overlaps a timed loop (#375). Permissive validation
+// runs after UpdateState on a background worker: the validator module's
+// compile on first use, its image and the validation of the loaded config.
+// Timing right after the load measured that work too (B/op 160 -> ~170).
+// A timeout only logs: the run goes on.
+//
+// The check is a goroutine count, not identity: it assumes a quiescent
+// baseline, no goroutine of earlier work still running when goroutines was
+// read. One that exits meanwhile (e.g. a Close waiting for a validator
+// compile) would let the count reach the baseline while the load's own
+// work still runs, and the wait would end early.
+func awaitBackground(tb testing.TB, name string, goroutines int) {
+	tb.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > goroutines {
+		if time.Now().After(deadline) {
+			tb.Logf("%s: background work still running after 10s (%d goroutines, %d before the load)",
+				name, runtime.NumGoroutine(), goroutines)
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	runtime.GC()
 }
 
 // evalOnce resolves a scenario once and returns (value, variant).
@@ -305,6 +334,12 @@ func BenchmarkU7(b *testing.B) { benchScenario(b, "U7") }
 // outside the pool (go/evaluator.go UpdateState). Stateful mode then refreshes
 // the pool (min 2, max GOMAXPROCS) from it; cache mode parses once and the
 // instances compile lazily. Wall time is reported.
+//
+// L1 deliberately does not await background work (awaitBackground, #375):
+// the load is what it times. With permissive validation, the first load of
+// a fresh evaluator posts a background validation job (later loads of the
+// same bytes post none), so the first iterations may overlap the validator
+// module's compile on first use and that validation.
 func BenchmarkL1(b *testing.B) {
 	cfg := generateFlags(b, loadFlags(b), 1000)
 	for _, f := range implFactories {
