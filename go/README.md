@@ -250,6 +250,9 @@ e, err := evaluator.NewFlagEvaluator(evaluator.WithCompilationCache(cache))
 // Close the cache only after every evaluator using it is closed.
 ```
 
+The first process on a machine still compiles. To fill the directory at build time, with a
+command for container images and the CPU-feature caveat, see [PRECOMPILE.md](PRECOMPILE.md).
+
 - **Trust.** wazero runs the machine code it finds in the directory as is, and accepts an
   existing directory without checking its owner or mode. A directory other users can write, such
   as one under `os.TempDir()`, lets them plant code the process runs. Use a per-user directory
