@@ -2892,7 +2892,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Generation next = new Generation(gen, oldGen.memory, oldGen.pages, recyclePages,
                 oldGen.contextBufferPtr, oldGen.contextBufferSize, cache);
         next.prepPagesPerFlag = perFlag;
-        // Treated as a whole prepare (no compile cache yet): the whole configuration is validated.
+        // What Strict validates before the publish: the prepare's reduced configuration when this
+        // update is incremental here. When it is not (a whole prepare, or the first one, with no
+        // compile cache to merge into, even if the module prepared incrementally), the whole
+        // configuration is validated: next.reduced stays null.
         next.reduced = incremental ? prep.reduced : null;
         next.result = new UpdateStateResult(true, null, changed);
 
