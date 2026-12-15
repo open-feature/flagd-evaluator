@@ -195,15 +195,6 @@ fn main() {
     time("  1 rule: extract_required_context_keys", reps, || {
         extract_required_context_keys(&logic)
     });
-    let d = time(
-        "  1 rule: Logic::to_json + reparse (prepare payload)",
-        reps,
-        || {
-            let j = logic.to_json();
-            serde_json::from_str::<serde_json::Value>(&j).unwrap()
-        },
-    );
-    println!("|   (x n) | {} | | |", per(d));
 
     // Whole loads.
     for mode in [ValidationMode::Strict, ValidationMode::Permissive] {

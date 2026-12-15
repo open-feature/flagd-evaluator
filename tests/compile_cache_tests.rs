@@ -527,3 +527,60 @@ fn ref_chain_resolving_too_deep_prepares() {
     assert_eq!(expected.error_message.as_deref(), Some(message.as_str()));
     clear_cache();
 }
+
+/// The payload carries the rule's canonical text, the text the stateful
+/// evaluator compiled (#365): not datalogic's printed form, which loses
+/// information (`1e308*10` printed as `null`, `{"var":["x"]}` as
+/// `{"var":"x"}`). Cache mode then answers as the stateful evaluator does.
+#[test]
+fn payload_targeting_is_the_parsed_text() {
+    let config = r#"{"flags": {
+      "overflow": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": "on", "off": "off"},
+        "targeting": {"if": [{"==": [{"*": [1e308, 10]}, {"var": "x"}]}, "on", "off"]}},
+      "var_array": {"state": "ENABLED", "defaultVariant": "off", "variants": {"on": "on", "off": "off"},
+        "targeting": {"if": [{"==": [{"var": ["x"]}, 1]}, "on", "off"]}}
+    }}"#;
+    let parsed = flagd_evaluator::ParsingResult::parse(config).unwrap();
+    let prepared = prepare_flags(config, ValidationMode::Permissive);
+    assert!(prepared.update.success, "{:?}", prepared.update.error);
+    let cache_flags = prepared.cache_flags.unwrap();
+    let mut stateful = FlagEvaluator::new(ValidationMode::Permissive);
+    let idx = stateful.update_state(config).flag_indices.unwrap();
+    clear_cache();
+    let contexts = [
+        json!({"x": 1}),
+        json!({"x": "a"}),
+        json!({"x": -0.0}),
+        json!({"x": null}),
+        json!({}),
+    ];
+    for key in ["overflow", "var_array"] {
+        let pf = &cache_flags[key];
+        let text = parsed.flags[key].targeting.as_deref().unwrap().get();
+        assert!(
+            pf.payload.contains(&format!(r#""targeting":{text}"#)),
+            "{key}: {} does not carry {text}",
+            pf.payload
+        );
+        let names = ["off", "on"];
+        let (on, off) = (json!("on"), json!("off"));
+        let entry = VariantTableEntry {
+            key,
+            variants: vec![(names[0], &off), (names[1], &on)],
+            flag_metadata: None,
+        };
+        for ctx in &contexts {
+            let ctx = ctx.to_string();
+            let expected = stateful.evaluate_flag_by_index_str(idx[key], &ctx);
+            let bin = eval_compile_bin(pf.hash, &pf.payload, &ctx, TS);
+            let got = binary_result::decode(bin.code, bin.message.as_deref(), &entry)
+                .unwrap_or_else(|| panic!("{key} {ctx}: code {:#010x} does not decode", bin.code));
+            assert_eq!(
+                serde_json::to_value(got).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{key} {ctx}"
+            );
+        }
+    }
+    clear_cache();
+}

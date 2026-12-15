@@ -451,7 +451,10 @@ calls `prepare_flags` once per configuration, JSON or YAML detected as in `load_
 targeting flag, and `hashes`, a definition hash per flag the host compares to compute
 `changedFlags`. A payload is self-contained (variants, default variant, merged metadata, the
 targeting rule with `$ref`s resolved) and `hash` is its 64-bit FNV-1a hash, so a stale hit is
-impossible. Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
+impossible. The payload's rule is the parse's canonical text (sorted keys, `$ref`s resolved),
+written as is: the text the stateful evaluator compiles, so an instance compiles the same rule
+(#365; before, it was datalogic's printed form of the compiled rule, which folds constants and
+loses some values, such as an overflow to infinity printed as `null`). Each instance keeps its own `hash → compiled flag` cache (`src/compile_cache.rs`),
 filled on first use; the wrappers clear it with `clear_cache` after a configuration change (Go
 and .NET and Java: forget the changed flags' hashes instead, see below) and bound its size.
 

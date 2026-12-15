@@ -1,8 +1,8 @@
 //! Per-instance compile cache: the host keeps the flag state, instances compile.
 //!
 //! The host keeps, per flag, a self-contained payload (variants, default
-//! variant, merged metadata and the canonical targeting rule, i.e.
-//! `Logic::to_json()` of the compiled rule with `$ref`s already resolved) and
+//! variant, merged metadata and the canonical targeting rule: the sorted-key
+//! text the parse keeps, with `$ref`s already resolved) and
 //! a 64-bit FNV-1a hash of that payload. Instances hold no flag state, only a
 //! cache `hash -> compiled flag` filled on first use:
 //!
@@ -112,7 +112,7 @@ struct Payload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     resolve_error: Option<&'a str>,
     state: &'a str,
-    targeting: Option<Box<RawValue>>,
+    targeting: Option<&'a RawValue>,
     variants: Value,
 }
 
@@ -201,19 +201,11 @@ pub fn prepare_flags(config: &str, mode: ValidationMode) -> PrepareResponse {
                 continue;
             }
         }
-        // The compiled rule, with sorted keys; as datalogic prints it when it
-        // is nested deeper than serde_json parses; the source text when it
-        // did not compile. Never parsed into a tree that is then dropped.
-        let targeting = match &flag.compiled_targeting {
-            Some(logic) => {
-                let json = logic.to_json();
-                match serde_json::from_str::<Value>(&json) {
-                    Ok(v) => serde_json::value::to_raw_value(&v).ok(),
-                    Err(_) => RawValue::from_string(json).ok(),
-                }
-            }
-            None => flag.targeting.clone(),
-        };
+        // The rule's canonical text (sorted keys, `$ref`s resolved), as the
+        // parse keeps it: the text the stateful evaluator compiled, so an
+        // instance compiles the same rule. Written as is, never printed from
+        // the compiled rule and parsed again (#365).
+        let targeting = flag.targeting.as_deref();
         let metadata = FlagEvaluator::merge_metadata(&state.flag_set_metadata, &flag.metadata)
             .unwrap_or_default();
         // Sorted for a stable hash (HashMap iteration order is not).
