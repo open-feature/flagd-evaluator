@@ -22,6 +22,7 @@ import (
 	"strings"
 	gosync "sync"
 	"testing"
+	"time"
 )
 
 const flagsPath = "../shared/flags.json"
@@ -156,11 +157,33 @@ func newLoaded(tb testing.TB, f implFactory, config string) impl {
 	if err != nil {
 		tb.Fatalf("%s: create: %v", f.name, err)
 	}
+	before := runtime.NumGoroutine()
 	if err := im.load(config); err != nil {
 		im.close()
 		tb.Fatalf("%s: load: %v", f.name, err)
 	}
+	awaitBackground(tb, f.name, before)
 	return im
+}
+
+// awaitBackground waits until the goroutines the load started have exited, then runs
+// a GC, so no setup work overlaps a timed loop (#375). Permissive validation
+// runs after UpdateState on a background worker: the validator module's
+// compile on first use, its image and the validation of the loaded config.
+// Timing right after the load measured that work too (B/op 160 -> ~170).
+// A timeout only logs: the run goes on.
+func awaitBackground(tb testing.TB, name string, goroutines int) {
+	tb.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > goroutines {
+		if time.Now().After(deadline) {
+			tb.Logf("%s: background work still running after 10s (%d goroutines, %d before the load)",
+				name, runtime.NumGoroutine(), goroutines)
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	runtime.GC()
 }
 
 // evalOnce resolves a scenario once and returns (value, variant).
