@@ -36,6 +36,8 @@ var deepRuleShapes = []ruleShape{
 	{"if-not-array", `{"if":[{"var":"x"},{"!":[`, `]},false]}`, `{"var":"x"}`},
 	{"fractional-variant-resolve", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"resolve":["on"]}`},
 	{"fractional-variant-invalid-leaf", `{"fractional":[{"var":"k"},[`, `,1]]}`, `{"bogus":1}`},
+	// The default of var is an argument too (#353): a chain of defaults.
+	{"var-default", `{"var":["x",`, `]}`, `{"var":"x"}`},
 	{"if-else-resolve", `{"if":[{"var":"x"},"on",`, `]}`, `{"resolve":["on"]}`},
 	// Literal arrays (#353): each is looked into, an object and an array
 	// inside the arguments array per step.

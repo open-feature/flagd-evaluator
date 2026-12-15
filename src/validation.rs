@@ -1601,9 +1601,9 @@ mod tests {
                 "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316, #353)"
             );
             assert!(
-                tightened > 0 && tightened * 4 <= valid,
+                tightened > 0 && tightened * 20 <= valid * 3,
                 "{tightened} of {valid} valid configurations now rejected: want some (the generator \
-                 reaches the shorthand) and at most 25%"
+                 reaches the shorthand) and at most 15%"
             );
             assert!(
                 valid * 100 >= n * 10,
@@ -1678,6 +1678,8 @@ mod tests {
             if_chain,
             shorthand_fractional_chain(depth),
             literal_array_chain(depth),
+            // The default of var is checked as args: a chain of defaults.
+            mixed_chain(&[(r#"{"var":["x","#, "]}", 1)], depth),
             // Arrays only: an array inside an array is a level each.
             format!(
                 r#"{{"cat":{}{{"var":"x"}}{}}}"#,
