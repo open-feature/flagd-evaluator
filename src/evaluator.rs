@@ -176,10 +176,26 @@ enum PlanRule {
         on_null: BinaryResult,
         /// The result when the rule returns an empty variant name.
         on_empty: BinaryResult,
+        /// The context paths the rule reads, as compiled (`Facts::reads`,
+        /// computed paths not counted): what decides whether a batch sorts
+        /// a wide context ([`BATCH_SORT_MIN_READS`]). Counted on the first
+        /// batch with a wide context that needs it, not at load: it walks
+        /// the rule.
+        reads: std::sync::OnceLock<u32>,
     },
 }
 
 impl BinaryPlan {
+    /// The context paths the plan's rule reads (0 for a fixed result),
+    /// counted on the first call.
+    fn reads(&self) -> u32 {
+        match &self.rule {
+            PlanRule::Targeting { logic, reads, .. } => *reads
+                .get_or_init(|| u32::try_from(logic.facts().reads().len()).unwrap_or(u32::MAX)),
+            PlanRule::Fixed(_) => 0,
+        }
+    }
+
     /// The plan of `flag`: every outcome that doesn't depend on the context
     /// is resolved here, with the same decisions as [`FlagEvaluator::resolve_flag`].
     pub(crate) fn new(engine: &Engine, flag: &FeatureFlag, flag_key: &str) -> Self {
@@ -220,6 +236,7 @@ impl BinaryPlan {
                     };
                     match logic {
                         Ok(logic) => PlanRule::Targeting {
+                            reads: std::sync::OnceLock::new(),
                             logic,
                             on_null: encode(FlagEvaluator::resolve_default(
                                 flag,
@@ -1681,9 +1698,10 @@ impl FlagEvaluator {
         };
         match (obj, required_keys) {
             (Some(obj), Some(keys)) => {
-                // Walk the smaller side (#343): a binary search of `keys`
-                // costs about what a map lookup does.
-                let kept = Self::kept_entries(obj, keys, obj.len() < keys.len(), arena);
+                // Search from the smaller side (#343), or walk both when
+                // they are of similar size (#357).
+                let walk = KeptWalk::for_sizes(obj.len(), keys.len());
+                let kept = Self::kept_entries(obj, keys, walk, arena);
                 let kept = || kept.iter().copied();
                 // Measured before it is viewed: nesting over the limit is
                 // rejected before anything walks it.
@@ -1714,34 +1732,42 @@ impl FlagEvaluator {
     }
 
     /// The entries of `obj` whose key is in `keys` (sorted), in the map's
-    /// (sorted) order. `walk_context` walks the map, binary-searching
-    /// `keys`, instead of looking each key up in the map (#343): a rule may
-    /// read thousands of keys of a context that has two. Both walks give
-    /// the same entries in the same order, as both sides are sorted (the
-    /// map is a `BTreeMap`: serde_json's `preserve_order` is off, which
+    /// (sorted) order, by the walk `walk` (see [`KeptWalk`]). Every walk
+    /// gives the same entries in the same order, as both sides are sorted
+    /// (the map is a `BTreeMap`: serde_json's `preserve_order` is off, which
     /// `serde_json_map_iterates_sorted` guards).
     fn kept_entries<'a>(
         obj: &'a serde_json::Map<String, Value>,
         keys: &[String],
-        walk_context: bool,
+        walk: KeptWalk,
         arena: &'a Bump,
     ) -> BumpVec<'a, (&'a str, &'a Value)> {
         let mut kept = BumpVec::with_capacity_in(keys.len().min(obj.len()), arena);
-        if walk_context {
-            kept.extend(
+        match walk {
+            KeptWalk::Context => kept.extend(
                 obj.iter()
                     .filter(|(key, _)| {
                         keys.binary_search_by(|k| k.as_str().cmp(key.as_str()))
                             .is_ok()
                     })
                     .map(|(key, value)| (key.as_str(), value)),
-            );
-        } else {
-            kept.extend(
+            ),
+            KeptWalk::Keys => kept.extend(
                 keys.iter()
                     .filter_map(|key| obj.get_key_value(key.as_str()))
                     .map(|(key, value)| (key.as_str(), value)),
-            );
+            ),
+            KeptWalk::Merge => {
+                let mut keys = keys.iter().map(String::as_str).peekable();
+                for (key, value) in obj {
+                    while keys.next_if(|k| *k < key.as_str()).is_some() {}
+                    match keys.peek() {
+                        Some(k) if *k == key.as_str() => kept.push((key.as_str(), value)),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
         }
         kept
     }
@@ -1760,8 +1786,15 @@ impl FlagEvaluator {
     }
 
     /// [`Self::view_eval_context`] (unfiltered) for an arena context: a new top-level object
-    /// with every input entry except `$flagd`, then `$flagd`. A non-object context
-    /// becomes an object holding only `$flagd`.
+    /// with every input entry except `$flagd`, and `$flagd` before the first
+    /// key that sorts after it. A non-object context becomes an object holding
+    /// only `$flagd`.
+    ///
+    /// `$flagd` goes at its sorted position, like in `view_eval_context` (#357):
+    /// a sorted wide context (a filtered one, or a batch's after
+    /// [`sort_wide_object`]) stays sorted, so datalogic's ordered probe finds
+    /// `$flagd.*` (`fractional` reads `$flagd.flagKey`) instead of scanning.
+    /// In an unsorted context the position does not matter.
     fn enrich_data<'a>(
         flag_key: &str,
         context: &'a DataValue<'a>,
@@ -1769,15 +1802,28 @@ impl FlagEvaluator {
         arena: &'a Bump,
     ) -> &'a DataValue<'a> {
         let entries = context.as_object().unwrap_or(&[]);
-        let mut out: Vec<(&'a str, DataValue<'a>)> = Vec::with_capacity(entries.len() + 2);
-        for (key, value) in entries {
-            if *key == "$flagd" {
+        let mut out = BumpVec::with_capacity_in(entries.len() + 1, arena);
+        let mut flagd = Some(Self::flagd_entry(flag_key, timestamp, arena));
+        for &(key, value) in entries {
+            if key == "$flagd" {
                 continue;
             }
-            out.push((key, *value));
+            // `key > "$flagd"`, deciding on the first byte when it can: most
+            // keys start with a letter, past `$`.
+            if flagd.is_some()
+                && key
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b > b'$' || (b == b'$' && key > "$flagd"))
+            {
+                out.extend(flagd.take());
+            }
+            out.push((key, value));
         }
-        out.push(Self::flagd_entry(flag_key, timestamp, arena));
-        arena.object(&out)
+        if let Some(entry) = flagd {
+            out.push(entry);
+        }
+        arena.alloc(DataValue::Object(out.into_bump_slice()))
     }
 
     /// Merges flag-set metadata with flag-level metadata.
@@ -2026,10 +2072,14 @@ impl FlagEvaluator {
         let mut message = String::new();
         with_context_arena(|ctx_arena| {
             let unread = context.is_err();
-            let data = context
+            let mut data = context
                 .and_then(|text| parse_context(text, true, ctx_arena))
                 .map(|(data, _)| data)
                 .map_err(BinaryResult::from_variantless);
+            // The context is sent in full and in the host's order. Sorted
+            // (#357) once the batch's rules read enough of it to pay for the
+            // sort: from then on, every plan probes instead of scanning.
+            let mut reads = 0u32;
             let status = if data.is_ok() {
                 binary_result::BATCH_OK
             } else {
@@ -2044,9 +2094,15 @@ impl FlagEvaluator {
                 };
                 let code = match item {
                     Err(code) => code,
-                    Ok(plan) => match &data {
+                    Ok(plan) => match &mut data {
                         Err(e) => emit(e, &mut message),
                         Ok(data) => with_arena(|arena| {
+                            if reads < BATCH_SORT_MIN_READS && is_wide_object(data) {
+                                reads = reads.saturating_add(plan.reads());
+                                if reads >= BATCH_SORT_MIN_READS {
+                                    *data = sort_wide_object(data, ctx_arena);
+                                }
+                            }
                             self.evaluate_parsed_plan_into(
                                 plan,
                                 data,
@@ -2124,6 +2180,7 @@ impl FlagEvaluator {
                 logic,
                 on_null,
                 on_empty,
+                ..
             } => (logic, on_null, on_empty),
         };
         let data = Self::enrich_data(&plan.key, data, timestamp, arena);
@@ -2448,6 +2505,141 @@ fn view_json<'a>(value: &'a Value, arena: &'a Bump, depth: usize) -> Result<Data
         }
         scalar => DataValue::from_serde_value_in(scalar, arena),
     })
+}
+
+/// How [`FlagEvaluator::kept_entries`] finds the context entries a flag
+/// reads: both the context map and the required keys are sorted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeptWalk {
+    /// Walk the context, binary-searching the keys (#343): a rule may read
+    /// thousands of keys of a context that has two.
+    Context,
+    /// Look each key up in the context map.
+    Keys,
+    /// Walk both sorted sides together (#357): O(context + keys), for sides
+    /// of similar size, where either lookup walk costs a search per entry.
+    Merge,
+}
+
+impl KeptWalk {
+    /// The cheapest walk for a context of `context` entries and `keys`
+    /// required keys: a search per entry of the smaller side (about
+    /// log2 of the larger side's compares each), or one step per entry of
+    /// both.
+    fn for_sizes(context: usize, keys: usize) -> Self {
+        let (small, large) = (context.min(keys), context.max(keys));
+        let log2 = (usize::BITS - large.leading_zeros()) as usize;
+        if small.saturating_mul(log2) > context + keys {
+            KeptWalk::Merge
+        } else if context < keys {
+            KeptWalk::Context
+        } else {
+            KeptWalk::Keys
+        }
+    }
+}
+
+/// The fewest pairs at which a batch's context object is sorted by key
+/// ([`sort_wide_object`]). datalogic-rs looks keys up in objects of this many
+/// pairs or more with an ordered probe first (its `ORDERED_PROBE_MIN_PAIRS`,
+/// not exported): a binary search, trusted only when it lands on the key, else
+/// a linear scan. Smaller objects are always scanned, so their order does not
+/// matter.
+const WIDE_CONTEXT_PAIRS: usize = 32;
+
+/// The fewest context paths a batch's rules read, together, before the batch
+/// sorts a wide context ([`sort_wide_object`]). Measured at 1,000 keys
+/// (#357), a sort costs about what 70 reads of an unsorted context scan, and
+/// both grow linearly with the context: a batch of a few cheap flags is
+/// faster unsorted, one whose rules read many keys much faster sorted.
+const BATCH_SORT_MIN_READS: u32 = 64;
+
+/// `value` with its pairs sorted by key bytes when it is an object of
+/// [`WIDE_CONTEXT_PAIRS`] or more pairs that is not already sorted (#357).
+///
+/// The text parser keeps document order. On an unsorted wide object
+/// datalogic's ordered probe misses and every `var` scans the whole object:
+/// O(reads × keys). Sorted, each read that hits is O(log keys). A sorted
+/// object costs one compare per pair and no copy.
+///
+/// Used for a batch's context: the host sends it in full and in its map's
+/// order (insertion order for JS, .NET and Python, any order for Java), and
+/// every flag of the batch reads it, so one sort pays for many reads (from
+/// [`BATCH_SORT_MIN_READS`] on). A
+/// single evaluation's context is not sorted: a filtered one comes sorted
+/// already (hosts write the sorted required keys), and an unfiltered rule
+/// (computed paths, custom operators) usually reads a few keys, which scan
+/// faster than a sort.
+///
+/// The sort is stable: a repeated key keeps its pairs in document order, and
+/// the probe lands on the first of a run, so a lookup still finds the first
+/// occurrence, as the linear scan does. Only the top level is sorted: that is
+/// where the rules' `var` paths start.
+fn sort_wide_object<'a>(value: &'a DataValue<'a>, arena: &'a Bump) -> &'a DataValue<'a> {
+    match value {
+        DataValue::Object(pairs)
+            if pairs.len() >= WIDE_CONTEXT_PAIRS
+                && !pairs.is_sorted_by(|a, b| a.0.as_bytes() <= b.0.as_bytes()) =>
+        {
+            arena.alloc(DataValue::Object(sorted_pairs(pairs, arena)))
+        }
+        _ => value,
+    }
+}
+
+/// Whether `value` is an object of [`WIDE_CONTEXT_PAIRS`] or more pairs.
+fn is_wide_object(value: &DataValue<'_>) -> bool {
+    value
+        .as_object()
+        .is_some_and(|pairs| pairs.len() >= WIDE_CONTEXT_PAIRS)
+}
+
+/// `pairs` stably sorted by key bytes, in `arena`.
+///
+/// Sorted by a radix-like key: the 8 bytes after the prefix every key
+/// shares (`user.`, `CellValue-`), big-endian, as a `u64`. That orders most
+/// pairs in one integer compare, and only keys with the same 8 bytes compare
+/// their bytes. The pair's position breaks ties, which keeps the sort stable.
+fn sorted_pairs<'a>(
+    pairs: &[(&'a str, DataValue<'a>)],
+    arena: &'a Bump,
+) -> &'a [(&'a str, DataValue<'a>)] {
+    let first = pairs[0].0.as_bytes();
+    let shared = pairs[1..].iter().fold(first.len(), |n, (key, _)| {
+        n.min(
+            first
+                .iter()
+                .zip(key.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count(),
+        )
+    });
+    let radix = |key: &str| {
+        let mut bytes = [0u8; 8];
+        let tail = &key.as_bytes()[shared..];
+        let n = tail.len().min(8);
+        bytes[..n].copy_from_slice(&tail[..n]);
+        u64::from_be_bytes(bytes)
+    };
+    // A context is at most MAX_CONTEXT_BYTES (`check_context_size`), so its
+    // pair count fits a u32 with room to spare.
+    debug_assert!(u32::try_from(pairs.len()).is_ok());
+    let mut order = BumpVec::with_capacity_in(pairs.len(), arena);
+    order.extend(
+        pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (radix(key), i as u32)),
+    );
+    order.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                let (x, y) = (pairs[a.1 as usize].0, pairs[b.1 as usize].0);
+                x.as_bytes().cmp(y.as_bytes())
+            })
+            .then(a.1.cmp(&b.1))
+    });
+    arena.alloc_slice_fill_iter(order.iter().map(|&(_, i)| pairs[i as usize]))
 }
 
 /// Parses an evaluation context given as JSON text (empty text is no context)
@@ -2957,8 +3149,114 @@ mod tests {
         assert_eq!(built[2].1, json!("gold"));
     }
 
-    /// Both walks (#343) keep the same entries, in the same order, for the
-    /// same input; `view_eval_context` walks the smaller side.
+    /// `enrich_data` puts `$flagd` before the first key that sorts after it,
+    /// drops a caller's `$flagd`, and keeps the other entries' order (#357).
+    #[test]
+    fn enrich_data_places_flagd_in_sorted_position() {
+        let arena = Bump::new();
+        let keys = |text: &str| -> Vec<String> {
+            let text = arena.alloc_str(text);
+            let data = arena.alloc(DataValue::from_str(text, &arena).unwrap());
+            let enriched = FlagEvaluator::enrich_data("f", data, 7, &arena);
+            enriched
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.to_string())
+                .collect()
+        };
+        assert_eq!(keys(r#"{"a":1,"$flagd":2,"!":3}"#), ["$flagd", "a", "!"]);
+        assert_eq!(
+            keys(r#"{"!":1,"$a":2,"$flagd":3,"$g":4,"b":5}"#),
+            ["!", "$a", "$flagd", "$g", "b"]
+        );
+        assert_eq!(keys(r#"{"!":1}"#), ["!", "$flagd"]);
+        assert_eq!(keys("[1]"), ["$flagd"]);
+    }
+
+    /// `sort_wide_object` sorts a wide unsorted object by key bytes, keeping
+    /// repeated keys in document order, and leaves narrow, sorted and
+    /// non-object values as they are (#357).
+    #[test]
+    fn sort_wide_object_sorts_only_wide_unsorted_objects() {
+        let arena = Bump::new();
+        let parse = |text: &str| {
+            let text = arena.alloc_str(text);
+            &*arena.alloc(DataValue::from_str(text, &arena).unwrap())
+        };
+        let object = |pairs: &[String]| format!("{{{}}}", pairs.join(","));
+        let wide: Vec<String> = (0..WIDE_CONTEXT_PAIRS)
+            .rev()
+            .map(|i| format!(r#""k{i:02}":{i}"#))
+            .collect();
+        for text in [
+            object(&wide[1..]),
+            object(&wide.iter().rev().cloned().collect::<Vec<_>>()),
+            "[3,2,1]".to_string(),
+        ] {
+            let value = parse(&text);
+            assert!(
+                std::ptr::eq(sort_wide_object(value, &arena), value),
+                "{text}"
+            );
+        }
+        let mut dup = wide.clone();
+        dup.insert(0, r#""k05":"first""#.to_string());
+        dup.push(r#""k05":"last""#.to_string());
+        let sorted = sort_wide_object(parse(&object(&dup)), &arena);
+        let pairs = sorted.as_object().unwrap();
+        assert!(pairs.is_sorted_by(|a, b| a.0 <= b.0));
+        let fives: Vec<String> = pairs
+            .iter()
+            .filter(|(k, _)| *k == "k05")
+            .map(|(_, v)| v.to_string())
+            .collect();
+        assert_eq!(fives, [r#""first""#, "5", r#""last""#]);
+        assert_eq!(
+            sorted.get("k05").map(|v| v.to_string()),
+            Some(r#""first""#.into())
+        );
+    }
+
+    /// `sorted_pairs` orders like a stable sort by key bytes, also for keys
+    /// that share more than 8 bytes after their common prefix, keys that are
+    /// prefixes of others, and repeated keys (#357).
+    #[test]
+    fn sorted_pairs_matches_a_stable_byte_sort() {
+        let arena = Bump::new();
+        let mut keys: Vec<String> = Vec::new();
+        for i in (0..40).rev() {
+            keys.push(format!("user.attribute-{:03}", i * 7 % 40));
+        }
+        keys.extend(
+            [
+                "user.attribute-00",
+                "user.attribute-005X",
+                "user.attr",
+                "user.attribute-005",
+                "user.é",
+                "user.",
+            ]
+            .map(String::from),
+        );
+        let pairs: Vec<(&str, DataValue)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), DataValue::from_i64(i as i64)))
+            .collect();
+        let mut want = pairs.clone();
+        want.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let got = sorted_pairs(&pairs, &arena);
+        let ids = |p: &[(&str, DataValue)]| -> Vec<(String, String)> {
+            p.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(ids(got), ids(&want));
+    }
+
+    /// Every walk (#343, #357) keeps the same entries, in the same order, for
+    /// the same input; `view_eval_context` walks the smaller side.
     #[test]
     fn eval_context_walks_give_the_same_entries() {
         let keys: Vec<String> = (0..64).map(|i| format!("k{i:02}")).collect();
@@ -2972,9 +3270,11 @@ mod tests {
         for context in &contexts {
             let obj = context.as_object().unwrap();
             for keys in [&keys[..], &keys[..3], &[][..]] {
-                let by_keys = FlagEvaluator::kept_entries(obj, keys, false, &arena);
-                let by_context = FlagEvaluator::kept_entries(obj, keys, true, &arena);
+                let by_keys = FlagEvaluator::kept_entries(obj, keys, KeptWalk::Keys, &arena);
+                let by_context = FlagEvaluator::kept_entries(obj, keys, KeptWalk::Context, &arena);
+                let merged = FlagEvaluator::kept_entries(obj, keys, KeptWalk::Merge, &arena);
                 assert_eq!(&by_keys[..], &by_context[..], "{context} {keys:?}");
+                assert_eq!(&by_keys[..], &merged[..], "{context} {keys:?}");
             }
         }
         let small = &contexts[0];
