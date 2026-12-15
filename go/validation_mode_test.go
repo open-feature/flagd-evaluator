@@ -274,9 +274,9 @@ func TestModuleExports(t *testing.T) {
 	}
 }
 
-// validatorStarted reports whether e's engine compiled (or is compiling)
-// the validator module.
-func validatorStarted(e *FlagEvaluator) bool { return e.engine.Load().val.started.Load() }
+// validatorStarted reports whether e asked for the validator module: on
+// the shared engine, another evaluator may have compiled it (#326).
+func validatorStarted(e *FlagEvaluator) bool { return e.validatorWanted.Load() }
 
 // Each mode compiles the validator module when it needs it (#348): Strict
 // at construction, Permissive on its first background validation, Off

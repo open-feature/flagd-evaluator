@@ -284,7 +284,7 @@ mapping, with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`:
 | part | MiB | where |
 |---|---:|---|
 | machine code | 15.5 | off the Go heap (executable mmap), shared by every evaluator on a cache |
-| decoded module | 2 × ~4.5 | Go heap: one per evaluator, plus one held by the shared in-memory cache[^pin] |
+| decoded module | 2 × ~4.5 | Go heap: one per evaluator, plus one held by the shared in-memory cache[^pin] (one in all since #326, see below) |
 | pool instances' linear memory | 2 × 1.25 | Go heap; two at idle by default |
 | generation snapshot | 1.2 | Go heap |
 | other heap (call stacks, exports) | ~1.5 | Go heap |
@@ -294,6 +294,18 @@ mapping, with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`:
 
 [^pin]: With `WithCompilationCache` the evaluator holds the only decoded copy: the
     shared cache isn't used.
+
+Since #326, evaluators on the shared cache (no cache option) share one wazero runtime, with
+one decoded copy of each module (the validator module too, once it's needed), and create
+their instances in it. `Close` closes the evaluator's own instances; the runtime stays for the
+next evaluator. Call `Close` when you are done with an evaluator: one dropped without it keeps
+its instances (about 1.25 MiB of linear memory each, two at idle) open in the shared runtime
+until the GC finds the evaluator unreachable and a cleanup (`runtime.AddCleanup`) closes them.
+In the same harness (`10:idle`), one evaluator went from 37.3 to 34.2 MiB RSS.
+Eight Permissive evaluators that each loaded a configuration went from 102.7 to 58.4 MiB of
+live heap: each one after the first adds about 6.5 MiB instead of 12. With
+`WithCompilationCache` or `WithoutCompilationCache`, every evaluator still has its own runtime
+and decoded modules.
 
 Compiling the module allocates about 120 MiB of short-lived garbage on the Go heap. When
 `NewFlagEvaluator` compiled the module, rather than hitting a cache, it calls
