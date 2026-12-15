@@ -121,17 +121,15 @@ loaders spawned from the validator image.
 | distinct | before | 407 | 665 | 667 | 42.2 MiB |
 | distinct | after | 306 | 306 | 306 | 19.6 MiB |
 
-Every update loads in an instance spawned from the **validator image**: an instance after setup
-that has loaded an empty configuration, so the flag schema (~0.9 MiB live) is compiled in it. It
-is 51 pages (~3.2 MiB), made on the first update and kept by every wrapper (Go, Java, .NET, JS,
-Python WASM) for the evaluator's lifetime in both modes, next to the setup image: host memory
-per evaluator, not per instance, worth counting for hosts with many evaluators. Go's `Close`,
-Java's `close`, .NET's `Dispose` and the Python WASM evaluator's `close` drop it; JS releases it
-with the evaluator. In stateful mode every generation image, and so every pool instance, holds
-the compiled schema too, so small configurations stay at 51 pages rather than 20. Compile-cache
-pool instances stay at the setup image's 20 pages (the loader is retired after each update).
-These counts include the 512 KiB shadow stack (#318). The table above was measured with the
-1 MiB stack before it; every instance is now 8 pages smaller (10k mixed: 140 → 132 pages).
+Every update loads in an instance spawned from the **loader image**: an instance after setup that
+has loaded an empty configuration. Since #348/#361 the schema is not in the evaluator module:
+validation runs in throwaway instances of `flagd_validator.wasm`, spawned from the validator
+module's own warm image, so the loader image, a fresh instance and every compile-cache pool
+instance are **11 pages** (20 before #361, 51 for the old validator image that also held the
+compiled schema). The loader image is made on the first update and kept for the evaluator's
+lifetime; `TestFootprintReloads` reports it in its `loader` column. The table above predates
+#361 and the 512 KiB shadow stack (#318); the current numbers (10k mixed: 124 pages, distinct:
+277) are in [PERFORMANCE.md](PERFORMANCE.md#wasm-instance-footprint).
 
 ### Concurrency Benchmarks
 
@@ -241,6 +239,47 @@ Use deterministic generation (seeded random) so results are reproducible.
   }
 }
 ```
+
+### Updates by validation mode
+
+Measured per wrapper (Go, Java, .NET, JS, Python native, Python WASM) in the end-of-batch sweep
+(results in [PERFORMANCE.md](PERFORMANCE.md#updates-and-loads-by-validation-mode)). The harness is
+one small program per wrapper, outside the repository; to repeat it:
+
+- Generate the configurations once and feed the same files to every wrapper: `small` (100 flags
+  with targeting, 31 versions, every flag changed in each), `incr1` (1,000 flags, 31 versions,
+  10 flags changed in each, so updates take the incremental path) and `large` (#336's shape,
+  `examples/large_rules.rs` / the Go generator: 64 flags × 4,096-branch rules, 13.5 MiB, and a
+  copy with one flag changed).
+- Per process: one mode (`strict`, `permissive`, `off`) and one case, the wrapper's defaults
+  otherwise. Time the constructor, the first `UpdateState` (a whole load) and each following
+  update (30; 8 for `large`, alternating the two files); report the median update and the
+  process's `VmHWM`.
+- Fresh process per run, modes alternating, 3 rounds. Permissive's update time excludes its
+  background validation; in JS that validation waits for the event loop, so a synchronous
+  update loop measures it as Off.
+
+### Large rules (#336)
+
+```bash
+cargo run --release --example large_rules -- 64 4096 5    # native core, phase breakdown
+```
+
+The Go and Python native numbers in PERFORMANCE.md use the same generated configuration in a
+fresh process: first load, one flag changed (incremental), a second whole load (the flag-set
+metadata changed), then a GC, recording time, `VmRSS`, `VmHWM` (reset per phase through
+`/proc/self/clear_refs`) and, in Go, `/gc/heap/allocs:bytes`. Never use a production
+configuration for this; the generator is enough.
+
+### Go evaluator footprint and spawn contention
+
+- `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v` in `go/`: one evaluator built as
+  the relay builds it, per phase (#325).
+- Evaluators per process (#367): N Permissive evaluators on the shared cache, each with a small
+  configuration loaded and its background validation finished, then `runtime.GC()` +
+  `debug.FreeOSMemory()`; read `/memory/classes/heap/objects:bytes` and `VmRSS`.
+- Spawn contention (#367): N evaluators, one goroutine each spawning and closing 300 instances
+  from its image (an in-package test, as in #367's description).
 
 ## Running Benchmarks
 
