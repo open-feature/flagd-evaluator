@@ -302,3 +302,30 @@ def test_wasm_strict_incremental_validates_only_what_it_loaded(make_evaluator, m
     assert ev.evaluate("flag-10", {})["value"] == 2
     assert ev._tokens != held
 
+
+
+def test_wasm_strict_incremental_without_reduced_validates_the_whole(make_evaluator, monkeypatch):
+    """An incremental load that hands over no reduced configuration
+    (take_load_reduced returns nothing) is validated whole (#362): a missing
+    reduced text costs a validation, never skips one."""
+    ev = wasm_evaluator(make_evaluator)
+    recorder = _RecordingValidator(ev._validator)
+    ev._validator = recorder
+    ver = [0] * 50
+    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["success"]
+
+    import flagd_evaluator_wasm
+
+    real_load = flagd_evaluator_wasm._Instance.load
+
+    def load(inst, config_bytes, known=b""):
+        result, records, _ = real_load(inst, config_bytes, known)
+        return result, records, b""
+
+    monkeypatch.setattr(flagd_evaluator_wasm._Instance, "load", load)
+    ver[10] += 1
+    changed = json.dumps(config(ver, set(), "admin", "s1"))
+    got = ev.update_state(changed)
+    assert got["success"], got["error"]
+    assert ev._incremental_loads == 1
+    assert recorder.validated[-1] == changed.encode()
