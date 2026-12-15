@@ -326,6 +326,41 @@ public class FlagEvaluatorTests : IDisposable
     }
 
     [Fact]
+    public void FlagsReadingTheSameKeysShareOneFilter()
+    {
+        // Each distinct key list is written once (#365): flags whose rules
+        // read the same keys share one filter, after a whole load and after
+        // an incremental one (stateful mode: the load_flags response).
+        using var evaluator = CreateEvaluator(compileCache: false);
+        static string Rule(string key, string want) =>
+            "{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":\"on\",\"off\":\"off\"},"
+            + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"" + key + "\"},\"" + want + "\"]},\"on\",\"off\"]}}";
+        static string Config(string? changed)
+        {
+            var flags = new List<string> { $"\"email\":{Rule("email", "a@b.c")}" };
+            for (int i = 0; i < 8; i++)
+                flags.Add($"\"f{i}\":{Rule("tier", changed != null && i < 2 ? changed : "gold")}");
+            return "{\"flags\":{" + string.Join(",", flags) + "}}";
+        }
+
+        evaluator.UpdateState(Config(null)).Success.Should().BeTrue();
+        var filters = evaluator.Cache.ContextFilters;
+        for (int i = 1; i < 8; i++)
+            filters[$"f{i}"].Should().BeSameAs(filters["f0"]);
+        filters["email"].Should().NotBeSameAs(filters["f0"]);
+        filters["f7"].Keys.Should().Contain("tier");
+
+        // f0 and f1 change: the incremental response lists their keys once.
+        evaluator.UpdateState(Config("silver")).Success.Should().BeTrue();
+        filters = evaluator.Cache.ContextFilters;
+        filters["f1"].Should().BeSameAs(filters["f0"]);
+        filters["f1"].Keys.Should().Contain("tier");
+        var ctx = new Dictionary<string, object?> { ["targetingKey"] = "u", ["tier"] = "silver" };
+        evaluator.EvaluateString("f1", ctx, "x").Value.Should().Be("on");
+        evaluator.EvaluateString("f7", ctx, "x").Value.Should().Be("off");
+    }
+
+    [Fact]
     public void FlagIndices()
     {
         var config = """

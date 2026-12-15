@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -460,6 +461,43 @@ class FlagEvaluatorTest {
         // Indices should be assigned in sorted order
         assertThat(indices.get("flagA")).isEqualTo(0);
         assertThat(indices.get("flagB")).isEqualTo(1);
+    }
+
+    /** Flags reading the same keys share one set (#365), after a whole and an incremental load. */
+    @Test
+    void testFlagsReadingTheSameKeysShareOneSet() throws Exception {
+        java.util.function.BiFunction<String, String, String> rule = (key, want) ->
+                "{\"state\":\"ENABLED\",\"defaultVariant\":\"off\",\"variants\":{\"on\":\"on\",\"off\":\"off\"},"
+                        + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"" + key + "\"},\"" + want + "\"]},\"on\",\"off\"]}}";
+        java.util.function.Function<String, String> config = changed -> {
+            StringBuilder b = new StringBuilder("{\"flags\":{\"email\":").append(rule.apply("email", "a@b.c"));
+            for (int i = 0; i < 8; i++) {
+                String want = changed != null && i < 2 ? changed : "gold";
+                b.append(",\"f").append(i).append("\":").append(rule.apply("tier", want));
+            }
+            return b.append("}}").toString();
+        };
+        try (FlagEvaluator stateful = FlagEvaluator.builder()
+                .validationMode(FlagEvaluator.ValidationMode.PERMISSIVE)
+                .compileCache(false)
+                .build()) {
+            assertThat(stateful.updateState(config.apply(null)).isSuccess()).isTrue();
+            Map<String, Set<String>> keys = stateful.requiredContextKeys();
+            for (int i = 1; i < 8; i++) {
+                assertThat(keys.get("f" + i)).isSameAs(keys.get("f0"));
+            }
+            assertThat(keys.get("email")).isNotSameAs(keys.get("f0"));
+            assertThat(keys.get("f7")).containsExactlyInAnyOrder("targetingKey", "tier");
+
+            // f0 and f1 change: the incremental response lists their keys once.
+            assertThat(stateful.updateState(config.apply("silver")).isSuccess()).isTrue();
+            keys = stateful.requiredContextKeys();
+            assertThat(keys.get("f1")).isSameAs(keys.get("f0"));
+            assertThat(keys.get("f1")).containsExactlyInAnyOrder("targetingKey", "tier");
+            String ctx = "{\"targetingKey\":\"u\",\"tier\":\"silver\"}";
+            assertThat(stateful.evaluateFlag(String.class, "f1", ctx).getValue()).isEqualTo("on");
+            assertThat(stateful.evaluateFlag(String.class, "f7", ctx).getValue()).isEqualTo("off");
+        }
     }
 
     @Test

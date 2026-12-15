@@ -85,9 +85,10 @@ internal sealed class CacheSnapshot
         var filters = new Dictionary<string, ContextFilter>();
         if (result.RequiredContextKeys != null)
         {
+            var shared = new SharedFilters();
             foreach (var (flagKey, keys) in result.RequiredContextKeys)
             {
-                filters[flagKey] = new ContextFilter(keys);
+                filters[flagKey] = shared.For(keys);
             }
         }
 
@@ -189,5 +190,24 @@ internal sealed class BatchList
             s.ContextFilters.TryGetValue(sKeys[i], out sFilters[i]);
         }
         return new BatchList { Static = statics, Keys = sKeys, Ids = sIds, Indices = indices, Tables = tables, Filters = sFilters };
+    }
+}
+
+/// <summary>
+/// One <see cref="ContextFilter"/> per key list the load response shares
+/// (flags whose rules read the same keys, #365), not one per flag.
+/// </summary>
+internal sealed class SharedFilters
+{
+    private readonly Dictionary<List<string>, ContextFilter> _byList = new(ReferenceEqualityComparer.Instance);
+
+    public ContextFilter For(List<string> keys)
+    {
+        if (!_byList.TryGetValue(keys, out var filter))
+        {
+            filter = new ContextFilter(keys);
+            _byList[keys] = filter;
+        }
+        return filter;
     }
 }

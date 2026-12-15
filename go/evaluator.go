@@ -823,6 +823,7 @@ func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
 		delete(snap.hashes, keys[i])
 	}
 	const rec = len(reuseToken{})
+	plans := planCache{}
 	for j := range r.Flags {
 		f := &r.Flags[j]
 		i := r.At[j]
@@ -841,7 +842,7 @@ func mergeLoad(cur *cacheSnapshot, r *loadResponse) (*cacheSnapshot, error) {
 			snap.preEvaluated[f.Key] = newSharedResult(&f.PreEvaluated.EvaluationResult)
 		}
 		if f.RequiredContextKeys != nil {
-			snap.requiredCtxKey[f.Key] = contextPlanFor(f.RequiredContextKeys)
+			snap.requiredCtxKey[f.Key] = plans.planFor(f.RequiredContextKeys)
 		}
 	}
 	slot := 0
@@ -995,6 +996,9 @@ func loadInstanceSince(ctx context.Context, inst *wasmInstance, configBytes, kno
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal load_flags result: %w", err)
 	}
+	if err := result.resolveKeyRefs(); err != nil {
+		return nil, err
+	}
 	// The reuse tokens and the reduced configuration come apart from the
 	// response; taken (and freed in the instance) before the instance is
 	// snapshotted, in every validation mode, so no image holds them.
@@ -1139,8 +1143,9 @@ func buildCacheSnapshot(result *updateResponse) *cacheSnapshot {
 
 	if result.RequiredContextKeys != nil {
 		keyCache := make(map[string]*contextPlan, len(result.RequiredContextKeys))
+		plans := planCache{}
 		for flagKey, keys := range result.RequiredContextKeys {
-			keyCache[flagKey] = contextPlanFor(keys)
+			keyCache[flagKey] = plans.planFor(keys)
 		}
 		snap.requiredCtxKey = keyCache
 	}

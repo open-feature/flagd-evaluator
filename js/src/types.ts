@@ -93,4 +93,9 @@ export interface LoadedFlag {
   preEvaluated?: EvaluationResult;
   /** The context keys the flag's rules read. */
   requiredContextKeys?: string[];
+  /**
+   * The flag reads the keys of the entry at this position of `flags`, which
+   * lists them: each distinct list is written once (#365).
+   */
+  requiredContextKeysOf?: number;
 }

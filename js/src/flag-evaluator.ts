@@ -1299,6 +1299,9 @@ function buildCacheSnapshot(result: LoadFlagsResponse): { cache: CacheSnapshot; 
   const requiredContextKeys = new Map<string, Set<string>>();
   const flagIndices = new Map<string, number>();
   const hashes = new Map<string, string>();
+  // The plan of each entry that lists its keys, by position: an entry with
+  // `requiredContextKeysOf` shares it (one plan per distinct list).
+  const plans = new Map<number, ContextPlan>();
   flags.forEach((flag, index) => {
     if (hashes.has(flag.key)) throw new Error(`load_flags returned flag ${flag.key} twice`);
     hashes.set(flag.key, flag.hash);
@@ -1311,7 +1314,17 @@ function buildCacheSnapshot(result: LoadFlagsResponse): { cache: CacheSnapshot; 
       pre.reason = publicReason(pre.reason);
       preEvaluated.set(flag.key, pre);
     }
-    if (flag.requiredContextKeys) requiredContextKeys.set(flag.key, new ContextPlan(flag.requiredContextKeys));
+    if (flag.requiredContextKeys) {
+      const plan = new ContextPlan(flag.requiredContextKeys);
+      plans.set(index, plan);
+      requiredContextKeys.set(flag.key, plan);
+    } else if (flag.requiredContextKeysOf !== undefined) {
+      const plan = plans.get(flag.requiredContextKeysOf);
+      if (!plan || flag.requiredContextKeysOf >= index) {
+        throw new Error(`load_flags: flag ${flag.key} refers to the keys of entry ${flag.requiredContextKeysOf}`);
+      }
+      requiredContextKeys.set(flag.key, plan);
+    }
   });
   const binaryTable = buildBinaryTable(flags);
 
