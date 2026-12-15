@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -536,5 +537,92 @@ func TestLoaderReservedForNextLoad(t *testing.T) {
 				t.Fatalf("the second load was not recorded: %+v", got)
 			}
 		})
+	}
+}
+
+// TestReleaseAfterValidation checks when the background validation of
+// ValidationPermissive returns its garbage to the OS (#376): once its
+// worker is idle after a large job; a release due within releaseInterval
+// runs from a timer once it is over; not after small jobs, not with
+// WithoutMemoryRelease, and not after Close.
+func TestReleaseAfterValidation(t *testing.T) {
+	stubRelease(t)
+	defer func(g uint64) { releaseGrowth = g }(releaseGrowth)
+	releaseGrowth = 1 << 20
+	large := footprintConfig(20000)
+	next := strings.Replace(large, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)
+	newEval := func(opts ...Option) *FlagEvaluator {
+		t.Helper()
+		e, err := NewFlagEvaluator(append([]Option{WithValidationMode(ValidationPermissive)}, opts...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { e.Close() })
+		return e
+	}
+	update := func(e *FlagEvaluator, cfg string) {
+		t.Helper()
+		if r := e.UpdateState(cfg); !r.Success {
+			t.Fatal(r.Error)
+		}
+		e.waitValidation()
+	}
+	armed := func(e *FlagEvaluator) bool {
+		e.validation.mu.Lock()
+		defer e.validation.mu.Unlock()
+		return e.validation.timer != nil
+	}
+
+	e := newEval()
+	update(e, large)
+	if n := e.validationReleases.Load(); n != 1 {
+		t.Fatalf("a large validation released memory %d times, want 1", n)
+	}
+	update(e, next)
+	if n := e.validationReleases.Load(); n != 1 || !armed(e) {
+		t.Fatalf("within releaseInterval: %d releases, timer armed %v; want 1 and armed", n, armed(e))
+	}
+	// The interval is over: fire the timer now.
+	e.validation.mu.Lock()
+	e.validation.timer.Reset(time.Millisecond)
+	e.validation.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for e.validationReleases.Load() != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the deferred release did not run: %d releases", e.validationReleases.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	e.waitValidation()
+	if armed(e) {
+		t.Fatal("the timer is armed after the deferred release")
+	}
+
+	small := newEval(WithValidationWarningHandler(func(ValidationWarnings) {}))
+	for i := range 3 {
+		update(small, generateFlagConfigWithVariant(10, i, "on"))
+	}
+	if n := small.validationReleases.Load(); n != 0 || armed(small) {
+		t.Fatalf("small validations: %d releases, timer armed %v", n, armed(small))
+	}
+
+	off := newEval(WithoutMemoryRelease())
+	update(off, large)
+	if n := off.validationReleases.Load(); n != 0 || armed(off) {
+		t.Fatalf("WithoutMemoryRelease: %d releases, timer armed %v", n, armed(off))
+	}
+
+	closed := newEval()
+	update(closed, large)
+	update(closed, next)
+	if !armed(closed) {
+		t.Fatal("no release deferred before Close")
+	}
+	closed.Close()
+	if armed(closed) {
+		t.Fatal("Close left the release timer armed")
+	}
+	if n := closed.validationReleases.Load(); n != 1 {
+		t.Fatalf("closed evaluator: %d releases, want 1", n)
 	}
 }

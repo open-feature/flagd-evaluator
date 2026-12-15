@@ -244,6 +244,9 @@ type FlagEvaluator struct {
 	loadReleases  atomic.Uint64
 	lastRelease   time.Time
 	releaseWanted bool // a load marked a release (releaseAfterLoad)
+	// Background validations (ValidationPermissive) that returned their
+	// garbage to the OS (#376; see backgroundValidator.releaseDue).
+	validationReleases atomic.Uint64
 	// What loader memories did (#345, #360; see loaderStats).
 	loaderStats *loaderStats
 	// The same for validator module instances (#348).

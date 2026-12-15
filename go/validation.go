@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 )
 
 // ValidationMode selects whether a configuration is checked against the
@@ -26,7 +27,9 @@ const (
 	// configuration serves at once, and validates it in the background
 	// afterwards, on the validator module, compiled on the first such
 	// validation: schema errors go to the warning handler (see
-	// WithValidationWarningHandler).
+	// WithValidationWarningHandler). After large configurations the
+	// background goroutine returns the validations' garbage to the OS
+	// (see WithoutMemoryRelease).
 	ValidationPermissive
 	// ValidationOff loads without the schema and never validates: for
 	// configurations validated upstream. The validator module is never
@@ -133,6 +136,15 @@ type backgroundValidator struct {
 	// What the last validation needed (the worker's; see validateOnSpawn).
 	last loadEstimate
 
+	// Return of the validations' garbage to the OS (#376; see releaseDue).
+	// garbage is the memory the validator instances of large jobs grew
+	// above the validator image since the last release; lastRelease is
+	// when that ran; timer, when set, restarts the worker once
+	// releaseInterval has passed since it.
+	garbage     uint64
+	lastRelease time.Time
+	timer       *time.Timer
+
 	// beforeValidate, when set, runs on the worker before each validation
 	// (tests: hold a job in flight).
 	beforeValidate func()
@@ -171,12 +183,19 @@ func (v *backgroundValidator) post(config []byte) {
 }
 
 // run validates pending jobs until the slot is empty or the validator is
-// stopped.
+// stopped. Once the slot is empty it returns the jobs' garbage to the OS
+// when that is due (see releaseDue), and validates a job posted meanwhile.
 func (v *backgroundValidator) run() {
 	for {
 		v.mu.Lock()
 		job := v.pending
 		v.pending = nil
+		if job == nil && !v.stopped && v.releaseDue() {
+			v.mu.Unlock()
+			releaseMemory()
+			v.e.validationReleases.Add(1)
+			continue
+		}
 		if job == nil || v.stopped {
 			v.mu.Unlock()
 			v.exit()
@@ -223,6 +242,11 @@ func (v *backgroundValidator) run() {
 		res, _, err := v.e.validateOnSpawn(job.config, &v.last)
 
 		v.mu.Lock()
+		if err == nil && len(job.config) >= minEstimatedConfig {
+			if img := v.e.readyValidatorImage(); img != nil && v.last.pages > img.pages {
+				v.garbage += uint64(v.last.pages-img.pages) * wasmPageSize
+			}
+		}
 		current := !v.stopped && job.seq == v.latest
 		v.mu.Unlock()
 		switch {
@@ -233,6 +257,53 @@ func (v *backgroundValidator) run() {
 			v.report(ValidationWarnings{Errors: res.Errors})
 		}
 	}
+}
+
+// releaseDue reports whether the worker, its slot empty, returns the
+// garbage of the jobs it validated to the OS now (debug.FreeOSMemory): a
+// large job's garbage on the Go heap is a few times its validator
+// instance's growth (the memory, the configuration copied into it and the
+// response), and with ValidationPermissive every update validates the
+// whole configuration, so back-to-back large updates left hundreds of MiB
+// of free heap resident (#376: 64 flags of 4096-branch chains, 13.5 MiB,
+// 8 updates: 385-515 MiB at the end, 85 after a release). As with a load
+// (releaseAfterLoad): once the instances of jobs on configurations of at
+// least minEstimatedConfig bytes grew by releaseGrowth above the validator
+// image, at most once per releaseInterval, unless WithoutMemoryRelease.
+// Within the interval it arms a timer that restarts the worker when the
+// interval is over, so the last jobs' garbage is returned too. The release
+// runs on the worker, never on the update path, and wait and stop include
+// it. Called with mu held; resets the garbage when it returns true.
+func (v *backgroundValidator) releaseDue() bool {
+	if v.e.noMemoryRelease || v.garbage < releaseGrowth {
+		return false
+	}
+	if wait := releaseInterval - time.Since(v.lastRelease); !v.lastRelease.IsZero() && wait > 0 {
+		if v.timer == nil {
+			v.timer = time.AfterFunc(wait, v.wake)
+		}
+		return false
+	}
+	if v.timer != nil {
+		v.timer.Stop()
+		v.timer = nil
+	}
+	v.garbage = 0
+	v.lastRelease = time.Now()
+	return true
+}
+
+// wake restarts an idle worker for a release releaseDue deferred. A running
+// worker checks again once its slot is empty.
+func (v *backgroundValidator) wake() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.timer = nil
+	if v.stopped || v.running {
+		return
+	}
+	v.running = true
+	go v.run()
 }
 
 // exit marks the worker gone.
@@ -263,6 +334,10 @@ func (v *backgroundValidator) stop() (running bool) {
 	defer v.mu.Unlock()
 	v.stopped = true
 	v.pending = nil
+	if v.timer != nil {
+		v.timer.Stop()
+		v.timer = nil
+	}
 	for v.running && !v.compiling {
 		v.idle.Wait()
 	}

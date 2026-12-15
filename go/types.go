@@ -356,6 +356,16 @@ func WithoutCompilationCache() Option {
 // configuration in a small process, more with a large host heap. Rejected
 // loads and incremental updates do not release. This option turns that
 // off too.
+//
+// With ValidationPermissive, the background validation does the same for
+// its own garbage (#376): once the validator instances of jobs on
+// configurations of 1 MiB or more grew by 16 MiB or more in all, the
+// background goroutine calls debug.FreeOSMemory when it has no job left, at
+// most once every 10 seconds per evaluator (a release due within that time
+// runs when it is over). Each such update validates the whole
+// configuration, so back-to-back large updates otherwise left hundreds of
+// MiB of free heap resident. No caller waits for it. This option turns that
+// off too.
 func WithoutMemoryRelease() Option {
 	return func(cfg *evaluatorConfig) {
 		cfg.noMemoryRelease = true
