@@ -422,4 +422,27 @@ public class ValidationModeTests
 
         new FlagEvaluatorOptions().ValidationMode.Should().Be(ValidationMode.Strict);
     }
+
+    /// <summary>
+    /// Without a reduced configuration (a whole load, or an incremental one whose
+    /// <c>take_load_reduced</c> handed over nothing) Strict validates the whole configuration
+    /// (#362): a missing reduced text costs a validation, never skips one.
+    /// </summary>
+    [Fact]
+    public void StrictValidatesTheWholeConfigurationWithoutAReducedOne()
+    {
+        using var ev = Create(compileCache: false);
+        var validated = new ConcurrentQueue<byte[]>();
+        ev.StrictValidated = config => validated.Enqueue(config);
+        var broken = FourFlags.Replace("ENABLED", "BROKEN");
+        var reduced = System.Text.Encoding.UTF8.GetBytes(
+            """{"flags":{"x":{"state":"ENABLED","variants":{"on":true},"defaultVariant":"on"}}}""");
+
+        ev.StrictValidate(broken, null).Should().NotBeNull("the whole, invalid configuration is validated");
+        validated.Single().Should().Equal(System.Text.Encoding.UTF8.GetBytes(broken));
+
+        validated.Clear();
+        ev.StrictValidate(broken, reduced).Should().BeNull("only the reduced configuration is validated");
+        validated.Single().Should().Equal(reduced);
+    }
 }

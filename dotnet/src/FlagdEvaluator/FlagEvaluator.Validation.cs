@@ -73,7 +73,7 @@ public sealed partial class FlagEvaluator
     /// when valid (or not Strict); else the failed update, whose error is the validator's JSON
     /// verbatim. Never throws for a validation failure.
     /// </summary>
-    private UpdateStateResult? StrictValidate(string configJson, byte[]? reduced)
+    internal UpdateStateResult? StrictValidate(string configJson, byte[]? reduced)
     {
         if (_validationMode != ValidationMode.Strict)
             return null;
