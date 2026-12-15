@@ -103,6 +103,7 @@ func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, erro
 		deallocFn:        mod.ExportedFunction("dealloc"),
 		loadFlagsFn:      mod.ExportedFunction("load_flags_since"),
 		takeTokensFn:     mod.ExportedFunction("take_load_tokens"),
+		takeReducedFn:    mod.ExportedFunction("take_load_reduced"),
 		possibleFn:       mod.ExportedFunction("load_flags_since_possible"),
 		evalByIndexBinFn: mod.ExportedFunction("evaluate_by_index_bin"),
 		binMessageFn:     mod.ExportedFunction("binary_result_message"),
@@ -173,11 +174,10 @@ func (e *FlagEvaluator) instantiateValidatorReserved(reserve uint64) (*wasmInsta
 		return nil, fmt.Errorf("failed to instantiate the validator module %q: %w", name, err)
 	}
 	return &wasmInstance{
-		module:          mod,
-		allocFn:         mod.ExportedFunction("alloc"),
-		deallocFn:       mod.ExportedFunction("dealloc"),
-		validateFn:      mod.ExportedFunction("validate_flags"),
-		validateSinceFn: mod.ExportedFunction("validate_flags_since"),
+		module:     mod,
+		allocFn:    mod.ExportedFunction("alloc"),
+		deallocFn:  mod.ExportedFunction("dealloc"),
+		validateFn: mod.ExportedFunction("validate_flags"),
 	}, nil
 }
 

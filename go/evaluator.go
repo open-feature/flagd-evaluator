@@ -28,6 +28,9 @@ type wasmInstance struct {
 	loadFlagsFn api.Function
 	// takeTokensFn hands over the reuse tokens of the last load (#330).
 	takeTokensFn api.Function
+	// takeReducedFn hands over the configuration an incremental load or
+	// prepare loaded (#362): what ValidationStrict validates.
+	takeReducedFn api.Function
 	// possibleFn tells whether an incremental load would load (#330).
 	possibleFn api.Function
 
@@ -74,8 +77,7 @@ type wasmInstance struct {
 	calls uint64 // WASM calls made through call (tests: no-WASM-call checks)
 
 	// A validator module instance (#348) binds only alloc, dealloc and these.
-	validateFn      api.Function // validate_flags (ValidationPermissive)
-	validateSinceFn api.Function // validate_flags_since (ValidationStrict)
+	validateFn api.Function // validate_flags
 }
 
 // cacheSnapshot holds all host-side caches. Replaced atomically on UpdateState.
@@ -191,9 +193,9 @@ type FlagEvaluator struct {
 	// ValidationPermissive runs outside updateMu).
 	validatorMu sync.Mutex
 	validator   *image
-	// validateHook, when set, is called with the token records of each
-	// ValidationStrict validation (tests).
-	validateHook func(known []byte)
+	// validateHook, when set, is called with the configuration each
+	// ValidationStrict validation validates (tests).
+	validateHook func(config []byte)
 
 	// Set by Close: evaluations and updates fail as results from then on.
 	closed atomic.Bool
@@ -462,19 +464,11 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		return e.updateStateCached(configBytes)
 	}
 
-	// ValidationStrict validates first, on the validator module, with the
-	// token records of the flags cur holds: each passed this validation
-	// when it was loaded, so only the changed flags (and everything that is
-	// not a flag) are validated again, whether the load below is
-	// incremental or whole.
+	// ValidationStrict validates what the load below loaded, before it
+	// serves (strictCheck): the changed flags (and everything that is not
+	// a flag) after an incremental load, the whole configuration after a
+	// whole one.
 	cur := e.cache.Load()
-	var held []byte
-	if cur.loaded {
-		held = cur.tokens
-	}
-	if reject, err := e.strictCheck(configBytes, held); err != nil || reject != nil {
-		return reject, err
-	}
 
 	// One instance loads the configuration, outside the pool, so the pool
 	// keeps serving the current generation meanwhile. It is a copy of the
@@ -497,8 +491,8 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 			return nil, err
 		}
 		if possible {
-			if res := e.updateIncremental(cur, configBytes); res != nil {
-				return res, nil
+			if res, err := e.updateIncremental(cur, configBytes); res != nil || err != nil {
+				return res, err
 			}
 		}
 	}
@@ -527,6 +521,11 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		// metadata) instead of the empty ones of a failed result.
 		discard()
 		return failedUpdate(result.Error), nil
+	}
+	// Validated before the image is copied: a rejected load copies none.
+	if reject, err := e.strictCheck(configBytes, nil, false); err != nil || reject != nil {
+		discard()
+		return reject, err
 	}
 	update, binTable, hashes, err := result.caches()
 	if err != nil {
@@ -576,43 +575,59 @@ func (e *FlagEvaluator) serve(snap *cacheSnapshot, loader *wasmInstance) {
 }
 
 // updateIncremental loads only the flags that changed since cur (#330), in
-// a copy of cur's image, which holds cur's flags, and serves the result.
-// It returns nil, with cur serving, when it does not: no tokens, the module
-// refuses (a rejection: the whole load reports it), the copy's memory is
-// over pageLimit, or anything failed. The caller then loads the whole
-// configuration in the loader it asked loadPossible.
-func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte) *UpdateStateResult {
+// a copy of cur's image, which holds cur's flags, validates them in
+// ValidationStrict and serves the result. It returns nil, nil, with cur
+// serving, when it does not load: no tokens, the module refuses (a
+// rejection: the whole load reports it), the copy's memory is over
+// pageLimit, or anything failed. The caller then loads the whole
+// configuration in the loader it asked loadPossible. A load that
+// ValidationStrict rejects (or fails to validate) is not loaded whole: it
+// returns the rejection (or the error), with cur serving.
+func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte) (*UpdateStateResult, error) {
 	if !cur.loaded || len(cur.tokens) == 0 || len(cur.tokens) != len(reuseToken{})*len(cur.binTable) {
-		return nil
+		return nil, nil
 	}
 	loader, err := e.spawnFrom(cur.image)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	discard := func() { evaluatorSource{e}.retire(loader) }
 	var result *loadResponse
-	var img *image
+	loaded := false
 	err = loaderStep(loader, func() (err error) {
-		if result, err = loadInstanceSince(e.ctx, loader, configBytes, cur.tokens); err != nil || !result.Incremental {
+		if result, err = loadInstanceSince(e.ctx, loader, configBytes, cur.tokens); err != nil || !result.Incremental || !result.Success {
 			return err
 		}
 		// Checked before the image is copied.
-		if loader.module.Memory().Size()/wasmPageSize > e.pageLimit(cur, result.Count) {
-			return nil
-		}
-		// The loader is idle: its memory is the new generation's image.
+		loaded = loader.module.Memory().Size()/wasmPageSize <= e.pageLimit(cur, result.Count)
+		return nil
+	})
+	if err != nil || !loaded {
+		discard()
+		return nil, nil
+	}
+	// The changed flags only: the kept ones passed this validation when
+	// they were loaded. Before the image is copied: a rejected load copies
+	// none.
+	if reject, err := e.strictCheck(configBytes, result.reduced, true); err != nil || reject != nil {
+		discard()
+		return reject, err
+	}
+	// The loader is idle: its memory is the new generation's image.
+	var img *image
+	err = loaderStep(loader, func() (err error) {
 		img, err = takeImage(loader, e.initialMem)
 		return err
 	})
-	if err != nil || img == nil || !result.Success {
+	if err != nil {
 		discard()
-		return nil
+		return nil, nil
 	}
 	loader.image = img
 	snap, err := mergeLoad(cur, result)
 	if err != nil {
 		discard()
-		return nil
+		return nil, nil
 	}
 	snap.generation = e.generation.Add(1)
 	snap.image = img
@@ -626,7 +641,7 @@ func (e *FlagEvaluator) updateIncremental(cur *cacheSnapshot, configBytes []byte
 	e.serve(snap, loader)
 	e.collectRetired(retired)
 	e.incrementalLoads.Add(1)
-	return &UpdateStateResult{Success: true, ChangedFlags: changed}
+	return &UpdateStateResult{Success: true, ChangedFlags: changed}, nil
 }
 
 // releaseGrowth is the loader growth (memory above the loader image)
@@ -959,24 +974,40 @@ func loadInstanceSince(ctx context.Context, inst *wasmInstance, configBytes, kno
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal load_flags result: %w", err)
 	}
-	// The reuse tokens come apart from the response; taken (and freed in
-	// the instance) before the instance is snapshotted.
+	// The reuse tokens and the reduced configuration come apart from the
+	// response; taken (and freed in the instance) before the instance is
+	// snapshotted, in every validation mode, so no image holds them.
 	if result.Success {
-		results, err := inst.takeTokensFn.Call(ctx)
-		if err != nil {
-			inst.trapped = true
-			return nil, fmt.Errorf("take_load_tokens call failed: %w", err)
+		if result.records, err = takeOut(ctx, inst, inst.takeTokensFn, "take_load_tokens"); err != nil {
+			return nil, err
 		}
-		if ptr, n := unpackPtrLen(results[0]); n > 0 {
-			b, err := readFromWasm(inst.module, ptr, n)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read reuse tokens: %w", err)
-			}
-			result.records = b
-			inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
+		if result.reduced, err = takeOut(ctx, inst, inst.takeReducedFn, "take_load_reduced"); err != nil {
+			return nil, err
 		}
 	}
 	return &result, nil
+}
+
+// takeOut calls fn, an export that hands over bytes the last load or
+// prepare left (take_load_tokens, take_load_reduced) as a packed pointer
+// and length, and returns a copy of them (nil when there are none), freed
+// in the instance.
+func takeOut(ctx context.Context, inst *wasmInstance, fn api.Function, name string) ([]byte, error) {
+	results, err := fn.Call(ctx)
+	if err != nil {
+		inst.trapped = true
+		return nil, fmt.Errorf("%s call failed: %w", name, err)
+	}
+	ptr, n := unpackPtrLen(results[0])
+	if n == 0 {
+		return nil, nil
+	}
+	b, err := readFromWasm(inst.module, ptr, n)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s result: %w", name, err)
+	}
+	inst.deallocFn.Call(ctx, uint64(ptr), uint64(n))
+	return b, nil
 }
 
 // sharedResult describes what of a result belongs to the snapshot, shared by

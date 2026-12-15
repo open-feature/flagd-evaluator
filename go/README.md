@@ -169,12 +169,12 @@ the resolved depth. The rule depth limit (`MAX_RULE_DEPTH`) is part of the schem
 deeper than it load and evaluate in `ValidationPermissive` and `ValidationOff`.
 
 The package embeds two WASM modules (#348): `flagd_evaluator.wasm` loads and evaluates and never
-validates; `flagd_validator.wasm` holds the flag schema (`validate_flags`, `validate_flags_since`).
+validates; `flagd_validator.wasm` holds the flag schema (`validate_flags`).
 Which mode loads the validator module, and when:
 
 | Mode | Load | Schema errors | Validator module |
 |------|------|---------------|------------------|
-| `ValidationStrict` (default) | validates, then loads | `UpdateState` rejects the configuration (`Success: false`, `Error` the validator's `{"valid":false,"errors":[...]}`); `PrepareFlags` returns an error with it | compiled by `NewFlagEvaluator`, at the same time as the evaluator module; a compile failure fails `NewFlagEvaluator` |
+| `ValidationStrict` (default) | loads, then validates what it loaded before it serves | `UpdateState` rejects the configuration (`Success: false`, `Error` the validator's `{"valid":false,"errors":[...]}`); `PrepareFlags` returns an error with it | compiled by `NewFlagEvaluator`, at the same time as the evaluator module; a compile failure fails `NewFlagEvaluator` |
 | `ValidationPermissive` | loads at once, without the schema | validated in the background afterwards; reported to the warning handler | compiled by the background goroutine on its first validation, off the update path |
 | `ValidationOff` | loads at once, without the schema | never checked: for configurations validated upstream | never compiled |
 
@@ -182,9 +182,13 @@ On the shared compilation cache the validator module is compiled once per proces
 the evaluator module; a cold compilation releases its garbage to the OS (see [Memory](#memory)).
 Each validation runs in a throwaway validator instance spawned from the validator image (an
 instance that has validated an empty configuration, so the schema is compiled in it). In
-`ValidationStrict`, `UpdateState` and `PrepareFlagsFrom` pass the reuse tokens of the flags they
-already hold (`validate_flags_since`): those flags passed the same validation when they were
-loaded, so only the changed flags, and everything that is not a flag, are validated again.
+`ValidationStrict`, `UpdateState` and `PrepareFlagsFrom` validate what they loaded before they
+publish it (#362): after a whole load or prepare, the whole configuration; after an incremental
+one, only the changed flags and everything that is not a flag (the reduced configuration the
+evaluator module hands over with `take_load_reduced`). The flags kept passed the same validation
+when they were loaded. An invalid configuration is rejected (an incremental one without a fallback
+to a whole load), and the current generation, with its caches and tokens, keeps serving; a
+configuration the evaluator module rejects is reported as before, without a validation.
 `PrepareFlagsFrom` reuses only values prepared in its own validation mode.
 
 In `ValidationPermissive`, each successful `UpdateState` queues its configuration for one background
@@ -204,8 +208,8 @@ Each in-flight validation holds a copy of the configuration and a throwaway vali
 outside the pool's accounting (not counted against `WithPoolMax`); for a very
 large configuration that instance can take several times its size.
 
-The validator module must export `memory`, `alloc`, `dealloc`, `validate_flags` and
-`validate_flags_since` and import nothing; a missing export fails where the module is first
+The validator module must export `memory`, `alloc`, `dealloc` and `validate_flags` and import
+nothing; a missing export fails where the module is first
 compiled, with an error naming `flagd_validator.wasm`. The evaluator module exports neither
 `validate_flags` nor `set_validation_mode`.
 

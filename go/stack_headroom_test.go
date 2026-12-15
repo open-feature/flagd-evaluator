@@ -279,12 +279,14 @@ func stackUse(t *testing.T, p stackPath, cache bool, size int) (load, eval int, 
 }
 
 // validateStackUse validates p.config on the validator module (#348), as
-// ValidationStrict (validate_flags_since, no records) and the background
-// validation of ValidationPermissive (validate_flags) do: on a spawn of the
-// validator image, or on a fresh instance for p.cold (its first call
-// compiles the schema). It returns each call's stack high-water mark, with
-// what went wrong.
-func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, since bool, size int) (int, string) {
+// ValidationStrict and the background validation of ValidationPermissive
+// do (validate_flags): on a spawn of the validator image, or on a fresh
+// instance for p.cold (its first call compiles the schema). What an
+// incremental load hands a Strict validation (take_load_reduced, #362) is
+// a part of a configuration, as deep as it at most: the whole is the worst
+// case. It returns each call's stack high-water mark, with what went
+// wrong.
+func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, size int) (int, string) {
 	t.Helper()
 	var inst *wasmInstance
 	var err error
@@ -301,15 +303,7 @@ func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, since bool, s
 	}
 	defer e.closeInstance(inst)
 	paint(t, inst, size)
-	// validate_flags_since with a record that matches no flag: the module
-	// splits the configuration and validates the reduced one, as a Strict
-	// update with held tokens does (no records would validate it whole).
-	var known []byte
-	if since {
-		known = make([]byte, len(reuseToken{}))
-		known[0] = 1
-	}
-	res, _, err := validateInstance(e.ctx, inst, []byte(p.config), known, since)
+	res, _, err := validateInstance(e.ctx, inst, []byte(p.config))
 	n := used(t, inst, size)
 	if err != nil {
 		return n, "validate failed: " + err.Error()
@@ -323,7 +317,7 @@ func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, since bool, s
 
 // Every code path, driven to the limits that bound its recursion, stays
 // under 85% of its module's shadow stack. On the validator module: schema
-// validation (validate_flags and validate_flags_since) at MAX_RULE_DEPTH
+// validation (validate_flags) at MAX_RULE_DEPTH
 // and, past it, at MAX_JSON_DEPTH, and the first validation, which
 // compiles the schema. On the evaluator module: parsing at MAX_JSON_DEPTH,
 // $ref resolution, compilation and evaluation at MAX_RESOLVED_DEPTH, deep
@@ -340,12 +334,9 @@ func TestStackHeadroom(t *testing.T) {
 	defer val.Close()
 	worst := map[string]int{}
 	for _, p := range stackPaths() {
-		for _, since := range []bool{false, true} {
-			what := "validate_flags"
-			if since {
-				what = "validate_flags_since"
-			}
-			n, problem := validateStackUse(t, val, p, since, valSize)
+		{
+			const what = "validate_flags"
+			n, problem := validateStackUse(t, val, p, valSize)
 			t.Logf("%-46s %-20s                  %7d (%3.0f%%) %.120s", p.name, what, n, pct(n, valSize), problem)
 			// No call fails (a trap would); within MAX_RULE_DEPTH no error
 			// is a depth limit's.

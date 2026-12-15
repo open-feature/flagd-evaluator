@@ -119,6 +119,9 @@ type loadResponse struct {
 
 	// records are the reuse token records of Flags, from take_load_tokens.
 	records []byte
+	// reduced is the configuration an incremental load loaded, from
+	// take_load_reduced (#362); nil after a whole load.
+	reduced []byte
 }
 
 // tokens returns the reuse token records of the response's flags (taken

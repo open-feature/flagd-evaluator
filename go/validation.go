@@ -15,9 +15,11 @@ import (
 type ValidationMode int
 
 const (
-	// ValidationStrict validates before each load, on the validator module
-	// (flagd_validator.wasm), and rejects an invalid configuration (the
-	// default). NewFlagEvaluator compiles the validator module with the
+	// ValidationStrict validates what each load loaded, on the validator
+	// module (flagd_validator.wasm), before it serves, and rejects an
+	// invalid configuration (the default): the whole configuration after a
+	// whole load, the changed flags (and every non-flag member) after an
+	// incremental one. NewFlagEvaluator compiles the validator module with the
 	// evaluator module.
 	ValidationStrict ValidationMode = iota
 	// ValidationPermissive loads without the schema, so the new
@@ -218,7 +220,7 @@ func (v *backgroundValidator) run() {
 		if v.beforeValidate != nil {
 			v.beforeValidate()
 		}
-		res, _, err := v.e.validateOnSpawn(job.config, nil, false, &v.last)
+		res, _, err := v.e.validateOnSpawn(job.config, &v.last)
 
 		v.mu.Lock()
 		current := !v.stopped && job.seq == v.latest
@@ -290,20 +292,26 @@ type validationResponse struct {
 	Errors []ValidationError `json:"errors"`
 }
 
-// strictCheck validates config before a load or prepare in
-// ValidationStrict (#348), with known, the token records of the flags the
-// caller holds (see validate_flags_since; nil: the whole configuration). It
-// returns the rejection of an invalid configuration, whose Error is the
-// validator's response verbatim, and nil for a valid one or in the other
-// modes.
-func (e *FlagEvaluator) strictCheck(config, known []byte) (*UpdateStateResult, error) {
+// strictCheck validates, in ValidationStrict, what a load or prepare
+// loaded, after it and before its result serves (#362): the whole
+// configuration after a whole one, reduced (from take_load_reduced) after
+// an incremental one. The flags an incremental load kept passed this
+// validation when they were loaded. It returns the rejection of an invalid
+// configuration, whose Error is the validator's response verbatim, and nil
+// for a valid one or in the other modes. The caller discards the load on a
+// rejection or an error.
+func (e *FlagEvaluator) strictCheck(whole, reduced []byte, incremental bool) (*UpdateStateResult, error) {
 	if e.validationMode != ValidationStrict {
 		return nil, nil
 	}
-	if e.validateHook != nil {
-		e.validateHook(known)
+	config := whole
+	if incremental && reduced != nil {
+		config = reduced
 	}
-	res, raw, err := e.validateOnSpawn(config, known, true, &e.lastValidate)
+	if e.validateHook != nil {
+		e.validateHook(config)
+	}
+	res, raw, err := e.validateOnSpawn(config, &e.lastValidate)
 	if err != nil {
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
@@ -363,7 +371,7 @@ func (e *FlagEvaluator) buildValidatorImage() (*image, error) {
 	initial := inst.module.Memory().Definition().Min() * wasmPageSize
 	var img *image
 	err = loaderStep(inst, func() error {
-		v, _, err := validateInstance(e.ctx, inst, []byte(`{"flags":{}}`), nil, false)
+		v, _, err := validateInstance(e.ctx, inst, []byte(`{"flags":{}}`))
 		if err != nil {
 			return err
 		}
@@ -380,15 +388,14 @@ func (e *FlagEvaluator) buildValidatorImage() (*image, error) {
 }
 
 // validateOnSpawn validates config on a throwaway validator module
-// instance spawned from the validator image, closed afterwards:
-// validate_flags_since with known when since, else validate_flags. It
-// returns the response, also as the module wrote it.
+// instance spawned from the validator image, closed afterwards, with
+// validate_flags. It returns the response, also as the module wrote it.
 //
 // Its memory is reserved for what last needed, scaled to config (see
 // loaderMemory), and last is updated after a validation (#345). Each
 // caller owns its last: the background worker its own (one job at a
 // time), Strict validations the evaluator's (under updateMu).
-func (e *FlagEvaluator) validateOnSpawn(config, known []byte, since bool, last *loadEstimate) (*validationResponse, []byte, error) {
+func (e *FlagEvaluator) validateOnSpawn(config []byte, last *loadEstimate) (*validationResponse, []byte, error) {
 	img, err := e.validatorImage()
 	if err != nil {
 		return nil, nil, err
@@ -401,7 +408,7 @@ func (e *FlagEvaluator) validateOnSpawn(config, known []byte, since bool, last *
 	var res *validationResponse
 	var raw []byte
 	err = loaderStep(inst, func() (err error) {
-		res, raw, err = validateInstance(e.ctx, inst, config, known, since)
+		res, raw, err = validateInstance(e.ctx, inst, config)
 		return err
 	})
 	if err == nil {
@@ -410,31 +417,16 @@ func (e *FlagEvaluator) validateOnSpawn(config, known []byte, since bool, last *
 	return res, raw, err
 }
 
-// validateInstance calls validate_flags (validate_flags_since with known,
-// when since) on inst, a validator module instance, with config as given.
-func validateInstance(ctx context.Context, inst *wasmInstance, config, known []byte, since bool) (*validationResponse, []byte, error) {
-	name := "validate_flags"
-	if since {
-		name = "validate_flags_since"
-	}
+// validateInstance calls validate_flags on inst, a validator module
+// instance, with config as given.
+func validateInstance(ctx context.Context, inst *wasmInstance, config []byte) (*validationResponse, []byte, error) {
+	const name = "validate_flags"
 	configPtr, configLen, err := inst.write(ctx, config)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to write config to WASM: %w", err)
 	}
 	defer inst.deallocFn.Call(ctx, uint64(configPtr), uint64(configLen))
-	var results []uint64
-	if since {
-		var knownPtr, knownLen uint32
-		if len(known) > 0 {
-			if knownPtr, knownLen, err = inst.write(ctx, known); err != nil {
-				return nil, nil, fmt.Errorf("failed to write reuse tokens to WASM: %w", err)
-			}
-			defer inst.deallocFn.Call(ctx, uint64(knownPtr), uint64(knownLen))
-		}
-		results, err = inst.validateSinceFn.Call(ctx, uint64(configPtr), uint64(configLen), uint64(knownPtr), uint64(knownLen))
-	} else {
-		results, err = inst.validateFn.Call(ctx, uint64(configPtr), uint64(configLen))
-	}
+	results, err := inst.validateFn.Call(ctx, uint64(configPtr), uint64(configLen))
 	if err != nil {
 		inst.trapped = true
 		return nil, nil, fmt.Errorf("%s call failed: %w", name, err)

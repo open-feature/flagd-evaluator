@@ -10,7 +10,7 @@ import (
 
 // The two modules (#348): the evaluator module loads and evaluates; the
 // validator module checks a configuration against the flagd schema
-// (ValidationStrict before each load, ValidationPermissive in the
+// (ValidationStrict after each load, before it serves; ValidationPermissive in the
 // background) and is never compiled in ValidationOff.
 //
 //go:embed flagd_evaluator.wasm

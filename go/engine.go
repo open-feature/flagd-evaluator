@@ -215,14 +215,14 @@ func compileEngine(ctx context.Context, cache wazero.CompilationCache, st *cache
 
 // evaluatorExports are the evaluator module's exports the package calls.
 var evaluatorExports = []string{
-	"alloc", "dealloc", "load_flags_since", "take_load_tokens", "load_flags_since_possible",
+	"alloc", "dealloc", "load_flags_since", "take_load_tokens", "take_load_reduced", "load_flags_since_possible",
 	"evaluate_by_index_bin", "binary_result_message", "prepare_flags_since",
 	"eval_cached_bin", "eval_compile_bin", "clear_cache", "forget_cached", "cache_len",
 	"eval_cached_batch_bin", "evaluate_by_index_batch_bin",
 }
 
 // validatorExports are the validator module's exports the package calls.
-var validatorExports = []string{"alloc", "dealloc", "validate_flags", "validate_flags_since"}
+var validatorExports = []string{"alloc", "dealloc", "validate_flags"}
 
 // requireExports fails when compiled lacks one of the functions names, an
 // exported memory, or imports anything (the package provides no host
