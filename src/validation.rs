@@ -342,34 +342,6 @@ pub fn validate_config(config: &str) -> ValidationResult {
     validate_admitted(config, validate_flags_config)
 }
 
-/// [`validate_config`] for a host that holds the reuse tokens of the
-/// configuration its evaluator module loaded last, after this module
-/// validated it (Strict mode, #348): only the flags whose token is not in
-/// `known` are validated, together with everything that is not a flag
-/// (`$evaluators`, the flag-set `metadata`, the document's shape), as a
-/// Strict incremental load validated them in the evaluator before the
-/// split. The tokens are those of the evaluator module, which loads in
-/// [`ValidationMode::Strict`](crate::ValidationMode::Strict): a flag's token
-/// hashes its key and source text, the rest of the configuration's source
-/// text and the crate version, so a change of anything but the flags changes
-/// every token and the whole configuration is validated.
-///
-/// The host passes the tokens as they are and never splits the
-/// configuration itself. Without a known token, or for a configuration that
-/// does not split, the whole configuration is validated.
-pub fn validate_config_since(
-    config: &str,
-    known: &[crate::compile_cache::ReuseToken],
-) -> ValidationResult {
-    validate_admitted(
-        config,
-        |json| match crate::compile_cache::unknown_flags_config(json, known) {
-            Some(reduced) => validate_flags_config(&reduced),
-            None => validate_flags_config(json),
-        },
-    )
-}
-
 /// The limits of a load and the YAML conversion, then `validate` on the
 /// JSON text.
 fn validate_admitted(

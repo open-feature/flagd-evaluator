@@ -148,7 +148,7 @@ every instance holds the whole configuration.
 
   | Mode | `updateState` | Schema errors |
   |---|---|---|
-  | `STRICT` (default) | validates before the load | reject the configuration (`success: false`, `error` is the validator's JSON `{"valid":false,"errors":[...]}`) |
+  | `STRICT` (default) | loads, then validates what it loaded before publishing | reject the configuration (`success: false`, `error` is the validator's JSON `{"valid":false,"errors":[...]}`) |
   | `PERMISSIVE` | loads at once, validates afterwards on a background thread | go to the warning handler; the configuration keeps serving |
   | `OFF` | loads without schema validation, for configurations validated upstream | not looked for |
 
@@ -160,12 +160,12 @@ every instance holds the whole configuration.
 
   | Mode | Validator module |
   |---|---|
-  | `STRICT` | loaded and warmed up at construction, on its own thread while the evaluator module is set up; `validate_flags_since` before every load, with the token records held for the loaded configuration (compile-cache mode: the reuse records sent to `prepare_flags_since`; stateful mode: the load records sent to `load_flags_since`), so only changed flags and everything that is not a flag are validated; before the first load it validates the whole configuration. A rejection leaves the held records as they are |
+  | `STRICT` | loaded and warmed up at construction, on its own thread while the evaluator module is set up. Validates what each update loaded before publishing it (`validate_flags`): an incremental update (stateful `load_flags_since` or compile-cache `prepare_flags_since`) validates only the changed flags and every non-flag member (`take_load_reduced`), a whole load the whole configuration. Errors of the load itself come first; a schema rejection discards the loaded instance, keeps the serving generation and its tokens, and does not retry as a whole load |
   | `PERMISSIVE` | loaded on the background worker's first job, off the update path; `validate_flags` on the whole configuration |
   | `OFF` | never loaded (the `CompiledValidator` class is not even touched) |
 
   The validator module must import nothing and export `memory`, `alloc`, `dealloc`,
-  `validate_flags` and `validate_flags_since`; otherwise `STRICT` fails at construction and
+  `validate_flags`; otherwise `STRICT` fails at construction and
   `PERMISSIVE` logs every background validation as failed (`IllegalStateException` naming
   `flagd_validator.wasm`).
 
@@ -189,8 +189,8 @@ every instance holds the whole configuration.
 
   Breaking: `PERMISSIVE` no longer validates in `updateState`; the warnings arrive later, through
   the handler, and `close()` may wait for a validation in flight.
-- **Compile cache** (the default): `updateState` parses (in `STRICT` after validating the changed
-  flags on the validator module) the configuration once, on one instance, and the host keeps each targeting flag's definition (a
+- **Compile cache** (the default): `updateState` parses the configuration once (in `STRICT`
+  the changed flags are then validated on the validator module before the publish), on one instance, and the host keeps each targeting flag's definition (a
   content hash and a self-contained payload) in an immutable snapshot. Instances hold no flag state: each compiles a
   flag the first time it evaluates it and serves later calls from its own cache. Updates are
   incremental: only the flags that changed are prepared again (`prepare_flags_since`), and the
@@ -292,8 +292,8 @@ only by a successful one.
   variant table (plus, for an error or a `resolve` result with a reason or metadata, the message
   read with `binary_result_message`). The module imports no host functions. The ABI is described in
   [ARCHITECTURE.md](../ARCHITECTURE.md#wasm-exports).
-- **Updates** (in `STRICT` after validating on the validator module) load the configuration on
-  one new instance, spawned from the loader base (an instance after setup that has loaded an empty
+- **Updates** load the configuration (in `STRICT` then validate what was loaded on the validator
+  module, before the publish) on one new instance, spawned from the loader base (an instance after setup that has loaded an empty
   configuration once; the evaluator module holds no schema). The changed flags are computed on the host from each
   flag's 64-bit definition hash: the flags added, removed or changed since the configuration that
   was serving (every flag on the first load), sorted by Unicode code point (UTF-8 byte order, the

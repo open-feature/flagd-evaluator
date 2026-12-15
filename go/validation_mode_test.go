@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -253,7 +254,7 @@ func TestModuleExports(t *testing.T) {
 	}
 	val, valNames := exports(validatorBytes)
 	delete(valNames, "__getrandom_v03_custom") // the getrandom backend, never called
-	want := map[string]bool{"alloc": true, "dealloc": true, "validate_flags": true, "validate_flags_since": true}
+	want := map[string]bool{"alloc": true, "dealloc": true, "validate_flags": true}
 	if !maps.Equal(valNames, want) {
 		t.Errorf("validator module exports %v, want %v", slices.Sorted(maps.Keys(valNames)), slices.Sorted(maps.Keys(want)))
 	}
@@ -395,112 +396,193 @@ func incConfig(bState, bDefault string) string {
 		`"b":{"state":"` + bState + `","defaultVariant":"` + bDefault + `","variants":{"on":true,"off":false},"targeting":{"if":[{"var":"x"},"off",null]}}}}`
 }
 
-// records splits token records into a set.
-func records(t *testing.T, b []byte) map[string]bool {
-	t.Helper()
-	const n = len(reuseToken{})
-	if len(b)%n != 0 {
-		t.Fatalf("%d bytes of token records, not a multiple of %d", len(b), n)
-	}
+// heldTokens is what e holds for its current configuration: the per-flag
+// load tokens (stateful) or the reuse tokens (compile cache), as a set.
+func heldTokens(e *FlagEvaluator) map[string]bool {
+	snap := e.cache.Load()
 	set := map[string]bool{}
-	for i := 0; i < len(b); i += n {
-		set[string(b[i:i+n])] = true
+	if e.compileCache {
+		for k, t := range snap.reuse {
+			set[k+":"+string(t[:])] = true
+		}
+		return set
+	}
+	const n = len(reuseToken{})
+	for i := 0; i+n <= len(snap.tokens); i += n {
+		set[string(snap.tokens[i:i+n])] = true
 	}
 	return set
 }
 
-// heldRecords is what e holds for its current configuration: the per-flag
-// load tokens (stateful) or the reuse tokens (compile cache).
-func heldRecords(e *FlagEvaluator) []byte {
-	snap := e.cache.Load()
-	if e.compileCache {
-		_, known := knownTokens(snap.reuse)
-		return known
+// validatedFlags records the configurations a Strict evaluator validates
+// (validateHook) and returns them: the flag keys of each, sorted, and the
+// configuration's other top-level members.
+func validatedFlags(e *FlagEvaluator) func(t *testing.T) (flags [][]string, other [][]string) {
+	var mu sync.Mutex
+	var got [][]byte
+	e.validateHook = func(config []byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, append([]byte(nil), config...))
 	}
-	return snap.tokens
+	return func(t *testing.T) ([][]string, [][]string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		var flags, other [][]string
+		for _, b := range got {
+			var c map[string]json.RawMessage
+			if err := json.Unmarshal(b, &c); err != nil {
+				t.Fatalf("validated %q: %v", b, err)
+			}
+			var f map[string]json.RawMessage
+			if err := json.Unmarshal(c["flags"], &f); err != nil {
+				t.Fatalf("validated flags %q: %v", c["flags"], err)
+			}
+			flags = append(flags, slices.Sorted(maps.Keys(f)))
+			delete(c, "flags")
+			other = append(other, slices.Sorted(maps.Keys(c)))
+		}
+		return flags, other
+	}
 }
 
-// Strict incremental: after a valid load, a change of one flag to invalid
-// is rejected and back to valid loads; each validation gets the token
-// records the evaluator holds (validate_flags_since).
+// incMetaConfig is incConfig with flag-set metadata and two static flags
+// more, so a change of b alone loads incrementally.
+func incMetaConfig(bState, bDefault string) string {
+	c := incConfig(bState, bDefault)
+	return `{"metadata":{"version":"1"},"flags":{` +
+		`"c":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true,"off":false}},` +
+		`"d":{"state":"ENABLED","defaultVariant":"off","variants":{"on":true,"off":false}},` +
+		c[len(`{"flags":{`):]
+}
+
+// Strict validates what each update loaded (#362): the whole configuration
+// on the first load, then the changed flags only (and every non-flag
+// member). An invalid change is rejected with the validator's response,
+// without a whole-load fallback, and the previous generation keeps serving
+// with its tokens; a valid one loads incrementally.
 func TestStrictIncrementalValidation(t *testing.T) {
 	forEachMode(t, func(t *testing.T, opts ...Option) {
 		e := newValidationEvaluator(t, opts...)
-		var got [][]byte
-		e.validateHook = func(known []byte) { got = append(got, append([]byte(nil), known...)) }
-		if res := e.UpdateState(incConfig("ENABLED", "on")); !res.Success {
+		validated := validatedFlags(e)
+		if res := e.UpdateState(incMetaConfig("ENABLED", "on")); !res.Success {
 			t.Fatalf("UpdateState: %s", res.Error)
 		}
-		if len(got) != 1 || len(got[0]) != 0 {
-			t.Fatalf("first validation got %d calls / %v, want one without records", len(got), got)
+		flags, other := validated(t)
+		if len(flags) != 1 || !slices.Equal(flags[0], []string{"a", "b", "c", "d"}) || !slices.Equal(other[0], []string{"metadata"}) {
+			t.Fatalf("first load validated %v / %v, want the whole configuration once", flags, other)
 		}
-		held := heldRecords(e)
-		if len(records(t, held)) != 2 {
-			t.Fatalf("held %d records, want 2", len(records(t, held)))
+		held := heldTokens(e)
+		if len(held) != 4 {
+			t.Fatalf("held %d tokens, want 4", len(held))
 		}
+		gen := e.cache.Load().generation
+		incremental := e.incrementalLoads.Load()
+
 		ctx := map[string]interface{}{"x": true}
-		strictRejection(t, e.UpdateState(incConfig("BROKEN", "on")), "/flags")
-		if !maps.Equal(records(t, got[1]), records(t, held)) {
-			t.Fatal("the rejected update's validation did not get the held records")
+		strictRejection(t, e.UpdateState(incMetaConfig("BROKEN", "on")), "/flags")
+		flags, other = validated(t)
+		// One validation, of b alone: a whole-load fallback would have
+		// validated the whole configuration again.
+		if len(flags) != 2 || !slices.Equal(flags[1], []string{"b"}) || !slices.Equal(other[1], []string{"metadata"}) {
+			t.Fatalf("the rejected update validated %v / %v, want b and the metadata once", flags[1:], other[1:])
+		}
+		if !maps.Equal(heldTokens(e), held) || e.cache.Load().generation != gen {
+			t.Fatal("the rejected update changed the tokens or the generation")
 		}
 		if r := e.EvaluateFlag("b", ctx); r.Value != false {
 			t.Fatalf("b after a rejected update: %+v, want false", r)
 		}
-		res := e.UpdateState(incConfig("ENABLED", "off"))
+
+		res := e.UpdateState(incMetaConfig("ENABLED", "off"))
 		if !res.Success || !slices.Equal(res.ChangedFlags, []string{"b"}) {
 			t.Fatalf("UpdateState: %+v, want b changed", res)
 		}
-		if !maps.Equal(records(t, got[2]), records(t, held)) {
-			t.Fatal("the valid update's validation did not get the held records")
+		flags, _ = validated(t)
+		if len(flags) != 3 || !slices.Equal(flags[2], []string{"b"}) {
+			t.Fatalf("the valid update validated %v, want b once", flags[2:])
+		}
+		if !e.compileCache {
+			if e.incrementalLoads.Load() != incremental+1 {
+				t.Fatalf("incremental loads %d, want %d", e.incrementalLoads.Load(), incremental+1)
+			}
+			// The reduced configuration was taken before the image was.
+			inst, err := e.spawnFrom(e.cache.Load().image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			left, err := takeOut(e.ctx, inst, inst.takeReducedFn, "take_load_reduced")
+			e.closeInstance(inst)
+			if err != nil || left != nil {
+				t.Fatalf("the image holds %d reduced bytes (%v), want none", len(left), err)
+			}
 		}
 		if r := e.EvaluateFlag("b", map[string]interface{}{"x": false}); r.Value != false || r.Variant != "off" {
 			t.Fatalf("b after the update: %+v, want off", r)
 		}
+		if r := e.EvaluateFlag("c", nil); r.Value != true {
+			t.Fatalf("c after the update: %+v, want true", r)
+		}
 	})
 }
 
-// PrepareFlagsFrom in Strict validates with the tokens of the previous
-// values of its own mode, and rejects with the validator's response.
+// PrepareFlagsFrom in Strict validates what it prepared: the changed flags
+// after an incremental prepare from previous values of its own mode, the
+// whole configuration otherwise, and rejects with the validator's
+// response.
 func TestStrictPrepareFlagsValidation(t *testing.T) {
-	e := newValidationEvaluator(t)
-	var got [][]byte
-	e.validateHook = func(known []byte) { got = append(got, append([]byte(nil), known...)) }
-	prev, err := e.PrepareFlags(incConfig("ENABLED", "on"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.PrepareFlagsFrom(prev, incConfig("BROKEN", "on")); err == nil || !strings.Contains(err.Error(), `{"valid":false`) {
-		t.Fatalf("PrepareFlagsFrom of an invalid configuration: err = %v, want the validator's response", err)
-	}
-	var want []byte
-	for _, p := range prev {
-		if p.reuse != nil {
-			want = append(want, p.reuse[:]...)
-		}
-	}
-	if len(want) == 0 || !maps.Equal(records(t, got[1]), records(t, want)) {
-		t.Fatalf("validation got %d record bytes, want the %d of the previous values", len(got[1]), len(want))
-	}
-	if _, err := e.PrepareFlagsFrom(prev, incConfig("ENABLED", "off")); err != nil {
-		t.Fatal(err)
-	}
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loader=%v", large), func(t *testing.T) {
+			config := incMetaConfig
+			if large {
+				// Over maxPooledPrepare: prepared on a loader of its own.
+				pad := `"pad":"` + strings.Repeat("x", maxPooledPrepare) + `",`
+				config = func(s, d string) string {
+					return strings.Replace(incMetaConfig(s, d), `"metadata":{`, `"metadata":{`+pad, 1)
+				}
+			}
+			e := newValidationEvaluator(t)
+			validated := validatedFlags(e)
+			prev, err := e.PrepareFlags(config("ENABLED", "on"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.PrepareFlagsFrom(prev, config("BROKEN", "on")); err == nil || !strings.Contains(err.Error(), `{"valid":false`) {
+				t.Fatalf("PrepareFlagsFrom of an invalid configuration: err = %v, want the validator's response", err)
+			}
+			next, err := e.PrepareFlagsFrom(prev, config("ENABLED", "off"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !next["a"].Same(prev["a"]) || next["b"].Same(prev["b"]) {
+				t.Fatal("PrepareFlagsFrom did not reuse a or prepared b again")
+			}
+			flags, _ := validated(t)
+			want := [][]string{{"a", "b", "c", "d"}, {"b"}, {"b"}}
+			if !slices.EqualFunc(flags, want, slices.Equal[[]string]) {
+				t.Fatalf("validated %v, want %v", flags, want)
+			}
 
-	// Values a Permissive or Off evaluator prepared were not validated
-	// before they were prepared: a Strict evaluator neither reuses them nor
-	// passes their tokens (the trust boundary of validate_flags_since).
-	for _, mode := range []ValidationMode{ValidationPermissive, ValidationOff} {
-		other := newValidationEvaluator(t, WithValidationMode(mode))
-		unvalidated, err := other.PrepareFlags(incConfig("BROKEN", "on"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got = nil
-		if _, err := e.PrepareFlagsFrom(unvalidated, incConfig("BROKEN", "on")); err == nil {
-			t.Fatalf("strict reused %v values and accepted an invalid configuration", mode)
-		}
-		if len(got) != 1 || len(got[0]) != 0 {
-			t.Fatalf("validation of %v values got %v, want no records", mode, got)
-		}
+			// Values a Permissive or Off evaluator prepared were not
+			// validated: a Strict evaluator does not reuse them, so it
+			// validates the whole configuration.
+			for _, mode := range []ValidationMode{ValidationPermissive, ValidationOff} {
+				other := newValidationEvaluator(t, WithValidationMode(mode))
+				unvalidated, err := other.PrepareFlags(config("BROKEN", "on"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, _ := validated(t)
+				if _, err := e.PrepareFlagsFrom(unvalidated, config("BROKEN", "on")); err == nil {
+					t.Fatalf("strict reused %v values and accepted an invalid configuration", mode)
+				}
+				flags, _ := validated(t)
+				if len(flags) != len(before)+1 || !slices.Equal(flags[len(before)], []string{"a", "b", "c", "d"}) {
+					t.Fatalf("validation of %v values: %v, want the whole configuration", mode, flags[len(before):])
+				}
+			}
+		})
 	}
 }
 
@@ -627,5 +709,40 @@ func TestPermissiveCloseDoesNotWaitForTheValidatorCompile(t *testing.T) {
 	}
 	if e.readyValidatorImage() != nil {
 		t.Fatal("a closed evaluator holds a validator image")
+	}
+}
+
+// strictCheck validates the reduced configuration only after an incremental
+// load that handed one over (take_load_reduced); without it, or after a
+// whole load, the whole configuration (#362): a missing reduced text costs
+// a validation, never skips one.
+func TestStrictCheckFallsBackToTheWholeConfiguration(t *testing.T) {
+	e := newValidationEvaluator(t)
+	var got [][]byte
+	e.validateHook = func(config []byte) { got = append(got, config) }
+	whole := []byte(incMetaConfig("BROKEN", "on"))
+	reduced := []byte(`{"metadata":{"version":"1"},"flags":{"c":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}}}}`)
+	for _, tc := range []struct {
+		name        string
+		reduced     []byte
+		incremental bool
+		want        []byte
+		valid       bool
+	}{
+		{"incremental without reduced", nil, true, whole, false},
+		{"incremental", reduced, true, reduced, true},
+		{"whole", reduced, false, whole, false},
+	} {
+		got = nil
+		reject, err := e.strictCheck(whole, tc.reduced, tc.incremental)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(got) != 1 || !bytes.Equal(got[0], tc.want) {
+			t.Fatalf("%s: validated %q, want %q", tc.name, got, tc.want)
+		}
+		if (reject == nil) != tc.valid {
+			t.Fatalf("%s: reject %+v, want valid=%v", tc.name, reject, tc.valid)
+		}
 	}
 }

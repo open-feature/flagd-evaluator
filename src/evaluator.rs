@@ -487,8 +487,9 @@ fn emit_error(
 /// its problem surfaces when it is evaluated.
 ///
 /// Without the `validation` feature (the evaluator WASM module, #348) no mode
-/// validates: the host validates with the validator module instead
-/// (`validate_flags`, and `validate_flags_since` for Strict updates), and the
+/// validates: a Strict host validates with the validator module's
+/// `validate_flags` what the module loaded (the whole configuration, or the
+/// reduced one of an incremental load, `take_load_reduced`, #362), and the
 /// module keeps the default mode, whose byte its reuse tokens hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]

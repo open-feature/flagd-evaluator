@@ -177,6 +177,7 @@ evaluation exports return a binary result code (see [Binary Evaluation Result](#
 | `load_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `load_flags` with reuse tokens: loads only the changed flags (see [Incremental load](#incremental-load)) |
 | `load_flags_since_possible` | `(config_ptr, config_len, known_ptr, known_len) -> i32` | Whether `load_flags_since` with these tokens would load rather than refuse at once (see [Incremental load](#incremental-load)) |
 | `take_load_tokens` | `() -> u64` | The reuse token records of the last successful `load_flags_since` (24 bytes per flag), packed ptr/len for the host to free; 0 when none |
+| `take_load_reduced` | `() -> u64` | The configuration the last successful incremental `load_flags_since` or `prepare_flags_since` loaded (the changed flags and everything that is not a flag), JSON text as packed ptr/len for the host to free; 0 after a whole one. A Strict host validates it with the validator module (see [Validation](#validation)); every host takes it before it snapshots the instance |
 | `evaluate_by_index_bin` | `(flag_index, ctx_ptr, ctx_len, timestamp: i64) -> i32` | Evaluate by a flag's index (its position in `load_flags`' `flags`) |
 | `binary_result_message` | `() -> u64` | Message of the last binary result: its error message, or its `resolve` extras (module-owned buffer, no `dealloc`) |
 | `prepare_flags` | `(config_ptr, config_len) -> u64` | Compile cache: validate and parse a configuration (JSON or YAML) once, return per-flag payloads and hashes |
@@ -232,7 +233,6 @@ imports (Java `WasmRuntimeTest`, JS `wasm-runtime.test.ts`, .NET `WasmRuntimeTes
 | Export | Signature | Description |
 |--------|-----------|-------------|
 | `validate_flags` | `(config_ptr, config_len) -> u64` | Validate a configuration (JSON or YAML) against the schema: `{"valid", "errors": [{"path", "message"}]}`, packed ptr/len for the host to free; a load limit is one error with an empty path |
-| `validate_flags_since` | `(config_ptr, config_len, known_ptr, known_len) -> u64` | `validate_flags` for a Strict host that holds the reuse-token records of the evaluator module's last load or prepare (the records `load_flags_since` and `prepare_flags_since` take): only flags with an unknown token are validated, with everything that is not a flag (see [Validation](#validation)) |
 
 The Rust API with default features (and the Python native bindings) has both halves, plus
 `set_validation_mode` in a WASM build with both features; the committed modules have one each.
@@ -994,29 +994,35 @@ as they are:
 
 | Mode | Validator module | During the load | Invalid configuration |
 |---|---|---|---|
-| **Strict** (default) | compiled at construction (concurrently where the runtime allows) | validated by the host on the validator module first | rejected with the validator's JSON as `error`; the loaded state keeps serving |
+| **Strict** (default) | compiled at construction (concurrently where the runtime allows) | loaded unpublished; what it loaded (the whole, or an incremental load's reduced configuration) validated by the host on the validator module before it is published | rejected with the validator's JSON as `error`; the loaded state keeps serving |
 | **Permissive** | compiled lazily by the background worker | none | loaded at once; validated afterwards and reported as warnings |
 | **Off** | never compiled | none | loaded; for configurations validated upstream |
 
-A Strict host that holds reuse tokens (an incremental load host, or a compile-cache host) calls
-`validate_flags_since` with the records of the configuration it serves: the validator module
-splits and hashes the configuration as the evaluator does (`compile_cache::Split`, the Strict mode
-byte, the crate version), and validates only the flags whose token it does not know, plus
-everything that is not a flag (`$evaluators`, the flag-set `metadata`, the document's shape), the
-reduced configuration a Strict incremental load validated inside the core before the split. A
-change of anything but the flags changes every token, so the whole configuration is validated.
+A Strict host validates what the evaluator module loaded, before it publishes the load (#362):
+the load or prepare runs first, on the throwaway loader (or the copy an incremental load runs in),
+and nothing serves from it yet. After an incremental load or prepare, `take_load_reduced` hands the
+host the configuration the module loaded: the changed and new flags and everything that is not a
+flag (`$evaluators`, the flag-set `metadata`, the document's shape), the reduced configuration
+`compile_cache::Incremental::plan` builds for the load itself. The host validates that with
+`validate_flags`, so the configuration is split once per update, by the evaluator module; after a
+whole load or prepare it validates the whole configuration. An invalid configuration is rejected
+with the validator's JSON as `error`: the loader is discarded, and the serving generation and the
+tokens the host holds stay as they were. The core's own checks (size, depth, parse, `$ref`) come
+first, as on the load path before the split: a configuration that fails both reports the core's
+error. #348 validated before the load with `validate_flags_since`, which split and hashed the whole
+configuration a second time in the validator module (Strict updates up to about 1.9x as long, #361); it
+is gone.
 
-**Trust boundary.** `validate_flags_since` trusts its records: a flag whose token is passed is not
-validated again. Its soundness rests on the host passing only tokens of flags that passed Strict
-validation, which every wrapper holds by construction: the tokens of its own Strict loads and
-prepares, and none before the first. A token says what was loaded, not that it was validated: a
-Permissive or Off load yields the same token for the same flag. So a token must not cross into a
-Strict validation from anything that did not validate: Go's `PreparedFlag` records the mode that
-prepared it and `PrepareFlagsFrom` reuses only its own mode's values (a Permissive or Off value
-passes no token); a wrapper that gains a way to carry prepared values or load tokens across
-evaluators, or to change an evaluator's mode at runtime, must drop the tokens of loads that were
-not validated. A token the module does not know only costs a validation: a mismatch (another
-build, another configuration) is the safe direction.
+**Trust boundary.** The flags the host does not send for validation are those whose tokens it
+holds, which come from loads it published, so each passed a Strict validation. A token says what
+was loaded, not that it was validated: a Permissive or Off load yields the same token for the same
+flag, and an incremental load or prepare with such a token loads that flag without it in the
+reduced configuration. So a token must not cross into a Strict evaluator from anything that did
+not validate: Go's `PreparedFlag` records the mode that prepared it and `PrepareFlagsFrom` reuses
+only its own mode's values; a wrapper that gains a way to carry prepared values or load tokens
+across evaluators, or to change an evaluator's mode at runtime, must drop the tokens of loads that
+were not validated. A token the module does not know only costs a validation: the flag is in the
+reduced configuration, the safe direction.
 
 Schema validation dominates the load of large rules (#336: 3.5 s of a 3.5 s native load of a
 13.5 MiB configuration), so only Strict pays it on the load path (#341). Permissive and Off load

@@ -229,35 +229,75 @@ class ValidationModeTest {
         }
     }
 
+    /** Ten flags; flag-3 has targeting on {@code x == match} and, when given, an invalid state. */
+    private static String tenFlags(int match, String state3) {
+        StringBuilder sb = new StringBuilder("{\"flags\":{");
+        for (int i = 0; i < 10; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            String state = i == 3 && state3 != null ? state3 : "ENABLED";
+            sb.append("\"flag-").append(i).append("\":{\"state\":\"").append(state)
+                    .append("\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"off\","
+                            + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"x\"},")
+                    .append(i == 3 ? match : 1).append("]},\"on\",\"off\"]}}");
+        }
+        return sb.append("}}").toString();
+    }
+
+    /**
+     * Strict validates what the update loaded, before publishing (#362): the first load the whole
+     * configuration, an incremental update only the reduced one (the changed flag); an invalid
+     * change is rejected with the validator JSON, without a whole-load fallback, and the serving
+     * generation and its tokens stay, so the next valid change loads incrementally.
+     */
     @ParameterizedTest(name = "compileCache={0}")
     @CsvSource({"false", "true"})
-    void strictValidatesIncrementallyWithTheHeldTokens(boolean compileCache) throws Exception {
-        String two = "{\"flags\":{"
-                + "\"a\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"on\"},"
-                + "\"b\":{\"state\":\"ENABLED\",\"variants\":{\"on\":true,\"off\":false},\"defaultVariant\":\"off\","
-                + "\"targeting\":{\"if\":[{\"==\":[{\"var\":\"x\"},1]},\"on\",\"off\"]}}}}";
-        String bInvalid = two.replace("\"defaultVariant\":\"off\"", "\"defaultVariant\":\"off\",\"state\":\"NOPE\"")
-                .replace("\"b\":{\"state\":\"ENABLED\",", "\"b\":{");
-        String bChanged = two.replace("[{\"var\":\"x\"},1]", "[{\"var\":\"x\"},2]");
+    void strictValidatesWhatAnIncrementalUpdateLoaded(boolean compileCache) throws Exception {
+        String first = tenFlags(1, null);
+        String invalid = tenFlags(1, "NOPE");
+        String changed = tenFlags(2, null);
         List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        List<String> validated = new CopyOnWriteArrayList<>();
         try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.STRICT, compileCache, warnings)) {
-            assertThat(evaluator.updateState(two).isSuccess()).isTrue();
-            assertThat(evaluator.lastValidatedKnownRecords()).isZero();
+            evaluator.onStrictValidate(b -> validated.add(new String(b, java.nio.charset.StandardCharsets.UTF_8)));
+            assertThat(evaluator.updateState(first).isSuccess()).isTrue();
+            assertThat(validated).containsExactly(first);
 
-            UpdateStateResult rejected = evaluator.updateState(bInvalid);
+            UpdateStateResult rejected = evaluator.updateState(invalid);
             assertThat(rejected.isSuccess()).as(rejected.getError()).isFalse();
             assertThat(rejected.getError()).startsWith("{\"valid\":false").contains("\"path\":\"/flags");
-            // Both modes send the records of both held flags (reuse or load records); the rejection
-            // leaves them as they are, so the next update sends them again.
-            assertThat(evaluator.lastValidatedKnownRecords()).isEqualTo(2);
+            // One validation, of the reduced configuration: the changed flag only. No whole load
+            // followed the rejection.
+            assertThat(validated).hasSize(2);
+            assertThat(validated.get(1)).contains("\"flag-3\"").doesNotContain("\"flag-0\"")
+                    .doesNotContain("\"flag-9\"");
+            if (compileCache) {
+                assertThat(evaluator.lastUpdateIncremental()).isTrue();
+            } else {
+                assertThat(evaluator.incrementalLoads()).isZero();
+                assertThat(evaluator.incrementalErrors()).as(evaluator.lastIncrementalError()).isZero();
+            }
+            // The previous configuration keeps serving.
+            MutableContext one = new MutableContext();
+            one.add("x", 1);
+            assertThat(evaluator.evaluateFlag(Boolean.class, "flag-3", one).getValue()).isTrue();
 
-            UpdateStateResult accepted = evaluator.updateState(bChanged);
+            // The tokens stayed: a valid change loads incrementally and validates only itself.
+            UpdateStateResult accepted = evaluator.updateState(changed);
             assertThat(accepted.isSuccess()).as(accepted.getError()).isTrue();
-            assertThat(accepted.getChangedFlags()).containsExactly("b");
-            assertThat(evaluator.lastValidatedKnownRecords()).isEqualTo(2);
-            MutableContext ctx = new MutableContext();
-            ctx.add("x", 2);
-            assertThat(evaluator.evaluateFlag(Boolean.class, "b", ctx).getValue()).isTrue();
+            assertThat(accepted.getChangedFlags()).containsExactly("flag-3");
+            assertThat(validated).hasSize(3);
+            assertThat(validated.get(2)).contains("\"flag-3\"").doesNotContain("\"flag-0\"");
+            if (compileCache) {
+                assertThat(evaluator.lastUpdateIncremental()).isTrue();
+            } else {
+                assertThat(evaluator.incrementalLoads()).isEqualTo(1);
+            }
+            MutableContext two = new MutableContext();
+            two.add("x", 2);
+            assertThat(evaluator.evaluateFlag(Boolean.class, "flag-3", two).getValue()).isTrue();
+            assertThat(evaluator.evaluateFlag(Boolean.class, "flag-3", one).getValue()).isFalse();
         }
     }
 

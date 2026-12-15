@@ -26,14 +26,16 @@ class WasmRuntimeTest {
     void theEvaluatorModuleHasNoValidationExports() {
         assertThat(exports(CompiledEvaluator.load()))
                 .doesNotContain("validate_flags", "validate_flags_since", "set_validation_mode")
-                .contains("memory", "alloc", "dealloc", "load_flags", "prepare_flags_since");
+                .contains("memory", "alloc", "dealloc", "load_flags", "prepare_flags_since", "take_load_tokens",
+                        "take_load_reduced");
     }
 
     @Test
     void theValidatorModuleExportsTheValidationApi() {
         assertThat(exports(CompiledValidator.load()))
                 .containsAll(FlagEvaluator.VALIDATOR_EXPORTS)
-                .doesNotContain("set_validation_mode", "load_flags", "prepare_flags_since");
+                .doesNotContain("validate_flags_since", "set_validation_mode", "load_flags", "prepare_flags_since",
+                        "take_load_reduced");
     }
 
     private static List<String> exports(WasmModule module) {

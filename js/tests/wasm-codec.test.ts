@@ -317,12 +317,17 @@ describe("module exports (#348)", () => {
     expect(names).toContain("load_flags_since");
   });
 
-  it("the validator module exports memory, alloc, dealloc, validate_flags and validate_flags_since, and imports nothing", async () => {
+  it("the evaluator module exports take_load_reduced (#362)", async () => {
+    expect(await exportsOf("../flagd_evaluator.wasm")).toContain("take_load_reduced");
+  });
+
+  it("the validator module exports memory, alloc, dealloc and validate_flags, and imports nothing", async () => {
     const module = await compileWasm(resolve(__dirname, "../flagd_validator.wasm"));
     const names = WebAssembly.Module.exports(module).map((e) => e.name);
-    for (const name of ["memory", "alloc", "dealloc", "validate_flags", "validate_flags_since"]) {
+    for (const name of ["memory", "alloc", "dealloc", "validate_flags"]) {
       expect(names).toContain(name);
     }
+    expect(names).not.toContain("validate_flags_since");
     expect(names).not.toContain("load_flags_since");
     expect(WebAssembly.Module.imports(module)).toEqual([]);
   });

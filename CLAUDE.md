@@ -37,7 +37,7 @@ src/
 ```
 
 **Key concepts:**
-- **Two modules** — `flagd_evaluator.wasm` (feature `evaluator`, no schema validation) and `flagd_validator.wasm` (feature `validation`: `validate_flags`, `validate_flags_since`), one build; hosts validate with the second (Strict: before the load; Permissive: in the background; Off: never loaded)
+- **Two modules** — `flagd_evaluator.wasm` (feature `evaluator`, no schema validation) and `flagd_validator.wasm` (feature `validation`: `validate_flags`), one build; hosts validate with the second (Strict: what the load loaded, before publishing it, the reduced config of an incremental load via `take_load_reduced`; Permissive: in the background; Off: never loaded)
 - **No imports** — The module imports no host functions; the host passes the Unix time as the `timestamp` argument of the evaluation exports
 - **Binary results** — Evaluation exports return one `i32` code that the host rebuilds with the variant table; JSON-returning exports return a packed u64 (pointer upper 32 bits, length lower 32 bits)
 - **Host-side answers** — Static, disabled and unknown flags are answered by the wrappers without WASM; the host sends only each flag's `requiredContextKeys`

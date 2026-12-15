@@ -15,6 +15,13 @@ export interface WasmExports {
    */
   take_load_tokens: () => bigint;
   /**
+   * What the last successful incremental load_flags_since loaded (#362): the
+   * changed and new flags and every non-flag top-level member, as JSON, packed
+   * ptr/len the host frees; 0 after a whole load, a rejection or a refusal.
+   * Strict validates it in place of the whole configuration.
+   */
+  take_load_reduced: () => bigint;
+  /**
    * Whether load_flags_since with these records, in an instance holding their
    * flags, would load rather than refuse at once: 1 or 0. Any instance answers.
    */
@@ -51,12 +58,6 @@ export interface ValidatorExports {
    * `{"valid":bool,"errors":[{"path","message"}]}`, which the host frees.
    */
   validate_flags: (configPtr: number, configLen: number) => bigint;
-  /**
-   * Same as validate_flags, but skips the flags whose 24-byte reuse token
-   * record is in `known` (records of flags that passed validation before);
-   * no records: the whole configuration.
-   */
-  validate_flags_since: (configPtr: number, configLen: number, knownPtr: number, knownLen: number) => bigint;
 }
 
 const encoder = new TextEncoder();

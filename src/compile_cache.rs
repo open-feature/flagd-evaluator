@@ -317,6 +317,12 @@ pub struct PrepareSinceResponse {
     /// (flags whose `$ref` resolution stopped at a limit have none).
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub reuse: HashMap<String, ReuseToken>,
+    /// When incremental, the configuration it prepared: the changed flags
+    /// and everything that is not a flag, which a Strict host validates
+    /// instead of the whole configuration (`take_load_reduced`, #362). Not
+    /// in the JSON.
+    #[serde(skip)]
+    pub reduced: Option<String>,
 }
 
 /// [`prepare_flags`] for a host that holds the result of earlier calls:
@@ -387,6 +393,7 @@ pub fn prepare_flags_since(
         incremental: true,
         stale: plan.stale,
         reuse,
+        reduced: Some(plan.reduced),
     }
 }
 
@@ -466,6 +473,7 @@ fn prepare_whole(
             incremental: false,
             stale: Vec::new(),
             reuse: HashMap::new(),
+            reduced: None,
         };
     }
     let mut reuse = HashMap::new();
@@ -485,6 +493,7 @@ fn prepare_whole(
         incremental: false,
         stale: (0..known as u32).collect(),
         reuse,
+        reduced: None,
     }
 }
 
@@ -512,31 +521,6 @@ pub(crate) fn tokens_of<'k>(
         })
         .collect(),
     )
-}
-
-/// The JSON configuration `json` with only the flags whose reuse token is
-/// not in `known`, everything else as is: what a Strict host validates
-/// before an update after a validated one (#348, see
-/// [`crate::validation::validate_config_since`]). The tokens are hashed as
-/// the evaluator module hashes them, in [`ValidationMode::Strict`] (the mode
-/// of a WASM evaluator module, which has no `set_validation_mode`). `None`
-/// when no token is known or the configuration does not split: validate it
-/// whole.
-#[cfg(feature = "validation")]
-pub(crate) fn unknown_flags_config(json: &str, known: &[ReuseToken]) -> Option<String> {
-    // A zero hash is the record of a flag without a token: it matches nothing.
-    let known: std::collections::HashSet<u128> =
-        known.iter().map(|t| t.hash).filter(|h| *h != 0).collect();
-    if known.is_empty() {
-        return None;
-    }
-    let split = Split::of(json, ValidationMode::Strict)?;
-    let unknown = split
-        .flags
-        .iter()
-        .filter(|(key, raw)| !known.contains(&split.flag_hash(key, raw)))
-        .map(|(key, raw)| (key.as_str(), *raw));
-    Some(split.reduced(unknown))
 }
 
 /// A JSON configuration split into its top-level members and its flags,
@@ -1563,13 +1547,12 @@ mod prepare_since_tests {
     }
 }
 
-/// `validate_config_since` (#348): the validator module validates only the
-/// flags whose evaluator-module token it does not know, plus everything that
-/// is not a flag.
 #[cfg(all(test, feature = "validation"))]
-mod validate_since_tests {
+mod reduced_tests {
+    //! The reduced configuration of an incremental prepare, which a Strict
+    //! host validates instead of the whole configuration (#362).
     use super::*;
-    use crate::validation::{validate_config, validate_config_since};
+    use crate::validation::validate_config;
 
     const GOOD: &str =
         r#"{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}"#;
@@ -1580,80 +1563,88 @@ mod validate_since_tests {
         format!("{{\"flags\":{{{}}}{rest}}}", flags.join(","))
     }
 
-    /// The tokens of every flag, as the evaluator module (Strict) hashes them.
-    fn tokens(json: &str) -> Vec<ReuseToken> {
-        let split = Split::of(json, ValidationMode::Strict).unwrap();
-        split
-            .flags
-            .iter()
-            .map(|(k, raw)| ReuseToken {
-                hash: split.flag_hash(k, raw),
-                cost: 0,
-            })
-            .collect()
+    /// The tokens of a whole prepare of `json` in `mode`.
+    fn known(json: &str, mode: ValidationMode) -> Vec<ReuseToken> {
+        let prepared = prepare_flags_since(json, mode, &[]);
+        assert!(prepared.prepare.update.success, "{json}");
+        prepared.reuse.values().copied().collect()
     }
 
-    /// The tokens a whole prepare gives the host are the ones the validator
-    /// matches: a changed flag is validated and reported as a whole
-    /// validation reports it.
+    /// The flag keys of a reduced configuration.
+    fn keys(reduced: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(reduced).unwrap();
+        v["flags"].as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// The changed and the new flags, with everything that is not a flag;
+    /// none after a whole prepare.
     #[test]
-    fn evaluator_tokens_match() {
-        let before = config(&[("a", GOOD), ("b", GOOD)], "");
-        let prepared = prepare_flags_since(&before, ValidationMode::Strict, &[]);
-        let known: Vec<ReuseToken> = prepared.reuse.values().copied().collect();
-        assert_eq!(known.len(), 2);
-        let mut sorted = known.clone();
-        sorted.sort_by_key(|t| t.hash);
-        let mut ours = tokens(&before);
-        ours.sort_by_key(|t| t.hash);
-        assert_eq!(
-            sorted.iter().map(|t| t.hash).collect::<Vec<_>>(),
-            ours.iter().map(|t| t.hash).collect::<Vec<_>>()
+    fn holds_the_changed_flags_and_the_rest() {
+        let rest = r#","$evaluators":{"e":{"in":[{"var":"x"},["a"]]}},"metadata":{"v":1}"#;
+        let before = config(&[("a", GOOD), ("b", GOOD), ("c", GOOD)], rest);
+        let whole = prepare_flags_since(&before, ValidationMode::Strict, &[]);
+        assert!(whole.reduced.is_none());
+        let after = config(
+            &[
+                ("a", GOOD),
+                ("b", &GOOD.replace("on\"}", "off\"}")),
+                ("c", GOOD),
+                ("d", GOOD),
+            ],
+            rest,
         );
+        let prepared = prepare_flags_since(
+            &after,
+            ValidationMode::Strict,
+            &known(&before, ValidationMode::Strict),
+        );
+        assert!(prepared.incremental);
+        let reduced = prepared.reduced.expect("incremental");
+        assert_eq!(keys(&reduced), ["b", "d"]);
+        let v: serde_json::Value = serde_json::from_str(&reduced).unwrap();
+        assert!(v["$evaluators"]["e"].is_object());
+        assert_eq!(v["metadata"], serde_json::json!({"v": 1}));
+        assert!(validate_config(&reduced).valid);
+    }
 
+    /// An invalid changed flag (prepared without validation, as the
+    /// evaluator module prepares) is rejected in the reduced configuration
+    /// as in the whole one.
+    #[test]
+    fn rejects_an_invalid_change_as_the_whole() {
+        let before = config(&[("a", GOOD), ("b", GOOD)], "");
         let after = config(&[("a", GOOD), ("b", BAD)], "");
-        let since = validate_config_since(&after, &known);
-        let whole = validate_config(&after);
-        assert!(!since.valid);
-        assert_eq!(since.errors, whole.errors);
-        assert!(validate_config_since(&before, &known).valid);
+        let prepared = prepare_flags_since(
+            &after,
+            ValidationMode::Off,
+            &known(&before, ValidationMode::Off),
+        );
+        assert!(prepared.incremental);
+        let reduced = prepared.reduced.expect("incremental");
+        assert_eq!(keys(&reduced), ["b"]);
+        let (part, whole) = (validate_config(&reduced), validate_config(&after));
+        assert!(!part.valid && !whole.valid);
+        assert_eq!(part.to_json_string(), whole.to_json_string());
     }
 
-    /// A known flag is not validated again: an invalid flag whose token is
-    /// passed is not reported (hosts pass only tokens of validated flags).
+    /// A change of anything but the flags changes every token: the prepare
+    /// is whole, and the host validates the whole configuration.
     #[test]
-    fn known_flags_are_skipped() {
-        let json = config(&[("a", GOOD), ("bad", BAD)], "");
-        assert!(!validate_config(&json).valid);
-        assert!(validate_config_since(&json, &tokens(&json)).valid);
-        // A flag that is new beside the known ones is validated.
-        let more = config(&[("a", GOOD), ("bad", BAD), ("new", BAD)], "");
-        let r = validate_config_since(&more, &tokens(&json));
-        assert!(!r.valid);
-        let fixed = config(&[("a", GOOD), ("bad", BAD), ("new", GOOD)], "");
-        assert!(validate_config_since(&fixed, &tokens(&json)).valid);
+    fn the_rest_changed_is_whole() {
+        let before = config(&[("a", GOOD)], r#","metadata":{"v":1}"#);
+        let after = config(&[("a", GOOD)], r#","metadata":{"v":2}"#);
+        let prepared = prepare_flags_since(
+            &after,
+            ValidationMode::Strict,
+            &known(&before, ValidationMode::Strict),
+        );
+        assert!(!prepared.incremental);
+        assert!(prepared.reduced.is_none());
     }
 
-    /// Everything that is not a flag is validated on every call, and a change
-    /// of it changes every token, so the whole configuration is validated.
-    #[test]
-    fn the_rest_is_always_validated() {
-        let json = config(&[("a", GOOD)], r#","metadata":5"#);
-        let r = validate_config_since(&json, &tokens(&json));
-        assert!(!r.valid);
-
-        let with_bad = config(&[("a", GOOD), ("bad", BAD)], r#","metadata":{"v":1}"#);
-        let known = tokens(&with_bad);
-        let changed = config(&[("a", GOOD), ("bad", BAD)], r#","metadata":{"v":2}"#);
-        assert!(validate_config_since(&with_bad, &known).valid);
-        assert!(!validate_config_since(&changed, &known).valid);
-    }
-
-    /// A changed flag nested to MAX_JSON_DEPTH (an object variant) is split
-    /// out and validated with held tokens; one level deeper the
-    /// configuration does not split and is rejected as the whole validation
-    /// rejects it. Go's TestStackHeadroom measures the module's stack on
-    /// this path (#348).
+    /// A changed flag nested to MAX_JSON_DEPTH (an object variant) is in
+    /// the reduced configuration at the same depth, which validates as the
+    /// whole does.
     #[test]
     fn nesting_at_the_json_depth_limit() {
         let max = crate::limits::MAX_JSON_DEPTH;
@@ -1666,55 +1657,22 @@ mod validate_since_tests {
                 "}".repeat(levels)
             )
         };
-        let known = tokens(&config(&[("a", GOOD), ("f", GOOD)], ""));
-        let at = config(&[("a", GOOD), ("f", &flag(max - 4))], "");
-        assert!(crate::limits::check_json_depth(&at).is_ok());
-        assert!(
-            unknown_flags_config(&at, &known).is_some(),
-            "splits at the limit"
+        let before = config(&[("a", GOOD), ("f", GOOD)], "");
+        let after = config(&[("a", GOOD), ("f", &flag(max - 4))], "");
+        assert!(crate::limits::check_json_depth(&after).is_ok());
+        let prepared = prepare_flags_since(
+            &after,
+            ValidationMode::Strict,
+            &known(&before, ValidationMode::Strict),
         );
-        let since = validate_config_since(&at, &known);
-        assert!(since.valid, "{}", since.to_json_string());
+        assert!(prepared.incremental);
+        let reduced = prepared.reduced.expect("incremental");
+        assert!(crate::limits::check_json_depth(&reduced).is_ok());
+        let part = validate_config(&reduced);
+        assert!(part.valid, "{}", part.to_json_string());
         assert_eq!(
-            since.to_json_string(),
-            validate_config(&at).to_json_string()
-        );
-
-        let over = config(&[("a", GOOD), ("f", &flag(max - 3))], "");
-        assert!(crate::limits::check_json_depth(&over).is_err());
-        let since = validate_config_since(&over, &known);
-        assert!(!since.valid);
-        assert_eq!(
-            since.to_json_string(),
-            validate_config(&over).to_json_string()
-        );
-    }
-
-    /// No known token, a configuration that does not split, YAML and the
-    /// limits: as `validate_config`.
-    #[test]
-    fn falls_back_to_whole() {
-        let json = config(&[("bad", BAD)], "");
-        assert_eq!(
-            validate_config_since(&json, &[]).to_json_string(),
-            validate_config(&json).to_json_string()
-        );
-        let none = [ReuseToken::NONE];
-        assert_eq!(
-            validate_config_since(&json, &none).to_json_string(),
-            validate_config(&json).to_json_string()
-        );
-        for odd in ["{not json", "[]", r#"{"flags":{},"flags":{}}"#] {
-            assert_eq!(
-                validate_config_since(odd, &tokens(&json)).to_json_string(),
-                validate_config(odd).to_json_string()
-            );
-        }
-        let yaml = "flags:\n  bad:\n    state: ON\n    variants:\n      on: true\n    defaultVariant: on\n";
-        let known = tokens(&json);
-        assert_eq!(
-            validate_config_since(yaml, &known).to_json_string(),
-            validate_config(yaml).to_json_string()
+            part.to_json_string(),
+            validate_config(&after).to_json_string()
         );
     }
 }

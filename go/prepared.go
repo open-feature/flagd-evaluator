@@ -143,19 +143,15 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 		}
 	}
 	keys, known := knownTokens(tokens)
-	reject, err := e.strictCheck([]byte(configJSON), known)
-	if err != nil {
-		return nil, fmt.Errorf("flag configuration not prepared: %w", err)
-	}
-	if reject != nil {
-		return nil, fmt.Errorf("flag configuration not prepared: %s", reject.Error)
-	}
-	res, err := e.prepare([]byte(configJSON), known)
+	res, reject, err := e.prepare([]byte(configJSON), known)
 	if err != nil {
 		return nil, fmt.Errorf("flag configuration not prepared: %w", err)
 	}
 	if !res.Success {
 		return nil, fmt.Errorf("flag configuration not prepared: %s", res.Error)
+	}
+	if reject != nil {
+		return nil, fmt.Errorf("flag configuration not prepared: %s", reject.Error)
 	}
 
 	flags := make(map[string]PreparedFlag, len(res.PreEvaluated)+len(res.CacheFlags))
@@ -199,42 +195,62 @@ func (e *FlagEvaluator) PrepareFlagsFrom(previous map[string]PreparedFlag, confi
 // pool instance; larger ones get a loader of their own.
 const maxPooledPrepare = 64 << 10
 
-// prepare runs prepare_flags (PrepareFlags holds updateMu), after the
-// validation of ValidationStrict. prepare_flags keeps no state in the
-// instance it runs on, so a small configuration runs on a pool instance: no
-// spawn, no copy of the image, and its memory grows by little (the recycle
-// check retires it otherwise). A large one runs on a loader spawned from the
-// loader image, as UpdateState does, which is retired afterwards: it holds
-// prepare_flags' peak, which evaluating does not use (#309).
-func (e *FlagEvaluator) prepare(configBytes, known []byte) (*prepareResult, error) {
+// prepare runs prepare_flags (PrepareFlags holds updateMu), then, after a
+// successful one, the validation of ValidationStrict (see strictCheck): the
+// changed flags after an incremental prepare, the whole configuration after
+// a whole one. It returns the rejection of an invalid configuration, as
+// reject. prepare_flags keeps no state in the instance it runs on, so a
+// small configuration runs on a pool instance: no spawn, no copy of the
+// image, and its memory grows by little (the recycle check retires it
+// otherwise). A large one runs on a loader spawned from the loader image,
+// as UpdateState does, which is retired afterwards: it holds prepare_flags'
+// peak, which evaluating does not use (#309). Either is returned or retired
+// before the validation, which holds none of it (take_load_reduced is read
+// in prepareInstance).
+//
+// It returns err for a failure, else res, the prepare's result: a core
+// rejection is res with Success false (and no validation ran). A Strict
+// rejection is reject, with res set too; the caller checks res.Success
+// before reject, so the core's errors come first.
+func (e *FlagEvaluator) prepare(configBytes, known []byte) (res *prepareResult, reject *UpdateStateResult, err error) {
 	if len(configBytes) > maxPooledPrepare {
 		base, err := e.loaderImage()
 		if err != nil {
-			return nil, fmt.Errorf("failed to create WASM instance: %w", err)
+			return nil, nil, fmt.Errorf("failed to create WASM instance: %w", err)
 		}
 		loader, res, err := e.prepareOnLoader(base, configBytes, known)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pages := loader.module.Memory().Size() / wasmPageSize
 		evaluatorSource{e}.retire(loader)
-		if res.Success && !res.Incremental {
+		if !res.Success {
+			return res, nil, nil
+		}
+		if reject, err := e.strictCheck(configBytes, res.reduced, res.Incremental); err != nil || reject != nil {
+			return res, reject, err
+		}
+		e.recordPrepare(res, len(configBytes), pages)
+		if !res.Incremental {
 			// As a whole UpdateState: its garbage is the same.
 			e.releaseAfterLoad(len(configBytes), pages)
 		}
-		return res, nil
+		return res, nil, nil
 	}
 	inst, err := e.pool.get()
 	if err != nil {
-		return nil, fmt.Errorf("no WASM instance available: %w", err)
+		return nil, nil, fmt.Errorf("no WASM instance available: %w", err)
 	}
-	defer e.pool.put(inst) // retired if it trapped or grew too much
-	var res *prepareResult
 	err = loaderStep(inst, func() (err error) {
 		res, err = prepareInstance(e.ctx, inst, configBytes, known)
 		return err
 	})
-	return res, err
+	e.pool.put(inst) // retired if it trapped or grew too much
+	if err != nil || !res.Success {
+		return res, nil, err
+	}
+	reject, err = e.strictCheck(configBytes, res.reduced, res.Incremental)
+	return res, reject, err
 }
 
 // EvaluatePrepared evaluates a prepared flag with the given context. It

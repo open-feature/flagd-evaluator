@@ -44,6 +44,10 @@ type prepareResult struct {
 	Incremental bool                  `json:"incremental,omitempty"`
 	Stale       []uint32              `json:"stale,omitempty"`
 	Reuse       map[string]reuseToken `json:"reuse,omitempty"`
+
+	// reduced is the configuration an incremental prepare prepared, from
+	// take_load_reduced (#362); nil after a whole prepare.
+	reduced []byte
 }
 
 // reuseToken lets prepare_flags_since reuse a prepared flag. It is opaque:
@@ -136,11 +140,6 @@ func (e *FlagEvaluator) readCacheBytes(ctx context.Context, inst *wasmInstance) 
 func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResult, error) {
 	old := e.cache.Load()
 	keys, known := knownTokens(old.reuse)
-	// ValidationStrict validates first, with the reuse tokens held: each
-	// flag behind one passed this validation when it was prepared.
-	if reject, err := e.strictCheck(configBytes, known); err != nil || reject != nil {
-		return reject, err
-	}
 	base, err := e.loaderImage()
 	if err != nil {
 		return nil, err
@@ -155,6 +154,15 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 		evaluatorSource{e}.retire(loader)
 		return res.public(), nil
 	}
+	// ValidationStrict validates what was prepared, before it serves: the
+	// changed flags after an incremental prepare (the flags behind the
+	// tokens held passed this validation when they were prepared), the
+	// whole configuration after a whole one.
+	if reject, err := e.strictCheck(configBytes, res.reduced, res.Incremental); err != nil || reject != nil {
+		evaluatorSource{e}.retire(loader)
+		return reject, err
+	}
+	e.recordPrepare(res, len(configBytes), loader.module.Memory().Size()/wasmPageSize)
 	return e.commitPrepared(old, loader, res, keys, configBytes)
 }
 
@@ -166,8 +174,9 @@ func (e *FlagEvaluator) updateStateCached(configBytes []byte) (*UpdateStateResul
 //
 // Without tokens (a whole prepare), the loader's memory is reserved for
 // what the last whole prepare needed, scaled to this configuration (see
-// loaderMemory), and a successful one becomes the next one's reference.
-// With tokens nothing is reserved: an update that changes a few flags
+// loaderMemory); the caller records a successful one that it keeps (after
+// the validation of ValidationStrict) as the next one's reference
+// (recordPrepare). With tokens nothing is reserved: an update that changes a few flags
 // prepares only those, in a fraction of that memory. The caller holds
 // updateMu.
 func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (*wasmInstance, *prepareResult, error) {
@@ -188,10 +197,16 @@ func (e *FlagEvaluator) prepareOnLoader(img *image, configBytes, known []byte) (
 		evaluatorSource{e}.retire(loader)
 		return nil, nil, err
 	}
-	if res.Success && !res.Incremental {
-		e.lastPrepare.record(len(configBytes), loader.module.Memory().Size()/wasmPageSize)
-	}
 	return loader, res, nil
+}
+
+// recordPrepare makes a whole prepare of configLen bytes that needed pages
+// of memory the next one's reference (see prepareOnLoader), once it
+// succeeded and passed the validation of ValidationStrict.
+func (e *FlagEvaluator) recordPrepare(res *prepareResult, configLen int, pages uint32) {
+	if res.Success && !res.Incremental {
+		e.lastPrepare.record(configLen, pages)
+	}
 }
 
 // commitPrepared turns a successful prepare_flags_since result into the
@@ -430,6 +445,13 @@ func prepareInstance(ctx context.Context, inst *wasmInstance, configBytes, known
 	var res prepareResult
 	if err := json.Unmarshal(b, &res); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal prepare_flags_since result: %w", err)
+	}
+	// Taken in every validation mode, before the instance goes back to the
+	// pool or is retired, so its memory keeps no copy of it (#362).
+	if res.Success {
+		if res.reduced, err = takeOut(ctx, inst, inst.takeReducedFn, "take_load_reduced"); err != nil {
+			return nil, err
+		}
 	}
 	return &res, nil
 }

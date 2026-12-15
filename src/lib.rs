@@ -23,14 +23,14 @@
 //! - `alloc` / `dealloc`: allocate and free WASM linear memory
 //! - `load_flags`, `load_flags_since`, `set_validation_mode`: load the flag configuration
 //! - `validate_flags`: validate a configuration against the flagd schema without loading it
-//!   (the background validation of Permissive mode)
-//! - `validate_flags_since`: `validate_flags` for a Strict host, skipping the flags whose reuse
-//!   token it knows
+//!   (a Strict host's check of a load, a Permissive host's background validation)
+//! - `take_load_reduced`: the configuration an incremental load or prepare loaded (the changed
+//!   flags and everything that is not a flag), which a Strict host validates (#362)
 //!
 //! The crate builds two WASM modules (#348, `scripts/build-wasm.sh`): `flagd_evaluator.wasm`
 //! (feature `evaluator`: every export but the validation ones, and no `set_validation_mode`)
-//! and `flagd_validator.wasm` (feature `validation`: `alloc`, `dealloc`, `validate_flags`,
-//! `validate_flags_since`). A host validates with the second before it loads into the first.
+//! and `flagd_validator.wasm` (feature `validation`: `alloc`, `dealloc`, `validate_flags`). A
+//! Strict host validates with the second what the first loaded, before it publishes the load.
 //! - `evaluate_by_index_bin`, `variant_table`, `binary_result_message`: evaluate a flag by the
 //!   index from `flagIndices` and rebuild the result on the host
 //! - `prepare_flags`, `prepare_flags_since`, `eval_cached_bin`, `eval_compile_bin`, `clear_cache`,
@@ -154,10 +154,7 @@ pub use model::{FeatureFlag, ParsingResult, UpdateStateResponse};
 pub use operators::create_evaluator;
 pub use types::{as_lossless_i64, ErrorCode, EvaluationResult, ResolutionReason};
 #[cfg(feature = "validation")]
-pub use validation::{
-    validate_config, validate_config_since, validate_flags_config, ValidationError,
-    ValidationResult,
-};
+pub use validation::{validate_config, validate_flags_config, ValidationError, ValidationResult};
 
 /// Allocates `len` bytes in WASM linear memory for the host to write into.
 ///
@@ -360,11 +357,13 @@ fn load_flags_since_to<S: JsonSink>(
     known_ptr: *const u8,
     known_len: u32,
 ) -> S::Out {
+    // Tokens and the reduced configuration of an earlier load that the
+    // host did not take are dropped, whatever this load does.
+    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
+    LOAD_REDUCED.with(|r| *r.borrow_mut() = String::new());
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return sink.text(&rejected_json(error));
     }
-    // Tokens of an earlier load that the host did not take are dropped.
-    LOAD_TOKENS.with(|t| *t.borrow_mut() = Vec::new());
     // SAFETY: The caller guarantees known_len readable bytes at known_ptr
     // (or a null pointer).
     let known: Vec<compile_cache::ReuseToken> =
@@ -392,8 +391,15 @@ fn load_flags_since_to<S: JsonSink>(
     let outcome = wasm_evaluator::with_evaluator(|eval| eval.load_lean_since(&json, &known));
     drop(known);
     match outcome {
-        evaluator::LoadSince::Loaded { response, tokens } => {
+        evaluator::LoadSince::Loaded {
+            response,
+            tokens,
+            reduced,
+        } => {
             LOAD_TOKENS.with(|t| *t.borrow_mut() = tokens);
+            if let Some(reduced) = reduced {
+                LOAD_REDUCED.with(|r| *r.borrow_mut() = reduced);
+            }
             sink.bytes(response)
         }
         evaluator::LoadSince::Rejected(rejected) => sink
@@ -409,6 +415,10 @@ thread_local! {
     /// The reuse token records of the last successful [`load_flags_since`],
     /// until the host takes them ([`take_load_tokens`]).
     static LOAD_TOKENS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The configuration the last successful incremental
+    /// [`load_flags_since`] or [`prepare_flags_since`] loaded, until the
+    /// host takes it ([`take_load_reduced`]); empty after a whole one.
+    static LOAD_REDUCED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Hands the host the reuse token records of the last successful
@@ -424,6 +434,25 @@ pub extern "C" fn take_load_tokens() -> u64 {
         return 0;
     }
     vec_to_memory(tokens)
+}
+
+/// Hands the host the configuration the last successful incremental
+/// [`load_flags_since`] or [`prepare_flags_since`] loaded (#362): the
+/// changed flags and everything that is not a flag (`$evaluators`, the
+/// flag-set `metadata`), as JSON text in a packed pointer and length the
+/// host frees with `dealloc`; 0 after a whole load or prepare, a rejection
+/// or a refusal. A Strict host validates it (`validate_flags` on the
+/// validator module) instead of the whole configuration: the flags it does
+/// not hold passed that validation when they were loaded. Every host takes
+/// it, with the tokens, before it snapshots the instance, so the instance
+/// holds none.
+#[cfg_attr(feature = "evaluator", no_mangle)]
+pub extern "C" fn take_load_reduced() -> u64 {
+    let reduced = LOAD_REDUCED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    if reduced.is_empty() {
+        return 0;
+    }
+    vec_to_memory(reduced.into_bytes())
 }
 
 /// [`load_flags_since`] as text (tests).
@@ -689,6 +718,9 @@ fn prepare_flags_since_to<S: JsonSink>(
     known_ptr: *const u8,
     known_len: u32,
 ) -> S::Out {
+    // The reduced configuration of an earlier call that the host did not
+    // take is dropped.
+    LOAD_REDUCED.with(|r| *r.borrow_mut() = String::new());
     if let Err(error) = limits::check_config_size("Config", config_len as usize) {
         return sink.text(&rejected_json(error));
     }
@@ -702,8 +734,11 @@ fn prepare_flags_since_to<S: JsonSink>(
     match unsafe { memory::str_from_memory(config_ptr, config_len) } {
         Ok(config) => {
             let mode = wasm_evaluator::with_evaluator(|e| e.validation_mode());
-            let response = compile_cache::prepare_flags_since(config, mode, &known);
+            let mut response = compile_cache::prepare_flags_since(config, mode, &known);
             drop(known);
+            if let Some(reduced) = response.reduced.take() {
+                LOAD_REDUCED.with(|r| *r.borrow_mut() = reduced);
+            }
             alloc_stats::phase("prep_payloads");
             sink.json(&response)
                 .unwrap_or_else(|e| sink.text(&rejected_json(e.to_string())))
@@ -1050,63 +1085,6 @@ pub extern "C" fn alloc_stats_reset() {
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn validate_flags(config_ptr: *const u8, config_len: u32) -> u64 {
     string_to_memory(&validate_flags_internal(config_ptr, config_len))
-}
-
-/// [`validate_flags`] for a Strict host that holds the reuse tokens of the
-/// configuration its evaluator module loaded last (#348): only the flags
-/// whose token is unknown are validated, with everything that is not a flag
-/// ([`validation::validate_config_since`]). `known_ptr` holds `known_len`
-/// bytes of 24-byte records, as `load_flags_since` and `prepare_flags_since`
-/// take them (trailing bytes short of a record are ignored). The tokens must
-/// be of flags this module validated: an invalid flag whose token is passed
-/// is not reported.
-///
-/// # Returns
-/// As [`validate_flags`].
-///
-/// # Safety
-/// `config_ptr` must point to `config_len` readable bytes, and `known_ptr`
-/// to `known_len` (or be null with a length of 0).
-#[cfg(feature = "validation")]
-#[no_mangle]
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn validate_flags_since(
-    config_ptr: *const u8,
-    config_len: u32,
-    known_ptr: *const u8,
-    known_len: u32,
-) -> u64 {
-    string_to_memory(&validate_flags_since_internal(
-        config_ptr, config_len, known_ptr, known_len,
-    ))
-}
-
-#[cfg(feature = "validation")]
-fn validate_flags_since_internal(
-    config_ptr: *const u8,
-    config_len: u32,
-    known_ptr: *const u8,
-    known_len: u32,
-) -> String {
-    if let Err(e) = limits::check_config_size("Config", config_len as usize) {
-        return ValidationResult::failure(vec![ValidationError::new("", e)]).to_json_string();
-    }
-    // SAFETY: the caller guarantees `known_len` readable bytes at
-    // `known_ptr` (or a null pointer).
-    let known: Vec<compile_cache::ReuseToken> =
-        unsafe { words_from_memory(known_ptr, known_len, compile_cache::ReuseToken::RECORD) }
-            .map(compile_cache::ReuseToken::from_record)
-            .collect();
-    // SAFETY: the caller guarantees `config_len` readable bytes at
-    // `config_ptr`, unchanged until `validate_flags_since` returns.
-    match unsafe { memory::str_from_memory(config_ptr, config_len) } {
-        Ok(config) => validation::validate_config_since(config, &known).to_json_string(),
-        Err(e) => ValidationResult::failure(vec![ValidationError::new(
-            "",
-            format!("Failed to read configuration: {e}"),
-        )])
-        .to_json_string(),
-    }
 }
 
 #[cfg(feature = "validation")]
@@ -2251,51 +2229,69 @@ mod wasm_tests {
         assert_eq!(mode(), ValidationMode::Strict);
     }
 
-    /// `validate_flags_since` takes the token records of the evaluator's
-    /// incremental exports: a flag whose token is known is not validated
-    /// again, a changed one is (#348).
+    /// `prepare_flags_since` leaves the configuration of an incremental
+    /// prepare for `take_load_reduced` (#362): only the changed flags, which
+    /// a Strict host validates; nothing after a whole prepare.
     #[test]
-    fn test_wasm_validate_flags_since_export() {
-        let call = |config: &str, known: &[u8]| -> Value {
-            serde_json::from_str(&validate_flags_since_internal(
-                config.as_ptr(),
-                config.len() as u32,
+    fn test_prepare_flags_since_leaves_the_reduced_configuration() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = |k: &str, state: &str| {
+            format!(r#""{k}":{{"state":"{state}","variants":{{"on":true}},"defaultVariant":"on"}}"#)
+        };
+        let config = |state: &str| {
+            format!(
+                r#"{{"flags":{{{},{},{}}},"metadata":{{"v":1}}}}"#,
+                flag("a", "ENABLED"),
+                flag("b", state),
+                flag("c", "ENABLED")
+            )
+        };
+        let prepare = |c: &str, known: &[u8]| -> Value {
+            serde_json::from_str(&prepare_flags_since_to(
+                ToText,
+                c.as_ptr(),
+                c.len() as u32,
                 known.as_ptr(),
                 known.len() as u32,
             ))
             .unwrap()
         };
-        let bad = r#"{"flags":{"b":{"state":"ON","variants":{"on":true},"defaultVariant":"on"}}}"#;
-        let prepared = compile_cache::prepare_flags_since(bad, ValidationMode::Off, &[]);
-        assert!(prepared.prepare.update.success);
-        // Off and Strict hash alike only if the modes match: Off tokens are
-        // not the evaluator module's (Strict), so nothing is skipped.
-        let off: Vec<u8> = prepared.reuse.values().flat_map(|t| t.record()).collect();
-        assert_eq!(call(bad, &off)["valid"], false);
-        assert_eq!(call(bad, &[])["valid"], false);
-        // A trailing partial record is ignored; a null pointer is no tokens.
-        assert_eq!(call(bad, &[0u8; 5])["valid"], false);
-        let r: Value = serde_json::from_str(&validate_flags_since_internal(
-            bad.as_ptr(),
-            bad.len() as u32,
-            std::ptr::null(),
-            0,
-        ))
-        .unwrap();
-        assert_eq!(r["valid"], false);
-        let good =
-            r#"{"flags":{"g":{"state":"ENABLED","variants":{"on":true},"defaultVariant":"on"}}}"#;
-        let strict = compile_cache::prepare_flags_since(good, ValidationMode::Strict, &[]);
-        let known: Vec<u8> = strict.reuse.values().flat_map(|t| t.record()).collect();
-        assert_eq!(known.len(), compile_cache::ReuseToken::RECORD);
-        assert_eq!(call(good, &known)["valid"], true);
-        let changed = good.replace("ENABLED", "ON");
-        assert_eq!(call(&changed, &known)["valid"], false);
+        let take = || LOAD_REDUCED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+
+        let before = config("ENABLED");
+        assert_eq!(prepare(&before, &[])["success"], true);
+        assert!(take().is_empty(), "a whole prepare leaves none");
+        let known: Vec<u8> =
+            compile_cache::prepare_flags_since(&before, ValidationMode::Strict, &[])
+                .reuse
+                .values()
+                .flat_map(|t| t.record())
+                .collect();
+
+        // b changed: the reduced configuration has b and the metadata.
+        let after = config("DISABLED");
+        let r = prepare(&after, &known);
+        assert_eq!(r["incremental"], true, "{r}");
+        let text = take();
+        let reduced: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reduced["flags"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert_eq!(reduced["metadata"], serde_json::json!({"v": 1}));
+        #[cfg(feature = "validation")]
+        assert!(validation::validate_config(&text).valid);
+        assert!(take().is_empty(), "taken once");
     }
 
     /// `validate_flags` validates without loading, in every mode (#341),
     /// and an Off- or Permissive-mode `load_flags` loads what it would reject.
     #[test]
+    #[cfg(feature = "validation")]
     fn test_wasm_validate_flags_export() {
         let _guard = reset_wasm_evaluator();
         let validate = |config: &str| -> Value {
@@ -3193,13 +3189,110 @@ mod adversarial_wasm_tests {
         assert_eq!(since, prepare);
     }
 
-    /// The records `load_flags_since` hands the host, after a whole and
-    /// after an incremental load, are the ones the validator module hashes
-    /// (#348): `validate_flags_since` with them validates none of the loaded
-    /// flags again, and a flag changed afterwards is validated (and
-    /// rejected as the whole validation rejects it).
+    /// Schema-invalid configurations reach the evaluator module's loader in
+    /// Strict since #362 (it loads, then the host validates), as they reach
+    /// it in Permissive and Off: `load_flags_since` and `prepare_flags_since`,
+    /// whole and incremental, answer each with JSON (loaded, or an error),
+    /// and never panic, which traps in the WASM build (`panic = "abort"`).
+    /// Run in Off, which loads without the schema as the evaluator module
+    /// does.
     #[test]
-    fn test_load_tokens_are_the_validators() {
+    fn schema_invalid_input_is_an_answer_not_a_trap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(set_validation_mode_wasm(2), 0);
+        const OK: &str =
+            r#"{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on"}"#;
+        let flags: &[&str] = &[
+            r#"{"state":"BROKEN","variants":{"a":true},"defaultVariant":"a"}"#,
+            r#"{"variants":{"a":true},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"missing"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":7}"#,
+            r#"{"state":"ENABLED","variants":[true,false],"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true,"b":"x","c":1},"defaultVariant":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":"a"}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":[1,2]}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"bogus":1}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"if":[]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"var":{}}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"fractional":"x"}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"fractional":[["a",-5],["b","x"]]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"sem_ver":1}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"starts_with":[]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"cat":[[{"bogus":1}]]}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","targeting":{"$ref":"missing"}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","metadata":{"x":{"y":1}}}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","metadata":[1]}"#,
+            r#"{"state":"ENABLED","variants":{"a":true},"defaultVariant":"a","unknown":1}"#,
+            r#"[1,2]"#,
+            r#""flag""#,
+            r#"7"#,
+            r#"null"#,
+        ];
+        let config = |f: &str, rest: &str| {
+            format!(r#"{{"flags":{{"a":{OK},"b":{OK},"c":{OK},"f":{f}}}{rest}}}"#)
+        };
+        let mut configs: Vec<String> = flags.iter().map(|f| config(f, "")).collect();
+        for rest in [
+            r#","$evaluators":[]"#,
+            r#","$evaluators":{"e":"x"}"#,
+            r#","metadata":{"x":[1]}"#,
+            r#","unknown":true"#,
+        ] {
+            configs.push(config(OK, rest));
+        }
+        configs.extend(
+            [r#"{"flags":[]}"#, r#"{}"#, r#"[]"#, r#"{"flags":{"":{}}}"#].map(String::from),
+        );
+
+        let answer = |what: &str, c: &str, text: String| -> serde_json::Value {
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{what} {c}: {e}: {text}"))
+        };
+        let tokens = || LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let prepare = |c: &str, known: &[u8]| {
+            prepare_flags_since_to(
+                ToText,
+                c.as_ptr(),
+                c.len() as u32,
+                known.as_ptr(),
+                known.len() as u32,
+            )
+        };
+        let base = config(OK, "");
+        for c in &configs {
+            // Whole.
+            answer("load", c, load_flags_since_internal(c, &[]));
+            answer("prepare", c, prepare(c, &[]));
+            // Incremental, from a valid configuration's tokens.
+            let r = answer("load", &base, load_flags_since_internal(&base, &[]));
+            assert_eq!(r["success"], true);
+            let known: Vec<compile_cache::ReuseToken> = tokens()
+                .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
+                .0
+                .iter()
+                .map(|record| compile_cache::ReuseToken::from_record(record))
+                .collect();
+            answer("incremental load", c, load_flags_since_internal(c, &known));
+            let records: Vec<u8> =
+                compile_cache::prepare_flags_since(&base, ValidationMode::Off, &[])
+                    .reuse
+                    .values()
+                    .flat_map(|t| t.record())
+                    .collect();
+            answer("incremental prepare", c, prepare(c, &records));
+            LOAD_REDUCED.with(|r| r.borrow_mut().clear());
+            tokens();
+        }
+        assert_eq!(set_validation_mode_wasm(0), 0);
+    }
+
+    /// After an incremental `load_flags_since`, `take_load_reduced` hands
+    /// the host the configuration it loaded: the changed flag only, which a
+    /// Strict host validates (#362); nothing after a whole load or a
+    /// refusal.
+    #[test]
+    fn test_load_flags_since_leaves_the_reduced_configuration() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let flag = |k: &str, v: &str| {
             format!(
@@ -3210,7 +3303,10 @@ mod adversarial_wasm_tests {
             let flags: Vec<String> = (0..12)
                 .map(|i| flag(&format!("k{i:02}"), if i == 5 { b } else { "1" }))
                 .collect();
-            format!(r#"{{"flags":{{{}}}}}"#, flags.join(","))
+            format!(
+                r#"{{"$evaluators":{{"e":{{"in":[{{"var":"x"}},["a"]]}}}},"flags":{{{}}}}}"#,
+                flags.join(",")
+            )
         };
         let take = || -> Vec<compile_cache::ReuseToken> {
             let bytes = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
@@ -3221,41 +3317,35 @@ mod adversarial_wasm_tests {
                 .map(|record| compile_cache::ReuseToken::from_record(record))
                 .collect()
         };
-        let revalidated = |c: &str, known: &[compile_cache::ReuseToken]| -> Vec<String> {
-            let reduced = compile_cache::unknown_flags_config(c, known).expect("splits");
-            let v: serde_json::Value = serde_json::from_str(&reduced).unwrap();
-            v["flags"].as_object().unwrap().keys().cloned().collect()
-        };
+        let reduced = || LOAD_REDUCED.with(|r| std::mem::take(&mut *r.borrow_mut()));
 
         let whole: serde_json::Value =
             serde_json::from_str(&load_flags_since_internal(&config("2"), &[])).unwrap();
         assert_eq!(whole["success"], true);
+        assert!(reduced().is_empty(), "a whole load leaves none");
         let known = take();
         assert_eq!(known.len(), 12);
-        assert!(revalidated(&config("2"), &known).is_empty());
 
         let incremental: serde_json::Value =
             serde_json::from_str(&load_flags_since_internal(&config("9"), &known)).unwrap();
         assert_eq!(incremental["success"], true);
         assert_eq!(incremental["incremental"], true, "{incremental}");
-        // The records of the loaded flag (k05) only; the host replaces its
-        // record (index 5, keys in order) in those it holds.
-        let loaded = take();
-        assert_eq!(loaded.len(), 1);
-        let mut after = known.clone();
-        after[5] = loaded[0];
-        assert!(revalidated(&config("9"), &after).is_empty());
-        assert_eq!(revalidated(&config("3"), &after), ["k05"]);
-
-        // A string among number variants: the schema rejects it, with held
-        // tokens as without.
-        let bad = config(r#""x""#);
-        let since = validation::validate_config_since(&bad, &after);
-        assert!(!since.valid);
+        let text = reduced();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            since.to_json_string(),
-            validation::validate_config(&bad).to_json_string()
+            v["flags"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["k05"]
         );
+        assert!(v["$evaluators"]["e"].is_object());
+        #[cfg(feature = "validation")]
+        assert!(validation::validate_config(&text).valid);
+        assert!(reduced().is_empty(), "taken once");
+
+        // A refusal (tokens of another configuration) leaves none, nor does
+        // a load that drops an untaken one.
+        let loaded = take();
+        let _ = load_flags_since_internal(&config("7"), &loaded);
+        assert!(reduced().is_empty(), "a refusal leaves none");
     }
 
     /// `load_flags_since` (#330): without records, `load_flags`' response

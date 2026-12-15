@@ -37,8 +37,16 @@ const MAX_SHARE: usize = 2;
 pub(crate) enum LoadSince {
     /// Loaded: the response, and the reuse token records of its flags (24
     /// bytes each, in its order; empty when no load can reuse them), which
-    /// the host takes apart from the response (`take_load_tokens`).
-    Loaded { response: Vec<u8>, tokens: Vec<u8> },
+    /// the host takes apart from the response (`take_load_tokens`). After
+    /// an incremental load, `reduced` is the configuration it loaded: the
+    /// changed flags and everything that is not a flag, which a Strict host
+    /// validates instead of the whole configuration (`take_load_reduced`,
+    /// #362).
+    Loaded {
+        response: Vec<u8>,
+        tokens: Vec<u8>,
+        reduced: Option<String>,
+    },
     /// The configuration is rejected (a whole load only).
     Rejected(Box<UpdateStateResponse>),
     /// Not loaded incrementally, for the given reason: the host loads the
@@ -165,7 +173,11 @@ impl FlagEvaluator {
     pub(crate) fn load_lean_since(&mut self, json: &str, known: &[ReuseToken]) -> LoadSince {
         if !known.is_empty() {
             return match self.load_lean_incremental(json, known) {
-                Ok((response, tokens)) => LoadSince::Loaded { response, tokens },
+                Ok((response, tokens, reduced)) => LoadSince::Loaded {
+                    response,
+                    tokens,
+                    reduced: Some(reduced),
+                },
                 Err(reason) => LoadSince::Reload(reason),
             };
         }
@@ -187,6 +199,7 @@ impl FlagEvaluator {
             Ok(()) => LoadSince::Loaded {
                 response: self.store_lean(parts),
                 tokens,
+                reduced: None,
             },
             Err(rejected) => LoadSince::Rejected(Box::new(rejected)),
         }
@@ -205,11 +218,14 @@ impl FlagEvaluator {
                 .is_some_and(|plan| plan.reduced.len().saturating_mul(MAX_SHARE) <= json.len())
     }
 
+    /// With the response and the token records, the configuration it
+    /// loaded (the plan's reduced configuration, see [`LoadSince::Loaded`]).
+    #[allow(clippy::type_complexity)]
     fn load_lean_incremental(
         &mut self,
         json: &str,
         known: &[ReuseToken],
-    ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    ) -> Result<(Vec<u8>, Vec<u8>, String), &'static str> {
         if !self.loaded || known.len() != self.binary_plans.len() {
             return Err("the tokens are not those of the loaded flags");
         }
@@ -229,11 +245,13 @@ impl FlagEvaluator {
             !stale[i - 1]
         });
         self.loaded = false;
-        let loaded = self.load_changed(&plan);
-        if loaded.is_err() {
-            self.binary_plans = Vec::new();
+        match self.load_changed(&plan) {
+            Ok((response, tokens)) => Ok((response, tokens, plan.reduced)),
+            Err(reason) => {
+                self.binary_plans = Vec::new();
+                Err(reason)
+            }
         }
-        loaded
     }
 
     /// The rest of [`load_lean_incremental`](Self::load_lean_incremental),

@@ -288,9 +288,14 @@ fn whole_load(mode: ValidationMode, config: &str) -> Result<Host, Value> {
         LoadSince::Loaded {
             response: bytes,
             tokens,
+            reduced,
         } => {
             let r: Value = serde_json::from_slice(&bytes).unwrap();
             assert!(r.get("incremental").is_none());
+            assert!(
+                reduced.is_none(),
+                "a whole load has no reduced configuration"
+            );
             let entries = r["flags"].as_array().unwrap().clone();
             let tokens = decode_tokens(&tokens);
             assert_eq!(tokens.len(), entries.len());
@@ -322,9 +327,34 @@ fn sync(host: &mut Host, mode: ValidationMode, config: &str) -> Result<bool, Val
         LoadSince::Loaded {
             response: bytes,
             tokens,
+            reduced,
         } => {
             let r: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(r["incremental"], true);
+            // The reduced configuration (#362) holds exactly the flags it
+            // loaded, and every top-level member of the configuration.
+            let reduced: Value = serde_json::from_str(&reduced.expect("incremental")).unwrap();
+            let mut loaded: Vec<&str> = r["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect();
+            loaded.sort_unstable();
+            let mut held: Vec<&str> = reduced["flags"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, loaded);
+            let whole: Value = serde_json::from_str(config).unwrap();
+            for (k, v) in whole.as_object().unwrap() {
+                if k != "flags" {
+                    assert_eq!(&reduced[k], v, "{k}");
+                }
+            }
             let stale: Vec<usize> = r["stale"]
                 .as_array()
                 .unwrap()
@@ -429,8 +459,9 @@ fn whole_load_is_load_flags() {
         let c = config(12, |_| 1, "p", "s");
         let mut plain = FlagEvaluator::new(mode);
         let want = plain.load_lean(&c).unwrap();
-        let LoadSince::Loaded { response, tokens } =
-            FlagEvaluator::new(mode).load_lean_since(&c, &[])
+        let LoadSince::Loaded {
+            response, tokens, ..
+        } = FlagEvaluator::new(mode).load_lean_since(&c, &[])
         else {
             unreachable!()
         };
@@ -570,51 +601,4 @@ fn merge_order_of_sorted_lists() {
     assert_eq!(order(&[], &["a"]), Some(vec![true]));
     assert_eq!(order(&["a", "b"], &["b"]), None);
     assert_eq!(order(&["b", "a"], &[]), None);
-}
-
-/// The flags of `config` the validator module would validate again with
-/// `known` (#348): `None` when it validates the whole configuration.
-#[cfg(feature = "validation")]
-fn revalidated(config: &str, known: &[ReuseToken]) -> Option<Vec<String>> {
-    let reduced = crate::compile_cache::unknown_flags_config(config, known)?;
-    let v: Value = serde_json::from_str(&reduced).unwrap();
-    Some(v["flags"].as_object().unwrap().keys().cloned().collect())
-}
-
-/// The reuse tokens the Rust API holds after each update, whole or
-/// incremental (`update_state_delta`), are the ones the validator module
-/// hashes (#348): `validate_config_since` with them validates none of the
-/// loaded flags again, and only a flag changed afterwards.
-#[cfg(feature = "validation")]
-#[test]
-fn tokens_after_incremental_loads_are_the_validators() {
-    let mut e = FlagEvaluator::new(ValidationMode::Strict);
-    let mut deltas = 0;
-    for (step, (config, _)) in sequence().iter().enumerate() {
-        let (got, delta) = e.update_state_delta(config);
-        if !got.success {
-            continue;
-        }
-        deltas += delta.is_some() as usize;
-        assert_eq!(e.reuse.len(), e.flag_index_map.len(), "step {step}");
-        assert_eq!(
-            revalidated(config, &e.reuse),
-            Some(Vec::new()),
-            "step {step}: every loaded flag's token is known"
-        );
-        // A flag changed after this load is the only one validated again.
-        let changed = config.replacen(
-            r#""f0":{"state":"ENABLED","defaultVariant":"on","variants":{"on":"#,
-            r#""f0":{"state":"ENABLED","defaultVariant":"on","variants":{"on":7"#,
-            1,
-        );
-        if changed != *config {
-            assert_eq!(
-                revalidated(&changed, &e.reuse),
-                Some(vec!["f0".to_string()]),
-                "step {step}"
-            );
-        }
-    }
-    assert!(deltas >= 5, "{deltas} incremental loads");
 }

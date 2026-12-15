@@ -215,12 +215,12 @@ public sealed partial class FlagEvaluator : IDisposable
     };
 
     /// <summary>
-    /// Loads a new flag configuration. In <see cref="ValidationMode.Strict"/> it is validated
-    /// first, on a validator-module instance, and rejected (with the validator's
-    /// <c>{"valid":false,"errors":[…]}</c> JSON as the error) when invalid. Then one instance,
-    /// spawned from the loader base (set up, with an empty configuration loaded), loads it; on success
-    /// its memory becomes the snapshot of a new generation, which the pool serves from then on,
-    /// and instances of the old one are retired. On failure the current generation keeps serving.
+    /// Loads a new flag configuration. One instance, spawned from the loader base (set up, with an
+    /// empty configuration loaded), loads it. In <see cref="ValidationMode.Strict"/> what it
+    /// loaded is then validated, on a validator-module instance, and rejected (with the validator's
+    /// <c>{"valid":false,"errors":[…]}</c> JSON as the error) when invalid. On success the loader's
+    /// memory becomes the snapshot of a new generation, which the pool serves from then on, and
+    /// instances of the old one are retired. On failure the current generation keeps serving.
     /// The changed flags are those added, removed, or with a different definition hash than in
     /// the configuration that was serving.
     /// <para>
@@ -272,15 +272,6 @@ public sealed partial class FlagEvaluator : IDisposable
                 LoadedConfig loaded;
                 try
                 {
-                    if (_validationMode == ValidationMode.Strict)
-                    {
-                        // The records held for the configuration loaded now (none before the first
-                        // load): every flag held passed Strict validation, so only the others are
-                        // validated. A rejection leaves the held records alone.
-                        var rejection = StrictValidate(configJson, _cache.Loaded ? _tokens : Array.Empty<byte>());
-                        if (rejection != null)
-                            return rejection;
-                    }
                     var loaderBase = LoaderBase();
                     if (_cache.Loaded && _tokens.Length > 0)
                     {
@@ -292,6 +283,11 @@ public sealed partial class FlagEvaluator : IDisposable
                     loaded = loader.CallLoadFlags(configJson);
                     if (!loaded.Response.Success)
                         return new UpdateStateResult { Success = false, Error = loaded.Response.Error };
+                    // Strict (#362): the whole configuration, after the core accepted it and before
+                    // anything of it is published; a rejection disposes the loader.
+                    var rejection = StrictValidate(configJson, null);
+                    if (rejection != null)
+                        return rejection;
                 }
                 catch (Wasmtime.WasmtimeException e)
                 {
@@ -362,7 +358,9 @@ public sealed partial class FlagEvaluator : IDisposable
     /// whole copies no snapshot for nothing; not in the whole load's instance, whose memory would
     /// keep the question's garbage), the module refuses (a rejection: the whole load reports it),
     /// the instance's memory is over <see cref="PageLimit"/>, or anything failed (counted in
-    /// <see cref="IncrementalStats"/>). The caller then loads the whole configuration.
+    /// <see cref="IncrementalStats"/>). The caller then loads the whole configuration. A load that
+    /// <see cref="ValidationMode.Strict"/> rejects returns the rejection (a failed result), with
+    /// the current generation serving: it is not loaded whole.
     /// </summary>
     private UpdateStateResult? UpdateIncremental(string configJson, Snapshot loaderBase)
     {
@@ -387,6 +385,12 @@ public sealed partial class FlagEvaluator : IDisposable
             // Checked before the memory is copied.
             if (loader.MemoryPages > PageLimit(loaded.Count))
                 return null;
+            // Strict (#362): the changed flags only (the kept ones passed this validation when
+            // they were loaded), before the memory is copied. A rejection is returned as the
+            // update's result, not loaded whole; the current generation and its tokens stay.
+            var rejection = StrictValidate(configJson, loaded.Reduced);
+            if (rejection != null)
+                return rejection;
             var gen = _generation + 1;
             byte[] tokens;
             (cache, tokens) = loaded.Merge(cur, _tokens, gen);

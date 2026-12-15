@@ -75,13 +75,15 @@ handler that raises is logged there too. Each evaluator has at most one validati
 - **Fork:** after `os.fork()` (gunicorn `--preload`, `multiprocessing`), the child starts its own
   validation thread on its next update; the parent's thread is not inherited.
 - **WASM (#348):** the schema lives in a second module, `flagd_validator.wasm` (exports
-  `validate_flags` and `validate_flags_since`); `flagd_evaluator.wasm` no longer validates. Each
+  `validate_flags`); `flagd_evaluator.wasm` no longer validates. Each
   `WasmFlagEvaluator` compiles the validation module on its own engine:
   - Strict: at construction, on a thread alongside the evaluator module (joined before the
-    constructor returns). Each `update_state` validates in a throwaway validator instance before
-    it loads: `validate_flags_since` with the reuse token records the evaluator holds for the
-    loaded configuration (only changed flags, and everything that is not a flag, are validated),
-    or `validate_flags` before the first load. An invalid configuration is rejected with the module's result as `error`, the JSON text
+    constructor returns). Each `update_state` validates what it loaded before publishing, in a
+    throwaway validator instance (#362): an incremental update validates only the changed flags,
+    with everything that is not a flag (`take_load_reduced`), a whole load the whole
+    configuration. A configuration the evaluator module rejects is reported first. An invalid
+    configuration is rejected (the current one keeps serving, and an invalid incremental update
+    is not loaded whole) with the module's result as `error`, the JSON text
     `{"valid": false, "errors": [{"path", "message"}]}`.
   - Permissive: lazily, in the background thread on its first job; a failure there is logged and
     retried on the next job.

@@ -41,8 +41,6 @@ func TestSnapshotGlobals(t *testing.T) {
 				cfg, cfgLen := write([]byte(config))
 				packed := call("validate_flags", cfg, cfgLen)
 				call("dealloc", packed>>32, packed&0xffffffff)
-				packed = call("validate_flags_since", cfg, cfgLen, 0, 0)
-				call("dealloc", packed>>32, packed&0xffffffff)
 				call("dealloc", cfg, cfgLen)
 			}
 		})

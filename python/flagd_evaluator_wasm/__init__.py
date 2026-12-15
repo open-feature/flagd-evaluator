@@ -465,6 +465,7 @@ class _Instance(_ModuleInstance):
         "load_flags_since",
         "load_flags_since_possible",
         "take_load_tokens",
+        "take_load_reduced",
         "evaluate_by_index_bin",
         "evaluate_by_index_batch_bin",
         "binary_result_message",
@@ -475,6 +476,7 @@ class _Instance(_ModuleInstance):
         "load_flags_since",
         "load_flags_since_possible",
         "take_load_tokens",
+        "take_load_reduced",
         # Binary evaluation result (see ARCHITECTURE.md)
         "evaluate_by_index_bin",
         "evaluate_by_index_batch_bin",
@@ -519,11 +521,15 @@ class _Instance(_ModuleInstance):
         """Call load_flags_since with a configuration and the reuse token
         records of the flags this instance holds (none: a whole load, as
         load_flags); returns the parsed response (a rejection, or one entry
-        per flag in index order, see update_state) and the token records of
-        the response's flags (24 bytes each; empty when there are none).
+        per flag in index order, see update_state), the token records of
+        the response's flags (24 bytes each; empty when there are none) and,
+        after an incremental load, the configuration it loaded (the changed
+        and new flags with every non-flag top-level member; empty otherwise,
+        #362).
 
-        The records come apart from the response; they are taken (and freed
-        in the instance) here, before the instance is snapshotted."""
+        The records and the loaded configuration come apart from the
+        response; they are taken (and freed in the instance) here, in every
+        validation mode, before the instance is snapshotted."""
         config_ptr, config_len = self.write(config_bytes)
         known_ptr = known_len = 0
         if known:
@@ -535,14 +541,22 @@ class _Instance(_ModuleInstance):
                 self.dealloc(self.store, known_ptr, known_len)
             self.dealloc(self.store, config_ptr, config_len)
         result = self.take_result(packed)
-        records = b""
+        records = reduced = b""
         if isinstance(result, dict) and result.get("success"):
-            ptr, length = _unpack_ptr_len(self.take_load_tokens(self.store))
-            if length:
-                self.refresh_view()
-                records = bytes(self.view[ptr : ptr + length])
-                self.dealloc(self.store, ptr, length)
-        return result, records
+            records = self._take_bytes(self.take_load_tokens(self.store))
+            reduced = self._take_bytes(self.take_load_reduced(self.store))
+        return result, records, reduced
+
+    def _take_bytes(self, packed: int) -> bytes:
+        """The bytes at a packed ptr/len the caller owns, freed here (none
+        when the length is 0)."""
+        ptr, length = _unpack_ptr_len(packed)
+        if not length:
+            return b""
+        self.refresh_view()
+        data = bytes(self.view[ptr : ptr + length])
+        self.dealloc(self.store, ptr, length)
+        return data
 
     def load_possible(self, config_bytes: bytes, known: bytes) -> bool:
         """Whether load_flags_since with ``known``, in an instance holding
@@ -561,30 +575,20 @@ class _Instance(_ModuleInstance):
 class _ValidatorInstance(_ModuleInstance):
     """An instance of the validation module (flagd_validator.wasm)."""
 
-    __slots__ = ("validate_flags", "validate_flags_since")
-    _exports = _ModuleInstance._exports + ("validate_flags", "validate_flags_since")
+    __slots__ = ("validate_flags",)
+    _exports = _ModuleInstance._exports + ("validate_flags",)
 
     @classmethod
     def _path(cls) -> Path:
         return _VALIDATOR_PATH
 
-    def validate(self, config_bytes: bytes, known: bytes = b"") -> str:
-        """Call validate_flags with a configuration, or validate_flags_since
-        with the reuse token records ``known`` (24 bytes each, as the
-        evaluator module's load_flags_since takes them): only the flags whose
-        token is not among them are validated, with everything that is not a
-        flag. The result is the JSON text the module returns: ``{"valid":
-        bool, "errors": [{"path", "message"}]}``."""
+    def validate(self, config_bytes: bytes) -> str:
+        """Call validate_flags with a configuration. The result is the JSON
+        text the module returns: ``{"valid": bool, "errors": [{"path",
+        "message"}]}``."""
         config_ptr, config_len = self.write(config_bytes)
         try:
-            if known:
-                known_ptr, known_len = self.write(known)
-                try:
-                    packed = self.validate_flags_since(self.store, config_ptr, config_len, known_ptr, known_len)
-                finally:
-                    self.dealloc(self.store, known_ptr, known_len)
-            else:
-                packed = self.validate_flags(self.store, config_ptr, config_len)
+            packed = self.validate_flags(self.store, config_ptr, config_len)
         finally:
             self.dealloc(self.store, config_ptr, config_len)
         return self.take_text(packed)
@@ -628,11 +632,10 @@ class _Validator:
         inst.restore(self._snapshot)
         return inst
 
-    def validate(self, config_bytes: bytes, known: bytes = b"") -> str:
+    def validate(self, config_bytes: bytes) -> str:
         """The validation result of a configuration, as the module's JSON
-        text; with ``known`` token records, of the flags not among them (see
-        :meth:`_ValidatorInstance.validate`)."""
-        return self.spawn().validate(config_bytes, known)
+        text (see :meth:`_ValidatorInstance.validate`)."""
+        return self.spawn().validate(config_bytes)
 
 
 # WASM page size in bytes.
@@ -992,7 +995,7 @@ class WasmFlagEvaluator:
         which is the setup one until then."""
         if self._loader is None:
             inst = self._spawn(self._snapshot)
-            warm_up, _ = inst.load(b'{"flags":{}}')
+            warm_up, _, _ = inst.load(b'{"flags":{}}')
             # A ValueError: update_state reports it as a failed update.
             if not isinstance(warm_up, dict) or not warm_up.get("success"):
                 raise ValueError(f"loading an empty configuration failed: {warm_up}")
@@ -1053,12 +1056,15 @@ class WasmFlagEvaluator:
         A ``config`` that is not a ``str`` raises ``TypeError``; after
         ``close()``, ``RuntimeError``.
 
-        In Strict mode the configuration is first validated in the validation
-        module, with the reuse token records of the configuration loaded now
-        (``validate_flags_since``: only the flags that changed are validated,
-        with everything that is not a flag), or whole (``validate_flags``)
-        before the first load. An invalid one is rejected with the module's
-        JSON result (``{"valid": false, "errors": [...]}``) as ``error``.
+        In Strict mode what was loaded is validated in the validation module
+        (``validate_flags``) before it is published (#362): after an
+        incremental load only the configuration it loaded (the changed and new
+        flags with everything that is not a flag, ``take_load_reduced``), after
+        a whole load the whole configuration. An invalid one is rejected with
+        the module's JSON result (``{"valid": false, "errors": [...]}``) as
+        ``error``; the loading instance is dropped, the current one keeps
+        serving, and an invalid incremental update is not loaded whole. A
+        configuration the module rejects is reported before any validation.
 
         When a configuration is loaded, only the flags that changed are
         loaded, in an instance spawned from the current snapshot, which holds
@@ -1086,26 +1092,23 @@ class WasmFlagEvaluator:
             # one keeps serving.
             try:
                 config_bytes = config.encode("utf-8")
-                if self._validator is not None:
-                    # Strict: validate before any load, with the token records
-                    # of the configuration loaded now (every one of its flags
-                    # passed Strict validation), or whole without them.
-                    report = self._validator.validate(config_bytes, self._tokens if self._loaded else b"")
-                    verdict = json.loads(report)
-                    if not isinstance(verdict, dict):
-                        raise TypeError("the validation result is not a JSON object")
-                    if not verdict.get("valid"):
-                        return self._update_failed(report)
                 loader = self._loader_snapshot()
+                # Done, or rejected by Strict validation: no whole load
+                # either way.
                 incremental = self._update_incremental(config_bytes, loader)
                 if incremental is not None:
                     return incremental
                 inst = self._spawn(loader)
-                result, records = inst.load(config_bytes)
+                result, records, _ = inst.load(config_bytes)
                 if not isinstance(result, dict):
                     raise TypeError("the update result is not a JSON object")
                 if not result.get("success"):
                     return self._update_failed(result.get("error") or "configuration rejected")
+                # Strict: validate the whole configuration before publishing;
+                # a rejection drops the loading instance.
+                rejected = self._strict_rejection(config_bytes)
+                if rejected is not None:
+                    return rejected
                 snapshot = inst.snapshot()
                 caches = self._loaded_caches(result["flags"])
                 pre_evaluated, required_context_keys, flag_indices, hashes, binary_table = caches
@@ -1143,6 +1146,21 @@ class WasmFlagEvaluator:
                 self._background.submit(config_bytes)
 
             return {"success": True, "error": None, "changedFlags": changed}
+
+    def _strict_rejection(self, config_bytes: bytes):
+        """In Strict mode, the update's rejection when ``config_bytes`` is
+        invalid (the validator's JSON as ``error``), else None; always None in
+        the other modes. A result that does not decode raises (TypeError or
+        ValueError), a trap its wasmtime error."""
+        if self._validator is None:
+            return None
+        report = self._validator.validate(config_bytes)
+        verdict = json.loads(report)
+        if not isinstance(verdict, dict):
+            raise TypeError("the validation result is not a JSON object")
+        if not verdict.get("valid"):
+            return self._update_failed(report)
+        return None
 
     @staticmethod
     def _loaded_caches(flags):
@@ -1183,6 +1201,9 @@ class WasmFlagEvaluator:
         the module would refuse or refuses (it then loads nothing), the
         instance's memory is over ``_incremental_limit``, or anything failed
         (counted in ``_incremental_errors``). The caller then loads the whole
+        configuration. In Strict mode what it loaded is validated before the
+        swap (#362): an invalid one is returned as the rejection (success
+        False), with nothing changed, and the caller must not load the whole
         configuration. Caller holds the update lock.
 
         Whether the module would load is asked first, in a throwaway instance
@@ -1197,7 +1218,7 @@ class WasmFlagEvaluator:
             if not self._spawn(loader).load_possible(config_bytes, self._tokens):
                 return None
             inst = self._spawn(self._snapshot)
-            result, records = inst.load(config_bytes, self._tokens)
+            result, records, reduced = inst.load(config_bytes, self._tokens)
             if not isinstance(result, dict) or not result.get("success") or not result.get("incremental"):
                 return None
             count = result.get("count")
@@ -1214,6 +1235,14 @@ class WasmFlagEvaluator:
             self._incremental_errors += 1
             self._last_incremental_error = f"{type(e).__name__}: {e}"
             return None
+        # Strict, outside the try: a rejection is the update's answer, not a
+        # failure to fall back from; its errors propagate to update_state. The
+        # spawned instance is dropped. An incremental load always reports
+        # what it loaded; without it, the whole configuration is validated
+        # rather than publish unvalidated flags.
+        rejected = self._strict_rejection(reduced or config_bytes)
+        if rejected is not None:
+            return rejected
         pre_evaluated, required_context_keys, flag_indices, hashes, binary_table, tokens = merged
         changed = self._changed_flags(hashes)
         # Swap the generation: the flag-set metadata is unchanged.

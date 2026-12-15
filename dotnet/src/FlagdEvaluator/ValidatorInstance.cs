@@ -16,7 +16,6 @@ internal sealed class ValidatorInstance : IDisposable
     private readonly Func<int, int> _alloc;
     private readonly Action<int, int> _dealloc;
     private readonly Func<int, int, long> _validateFlags;
-    private readonly Func<int, int, int, int, long> _validateFlagsSince;
     private readonly long _initialMemoryBytes;
 
     private ValidatorInstance(WasmRuntime runtime)
@@ -35,8 +34,6 @@ internal sealed class ValidatorInstance : IDisposable
                 ?? throw new EvaluatorException(missing + "'dealloc'");
             _validateFlags = instance.GetFunction<int, int, long>("validate_flags")
                 ?? throw new EvaluatorException(missing + "'validate_flags'");
-            _validateFlagsSince = instance.GetFunction<int, int, int, int, long>("validate_flags_since")
-                ?? throw new EvaluatorException(missing + "'validate_flags_since'");
         }
         catch
         {
@@ -68,44 +65,20 @@ internal sealed class ValidatorInstance : IDisposable
     internal Snapshot CaptureImage() => MemoryImage.Capture(_memory, _initialMemoryBytes, 0, 0, 0, null);
 
     /// <summary>Calls validate_flags: the module's <c>{"valid":…,"errors":[…]}</c> JSON.</summary>
-    internal string CallValidateFlags(string configJson) =>
-        CallWithConfig(configJson, (ptr, len) => _validateFlags(ptr, len));
+    internal string CallValidateFlags(string configJson) => CallValidateFlags(Encoding.UTF8.GetBytes(configJson));
 
-    /// <summary>
-    /// Calls validate_flags_since: validates only the flags whose reuse token
-    /// <paramref name="known"/> (24-byte records) does not hold, plus everything that is not a
-    /// flag. Same JSON as <see cref="CallValidateFlags"/>.
-    /// </summary>
-    internal string CallValidateFlagsSince(string configJson, byte[] known)
+    /// <summary>Calls validate_flags on the UTF-8 configuration bytes.</summary>
+    internal string CallValidateFlags(byte[] config)
     {
-        if (known.Length == 0)
-            return CallWithConfig(configJson, (ptr, len) => _validateFlagsSince(ptr, len, 0, 0));
-        int knownPtr = _alloc(known.Length);
-        if (knownPtr == 0)
-            throw new EvaluatorException($"alloc of {known.Length} bytes failed");
+        if (config.Length > WasmInstance.MaxConfigSize)
+            throw new EvaluatorException($"Config size {config.Length} exceeds max {WasmInstance.MaxConfigSize}");
+        int ptr = _alloc(config.Length);
+        if (ptr == 0 && config.Length > 0)
+            throw new EvaluatorException($"alloc of {config.Length} bytes failed");
         try
         {
-            known.AsSpan().CopyTo(_memory.GetSpan(knownPtr, known.Length));
-            return CallWithConfig(configJson, (ptr, len) => _validateFlagsSince(ptr, len, knownPtr, known.Length));
-        }
-        finally
-        {
-            _dealloc(knownPtr, known.Length);
-        }
-    }
-
-    private string CallWithConfig(string configJson, Func<int, int, long> export)
-    {
-        var bytes = Encoding.UTF8.GetBytes(configJson);
-        if (bytes.Length > WasmInstance.MaxConfigSize)
-            throw new EvaluatorException($"Config size {bytes.Length} exceeds max {WasmInstance.MaxConfigSize}");
-        int ptr = _alloc(bytes.Length);
-        if (ptr == 0 && bytes.Length > 0)
-            throw new EvaluatorException($"alloc of {bytes.Length} bytes failed");
-        try
-        {
-            bytes.AsSpan().CopyTo(_memory.GetSpan(ptr, bytes.Length));
-            long packed = export(ptr, bytes.Length);
+            config.AsSpan().CopyTo(_memory.GetSpan(ptr, config.Length));
+            long packed = _validateFlags(ptr, config.Length);
             int resultPtr = (int)((ulong)packed >> 32);
             int resultLen = (int)((ulong)packed & 0xFFFFFFFFL);
             string result = _memory.ReadString(resultPtr, resultLen);
@@ -114,7 +87,7 @@ internal sealed class ValidatorInstance : IDisposable
         }
         finally
         {
-            _dealloc(ptr, bytes.Length);
+            _dealloc(ptr, config.Length);
         }
     }
 
