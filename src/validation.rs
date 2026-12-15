@@ -170,7 +170,7 @@ fn validate_with_schema(mut config: Value) -> Result<(), Vec<ValidationError>> {
             errors.push(ValidationError::new(
                 path,
                 format!(
-                    "rule nests deeper than the maximum of {} objects that schema validation supports",
+                    "rule nests deeper than the maximum of {} objects (arrays inside arrays count too) that schema validation supports",
                     MAX_RULE_DEPTH
                 ),
             ));
@@ -287,9 +287,9 @@ fn reported_errors(e: &boon::ValidationError) -> Vec<ValidationError> {
 /// The validator (boon) recurses on the calling thread, so a native build
 /// (the Rust library, the Python/PyO3 bindings) validates on the stack of
 /// whoever calls this. A native release build costs about 35 KiB per nested
-/// rule operation: a rule at [`MAX_RULE_DEPTH`] needs up to ~760 KiB (the
-/// worst shape, the `{"!":[...]}` shorthand mixed with fractional variants;
-/// `{"!": {...}}` chains need ~620 KiB), on top of what the caller already
+/// rule operation: a rule at [`MAX_RULE_DEPTH`] needs up to ~700 KiB (the
+/// worst shape, the `{"!":[...]}` shorthand chain; `{"!": {...}}` chains need
+/// ~620 KiB, literal arrays ~12 KiB per array level), on top of what the caller already
 /// uses. A stack overflow aborts the process; it cannot be caught. Call this
 /// on a thread with at least 1 MiB (tight) and preferably 2 MiB of stack.
 /// Rust's default for spawned threads is 2 MiB (overridable with
@@ -299,7 +299,7 @@ fn reported_errors(e: &boon::ValidationError) -> Vec<ValidationError> {
 /// times more (#313).
 ///
 /// The WASM wrappers (Go, Java, .NET, JS) are not affected: they validate on
-/// the module's own 512 KiB shadow stack, which a rule at the limit uses 70%
+/// the module's own 512 KiB shadow stack, which a rule at the limit uses 68%
 /// of (Go's `TestStackHeadroom`).
 pub fn validate_flags_config(json_str: &str) -> Result<(), ValidationResult> {
     // Valid configurations are checked flag by flag; anything else is
@@ -518,27 +518,23 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(64 << 20)
             .spawn(|| {
-                // MAX_RULE_DEPTH objects (operations and the var), then
-                // plain arrays up to 128 levels: the document's 3 levels,
-                // 2 per operation, the arrays and the var.
-                let ops = MAX_RULE_DEPTH - 1;
-                let arrays = crate::limits::MAX_JSON_DEPTH - 3 - 2 * ops - 1;
-                let rule = format!(
-                    "{}{}{{\"var\":\"x\"}}{}{}",
-                    r#"{"!!":["#.repeat(ops),
-                    "[".repeat(arrays),
-                    "]".repeat(arrays),
-                    "]}".repeat(ops)
-                );
+                // A rule can no longer reach 128 levels (objects and arrays
+                // inside arrays count at MAX_RULE_DEPTH, #353): the depth is in
+                // an object flag's variant value, which the schema leaves
+                // open. The document's 4 levels (root, flags, f, variants)
+                // and the nested objects make 128.
+                let levels = crate::limits::MAX_JSON_DEPTH - 4;
+                let value = format!("{}1{}", r#"{"n":"#.repeat(levels), "}".repeat(levels));
+                let rule = r#"{"var":"x"}"#;
                 let at_limit = format!(
-                    r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":true,"off":false}},"targeting":{rule}}}}}}}"#
+                    r#"{{"flags":{{"f":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":{value}}},"targeting":{rule}}}}}}}"#
                 );
                 assert!(crate::limits::check_json_depth(&at_limit).is_ok());
                 assert!(validate_document(&at_limit).is_err(), "whole document");
                 assert!(validate_flag_by_flag(&at_limit).is_ok(), "flag by flag");
                 assert!(validate_flags_config(&at_limit).is_ok());
                 // One level deeper is rejected by the depth limit, as before.
-                let over = at_limit.replacen(r#"{"!!":["#, r#"{"!!":[{"!!":["#, 1).replacen("]}", "]}]}", 1);
+                let over = at_limit.replacen(r#"{"n":"#, r#"{"n":{"n":"#, 1).replacen("}}}", "}}}}", 1);
                 assert!(crate::limits::check_json_depth(&over).is_err());
             })
             .unwrap()
@@ -628,6 +624,26 @@ mod tests {
             );
             let config = format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&arrays));
             assert!(validate_flags_config(&config).is_ok());
+            // An array inside an array does (#353): `{"cat":[` + arrays + var.
+            // The arguments array is free, the others are a level each, so
+            // MAX_RULE_DEPTH - 1 brackets are at the limit and one more is over.
+            let literals = |brackets: usize| {
+                let rule = format!(
+                    r#"{{"cat":{}{{"var":"x"}}{}}}"#,
+                    "[".repeat(brackets),
+                    "]".repeat(brackets)
+                );
+                format!(r#"{{"flags":{{"f":{}}}}}"#, flag_with(&rule))
+            };
+            assert!(validate_flags_config(&literals(MAX_RULE_DEPTH - 1)).is_ok());
+            let err = validate_flags_config(&literals(MAX_RULE_DEPTH)).unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
+            assert_eq!(err.errors[0].path, "/flags/f/targeting");
+            assert!(err.errors[0].message.contains("deeper than the maximum"));
+            // 128 nested arrays (the JSON depth limit) are rejected by the
+            // depth limit too, not given to the validator.
+            let err = validate_flags_config(&literals(120)).unwrap_err();
+            assert_eq!(err.errors.len(), 1, "{:?}", err.errors);
         });
     }
 
@@ -690,14 +706,15 @@ mod tests {
         use std::time::{Duration, Instant};
 
         const FRAC: (&str, &str) = (r#"{"fractional":[{"var":"k"},["#, ",1]]}");
-        // (name, pre, post, objects per step)
+        // (name, pre, post, levels per step: objects, and a bucket
+        // array inside the arguments array counts as one too, #353)
         let shapes = [
-            ("fractional-variant", FRAC.0, FRAC.1, 1),
+            ("fractional-variant", FRAC.0, FRAC.1, 2),
             (
                 "not-fractional-variant",
                 r#"{"!":{"fractional":[{"var":"k"},["#,
                 ",1]]}}",
-                2,
+                3,
             ),
             (
                 "fractional-bucketing",
@@ -705,12 +722,12 @@ mod tests {
                 r#",["a",1]]}"#,
                 1,
             ),
-            ("fractional-weight", r#"{"fractional":[["a","#, "]]}", 1),
+            ("fractional-weight", r#"{"fractional":[["a","#, "]]}", 2),
             (
                 "fractional-shorthand",
                 r#"{"fractional":[["#,
                 r#",1],["b",1]]}"#,
-                1,
+                2,
             ),
             ("if-else-chain", r#"{"if":[{"var":"x"},"on","#, "]}", 1),
             ("if-then", r#"{"if":[{"var":"x"},"#, r#","off"]}"#, 1),
@@ -718,7 +735,7 @@ mod tests {
                 "if-fractional",
                 r#"{"if":[{"var":"x"},{"fractional":[{"var":"k"},["#,
                 r#",1]]},"off"]}"#,
-                2,
+                3,
             ),
         ];
         // (leaf, valid in a variant/branch position)
@@ -856,11 +873,25 @@ mod tests {
             (r#"{"if":[{"var":"x"},{"!":[{"bogus":1}]},"off"]}"#, false),
             (r#"{"!":[{"var":"x"}]}"#, true),
             (r#"{"!":[[1,"a",[null]]]}"#, true),
-            // A literal array is still not looked into (descending costs
-            // stack per array level, and arrays do not count at
-            // MAX_RULE_DEPTH): only the unary shorthand is checked.
-            (r#"{"!":[true,{"bogus":1}]}"#, true),
-            (r#"{"cat":[[{"bogus":1}]]}"#, true),
+            // #353: a literal array is looked into, as the evaluator
+            // evaluates each of its items (it used to be taken as is).
+            (r#"{"!":[true,{"bogus":1}]}"#, false),
+            (r#"{"cat":[[{"bogus":1}]]}"#, false),
+            (r#"{"cat":[[[{"bogus":1}]]]}"#, false),
+            (r#"{"cat":["a",[{"var":"x"},[1,null,"s"]]]}"#, true),
+            (r#"{"cat":[[{"var":"x"},{}]]}"#, false),
+            (r#"{"in":["a",[{"var":"x"},"b"]]}"#, true),
+            // The default of var (the items after the first) is an argument.
+            (r#"{"var":["x",{"bogus":1}]}"#, false),
+            (r#"{"var":["x",[{"bogus":1}]]}"#, false),
+            (r#"{"cat":[{"var":["zz",{"bogus":1}]}]}"#, false),
+            (r#"{"var":["x",{"var":"y"}]}"#, true),
+            (r#"{"var":["x",null]}"#, true),
+            (r#"{"var":["x",[1,"a"]]}"#, true),
+            (r#"{"in":["a",[{"bogus":1}]]}"#, false),
+            (r#"{"==":[[{"bogus":1}],1]}"#, false),
+            (r#"{"if":[{"var":"x"},[{"bogus":1}],"off"]}"#, false),
+            (r#"{"if":[{"var":"x"},[{"var":"y"},"b"],"off"]}"#, true),
             (r#"{"!":{}}"#, false),
             (r#"{"if":[]}"#, false),
             (r#"{"if":[{"resolve":["on"]}]}"#, true),
@@ -1471,6 +1502,34 @@ mod tests {
         }
     }
 
+    /// Whether `value` holds an array with an object item that is not a
+    /// valid argument (checked as `{"cat": [item]}`; `{}` is not) (#353):
+    /// the pinned schemas take any array as is, the vendored ones check its
+    /// items as `args`. (An item valid only where a `resolve` is allowed
+    /// counts too: it only skips the comparison.)
+    fn has_invalid_array_item(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.values().any(has_invalid_array_item),
+            Value::Array(items) => items.iter().any(|item| {
+                (item.is_object() && !rule_is_valid(&serde_json::json!({ "cat": [item] })))
+                    || has_invalid_array_item(item)
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether a rule of `doc` (a flag's `targeting`, an `$evaluators` entry:
+    /// not the variants or metadata, which the schema leaves open) holds an
+    /// unary shorthand or a literal array the vendored schemas tightened.
+    fn has_tightened_rule(doc: &Value) -> bool {
+        let mut doc = doc.clone();
+        let mut hit = false;
+        for_each_rule(&mut doc, &mut |_, rule| {
+            hit |= has_invalid_unary_shorthand(rule) || has_invalid_array_item(rule);
+        });
+        hit
+    }
+
     /// Differential check of the vendored schemas against the schemas at a
     /// pinned git ref (default: before #342 reshaped them): random
     /// configurations must get the same verdict and the same reported
@@ -1520,12 +1579,12 @@ mod tests {
                     .map_err(|e| reported_errors(&e));
                 let got = validate_flags_config(&config).map_err(|r| r.errors);
                 valid += usize::from(want.is_ok());
-                // #316 tightened the verdict on purpose, only for a one-item
-                // array under `!` or `!!` whose item is an invalid rule: the
-                // pinned schemas accept it. A document with one may be
+                // #316 and #353 tightened the verdict on purpose, only for a
+                // one-item array under `!` or `!!`, or a literal array, with an
+                // invalid rule as an item: the pinned schemas accept it. A document with one may be
                 // rejected now (and list more errors); every other document
                 // must get the pinned verdict and the same errors.
-                if has_invalid_unary_shorthand(&doc) {
+                if has_tightened_rule(&doc) {
                     if want.is_ok() && got.is_err() {
                         tightened += 1;
                     }
@@ -1539,12 +1598,12 @@ mod tests {
             }
             assert!(differences.is_empty(), "{}", differences.join("\n"));
             eprintln!(
-                "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316)"
+                "{valid} of {n} configurations valid under {git_ref}, {tightened} of them now rejected (#316, #353)"
             );
             assert!(
-                tightened > 0 && tightened * 10 <= valid,
+                tightened > 0 && tightened * 20 <= valid * 3,
                 "{tightened} of {valid} valid configurations now rejected: want some (the generator \
-                 reaches the shorthand) and at most 10%"
+                 reaches the shorthand) and at most 15%"
             );
             assert!(
                 valid * 100 >= n * 10,
@@ -1553,28 +1612,47 @@ mod tests {
         });
     }
 
-    /// A rule of `objects` objects (the innermost is the var) whose levels
-    /// alternate between the unary shorthand `{"!":[...]}` (object, array,
-    /// branch of the schema's `if`) and a fractional bucket's variant (the
-    /// shape that costs the most stack per object): the worst validation
-    /// shape measured (#313).
-    fn shorthand_fractional_chain(objects: usize) -> String {
+    /// A rule at exactly `depth` levels (the innermost is the var) built from
+    /// `parts` in turn, each `(before, after, levels)` wrapping the rule so
+    /// far, while its levels still fit: the worst validation shapes measured
+    /// (#313, #353).
+    fn mixed_chain(parts: &[(&str, &str, usize)], depth: usize) -> String {
         let mut rule = r#"{"var":"x"}"#.to_string();
-        for level in 1..objects {
-            rule = if level % 2 == 0 {
-                format!(r#"{{"!":[{rule}]}}"#)
-            } else {
-                format!(r#"{{"fractional":[{{"var":"k"}},[{rule},1]]}}"#)
-            };
+        let mut left = depth - 1;
+        for (before, after, levels) in parts.iter().cycle() {
+            if *levels > left {
+                break;
+            }
+            left -= levels;
+            rule = format!("{before}{rule}{after}");
         }
         rule
+    }
+
+    /// The unary shorthand (object and array, one level) and a fractional
+    /// bucket's variant (the object and the bucket array, two levels): the
+    /// shape that costs the most stack per level (#313).
+    fn shorthand_fractional_chain(depth: usize) -> String {
+        mixed_chain(
+            &[
+                (r#"{"fractional":[{"var":"k"},["#, ",1]]}", 2),
+                (r#"{"!":["#, "]}", 1),
+            ],
+            depth,
+        )
+    }
+
+    /// Literal arrays (#353): `{"cat":[[...]]}` levels, each an object and an
+    /// array inside the arguments array, mixed with the unary shorthand.
+    fn literal_array_chain(depth: usize) -> String {
+        mixed_chain(&[(r#"{"cat":[["#, "]]}", 2), (r#"{"!":["#, "]}", 1)], depth)
     }
 
     /// The native stack a rule at MAX_RULE_DEPTH needs, as documented on
     /// `validate_flags_config` (#313): validation fits a 1 MiB thread, for
     /// the object chain, the shorthand chain `{"!":[{"!":[...]}]}`, `if`
-    /// levels, and the shorthand mixed with fractional variants (the worst,
-    /// ~760 KiB measured). Frames are several times larger unoptimized and a
+    /// levels, the shorthand mixed with fractional variants, and literal
+    /// arrays (#353; the worst, the shorthand chain, ~700 KiB measured). Frames are several times larger unoptimized and a
     /// stack overflow aborts the test process, so it only runs in release,
     /// as its own invocation (`just test-rust-stack`, and a CI step).
     #[test]
@@ -1599,6 +1677,15 @@ mod tests {
             shorthand_chain,
             if_chain,
             shorthand_fractional_chain(depth),
+            literal_array_chain(depth),
+            // The default of var is checked as args: a chain of defaults.
+            mixed_chain(&[(r#"{"var":["x","#, "]}", 1)], depth),
+            // Arrays only: an array inside an array is a level each.
+            format!(
+                r#"{{"cat":{}{{"var":"x"}}{}}}"#,
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            ),
         ] {
             assert!(!rule_depth_exceeds(
                 &serde_json::from_str(&rule).unwrap(),

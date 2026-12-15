@@ -122,23 +122,14 @@ func stackPaths() []stackPath {
 		stackPath{name: "cold/" + worst.name, config: deepRuleConfig(worst.rule(maxRuleDepth), false), flag: "f", ctx: x, cold: true},
 	)
 	// YAML (update_state and prepare_flags take it when the text does not
-	// start with `{`): the worst validation shape, and MAX_RULE_DEPTH
-	// operations padded with arrays to MAX_JSON_DEPTH, in a flow-style rule.
-	padded := func(arrays int) string {
-		ops := maxRuleDepth - 1
-		return strings.Repeat(`{"!!":[`, ops) + strings.Repeat("[", arrays) + `{"var":"x"}` +
-			strings.Repeat("]", arrays) + strings.Repeat("]}", ops)
-	}
-	arrays := 200
-	for depthOf(deepRuleConfig(padded(arrays), false)) > 127 {
-		arrays--
-	}
-	for name, rule := range map[string]string{
-		worst.name:                       worst.rule(maxRuleDepth),
-		fmt.Sprintf("arrays-%d", arrays): padded(arrays),
-	} {
-		paths = append(paths, stackPath{name: "yaml/" + name, config: yamlConfig(rule), flag: "f", ctx: x})
-	}
+	// start with `{`): the worst validation shape, and an object variant
+	// nested to MAX_JSON_DEPTH in flow style (a rule cannot hold that many
+	// arrays: they count at MAX_RULE_DEPTH, #353).
+	paths = append(paths,
+		stackPath{name: "yaml/" + worst.name, config: yamlConfig(worst.rule(maxRuleDepth)), flag: "f", ctx: x},
+		stackPath{name: "yaml/arrays-122", flag: "f", ctx: x, config: "flags:\n  f:\n    state: ENABLED\n    defaultVariant: \"on\"\n" +
+			"    variants: {\"on\": " + string(deep) + ", \"off\": {}}\n"},
+	)
 	return paths
 }
 

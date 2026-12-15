@@ -278,8 +278,9 @@ fn exact_len(value: &Value, size: &mut usize, depth: usize) -> Result<(), String
 pub const MAX_REF_DEPTH: usize = 64;
 
 /// Maximum nesting of objects in a targeting rule or a `$evaluators` entry
-/// that JSON Schema validation accepts (the rule's own object is level 1;
-/// arrays do not count).
+/// that JSON Schema validation accepts (the rule's own object is level 1; an
+/// array directly inside an array counts as a level too, #353; an operator's
+/// argument array does not).
 ///
 /// The validator (boon) recurses through the targeting schema's
 /// `anyOf`/`oneOf` layers (`args` → `ruleArg` → `anyRule` → the operator's
@@ -291,7 +292,7 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// at [`MAX_RESOLVED_DEPTH`], evaluating, deep contexts), uses at most
 /// ~250 KB. The limit therefore sets the size of the shadow stack, which
 /// every instance holds resident: at 20 operations validation uses at most
-/// ~367 KB, 70% of the 512 KiB stack (`.cargo/config.toml`); Go's
+/// ~356 KB, 68% of the 512 KiB stack (`.cargo/config.toml`); Go's
 /// `TestStackHeadroom` measures every path and keeps it under 85%. 40, the
 /// limit before #318, needed the 1 MiB default stack (~810 KB); `{"!": {...}}`
 /// trapped there from about 68 levels (#303). Published flag configurations
@@ -304,12 +305,26 @@ pub const MAX_REF_DEPTH: usize = 64;
 /// stack).
 pub const MAX_RULE_DEPTH: usize = 20;
 
-/// Whether `value` nests objects deeper than `max` (the value's own object is
-/// level 1). Stops as soon as it knows; recursion is bounded by `max`.
+/// Whether `value` nests objects, and arrays inside arrays, deeper than `max`
+/// (the value's own object is level 1). Stops as soon as it knows; recursion
+/// is bounded by `max`.
+///
+/// An array directly inside an array is a level, like an object (a literal
+/// array in an operator's arguments, `{"cat":[[...]]}`): the schema descends
+/// into it (#353) and it costs ~12 KiB of native stack, a third of an
+/// object's, so charging a whole level is safe. An operator's own argument
+/// array, the unary shorthand's, is not a level.
 pub fn rule_depth_exceeds(value: &Value, max: usize) -> bool {
+    depth_exceeds(value, max, false)
+}
+
+fn depth_exceeds(value: &Value, max: usize, in_array: bool) -> bool {
     match value {
-        Value::Object(map) => max == 0 || map.values().any(|v| rule_depth_exceeds(v, max - 1)),
-        Value::Array(items) => items.iter().any(|v| rule_depth_exceeds(v, max)),
+        Value::Object(map) => max == 0 || map.values().any(|v| depth_exceeds(v, max - 1, false)),
+        Value::Array(items) if in_array => {
+            max == 0 || items.iter().any(|v| depth_exceeds(v, max - 1, true))
+        }
+        Value::Array(items) => items.iter().any(|v| depth_exceeds(v, max, true)),
         _ => false,
     }
 }
