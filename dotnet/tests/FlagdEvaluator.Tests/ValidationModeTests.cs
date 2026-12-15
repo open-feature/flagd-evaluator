@@ -5,10 +5,25 @@ using Xunit;
 
 namespace FlagdEvaluator.Tests;
 
+/// <summary>
+/// Runs the background-validation tests alone, after the parallel collections: the worker is a
+/// pool task, and the other tests (blocked pool threads, parallel wasmtime compiles) can starve
+/// it for far longer than any sensible wait on a small CI runner (#371).
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class ValidationCollection
+{
+    public const string Name = "validation";
+}
+
 /// <summary>Validation modes and Permissive's background validation (#341).</summary>
+[Collection(ValidationCollection.Name)]
 public class ValidationModeTests
 {
-    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(30);
+    // An upper bound for a hang, never a pacing mechanism: every wait here returns as soon as the
+    // worker signals. It covers the worker's cold compile of the validator module (#361) on a
+    // starved runner, where the whole suite crawls (#371).
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(90);
 
     // Invalid by the schema only: an unknown state is served as enabled.
     private const string Broken = """
