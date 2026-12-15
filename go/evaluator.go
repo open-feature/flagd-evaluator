@@ -464,10 +464,6 @@ func (e *FlagEvaluator) updateState(configBytes []byte) (*UpdateStateResult, err
 		return e.updateStateCached(configBytes)
 	}
 
-	// ValidationStrict validates what the load below loaded, before it
-	// serves (strictCheck): the changed flags (and everything that is not
-	// a flag) after an incremental load, the whole configuration after a
-	// whole one.
 	cur := e.cache.Load()
 
 	// One instance loads the configuration, outside the pool, so the pool

@@ -1,6 +1,7 @@
 package evaluator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -708,5 +709,40 @@ func TestPermissiveCloseDoesNotWaitForTheValidatorCompile(t *testing.T) {
 	}
 	if e.readyValidatorImage() != nil {
 		t.Fatal("a closed evaluator holds a validator image")
+	}
+}
+
+// strictCheck validates the reduced configuration only after an incremental
+// load that handed one over (take_load_reduced); without it, or after a
+// whole load, the whole configuration (#362): a missing reduced text costs
+// a validation, never skips one.
+func TestStrictCheckFallsBackToTheWholeConfiguration(t *testing.T) {
+	e := newValidationEvaluator(t)
+	var got [][]byte
+	e.validateHook = func(config []byte) { got = append(got, config) }
+	whole := []byte(incMetaConfig("BROKEN", "on"))
+	reduced := []byte(`{"metadata":{"version":"1"},"flags":{"c":{"state":"ENABLED","defaultVariant":"on","variants":{"on":true}}}}`)
+	for _, tc := range []struct {
+		name        string
+		reduced     []byte
+		incremental bool
+		want        []byte
+		valid       bool
+	}{
+		{"incremental without reduced", nil, true, whole, false},
+		{"incremental", reduced, true, reduced, true},
+		{"whole", reduced, false, whole, false},
+	} {
+		got = nil
+		reject, err := e.strictCheck(whole, tc.reduced, tc.incremental)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(got) != 1 || !bytes.Equal(got[0], tc.want) {
+			t.Fatalf("%s: validated %q, want %q", tc.name, got, tc.want)
+		}
+		if (reject == nil) != tc.valid {
+			t.Fatalf("%s: reject %+v, want valid=%v", tc.name, reject, tc.valid)
+		}
 	}
 }

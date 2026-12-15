@@ -207,6 +207,11 @@ const maxPooledPrepare = 64 << 10
 // peak, which evaluating does not use (#309). Either is returned or retired
 // before the validation, which holds none of it (take_load_reduced is read
 // in prepareInstance).
+//
+// It returns err for a failure, else res, the prepare's result: a core
+// rejection is res with Success false (and no validation ran). A Strict
+// rejection is reject, with res set too; the caller checks res.Success
+// before reject, so the core's errors come first.
 func (e *FlagEvaluator) prepare(configBytes, known []byte) (res *prepareResult, reject *UpdateStateResult, err error) {
 	if len(configBytes) > maxPooledPrepare {
 		base, err := e.loaderImage()
