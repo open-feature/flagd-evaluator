@@ -12,11 +12,18 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 )
 
 // wasmEngine is a wazero runtime with the module compiled in it. With a
 // compilation cache the machine code lives in the cache, shared with every
-// engine on the same cache; the runtime holds only its module instances.
+// engine on the same cache; the runtime holds the decoded modules (~4.5 MB
+// for the evaluator module) and the instances created in it.
+//
+// Evaluators on the shared cache all use one engine, the shared engine
+// (#326): never closed, so an evaluator closes only the instances it
+// created (see ownedModules). Evaluators on a caller's cache, or without a
+// cache, own their engine and close it with the evaluator.
 type wasmEngine struct {
 	rt       wazero.Runtime
 	compiled wazero.CompiledModule
@@ -31,6 +38,9 @@ type wasmEngine struct {
 	// it stops working (closed by its owner), the evaluator moves to the
 	// shared cache.
 	callerCache bool
+	// shared marks the shared engine (see sharedEngine): close leaves it
+	// open.
+	shared bool
 }
 
 // cacheState is what the package knows about one compilation cache.
@@ -83,36 +93,25 @@ func moduleState(k cacheKey) *cacheState {
 // without a cache option. It is never closed.
 var sharedCache = sync.OnceValue(wazero.NewCompilationCache)
 
-// pinShared compiles the module into the shared cache once and keeps that
-// engine for the life of the process: its reference keeps the machine code
-// (about 16 MB) in the cache after the last evaluator is closed, so every
-// later evaluator is a cache hit. Concurrent first callers wait for the one
-// compilation.
-var pinShared = sync.OnceValues(func() (compileInfo, error) {
-	_, info, err := compileEngine(context.Background(), sharedCache(), stateOf(sharedCache()), false)
-	return info, err
-})
+// The shared engine (#326): one runtime on the shared cache, with the
+// evaluator module compiled in it once and the validator module on first
+// use (see validatorModule). Every evaluator without a cache option creates
+// its instances in it. It is kept for the life of the process, which also
+// keeps the machine code (about 16 MB) in the cache. A failed compilation
+// is not kept: the next caller tries again.
+var (
+	sharedEngineMu  sync.Mutex
+	sharedEngineVal atomic.Pointer[wasmEngine]
+	// sharedEngineInfo is the shared engine's compilation, handed to the
+	// first sharedEngine caller (sharedEngineClaimed): its evaluator
+	// releases the compilation's garbage.
+	sharedEngineInfo    compileInfo
+	sharedEngineClaimed atomic.Bool
+)
 
-// pinSharedValidator is pinShared for the validator module (#348): its
-// first caller compiles it into the shared cache, in a runtime kept for the
-// life of the process, so every later engine on the shared cache hits it.
-var pinSharedValidator = sync.OnceValues(func() (compileInfo, error) {
-	ctx := context.Background()
-	r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithCompilationCache(sharedCache()))
-	_, info, err := compileValidator(ctx, r, validatorStateOf(sharedCache()))
-	if err != nil {
-		r.Close(ctx)
-	}
-	return info, err
-})
-
-// validatorPinClaimed is pinClaimed for pinSharedValidator.
-var validatorPinClaimed atomic.Bool
-
-// pinClaimed is set by the first sharedEngine caller after the pin's
-// compilation: that caller's evaluator answers for the pin's garbage (see
-// compileInfo), so a cold pin is reported once.
-var pinClaimed atomic.Bool
+// instanceSeq numbers module instances: names are unique in a runtime, and
+// the shared engine's runtime holds the instances of every evaluator on it.
+var instanceSeq atomic.Uint64
 
 // compileInfo describes a compilation, for the release of its garbage.
 type compileInfo struct {
@@ -157,23 +156,45 @@ func newEngine(ctx context.Context, cfg *evaluatorConfig, withValidator bool) (*
 	return sharedEngine(ctx, withValidator)
 }
 
-// sharedEngine compiles the module through the shared cache. Its compileInfo
-// is the pin's for the first caller after a cold pin, so that caller
-// releases the pin's garbage.
-func sharedEngine(ctx context.Context, withValidator bool) (*wasmEngine, compileInfo, error) {
+// sharedEngine returns the shared engine, compiling it on the first call.
+// The compileInfo is the compilation's for the first caller (the zero value
+// for the others), so its garbage is released once. With withValidator the
+// validator module compiles at once (ValidationStrict, see newEngine).
+func sharedEngine(_ context.Context, withValidator bool) (*wasmEngine, compileInfo, error) {
+	en, err := loadSharedEngine()
+	if err != nil {
+		return nil, compileInfo{}, err
+	}
 	if withValidator {
-		// The validator's pin compiles while the evaluator's does.
-		go pinSharedValidator()
+		go en.compileValidatorOnce(context.Background())
 	}
-	// A failed pin is not fatal: the compilation below runs under the
-	// cache's lock and reports the error again if it persists.
-	pin, pinErr := pinShared()
-	en, info, err := compileEngine(ctx, sharedCache(), stateOf(sharedCache()), withValidator)
-	if err == nil && pinErr == nil && pin.cold && pinClaimed.CompareAndSwap(false, true) {
-		info.cold = true
-		info.allocs += pin.allocs
+	var info compileInfo
+	if sharedEngineClaimed.CompareAndSwap(false, true) {
+		info = sharedEngineInfo
 	}
-	return en, info, err
+	return en, info, nil
+}
+
+// loadSharedEngine returns the shared engine, compiling it on the first
+// call; concurrent first callers wait for that compilation.
+func loadSharedEngine() (*wasmEngine, error) {
+	if en := sharedEngineVal.Load(); en != nil {
+		return en, nil
+	}
+	sharedEngineMu.Lock()
+	defer sharedEngineMu.Unlock()
+	if en := sharedEngineVal.Load(); en != nil {
+		return en, nil
+	}
+	// Not the caller's context: the engine outlives the caller.
+	en, info, err := compileEngine(context.Background(), sharedCache(), stateOf(sharedCache()), false)
+	if err != nil {
+		return nil, err
+	}
+	en.shared = true
+	sharedEngineInfo = info // before the Store: read after a Load
+	sharedEngineVal.Store(en)
+	return en, nil
 }
 
 // compileEngine creates a runtime on cache (nil: a private engine, freed
@@ -257,7 +278,6 @@ func requireExports(compiled wazero.CompiledModule, names []string) error {
 // at once (ValidationStrict: see newEngine); never in ValidationOff.
 type validatorModule struct {
 	once     sync.Once
-	started  atomic.Bool // the compilation started (tests)
 	compiled wazero.CompiledModule
 	info     compileInfo
 	err      error
@@ -282,18 +302,7 @@ func (en *wasmEngine) validatorModule(ctx context.Context) (wazero.CompiledModul
 func (en *wasmEngine) compileValidatorOnce(ctx context.Context) {
 	v := &en.val
 	v.once.Do(func() {
-		v.started.Store(true)
-		var pin compileInfo
-		var pinErr error = errors.New("no pin")
-		if en.cache != nil && en.cache == sharedCache() {
-			// A failed pin is not fatal, as in sharedEngine.
-			pin, pinErr = pinSharedValidator()
-		}
 		v.compiled, v.info, v.err = compileValidator(ctx, en.rt, en.valState)
-		if v.err == nil && pinErr == nil && pin.cold && validatorPinClaimed.CompareAndSwap(false, true) {
-			v.info.cold = true
-			v.info.allocs += pin.allocs
-		}
 	})
 }
 
@@ -383,27 +392,101 @@ func compileSafely(ctx context.Context, r wazero.Runtime, bin []byte) (compiled 
 	return r.CompileModule(ctx, bin)
 }
 
-// instantiate creates an evaluator module instance named name, with a panic
-// turned into an error.
-func (en *wasmEngine) instantiate(ctx context.Context, name string) (api.Module, error) {
-	return en.instantiateCompiled(ctx, en.compiled, name)
+// instantiate creates an evaluator module instance named name, owned by
+// owner, with a panic turned into an error.
+func (en *wasmEngine) instantiate(ctx context.Context, owner *ownedModules, name string) (api.Module, error) {
+	return en.instantiateCompiled(ctx, owner, en.compiled, name)
 }
 
-// instantiateCompiled creates an instance of compiled named name, with a
-// panic turned into an error.
-func (en *wasmEngine) instantiateCompiled(ctx context.Context, compiled wazero.CompiledModule, name string) (mod api.Module, err error) {
+// instantiateCompiled creates an instance of compiled named name, owned by
+// owner (see ownedModules), with a panic turned into an error. It fails
+// with errEngineClosed once owner is closed.
+func (en *wasmEngine) instantiateCompiled(ctx context.Context, owner *ownedModules, compiled wazero.CompiledModule, name string) (mod api.Module, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("WASM panic: %v", p)
 		}
 	}()
-	return en.rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithName(name))
+	o := &ownedModule{owner: owner}
+	ctx = experimental.WithCloseNotifier(ctx, o)
+	mod, err = en.rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithName(name))
+	if err != nil {
+		return nil, err
+	}
+	if !owner.add(o, mod) {
+		mod.Close(ctx)
+		return nil, errEngineClosed
+	}
+	return mod, nil
+}
+
+// ownedModules are the module instances one evaluator created and has not
+// closed yet (#326): on the shared engine, Close closes these, not the
+// runtime, which holds the instances of other evaluators too. Every
+// instance registers a close notifier, so whoever closes it (the pool,
+// a failed spawn, Close) takes it out of the set.
+type ownedModules struct {
+	mu     sync.Mutex
+	closed bool
+	set    map[*ownedModule]api.Module
+}
+
+// ownedModule is one entry of ownedModules, and the instance's close
+// notifier.
+type ownedModule struct{ owner *ownedModules }
+
+// CloseNotify takes the closed instance out of its owner's set.
+func (o *ownedModule) CloseNotify(context.Context, uint32) {
+	o.owner.mu.Lock()
+	delete(o.owner.set, o)
+	o.owner.mu.Unlock()
+}
+
+// add registers an instance; false once the set is closed (the caller then
+// closes the instance).
+func (m *ownedModules) add(o *ownedModule, mod api.Module) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	if m.set == nil {
+		m.set = map[*ownedModule]api.Module{}
+	}
+	m.set[o] = mod
+	return true
+}
+
+// closeAll closes the set and every instance in it. An evaluation running
+// on one fails as it did when Close closed the runtime: Runtime.Close
+// closes each instance the same way.
+func (m *ownedModules) closeAll(ctx context.Context) {
+	m.mu.Lock()
+	m.closed = true
+	mods := m.set
+	m.set = nil
+	m.mu.Unlock()
+	// Outside the lock: each Close calls CloseNotify.
+	for _, mod := range mods {
+		mod.Close(ctx)
+	}
+}
+
+// len is the number of instances in the set (tests).
+func (m *ownedModules) len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.set)
 }
 
 // close closes the runtime with its instances and gives back the engine's
 // reference to the module in the cache: wazero drops the module from the
-// cache with its last reference (the shared cache keeps one, see pinShared).
+// cache with its last reference. The shared engine stays open: it is the
+// cache's pin, used by every evaluator on the shared cache.
 func (en *wasmEngine) close(ctx context.Context) error {
+	if en.shared {
+		return nil
+	}
 	en.closeValidator(ctx)
 	err := en.rt.Close(ctx)
 	if cerr := en.compiled.Close(ctx); err == nil {
@@ -449,6 +532,7 @@ func (e *FlagEvaluator) closeEngines() error {
 	e.engineMu.Lock()
 	defer e.engineMu.Unlock()
 	e.enginesClosed = true
+	e.modules.closeAll(e.ctx)
 	err := e.engine.Load().close(e.ctx)
 	for _, old := range e.oldEngines {
 		old.close(e.ctx)

@@ -169,13 +169,18 @@ type FlagEvaluator struct {
 	engineMu      sync.Mutex
 	enginesClosed bool          // set by Close, under engineMu
 	oldEngines    []*wasmEngine // replaced engines, closed by Close
-	initialMem    uint32        // a fresh instance's memory size
+	// The module instances the evaluator created: Close closes them (the
+	// shared engine's runtime outlives the evaluator, see ownedModules).
+	modules ownedModules
+	// validatorWanted: the evaluator asked for the validator module (#348;
+	// tests: the shared engine's compilation is the process's).
+	validatorWanted atomic.Bool
+	initialMem      uint32 // a fresh instance's memory size
 
 	// Pool of WASM instances, all spawned from the current cache snapshot's
 	// image (see instancePool).
-	pool        *instancePool
-	instanceSeq atomic.Uint64 // module names
-	retired     atomic.Uint64 // instances retired so far
+	pool    *instancePool
+	retired atomic.Uint64 // instances retired so far
 
 	// Host-side caches and the instances' image: swapped atomically on
 	// UpdateState, which starts a new generation.
@@ -298,6 +303,7 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		noMemoryRelease:   cfg.noMemoryRelease,
 	}
 	e.engine.Store(en)
+	e.validatorWanted.Store(strict)
 	if e.validationMode == ValidationPermissive {
 		e.validation = newBackgroundValidator(e, cfg.warningHandler)
 	}
@@ -370,7 +376,9 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 // host, is an ERROR/GENERAL result with an "evaluator is closed" message, and
 // every UpdateState returns Success false with that message. An evaluation
 // already running finishes, or fails as a GENERAL result when its instance is
-// closed under it; one waiting for an instance stops waiting.
+// closed under it; one waiting for an instance stops waiting. Close closes
+// the module instances the evaluator created; on the shared compilation
+// cache the runtime they ran in stays open for the other evaluators (#326).
 func (e *FlagEvaluator) Close() error {
 	// Before updateMu, so a handler calling UpdateState does not deadlock
 	// it; the worker spawns from the engines closed below. A worker still

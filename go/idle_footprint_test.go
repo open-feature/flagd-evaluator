@@ -125,7 +125,7 @@ func TestIdleFootprintChild(t *testing.T) {
 	}
 
 	report("base")
-	if _, err := pinShared(); err != nil {
+	if _, err := loadSharedEngine(); err != nil {
 		t.Fatal(err)
 	}
 	report("compiled")

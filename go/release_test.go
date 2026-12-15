@@ -1,9 +1,12 @@
 package evaluator
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/tetratelabs/wazero"
 )
 
 // stubRelease counts releaseMemory calls for the rest of the test. The shared
@@ -11,7 +14,7 @@ import (
 // later evaluator on the shared cache is a cache hit.
 func stubRelease(t *testing.T) *atomic.Int32 {
 	t.Helper()
-	if _, err := pinShared(); err != nil {
+	if _, err := loadSharedEngine(); err != nil {
 		t.Fatal(err)
 	}
 	warm, err := NewFlagEvaluator() // claims a cold pin, if it was this process's first
@@ -57,8 +60,16 @@ func TestReleaseAfterCompile(t *testing.T) {
 // TestReleaseNotOnBusyCacheHit checks that a cache hit does not release
 // memory while another goroutine allocates far more than
 // releaseAfterCompile meanwhile: coldness is the cache's state, not the
-// process's allocation (#324 review).
+// process's allocation (#324 review). On a caller's cache: on the shared
+// cache a hit compiles nothing (one shared engine, #326).
 func TestReleaseNotOnBusyCacheHit(t *testing.T) {
+	cache := wazero.NewCompilationCache()
+	t.Cleanup(func() { cache.Close(context.Background()) })
+	warm, err := NewFlagEvaluator(WithCompilationCache(cache)) // keeps the module in the cache
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { warm.Close() })
 	calls := stubRelease(t)
 
 	var sink atomic.Pointer[[]byte]
@@ -85,7 +96,7 @@ func TestReleaseNotOnBusyCacheHit(t *testing.T) {
 		}()
 		<-started
 		before := heapAllocs()
-		e, err := NewFlagEvaluator()
+		e, err := NewFlagEvaluator(WithCompilationCache(cache))
 		allocs := heapAllocs() - before
 		close(stop)
 		wg.Wait()
