@@ -78,7 +78,7 @@ EvaluationResult<bool> details = evaluator.EvaluateBoolean("my-flag", context, d
 
 | Mode | Behaviour |
 |------|-----------|
-| `Strict` (default) | `UpdateState` validates against the schema before the load and rejects an invalid configuration |
+| `Strict` (default) | `UpdateState` validates what it loaded against the schema before publishing and rejects an invalid configuration |
 | `Permissive` | `UpdateState` loads without validation, so the configuration serves at once, and validates it in the background; schema errors go to `ValidationWarningHandler` |
 | `Off` | No schema validation, for configurations validated upstream |
 
@@ -88,11 +88,11 @@ loads the validator:
 
 - `Strict` compiles it in the constructor, on a thread-pool task concurrently with the evaluator
   module, and the constructor throws `EvaluatorException` when it fails to compile or lacks an
-  export. Every update is validated on a throwaway validator instance before it loads. In
-  compile-cache mode the validator gets the reuse tokens of the flags held
-  (`validate_flags_since`), so only the flags that changed, plus everything that is not a flag,
-  are validated again; stateful mode validates the whole configuration (`validate_flags`). An
-  invalid configuration is rejected with `Success = false` and the validator's JSON as `Error`
+  export. Every update validates what it loaded before publishing, on a throwaway validator
+  instance (`validate_flags`): the whole configuration after a whole load, and only the changed
+  flags, plus everything that is not a flag, after an incremental update (the reduced
+  configuration the load or prepare left, `take_load_reduced`), in stateful and compile-cache
+  mode alike. A core rejection is reported first, before any validation. An invalid configuration is rejected with `Success = false` and the validator's JSON as `Error`
   (`{"valid":false,"errors":[{"path":…,"message":…}]}`); the current configuration keeps serving.
 - `Permissive` compiles it lazily, on the background task's first validation, off the update path.
 - `Off` never compiles or instantiates it.

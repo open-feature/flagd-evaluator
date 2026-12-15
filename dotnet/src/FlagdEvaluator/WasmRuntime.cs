@@ -22,7 +22,7 @@ internal sealed class WasmRuntime : IDisposable
 
     /// <summary>The exports the validator module must have.</summary>
     internal static readonly string[] ValidatorExports =
-        { "memory", "alloc", "dealloc", "validate_flags", "validate_flags_since" };
+        { "memory", "alloc", "dealloc", "validate_flags" };
 
     private readonly Engine _engine;
     private readonly Wasmtime.Module _module;

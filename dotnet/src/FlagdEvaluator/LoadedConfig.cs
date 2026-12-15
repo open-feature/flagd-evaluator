@@ -30,6 +30,12 @@ internal sealed class LoadedConfig
     internal byte[] Records { get; set; } = Array.Empty<byte>();
 
     /// <summary>
+    /// After an incremental load: the configuration it loaded, from <c>take_load_reduced</c> (#362):
+    /// the changed and new flags plus every non-flag top-level member, as JSON. Null otherwise.
+    /// </summary>
+    internal byte[]? Reduced { get; set; }
+
+    /// <summary>
     /// An incremental <c>load_flags_since</c> response (#330): its entries are the loaded flags only,
     /// at the <see cref="At"/> indices; the flags held at the <see cref="Stale"/> indices are gone or
     /// replaced, and the configuration has <see cref="Count"/> flags.

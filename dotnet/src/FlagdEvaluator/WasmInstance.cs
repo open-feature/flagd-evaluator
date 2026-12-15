@@ -29,9 +29,11 @@ internal sealed class WasmInstance : IDisposable
     private readonly Func<int, int> _alloc;
     private readonly Action<int, int> _dealloc;
     // load_flags_since (#330): (config_ptr, config_len, known_ptr, known_len) -> packed response;
-    // with no records it is load_flags. Its reuse tokens come from take_load_tokens.
+    // with no records it is load_flags. Its reuse tokens come from take_load_tokens, and the
+    // configuration an incremental load or prepare loaded from take_load_reduced (#362).
     private readonly Func<int, int, int, int, long> _loadFlagsSince;
     private readonly Func<long> _takeLoadTokens;
+    private readonly Func<long> _takeLoadReduced;
     private readonly Func<int, int, int, int, int> _loadFlagsSincePossible;
 
     // Binary result exports (see "Binary Evaluation Result" in ARCHITECTURE.md)
@@ -167,6 +169,8 @@ internal sealed class WasmInstance : IDisposable
             ?? throw new EvaluatorException("WASM module missing 'load_flags_since' export");
         _takeLoadTokens = instance.GetFunction<long>("take_load_tokens")
             ?? throw new EvaluatorException("WASM module missing 'take_load_tokens' export");
+        _takeLoadReduced = instance.GetFunction<long>("take_load_reduced")
+            ?? throw new EvaluatorException("WASM module missing 'take_load_reduced' export");
         _loadFlagsSincePossible = instance.GetFunction<int, int, int, int, int>("load_flags_since_possible")
             ?? throw new EvaluatorException("WASM module missing 'load_flags_since_possible' export");
         _evaluateByIndexBin = instance.GetFunction<int, int, int, long, int>("evaluate_by_index_bin")
@@ -251,8 +255,8 @@ internal sealed class WasmInstance : IDisposable
     /// <summary>
     /// Loads the whole configuration on this WASM instance (load_flags_since without records, which
     /// is load_flags): loads it without schema validation (which the host runs on the validator
-    /// module first in Strict), and returns the per-flag entries the host builds its caches from
-    /// (or the rejection), with the flags' reuse tokens.
+    /// module afterwards, before publishing, in Strict), and returns the per-flag entries the host
+    /// builds its caches from (or the rejection), with the flags' reuse tokens.
     /// </summary>
     internal LoadedConfig CallLoadFlags(string configJson) => CallLoadFlagsSince(configJson, Array.Empty<byte>());
 
@@ -262,7 +266,8 @@ internal sealed class WasmInstance : IDisposable
     /// instance that holds those flags, it loads only the flags that changed, or refuses with
     /// <c>reload</c> (loading nothing). After a successful load the reuse tokens of the response's
     /// flags are taken (<c>take_load_tokens</c>) and freed in the instance, before anyone captures
-    /// its memory.
+    /// its memory, and so is the reduced configuration of an incremental load
+    /// (<c>take_load_reduced</c>), in every validation mode.
     /// </summary>
     internal LoadedConfig CallLoadFlagsSince(string configJson, byte[] known)
     {
@@ -279,16 +284,27 @@ internal sealed class WasmInstance : IDisposable
         }
         if (loaded.Response.Success)
         {
-            long packed = _takeLoadTokens();
-            int ptr = (int)((ulong)packed >> 32);
-            int len = (int)((ulong)packed & 0xFFFFFFFFL);
-            if (len > 0)
-            {
-                loaded.Records = _memory.GetSpan(ptr, len).ToArray();
-                _dealloc(ptr, len);
-            }
+            loaded.Records = TakeOut(_takeLoadTokens) ?? Array.Empty<byte>();
+            // Taken in every mode, so no snapshot of this instance holds it.
+            loaded.Reduced = TakeOut(_takeLoadReduced);
         }
         return loaded;
+    }
+
+    /// <summary>
+    /// Takes what a load or prepare left in the instance (take_load_tokens, take_load_reduced): a
+    /// copy of its bytes, freed in the instance; null when it left nothing.
+    /// </summary>
+    private byte[]? TakeOut(Func<long> take)
+    {
+        long packed = take();
+        int ptr = (int)((ulong)packed >> 32);
+        int len = (int)((ulong)packed & 0xFFFFFFFFL);
+        if (len == 0)
+            return null;
+        var bytes = _memory.GetSpan(ptr, len).ToArray();
+        _dealloc(ptr, len);
+        return bytes;
     }
 
     /// <summary>
@@ -337,19 +353,24 @@ internal sealed class WasmInstance : IDisposable
 
     /// <summary>
     /// Calls prepare_flags_since (compile-cache mode): parses and compiles (without schema
-    /// validation, which the host runs on the validator module first in Strict) the
+    /// validation, which the host runs on the validator module afterwards in Strict) the
     /// configuration's flags that <paramref name="known"/> (the 24-byte reuse-token records of the
     /// flags the host holds; empty: none) does not cover, and returns their payloads. Leaves this
-    /// instance's own flag state untouched.
+    /// instance's own flag state untouched. <paramref name="reduced"/>: after an incremental
+    /// prepare, the configuration it prepared (<c>take_load_reduced</c>, #362: the changed flags
+    /// and every non-flag member); null otherwise.
     /// </summary>
-    internal string CallPrepareFlagsSince(string configJson, byte[] known)
+    internal string CallPrepareFlagsSince(string configJson, byte[] known, out byte[]? reduced)
     {
         if (_prepareFlagsSince == null)
             throw new EvaluatorException("prepare_flags_since export not available");
         int knownPtr = WriteKnown(known);
         try
         {
-            return CallConfigExport((ptr, len) => _prepareFlagsSince(ptr, len, knownPtr, known.Length), configJson);
+            var json = CallConfigExport((ptr, len) => _prepareFlagsSince(ptr, len, knownPtr, known.Length), configJson);
+            // Nothing (0) after a whole prepare or a rejection.
+            reduced = TakeOut(_takeLoadReduced);
+            return json;
         }
         finally
         {

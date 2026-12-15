@@ -301,44 +301,77 @@ public class ValidationModeTests
         ev.EvaluateFlag("broken").ErrorCode.Should().Be("FLAG_NOT_FOUND");
     }
 
-    private const string TwoFlags = """
+    private const string FourFlags = """
         {"flags":{
-          "keep":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",
-                  "targeting":{"if":[{"==":[{"var":"tier"},"gold"]},"off","on"]}},
+          "keep1":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",
+                   "targeting":{"if":[{"==":[{"var":"tier"},"gold"]},"off","on"]}},
+          "keep2":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",
+                   "targeting":{"if":[{"==":[{"var":"tier"},"silver"]},"off","on"]}},
+          "keep3":{"state":"ENABLED","variants":{"on":true,"off":false},"defaultVariant":"on",
+                   "targeting":{"if":[{"==":[{"var":"tier"},"bronze"]},"off","on"]}},
           "edit":{"state":"ENABLED","variants":{"a":"x","b":"y"},"defaultVariant":"a",
                   "targeting":{"if":[{"==":[{"var":"tier"},"gold"]},"b","a"]}}
-        }}
+        },"metadata":{"flagSetId":"set"}}
         """;
 
+    /// <summary>
+    /// Strict validates what the load or prepare loaded (#362): the whole configuration on the
+    /// first load, only the changed flags (and the non-flag members) after an incremental one. An
+    /// invalid change is rejected with the validator's JSON, without a whole-load fallback, and
+    /// the old configuration keeps serving with its tokens.
+    /// </summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void StrictIncrementalRejectsAnInvalidChangeAndLoadsAValidOne(bool compileCache)
     {
         using var ev = Create(compileCache);
-        var records = new ConcurrentQueue<int>();
-        ev.StrictValidated = known => records.Enqueue(known.Length);
+        var validated = new ConcurrentQueue<byte[]>();
+        ev.StrictValidated = config => validated.Enqueue(config);
 
-        ev.UpdateState(TwoFlags).Success.Should().BeTrue();
+        ev.UpdateState(FourFlags).Success.Should().BeTrue();
+        validated.Should().ContainSingle();
+        validated.Single().Should().Equal(System.Text.Encoding.UTF8.GetBytes(FourFlags),
+            "the first load validates the whole configuration");
+
         // One flag changed to an unknown state: invalid by the schema only.
-        var invalid = ev.UpdateState(TwoFlags.Replace("\"edit\":{\"state\":\"ENABLED\"", "\"edit\":{\"state\":\"BROKEN\""));
+        var invalid = ev.UpdateState(FourFlags.Replace("\"edit\":{\"state\":\"ENABLED\"", "\"edit\":{\"state\":\"BROKEN\""));
         invalid.Success.Should().BeFalse();
-        invalid.Error.Should().Contain("\"valid\":false");
-        invalid.Error.Should().Contain("\"path\":\"/flags");
+        using (var doc = JsonDocument.Parse(invalid.Error!))
+        {
+            doc.RootElement.GetProperty("valid").GetBoolean().Should().BeFalse();
+            doc.RootElement.GetProperty("errors").EnumerateArray()
+                .Should().Contain(e => e.GetProperty("path").GetString()!.StartsWith("/flags"));
+        }
+        validated.Should().HaveCount(2, "the rejection is not loaded (and validated) whole");
+        FlagKeys(validated.ElementAt(1)).Should().Equal("edit");
+        if (!compileCache)
+            ev.IncrementalStats.Should().Be((0L, 0L, (string?)null));
+        // The old configuration keeps serving.
+        ev.EvaluateFlag("edit", new() { ["tier"] = "gold" }).Value!.Value.GetString().Should().Be("y");
 
-        var changed = ev.UpdateState(TwoFlags.Replace("\"b\":\"y\"", "\"b\":\"z\""));
+        // A valid change loads incrementally, with the tokens the rejection left alone.
+        var changed = ev.UpdateState(FourFlags.Replace("\"b\":\"y\"", "\"b\":\"z\""));
         changed.Success.Should().BeTrue(changed.Error);
         changed.ChangedFlags.Should().Equal("edit");
         ev.EvaluateFlag("edit", new() { ["tier"] = "gold" }).Value!.Value.GetString().Should().Be("z");
+        ev.EvaluateFlag("keep1", new() { ["tier"] = "gold" }).Value!.Value.GetBoolean().Should().BeFalse();
+        validated.Should().HaveCount(3);
+        var reduced = validated.ElementAt(2);
+        FlagKeys(reduced).Should().Equal("edit");
+        using (var doc = JsonDocument.Parse(reduced))
+            doc.RootElement.GetProperty("metadata").GetProperty("flagSetId").GetString().Should().Be("set",
+                "every non-flag member is validated again");
+        if (compileCache)
+            ev.LastPrepareIncremental.Should().BeTrue();
+        else
+            ev.IncrementalStats.Loads.Should().Be(1);
+    }
 
-        var sizes = records.ToArray();
-        sizes.Should().HaveCount(3);
-        sizes[0].Should().Be(0, "nothing is held before the first load");
-        // validate_flags_since got the records held for the loaded configuration (24 bytes each):
-        // reuse tokens in compile-cache mode, load tokens in stateful mode. Both flags are held
-        // after the first load, and the rejection left them alone.
-        sizes[1].Should().Be(2 * 24);
-        sizes[2].Should().Be(2 * 24);
+    private static string[] FlagKeys(byte[] config)
+    {
+        using var doc = JsonDocument.Parse(config);
+        return doc.RootElement.GetProperty("flags").EnumerateObject().Select(p => p.Name).ToArray();
     }
 
     [Theory]

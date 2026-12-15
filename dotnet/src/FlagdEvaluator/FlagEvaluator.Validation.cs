@@ -8,8 +8,8 @@ namespace FlagdEvaluator;
 /// Schema validation, on the validator module (<c>flagd_validator.wasm</c>, #348), always on a
 /// throwaway instance spawned from the validator image.
 /// <para>
-/// <see cref="ValidationMode.Strict"/>: every update is validated before it loads
-/// (<see cref="StrictValidate"/>). <see cref="ValidationMode.Permissive"/>: a configuration loads
+/// <see cref="ValidationMode.Strict"/>: what every update loaded is validated before it is
+/// published (<see cref="StrictValidate"/>). <see cref="ValidationMode.Permissive"/>: a configuration loads
 /// without the schema and is validated afterwards, in the background. One latest-wins slot holds
 /// the configuration of the last successful update; at most one task drains it, and reports only
 /// for the configuration still serving. <see cref="ValidationMode.Off"/>: the validator module is
@@ -41,7 +41,7 @@ public sealed partial class FlagEvaluator
     private readonly object _validatorImageLock = new();
     private Snapshot? _validatorImage;
 
-    /// <summary>Tests only: the reuse-token records each Strict validation passed (empty: none).</summary>
+    /// <summary>Tests only: the configuration bytes each Strict validation validated.</summary>
     internal Action<byte[]>? StrictValidated { get; set; }
 
     /// <summary>True once the validator module has been compiled (tests).</summary>
@@ -66,23 +66,25 @@ public sealed partial class FlagEvaluator
     }
 
     /// <summary>
-    /// Strict: validates the configuration on a throwaway validator instance before it loads.
-    /// With <paramref name="known"/> records (the reuse tokens of the flags held, all of which
-    /// passed Strict validation) only the flags they don't cover are validated
-    /// (<c>validate_flags_since</c>). Null when valid; else the failed update, whose error is the
-    /// validator's JSON verbatim.
+    /// Strict: validates what a load or prepare loaded, on a throwaway validator instance, before
+    /// it is published (#362): <paramref name="reduced"/> (from <c>take_load_reduced</c>: the
+    /// changed flags and every non-flag member) after an incremental one, whose other flags passed
+    /// this validation when they were loaded; else the whole <paramref name="configJson"/>. Null
+    /// when valid (or not Strict); else the failed update, whose error is the validator's JSON
+    /// verbatim. Never throws for a validation failure.
     /// </summary>
-    private UpdateStateResult? StrictValidate(string configJson, byte[] known)
+    private UpdateStateResult? StrictValidate(string configJson, byte[]? reduced)
     {
+        if (_validationMode != ValidationMode.Strict)
+            return null;
         string json;
         try
         {
+            var config = reduced ?? System.Text.Encoding.UTF8.GetBytes(configJson);
             var image = ValidatorImage();
             using var inst = ValidatorInstance.Spawn(_runtime, image);
-            StrictValidated?.Invoke(known);
-            json = known.Length > 0
-                ? inst.CallValidateFlagsSince(configJson, known)
-                : inst.CallValidateFlags(configJson);
+            StrictValidated?.Invoke(config);
+            json = inst.CallValidateFlags(config);
         }
         catch (Wasmtime.WasmtimeException e)
         {

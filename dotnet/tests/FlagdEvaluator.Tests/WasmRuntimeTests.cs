@@ -37,7 +37,7 @@ public class WasmRuntimeTests
         var names = module.Exports.Select(e => e.Name).ToList();
 
         names.Should().NotContain(new[] { "validate_flags", "validate_flags_since", "set_validation_mode" });
-        names.Should().Contain(new[] { "memory", "alloc", "dealloc", "load_flags", "prepare_flags_since" });
+        names.Should().Contain(new[] { "memory", "alloc", "dealloc", "load_flags", "prepare_flags_since", "take_load_tokens", "take_load_reduced" });
     }
 
     [Fact]
@@ -48,8 +48,9 @@ public class WasmRuntimeTests
         var names = module.Exports.Select(e => e.Name).ToList();
 
         names.Should().Contain(WasmRuntime.ValidatorExports);
-        names.Should().Contain(new[] { "memory", "alloc", "dealloc", "validate_flags", "validate_flags_since" });
-        names.Should().NotContain(new[] { "load_flags", "set_validation_mode", "evaluate_by_index_bin" });
+        names.Should().Contain(new[] { "memory", "alloc", "dealloc", "validate_flags" });
+        // Strict validates what a load loaded (#362): the validator has no validate_flags_since.
+        names.Should().NotContain(new[] { "validate_flags_since", "load_flags", "set_validation_mode", "evaluate_by_index_bin" });
     }
 
     [Theory]
@@ -75,6 +76,6 @@ public class WasmRuntimeTests
         }
         using var inst = ValidatorInstance.Spawn(runtime, image);
         inst.CallValidateFlags("{\"flags\":{\"x\":{\"state\":\"BROKEN\"}}}").Should().Contain("\"valid\":false");
-        inst.CallValidateFlagsSince("{\"flags\":{}}", Array.Empty<byte>()).Should().Contain("\"valid\":true");
+        inst.CallValidateFlags("{\"flags\":{}}"u8.ToArray()).Should().Contain("\"valid\":true");
     }
 }

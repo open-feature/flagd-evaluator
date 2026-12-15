@@ -4,10 +4,11 @@ namespace FlagdEvaluator;
 
 // Compile-cache mode (FlagEvaluatorOptions.UseCompileCache).
 //
-// UpdateState validates (Strict: on the validator module, only the flags whose reuse token the host
-// does not hold) and parses the configuration once (prepare_flags_since on a single
-// instance) and keeps, per targeting flag, a self-contained payload and its 64-bit content hash in
-// an immutable CacheSnapshot ("cold storage"), published with one volatile write. WASM instances
+// UpdateState parses the configuration once (prepare_flags_since on a single instance), validates
+// what it prepared (Strict: on the validator module, the changed flags only after an incremental
+// prepare, from take_load_reduced) and keeps, per targeting flag, a self-contained payload and its
+// 64-bit content hash in an immutable CacheSnapshot ("cold storage"), published with one volatile
+// write. WASM instances
 // hold no flag state: each compiles a flag on first use (eval_compile_bin) and serves later calls
 // from its own cache (eval_cached_bin).
 //
@@ -61,14 +62,8 @@ public sealed partial class FlagEvaluator
         {
             var old = _cache;
             var (keys, known) = KnownTokens(old.Reuse);
-            if (_validationMode == ValidationMode.Strict)
-            {
-                // The same records prepare_flags_since gets: every flag held passed Strict validation.
-                var rejection = StrictValidate(configJson, known);
-                if (rejection != null)
-                    return rejection;
-            }
             string resultJson;
+            byte[]? reduced;
             long loaderPages, basePages;
             WasmInstance? loader = null;
             try
@@ -78,7 +73,7 @@ public sealed partial class FlagEvaluator
                 var loaderBase = LoaderBase();
                 basePages = loaderBase.Pages;
                 loader = Spawn(loaderBase);
-                resultJson = loader.CallPrepareFlagsSince(configJson, known);
+                resultJson = loader.CallPrepareFlagsSince(configJson, known, out reduced);
                 loaderPages = loader.MemoryPages;
             }
             catch (Wasmtime.WasmtimeException e)
@@ -108,6 +103,13 @@ public sealed partial class FlagEvaluator
                 return new UpdateStateResult { Success = false, Error = "Failed to deserialize prepare_flags_since result" };
             if (!prepared.Success)
                 return new UpdateStateResult { Success = false, Error = prepared.Error };
+            // Strict (#362): what was prepared, before anything of it is stored: the changed flags
+            // after an incremental prepare (the flags held passed this validation when they were
+            // prepared), the whole configuration after a whole one. A rejection leaves the
+            // snapshot, its tokens and the generation as they are.
+            var rejection = StrictValidate(configJson, prepared.Incremental ? reduced : null);
+            if (rejection != null)
+                return rejection;
 
             var hashes = prepared.Hashes ?? new Dictionary<string, string>();
             if (prepared.Incremental && (prepared.Stale?.Length ?? 0) == 0 && hashes.Count == 0 && old.Untokened.Count == 0)
