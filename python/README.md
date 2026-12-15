@@ -204,7 +204,7 @@ The WASM tests need `wasmtime` (`uv sync --group dev --group wasm`) and both mod
 ../scripts/build-wasm.sh
 cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm \
    ../target/wasm32-unknown-unknown/release/flagd_validator.wasm flagd_evaluator_wasm/
-pytest tests/test_wasm_evaluator.py tests/test_validation_mode.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
+pytest tests/test_wasm_evaluator.py tests/test_validation_mode.py tests/test_incremental.py tests/test_golden_results.py tests/test_typed_golden.py tests/test_basic.py tests/test_flag_evaluation.py -v
 ```
 
 `tests/test_typed_golden.py` runs both evaluators' typed methods against the typed-evaluation

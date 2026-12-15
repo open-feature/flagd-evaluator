@@ -1,10 +1,12 @@
 .PHONY: wasm test test-long bench bench-unified fmt lint clean
 
-# Build the WASM binary from the Rust source
+# Build both WASM modules from the Rust source (one build) and copy them here and to the root
 wasm:
 	../scripts/build-wasm.sh
-	cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm .
-	cp ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm ../flagd_evaluator.wasm
+	for m in flagd_evaluator.wasm flagd_validator.wasm; do \
+		cp ../target/wasm32-unknown-unknown/release/$$m . && \
+		cp ../target/wasm32-unknown-unknown/release/$$m ../$$m || exit 1; \
+	done
 
 # Run tests (-short skips the latency tests, as CI does)
 test:

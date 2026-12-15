@@ -7,7 +7,7 @@
 #
 # Writes benchmarks/results/python-<variant>.json. Compares:
 #   evaluator       PyO3 native bindings (release-py profile via maturin develop)
-#   evaluator-wasm  wasmtime-py + flagd_evaluator.wasm (informative extra column)
+#   evaluator-wasm  wasmtime-py + flagd_evaluator.wasm/flagd_validator.wasm (informative extra column)
 #   flagd-core      PyPI openfeature-flagd-core (version pinned in python/uv.lock)
 set -euo pipefail
 
@@ -17,9 +17,11 @@ PY_DIR="$ROOT/python"
 RESULTS="$ROOT/benchmarks/results"
 mkdir -p "$RESULTS"
 
-echo "==> building WASM module"
+echo "==> building WASM modules"
 "$ROOT/scripts/build-wasm.sh"
-cp "$ROOT/target/wasm32-unknown-unknown/release/flagd_evaluator.wasm" "$PY_DIR/flagd_evaluator_wasm/"
+# The WASM wrapper needs both modules: Strict (its default) compiles the validator at construction.
+cp "$ROOT/target/wasm32-unknown-unknown/release/flagd_evaluator.wasm" \
+   "$ROOT/target/wasm32-unknown-unknown/release/flagd_validator.wasm" "$PY_DIR/flagd_evaluator_wasm/"
 
 echo "==> syncing venv and building release extension"
 cd "$PY_DIR"
