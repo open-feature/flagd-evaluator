@@ -300,13 +300,20 @@ impl serde::Serialize for VariantPairs<'_> {
 /// reports it (the host diffs it for `changedFlags`); `variants` and
 /// `flagMetadata` are its variant table entry; `preEvaluated` is the result
 /// of a static or disabled flag; `requiredContextKeys` the sorted context
-/// keys its rule reads, absent when it reads the whole context.
+/// keys its rule reads, absent when it reads the whole context. Each
+/// distinct list is written once (#365): a flag whose list an earlier entry
+/// of the response wrote has `"requiredContextKeysOf": i` instead, `i` that
+/// entry's position in `flags` (not its flag index: in an incremental
+/// response the two differ).
 struct LeanLoad<'a> {
     evaluator: &'a FlagEvaluator,
     config_len: usize,
     out: Vec<u8>,
     plans: Vec<BinaryPlan>,
     error: Option<serde_json::Error>,
+    key_lists: KeyLists,
+    /// The position of the entry that wrote each list, by list id.
+    written_at: Vec<u32>,
 }
 
 /// A [`LeanLoad`] that visited every flag: the response up to the end of
@@ -358,6 +365,8 @@ impl crate::model::FlagSink for LeanLoad<'_> {
         self.out = Vec::new();
         self.plans = Vec::new();
         self.error = None;
+        self.key_lists = KeyLists::default();
+        self.written_at = Vec::new();
         // Reserved before any flag is parsed, so the response sits below the
         // plans instead of being moved up past them as it grows. The entries
         // hold the variants and metadata of the configuration, which take
@@ -380,12 +389,26 @@ impl crate::model::FlagSink for LeanLoad<'_> {
         if !self.plans.is_empty() {
             self.out.push(b',');
         }
+        let position = u32::try_from(self.plans.len()).unwrap_or(u32::MAX);
+        let written_at = &mut self.written_at;
+        let keys = flag
+            .compiled_targeting
+            .as_ref()
+            .and_then(|rule| self.key_lists.of(rule))
+            .map(|(id, list)| match written_at.get(id as usize) {
+                Some(&at) => RequiredKeys::Of(at),
+                None => {
+                    written_at.push(position);
+                    RequiredKeys::List(list)
+                }
+            });
         let entry = LeanEntry {
             evaluator: self.evaluator,
             key,
             flag: &flag,
             names: &plan.variant_names,
             flag_set_metadata,
+            keys,
         };
         if let Err(e) = serde_json::to_writer(&mut self.out, &entry) {
             self.error = Some(e);
@@ -401,6 +424,14 @@ struct LeanEntry<'a> {
     flag: &'a FeatureFlag,
     names: &'a [String],
     flag_set_metadata: &'a HashMap<String, JsonValue>,
+    keys: Option<RequiredKeys<'a>>,
+}
+
+/// A [`LeanEntry`]'s required context keys: the list, or the position of
+/// the earlier entry that wrote the same list.
+enum RequiredKeys<'a> {
+    List(&'a [String]),
+    Of(u32),
 }
 
 impl serde::Serialize for LeanEntry<'_> {
@@ -427,14 +458,10 @@ impl serde::Serialize for LeanEntry<'_> {
         {
             map.serialize_entry("preEvaluated", &result)?;
         }
-        if let Some(keys) = flag
-            .compiled_targeting
-            .as_deref()
-            .and_then(extract_required_context_keys)
-        {
-            let mut keys: Vec<String> = keys.into_iter().collect();
-            keys.sort();
-            map.serialize_entry("requiredContextKeys", &keys)?;
+        match self.keys {
+            Some(RequiredKeys::List(keys)) => map.serialize_entry("requiredContextKeys", keys)?,
+            Some(RequiredKeys::Of(at)) => map.serialize_entry("requiredContextKeysOf", &at)?,
+            None => {}
         }
         map.end()
     }
@@ -586,7 +613,7 @@ pub struct FlagEvaluator {
     flag_index_map: Vec<String>,
     /// Top-level context keys each targeting flag reads (always including
     /// `targetingKey`). Flags missing from the map need the full context.
-    required_context_keys: HashMap<String, Box<[String]>>,
+    required_context_keys: HashMap<String, Arc<[String]>>,
     /// Binary result plan per flag index (sorted variant names and the
     /// outcomes that don't depend on the context).
     binary_plans: Vec<BinaryPlan>,
@@ -806,6 +833,8 @@ impl FlagEvaluator {
             out: Vec::new(),
             plans: Vec::new(),
             error: None,
+            key_lists: KeyLists::default(),
+            written_at: Vec::new(),
         };
         let flag_set_metadata = ParsingResult::visit_flags(json_config, &mut sink)
             .map_err(UpdateStateResponse::rejected)?;
@@ -889,10 +918,10 @@ impl FlagEvaluator {
             return UpdateStateResponse::rejected("No state after a successful update");
         };
         let pre_evaluated = self.pre_evaluate_static_flags(state);
-        let required_context_keys: HashMap<String, Vec<String>> = self
+        let required_context_keys: HashMap<String, Arc<[String]>> = self
             .required_context_keys
             .iter()
-            .map(|(key, keys)| (key.clone(), keys.to_vec()))
+            .map(|(key, keys)| (key.clone(), Arc::clone(keys)))
             .collect();
         let flag_indices: HashMap<String, u32> = self
             .flag_index_map
@@ -933,12 +962,12 @@ impl FlagEvaluator {
                     .map(|result| (key.clone(), result))
             })
             .collect();
-        let required_context_keys: HashMap<String, Vec<String>> = delta
+        let required_context_keys: HashMap<String, Arc<[String]>> = delta
             .loaded
             .iter()
             .filter_map(|key| {
                 let keys = self.required_context_keys.get(key)?;
-                Some((key.clone(), keys.to_vec()))
+                Some((key.clone(), Arc::clone(keys)))
             })
             .collect();
         let flag_indices = delta.keys_changed.then(|| {
@@ -2302,15 +2331,15 @@ impl FlagEvaluator {
     /// The top-level context keys each targeting rule reads, sorted, by flag
     /// key. A flag without a compiled rule, or whose rule reads the whole
     /// context (e.g. `{"var": ""}`), has no entry: it needs the full context.
-    fn required_context_keys_of(parsing_result: &ParsingResult) -> HashMap<String, Box<[String]>> {
+    /// Flags whose rules read the same keys share one list ([`KeyLists`]).
+    fn required_context_keys_of(parsing_result: &ParsingResult) -> HashMap<String, Arc<[String]>> {
+        let mut lists = KeyLists::default();
         parsing_result
             .flags
             .iter()
             .filter_map(|(flag_key, flag)| {
-                let keys = extract_required_context_keys(flag.compiled_targeting.as_deref()?)?;
-                let mut sorted_keys: Vec<String> = keys.into_iter().collect();
-                sorted_keys.sort();
-                Some((flag_key.clone(), sorted_keys.into_boxed_slice()))
+                let (_, keys) = lists.of(flag.compiled_targeting.as_ref()?)?;
+                Some((flag_key.clone(), Arc::clone(keys)))
             })
             .collect()
     }
@@ -2729,6 +2758,50 @@ pub fn extract_required_context_keys(compiled: &Logic) -> Option<HashSet<String>
     Some(keys)
 }
 
+/// The required context keys of one load's rules ([`extract_required_context_keys`],
+/// sorted), each extracted once per compiled rule (flags with equal rules
+/// share one, #309) and each distinct list kept once: flags whose rules read
+/// the same keys share one list (#365).
+#[derive(Default)]
+pub(crate) struct KeyLists {
+    /// By rule address: the rule (held, so the address is not reused while
+    /// this lives) and its list's id in `lists`, `None` when it reads the
+    /// whole context.
+    by_rule: HashMap<usize, (Arc<Logic>, Option<u32>)>,
+    /// Each distinct list, by id.
+    lists: Vec<Arc<[String]>>,
+    /// The id of each distinct list.
+    ids: HashMap<Arc<[String]>, u32>,
+}
+
+impl KeyLists {
+    /// The list of `rule` and its id (ids count up from 0 in the order the
+    /// lists are first met), or `None` when the rule reads the whole context.
+    pub(crate) fn of(&mut self, rule: &Arc<Logic>) -> Option<(u32, &Arc<[String]>)> {
+        let address = Arc::as_ptr(rule) as usize;
+        let id = match self.by_rule.get(&address) {
+            Some((_, id)) => *id,
+            None => {
+                let id = extract_required_context_keys(rule).and_then(|keys| {
+                    let mut keys: Vec<String> = keys.into_iter().collect();
+                    keys.sort();
+                    let keys: Arc<[String]> = keys.into();
+                    if let Some(id) = self.ids.get(&keys) {
+                        return Some(*id);
+                    }
+                    let id = u32::try_from(self.lists.len()).ok()?;
+                    self.ids.insert(Arc::clone(&keys), id);
+                    self.lists.push(keys);
+                    Some(id)
+                });
+                self.by_rule.insert(address, (Arc::clone(rule), id));
+                id
+            }
+        }?;
+        Some((id, self.lists.get(id as usize)?))
+    }
+}
+
 /// Custom operators whose context reads are covered by walking their arguments.
 ///
 /// `fractional` also reads `targetingKey` and `$flagd.flagKey` from the root
@@ -2752,6 +2825,29 @@ fn insert_context_key(keys: &mut HashSet<String>, key: &str) {
     if key != "$flagd" {
         keys.insert(key.to_string());
     }
+}
+
+/// The flag entries of a [`LeanLoad`] response with each
+/// `requiredContextKeysOf` replaced by the list it refers to, as hosts read
+/// them. Checks that a reference points at an earlier entry with a list.
+#[cfg(test)]
+pub(crate) fn resolve_key_refs(flags: &[JsonValue]) -> Vec<JsonValue> {
+    let mut out: Vec<JsonValue> = Vec::with_capacity(flags.len());
+    for (i, flag) in flags.iter().enumerate() {
+        let mut flag = flag.clone();
+        if let Some(at) = flag
+            .as_object_mut()
+            .and_then(|f| f.remove("requiredContextKeysOf"))
+        {
+            let at = at.as_u64().unwrap() as usize;
+            assert!(at < i, "entry {i} refers to entry {at}");
+            let keys = flags[at]["requiredContextKeys"].clone();
+            assert!(keys.is_array(), "entry {at} has no list");
+            flag["requiredContextKeys"] = keys;
+        }
+        out.push(flag);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2804,6 +2900,52 @@ mod tests {
     /// its plans answer as the full state's. Every testbed configuration,
     /// loaded after the previous one, YAML, the array form, and rejections,
     /// in both modes (#309).
+    /// Each distinct key list is written once (#365): equal rules, and
+    /// different rules reading the same keys, refer to the first entry.
+    #[test]
+    fn the_lean_load_writes_each_key_list_once() {
+        let flag = |rule: &str| {
+            format!(
+                r#"{{"state":"ENABLED","defaultVariant":"off","variants":{{"on":true,"off":false}},"targeting":{rule}}}"#
+            )
+        };
+        let tier = r#"{"if":[{"==":[{"var":"tier"},"gold"]},"on","off"]}"#;
+        let tier_too = r#"{"if":[{"==":[{"var":"tier"},"silver"]},"on","off"]}"#;
+        let email = r#"{"if":[{"==":[{"var":"email"},"a@b.c"]},"on","off"]}"#;
+        let config = format!(
+            r#"{{"flags":{{"a":{},"b":{},"c":{},"d":{},"e":{}}}}}"#,
+            flag(tier),
+            flag(email),
+            flag(tier),
+            flag(tier_too),
+            flag(r#"{"if":[{"var":""},"on","off"]}"#),
+        );
+        let mut ev = FlagEvaluator::new(ValidationMode::Strict);
+        let r: serde_json::Value =
+            serde_json::from_slice(&ev.load_lean_json_or_yaml(&config).unwrap()).unwrap();
+        let flags = r["flags"].as_array().unwrap();
+        let keys: Vec<_> = flags
+            .iter()
+            .map(|f| {
+                (
+                    f["key"].clone(),
+                    f.get("requiredContextKeys").cloned(),
+                    f.get("requiredContextKeysOf").cloned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (json!("a"), Some(json!(["targetingKey", "tier"])), None),
+                (json!("b"), Some(json!(["email", "targetingKey"])), None),
+                (json!("c"), None, Some(json!(0))),
+                (json!("d"), None, Some(json!(0))),
+                (json!("e"), None, None),
+            ]
+        );
+    }
+
     #[test]
     fn the_lean_load_is_the_update_state_response() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testbed/flags");
@@ -2844,7 +2986,11 @@ mod tests {
             for config in &configs {
                 let update = full.update_state_json_or_yaml(config);
                 let actual: serde_json::Value = match lean.load_lean_json_or_yaml(config) {
-                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                    Ok(bytes) => {
+                        let mut r: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        r["flags"] = json!(resolve_key_refs(r["flags"].as_array().unwrap()));
+                        r
+                    }
                     Err(rejected) => serde_json::to_value(&rejected).unwrap(),
                 };
                 let expected = if update.success {

@@ -1097,7 +1097,7 @@ mod prepare_since_tests {
             .update
             .required_context_keys
             .as_ref()
-            .and_then(|m| m.get(key).cloned());
+            .and_then(|m| m.get(key).map(|k| k.to_vec()));
         if let Some(k) = keys.as_mut() {
             k.sort();
         }
