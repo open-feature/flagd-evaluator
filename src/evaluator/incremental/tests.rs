@@ -571,3 +571,50 @@ fn merge_order_of_sorted_lists() {
     assert_eq!(order(&["a", "b"], &["b"]), None);
     assert_eq!(order(&["b", "a"], &[]), None);
 }
+
+/// The flags of `config` the validator module would validate again with
+/// `known` (#348): `None` when it validates the whole configuration.
+#[cfg(feature = "validation")]
+fn revalidated(config: &str, known: &[ReuseToken]) -> Option<Vec<String>> {
+    let reduced = crate::compile_cache::unknown_flags_config(config, known)?;
+    let v: Value = serde_json::from_str(&reduced).unwrap();
+    Some(v["flags"].as_object().unwrap().keys().cloned().collect())
+}
+
+/// The reuse tokens the Rust API holds after each update, whole or
+/// incremental (`update_state_delta`), are the ones the validator module
+/// hashes (#348): `validate_config_since` with them validates none of the
+/// loaded flags again, and only a flag changed afterwards.
+#[cfg(feature = "validation")]
+#[test]
+fn tokens_after_incremental_loads_are_the_validators() {
+    let mut e = FlagEvaluator::new(ValidationMode::Strict);
+    let mut deltas = 0;
+    for (step, (config, _)) in sequence().iter().enumerate() {
+        let (got, delta) = e.update_state_delta(config);
+        if !got.success {
+            continue;
+        }
+        deltas += delta.is_some() as usize;
+        assert_eq!(e.reuse.len(), e.flag_index_map.len(), "step {step}");
+        assert_eq!(
+            revalidated(config, &e.reuse),
+            Some(Vec::new()),
+            "step {step}: every loaded flag's token is known"
+        );
+        // A flag changed after this load is the only one validated again.
+        let changed = config.replacen(
+            r#""f0":{"state":"ENABLED","defaultVariant":"on","variants":{"on":"#,
+            r#""f0":{"state":"ENABLED","defaultVariant":"on","variants":{"on":7"#,
+            1,
+        );
+        if changed != *config {
+            assert_eq!(
+                revalidated(&changed, &e.reuse),
+                Some(vec!["f0".to_string()]),
+                "step {step}"
+            );
+        }
+    }
+    assert!(deltas >= 5, "{deltas} incremental loads");
+}

@@ -1649,6 +1649,47 @@ mod validate_since_tests {
         assert!(!validate_config_since(&changed, &known).valid);
     }
 
+    /// A changed flag nested to MAX_JSON_DEPTH (an object variant) is split
+    /// out and validated with held tokens; one level deeper the
+    /// configuration does not split and is rejected as the whole validation
+    /// rejects it. Go's TestStackHeadroom measures the module's stack on
+    /// this path (#348).
+    #[test]
+    fn nesting_at_the_json_depth_limit() {
+        let max = crate::limits::MAX_JSON_DEPTH;
+        // The document, flags, the flag and variants are 4 levels; the
+        // variant's objects the rest.
+        let flag = |levels: usize| {
+            format!(
+                r#"{{"state":"ENABLED","variants":{{"on":{}1{},"off":{{}}}},"defaultVariant":"off"}}"#,
+                r#"{"v":"#.repeat(levels),
+                "}".repeat(levels)
+            )
+        };
+        let known = tokens(&config(&[("a", GOOD), ("f", GOOD)], ""));
+        let at = config(&[("a", GOOD), ("f", &flag(max - 4))], "");
+        assert!(crate::limits::check_json_depth(&at).is_ok());
+        assert!(
+            unknown_flags_config(&at, &known).is_some(),
+            "splits at the limit"
+        );
+        let since = validate_config_since(&at, &known);
+        assert!(since.valid, "{}", since.to_json_string());
+        assert_eq!(
+            since.to_json_string(),
+            validate_config(&at).to_json_string()
+        );
+
+        let over = config(&[("a", GOOD), ("f", &flag(max - 3))], "");
+        assert!(crate::limits::check_json_depth(&over).is_err());
+        let since = validate_config_since(&over, &known);
+        assert!(!since.valid);
+        assert_eq!(
+            since.to_json_string(),
+            validate_config(&over).to_json_string()
+        );
+    }
+
     /// No known token, a configuration that does not split, YAML and the
     /// limits: as `validate_config`.
     #[test]

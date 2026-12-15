@@ -301,7 +301,15 @@ func validateStackUse(t *testing.T, e *FlagEvaluator, p stackPath, since bool, s
 	}
 	defer e.closeInstance(inst)
 	paint(t, inst, size)
-	res, _, err := validateInstance(e.ctx, inst, []byte(p.config), nil, since)
+	// validate_flags_since with a record that matches no flag: the module
+	// splits the configuration and validates the reduced one, as a Strict
+	// update with held tokens does (no records would validate it whole).
+	var known []byte
+	if since {
+		known = make([]byte, len(reuseToken{}))
+		known[0] = 1
+	}
+	res, _, err := validateInstance(e.ctx, inst, []byte(p.config), known, since)
 	n := used(t, inst, size)
 	if err != nil {
 		return n, "validate failed: " + err.Error()

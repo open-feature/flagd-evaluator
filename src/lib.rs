@@ -3193,6 +3193,71 @@ mod adversarial_wasm_tests {
         assert_eq!(since, prepare);
     }
 
+    /// The records `load_flags_since` hands the host, after a whole and
+    /// after an incremental load, are the ones the validator module hashes
+    /// (#348): `validate_flags_since` with them validates none of the loaded
+    /// flags again, and a flag changed afterwards is validated (and
+    /// rejected as the whole validation rejects it).
+    #[test]
+    fn test_load_tokens_are_the_validators() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = |k: &str, v: &str| {
+            format!(
+                r#""{k}":{{"state":"ENABLED","defaultVariant":"on","variants":{{"on":{v},"off":0}},"targeting":{{"if":[{{"var":"x"}},"on","off"]}}}}"#
+            )
+        };
+        let config = |b: &str| {
+            let flags: Vec<String> = (0..12)
+                .map(|i| flag(&format!("k{i:02}"), if i == 5 { b } else { "1" }))
+                .collect();
+            format!(r#"{{"flags":{{{}}}}}"#, flags.join(","))
+        };
+        let take = || -> Vec<compile_cache::ReuseToken> {
+            let bytes = LOAD_TOKENS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            bytes
+                .as_chunks::<{ compile_cache::ReuseToken::RECORD }>()
+                .0
+                .iter()
+                .map(|record| compile_cache::ReuseToken::from_record(record))
+                .collect()
+        };
+        let revalidated = |c: &str, known: &[compile_cache::ReuseToken]| -> Vec<String> {
+            let reduced = compile_cache::unknown_flags_config(c, known).expect("splits");
+            let v: serde_json::Value = serde_json::from_str(&reduced).unwrap();
+            v["flags"].as_object().unwrap().keys().cloned().collect()
+        };
+
+        let whole: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("2"), &[])).unwrap();
+        assert_eq!(whole["success"], true);
+        let known = take();
+        assert_eq!(known.len(), 12);
+        assert!(revalidated(&config("2"), &known).is_empty());
+
+        let incremental: serde_json::Value =
+            serde_json::from_str(&load_flags_since_internal(&config("9"), &known)).unwrap();
+        assert_eq!(incremental["success"], true);
+        assert_eq!(incremental["incremental"], true, "{incremental}");
+        // The records of the loaded flag (k05) only; the host replaces its
+        // record (index 5, keys in order) in those it holds.
+        let loaded = take();
+        assert_eq!(loaded.len(), 1);
+        let mut after = known.clone();
+        after[5] = loaded[0];
+        assert!(revalidated(&config("9"), &after).is_empty());
+        assert_eq!(revalidated(&config("3"), &after), ["k05"]);
+
+        // A string among number variants: the schema rejects it, with held
+        // tokens as without.
+        let bad = config(r#""x""#);
+        let since = validation::validate_config_since(&bad, &after);
+        assert!(!since.valid);
+        assert_eq!(
+            since.to_json_string(),
+            validation::validate_config(&bad).to_json_string()
+        );
+    }
+
     /// `load_flags_since` (#330): without records, `load_flags`' response
     /// plus the tokens (JSON or YAML); with them, an incremental response in
     /// the instance that holds those flags, or the reload shape, which a
