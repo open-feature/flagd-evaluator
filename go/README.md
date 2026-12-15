@@ -355,7 +355,11 @@ instances spawned from it. Two things keep it down:
   `MemoryAllocator`) for what the evaluator's last whole load needed, scaled to the new
   configuration's size, or a per-byte default for the first one. Growth past the reservation
   goes by half, not by a quarter. Only configurations of 1 MiB or more, and only whole loads:
-  an incremental update reserves nothing.
+  an incremental update reserves nothing. A compile-cache update after the first sends reuse
+  tokens, and the module decides whether it prepares only the changed flags or everything
+  (flag-set metadata or `$evaluators` changed), so its reservation is lazy: the memory grows by
+  half up to 2 bytes per configuration byte above the loader image (an incremental prepare of a
+  few flags reaches about 1.7), and the first growth past that takes the reservation.
 - **A release after a large load.** A whole load of a configuration of 1 MiB or more whose
   loader grew by 16 MiB or more (`UpdateState` in either mode, and `PrepareFlags`) calls
   `debug.FreeOSMemory()` once before it returns, as after a cold compilation, at most once every
@@ -380,9 +384,10 @@ fresh process, median of 3 alternating rounds:
 
 The release brings the RSS after the load to what one GC gives (104 and 203 MiB before this
 change); without it, an idle process gets there at the forced GC, up to two minutes later. The
-reservation alone gives the load time, peak and allocation figures. A compile-cache update after
-the first sends reuse tokens and reserves nothing (it usually prepares a few flags), so a later
-whole prepare there allocates as before.
+reservation alone gives the load time, peak and allocation figures. A later compile-cache update
+that prepares whole (flag-set metadata changed) takes the lazy reservation: on #336's
+configuration it allocates 320 MiB instead of 624 and peaks at 423 MiB instead of 528 (#360), and
+an update that changes one flag allocates 112 MiB instead of 127, in the same time.
 
 To keep the memory down further:
 
