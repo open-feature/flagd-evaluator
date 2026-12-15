@@ -84,14 +84,14 @@ func (e *FlagEvaluator) instantiate() (*wasmInstance, error) {
 // for the instance (see loaderMemory; 0: wazero's own growth).
 func (e *FlagEvaluator) instantiateReserved(reserve uint64) (*wasmInstance, error) {
 	name := fmt.Sprintf("flagd_evaluator_%d", instanceSeq.Add(1))
-	ctx := withLoaderMemory(e.ctx, reserve, &e.loaderRegrows)
+	ctx := withLoaderMemory(e.ctx, reserve, e.loaderRegrows)
 	en := e.engine.Load()
-	mod, err := en.instantiate(ctx, &e.modules, name)
+	mod, err := en.instantiate(ctx, e.modules, name)
 	if err != nil && en.callerCache {
 		// The caller's cache stopped working (its owner closed it): move to
 		// the shared cache, so updates and pool growth keep working.
 		if cur, rerr := e.replaceEngine(en); rerr == nil {
-			mod, err = cur.instantiate(ctx, &e.modules, name)
+			mod, err = cur.instantiate(ctx, e.modules, name)
 		}
 	}
 	if err != nil {
@@ -161,7 +161,7 @@ func (e *FlagEvaluator) instantiateValidator() (*wasmInstance, error) {
 // growth).
 func (e *FlagEvaluator) instantiateValidatorReserved(reserve uint64) (*wasmInstance, error) {
 	name := fmt.Sprintf("flagd_validator_%d", instanceSeq.Add(1))
-	ctx := withLoaderMemory(e.ctx, reserve, &e.validatorRegrows)
+	ctx := withLoaderMemory(e.ctx, reserve, e.validatorRegrows)
 	en := e.engine.Load()
 	mod, err := e.instantiateValidatorOn(ctx, en, name)
 	if err != nil && en.callerCache && !errors.Is(err, errEngineClosed) {
@@ -190,7 +190,7 @@ func (e *FlagEvaluator) instantiateValidatorOn(ctx context.Context, en *wasmEngi
 	if info.garbage() && !e.noMemoryRelease {
 		releaseMemory()
 	}
-	return en.instantiateCompiled(ctx, &e.modules, compiled, name)
+	return en.instantiateCompiled(ctx, e.modules, compiled, name)
 }
 
 // spawnFrom creates an instance at img's generation: instantiate, grow the

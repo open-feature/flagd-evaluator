@@ -277,10 +277,16 @@ func requireExports(compiled wazero.CompiledModule, names []string) error {
 // first use (ValidationPermissive: the background worker's first job) or
 // at once (ValidationStrict: see newEngine); never in ValidationOff.
 type validatorModule struct {
-	once     sync.Once
+	// mu serializes compilations; done is set by the first that succeeds
+	// (or by closeValidator). A failed compilation is not kept: the next
+	// caller compiles again, as loadSharedEngine does, so one failure does
+	// not break validation for the rest of the process on the shared
+	// engine.
+	mu       sync.Mutex
+	done     bool
 	compiled wazero.CompiledModule
 	info     compileInfo
-	err      error
+	err      error       // errEngineClosed after closeValidator
 	claimed  atomic.Bool // info was handed out
 }
 
@@ -289,21 +295,25 @@ type validatorModule struct {
 // compileInfo is the compilation's for the first caller only (the zero
 // value for the others), so its garbage is released once.
 func (en *wasmEngine) validatorModule(ctx context.Context) (wazero.CompiledModule, compileInfo, error) {
-	en.compileValidatorOnce(ctx)
-	v := &en.val
+	compiled, err := en.compileValidatorOnce(ctx)
 	var info compileInfo
-	if v.err == nil && v.claimed.CompareAndSwap(false, true) {
-		info = v.info
+	if err == nil && en.val.claimed.CompareAndSwap(false, true) {
+		info = en.val.info
 	}
-	return v.compiled, info, v.err
+	return compiled, info, err
 }
 
-// compileValidatorOnce compiles the validator module on its first call.
-func (en *wasmEngine) compileValidatorOnce(ctx context.Context) {
+// compileValidatorOnce compiles the validator module unless a compilation
+// succeeded already.
+func (en *wasmEngine) compileValidatorOnce(ctx context.Context) (wazero.CompiledModule, error) {
 	v := &en.val
-	v.once.Do(func() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.done {
 		v.compiled, v.info, v.err = compileValidator(ctx, en.rt, en.valState)
-	})
+		v.done = v.err == nil
+	}
+	return v.compiled, v.err
 }
 
 // compileValidator compiles the validator module in r, as compileLocked
@@ -328,13 +338,16 @@ func compileValidator(ctx context.Context, r wazero.Runtime, st *cacheState) (wa
 // closeValidator waits for a validator compilation in flight, prevents a
 // later one, and gives back the engine's reference to the validator module.
 func (en *wasmEngine) closeValidator(ctx context.Context) {
-	en.val.once.Do(func() { en.val.err = errEngineClosed })
-	if en.val.compiled != nil {
-		en.val.compiled.Close(ctx)
+	v := &en.val
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.compiled != nil {
+		v.compiled.Close(ctx)
 		if en.valState != nil {
 			en.valState.refs.Add(-1)
 		}
 	}
+	v.done, v.compiled, v.err = true, nil, errEngineClosed
 }
 
 // releaseAfterCompile is the heap allocation above which a cold compilation
@@ -470,6 +483,13 @@ func (m *ownedModules) closeAll(ctx context.Context) {
 	for _, mod := range mods {
 		mod.Close(ctx)
 	}
+}
+
+// isClosed reports whether closeAll ran (tests).
+func (m *ownedModules) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
 }
 
 // len is the number of instances in the set (tests).

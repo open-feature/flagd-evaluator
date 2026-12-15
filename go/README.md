@@ -298,7 +298,10 @@ mapping, with `FLAGD_IDLE_FOOTPRINT=1 go test -run 'TestIdleFootprint$' -v .`:
 Since #326, evaluators on the shared cache (no cache option) share one wazero runtime, with
 one decoded copy of each module (the validator module too, once it's needed), and create
 their instances in it. `Close` closes the evaluator's own instances; the runtime stays for the
-next evaluator. In the same harness (`10:idle`), one evaluator went from 37.3 to 34.2 MiB RSS.
+next evaluator. Call `Close` when you are done with an evaluator: one dropped without it keeps
+its instances (about 1.25 MiB of linear memory each, two at idle) open in the shared runtime
+until the GC finds the evaluator unreachable and a cleanup (`runtime.AddCleanup`) closes them.
+In the same harness (`10:idle`), one evaluator went from 37.3 to 34.2 MiB RSS.
 Eight Permissive evaluators that each loaded a configuration went from 102.7 to 58.4 MiB of
 live heap: each one after the first adds about 6.5 MiB instead of 12. With
 `WithCompilationCache` or `WithoutCompilationCache`, every evaluator still has its own runtime

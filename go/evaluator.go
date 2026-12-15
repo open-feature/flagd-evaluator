@@ -171,7 +171,8 @@ type FlagEvaluator struct {
 	oldEngines    []*wasmEngine // replaced engines, closed by Close
 	// The module instances the evaluator created: Close closes them (the
 	// shared engine's runtime outlives the evaluator, see ownedModules).
-	modules ownedModules
+	// Allocated apart from the evaluator, for its cleanup.
+	modules *ownedModules
 	// validatorWanted: the evaluator asked for the validator module (#348;
 	// tests: the shared engine's compilation is the process's).
 	validatorWanted atomic.Bool
@@ -240,10 +241,13 @@ type FlagEvaluator struct {
 	loadReleases  atomic.Uint64
 	lastRelease   time.Time
 	releaseWanted bool // a load marked a release (releaseAfterLoad)
-	// Growths of a loader's memory past its reservation (#345).
-	loaderRegrows atomic.Uint64
+	// Growths of a loader's memory past its reservation (#345). Allocated
+	// apart from the evaluator: a loader's memory, which a pool instance
+	// keeps, points at it, and must not keep the evaluator reachable (see
+	// the cleanup in NewFlagEvaluator).
+	loaderRegrows *atomic.Uint64
 	// The same for validator module instances (#348).
-	validatorRegrows atomic.Uint64
+	validatorRegrows *atomic.Uint64
 
 	// Hashes Forget dropped, applied to each instance's compile cache on its
 	// next use.
@@ -301,6 +305,9 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		compileCacheLimit: cfg.compileCacheLimit,
 		compileCacheBytes: cfg.compileCacheBytes,
 		noMemoryRelease:   cfg.noMemoryRelease,
+		modules:           &ownedModules{},
+		loaderRegrows:     new(atomic.Uint64),
+		validatorRegrows:  new(atomic.Uint64),
 	}
 	e.engine.Store(en)
 	e.validatorWanted.Store(strict)
@@ -349,6 +356,12 @@ func NewFlagEvaluator(opts ...Option) (*FlagEvaluator, error) {
 		garbage = garbage || info.garbage()
 	}
 	e.pool = newInstancePool(evaluatorSource{e}, pc, insts)
+	// An evaluator dropped without Close: its instances live in the shared
+	// engine's runtime, which outlives it (#326), so the GC would not take
+	// them with the evaluator. The cleanup closes them. It must not reach
+	// the evaluator: modules, and everything the runtime keeps of an
+	// instance (its memory allocator: loaderRegrows), is allocated apart.
+	runtime.AddCleanup(e, func(m *ownedModules) { m.closeAll(context.Background()) }, e.modules)
 
 	// After the instances are set up, so their set-up garbage goes too.
 	if garbage && !e.noMemoryRelease {
@@ -379,6 +392,10 @@ func initialMemoryBytes(compiled wazero.CompiledModule) uint32 {
 // closed under it; one waiting for an instance stops waiting. Close closes
 // the module instances the evaluator created; on the shared compilation
 // cache the runtime they ran in stays open for the other evaluators (#326).
+//
+// Call Close when done. An evaluator dropped without it still has its
+// instances closed, by a cleanup once the GC finds it unreachable; until
+// then its pool's memory stays in use, and the GC decides when that is.
 func (e *FlagEvaluator) Close() error {
 	// Before updateMu, so a handler calling UpdateState does not deadlock
 	// it; the worker spawns from the engines closed below. A worker still
