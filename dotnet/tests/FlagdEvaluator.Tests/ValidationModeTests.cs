@@ -23,7 +23,7 @@ public class ValidationModeTests
     // An upper bound for a hang, never a pacing mechanism: every wait here returns as soon as the
     // worker signals. It covers the worker's cold compile of the validator module (#361) on a
     // starved runner, where the whole suite crawls (#371).
-    private static readonly TimeSpan Wait = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(90);
 
     // Invalid by the schema only: an unknown state is served as enabled.
     private const string Broken = """
