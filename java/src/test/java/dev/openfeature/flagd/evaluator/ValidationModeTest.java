@@ -74,6 +74,32 @@ class ValidationModeTest {
         }
     }
 
+    /**
+     * A failed update queues no validation and supersedes none (#378): what does not serve is not
+     * validated, and the configuration still serving still reports.
+     */
+    @ParameterizedTest(name = "compileCache={0}")
+    @CsvSource({"false", "true"})
+    void aFailedUpdateQueuesNoValidation(boolean compileCache) throws Exception {
+        List<ValidationWarnings> warnings = new CopyOnWriteArrayList<>();
+        try (FlagEvaluator evaluator = evaluator(FlagEvaluator.ValidationMode.PERMISSIVE, compileCache, warnings)) {
+            assertThat(evaluator.updateState("{not json").isSuccess()).isFalse();
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(evaluator.validatorInstances()).isZero();
+            assertThat(warnings).isEmpty();
+
+            // Held, so the invalid configuration is still pending when the update fails: it
+            // still serves, so its validation still reports.
+            evaluator.withValidationHeld(() -> {
+                assertThat(evaluator.updateState(BROKEN).isSuccess()).isTrue();
+                assertThat(evaluator.updateState("{not json").isSuccess()).isFalse();
+            });
+            assertThat(evaluator.awaitValidation(WAIT)).isTrue();
+            assertThat(warnings).hasSize(1);
+            assertThat(warnings.get(0).errors()).anySatisfy(e -> assertThat(e.path()).startsWith("/flags"));
+        }
+    }
+
     @Test
     void aValidationInFlightIsNotReportedAfterALaterUpdate() throws Exception {
         CountDownLatch inHandler = new CountDownLatch(1);

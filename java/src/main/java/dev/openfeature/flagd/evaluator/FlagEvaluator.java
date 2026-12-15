@@ -1180,7 +1180,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             byte[] configBytes = config.getBytes(StandardCharsets.UTF_8);
             UpdateStateResult result = applyUpdate(configBytes);
-            if (validationMode == ValidationMode.PERMISSIVE) {
+            // Only a configuration that applied is validated, as in Go and .NET (#378): a rejected
+            // one never served, and must not supersede the validation of the one still serving.
+            // applyUpdate throws on every failure today (the catch below answers it); the check
+            // keeps that true should it ever return a failed result.
+            if (validationMode == ValidationMode.PERMISSIVE && result.isSuccess()) {
                 // The same configuration as the latest queued one: nothing to validate or report
                 // again, and the sequence stays, so its pending or running validation still reports.
                 byte[] hash = sha256(configBytes);
