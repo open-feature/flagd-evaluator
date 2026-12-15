@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -542,13 +543,16 @@ func TestLoaderReservedForNextLoad(t *testing.T) {
 
 // TestReleaseAfterValidation checks when the background validation of
 // ValidationPermissive returns its garbage to the OS (#376): once its
-// worker is idle after a large job; a release due within releaseInterval
-// runs from a timer once it is over; not after small jobs, not with
-// WithoutMemoryRelease, and not after Close.
+// worker is idle after a large job, taking over the release of the large
+// load before it, so the two release once; a release due within
+// releaseInterval runs from a timer once it is over; not after small
+// jobs, not with WithoutMemoryRelease, and not after Close.
 func TestReleaseAfterValidation(t *testing.T) {
-	stubRelease(t)
-	defer func(g uint64) { releaseGrowth = g }(releaseGrowth)
+	calls := stubRelease(t)
+	defer func(g uint64, i time.Duration) { releaseGrowth, releaseInterval = g, i }(releaseGrowth, releaseInterval)
 	releaseGrowth = 1 << 20
+	// Never over on its own: the test ends the interval (intervalOver).
+	releaseInterval = time.Hour
 	large := footprintConfig(20000)
 	next := strings.Replace(large, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)
 	newEval := func(opts ...Option) *FlagEvaluator {
@@ -574,19 +578,17 @@ func TestReleaseAfterValidation(t *testing.T) {
 	}
 
 	e := newEval()
+	before := calls.Load()
 	update(e, large)
-	if n := e.validationReleases.Load(); n != 1 {
-		t.Fatalf("a large validation released memory %d times, want 1", n)
+	if n, l, v := calls.Load()-before, e.loadReleases.Load(), e.validationReleases.Load(); n != 1 || l != 0 || v != 1 {
+		t.Fatalf("a large load and its validation: %d releases (load %d, validation %d), want 1 by the validation", n, l, v)
 	}
 	update(e, next)
-	if n := e.validationReleases.Load(); n != 1 || !armed(e) {
+	if n := calls.Load() - before; n != 1 || !armed(e) {
 		t.Fatalf("within releaseInterval: %d releases, timer armed %v; want 1 and armed", n, armed(e))
 	}
-	// The interval is over: fire the timer now.
-	e.validation.mu.Lock()
-	e.validation.timer.Reset(time.Millisecond)
-	e.validation.mu.Unlock()
-	deadline := time.Now().Add(10 * time.Second)
+	intervalOver(e)
+	deadline := time.Now().Add(30 * time.Second)
 	for e.validationReleases.Load() != 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("the deferred release did not run: %d releases", e.validationReleases.Load())
@@ -594,8 +596,8 @@ func TestReleaseAfterValidation(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	e.waitValidation()
-	if armed(e) {
-		t.Fatal("the timer is armed after the deferred release")
+	if n := calls.Load() - before; n != 2 || armed(e) {
+		t.Fatalf("after the deferred release: %d releases, timer armed %v; want 2, not armed", n, armed(e))
 	}
 
 	small := newEval(WithValidationWarningHandler(func(ValidationWarnings) {}))
@@ -607,8 +609,9 @@ func TestReleaseAfterValidation(t *testing.T) {
 	}
 
 	off := newEval(WithoutMemoryRelease())
+	before = calls.Load()
 	update(off, large)
-	if n := off.validationReleases.Load(); n != 0 || armed(off) {
+	if n := calls.Load() - before; n != 0 || armed(off) {
 		t.Fatalf("WithoutMemoryRelease: %d releases, timer armed %v", n, armed(off))
 	}
 
@@ -624,5 +627,105 @@ func TestReleaseAfterValidation(t *testing.T) {
 	}
 	if n := closed.validationReleases.Load(); n != 1 {
 		t.Fatalf("closed evaluator: %d releases, want 1", n)
+	}
+}
+
+// intervalOver ends e's releaseInterval now and fires its armed release
+// timer.
+func intervalOver(e *FlagEvaluator) {
+	e.releases.mu.Lock()
+	e.releases.last = e.releases.last.Add(-releaseInterval)
+	e.releases.mu.Unlock()
+	e.validation.mu.Lock()
+	e.validation.timer.Reset(time.Millisecond)
+	e.validation.mu.Unlock()
+}
+
+// TestDroppedEvaluatorWithReleaseTimer checks that the background
+// validation's release timer (#376) does not keep an evaluator dropped
+// without Close reachable: its cleanup closes its instances while the
+// timer is armed, and the timer, fired afterwards, releases nothing.
+func TestDroppedEvaluatorWithReleaseTimer(t *testing.T) {
+	calls := stubRelease(t)
+	defer func(g uint64, i time.Duration) { releaseGrowth, releaseInterval = g, i }(releaseGrowth, releaseInterval)
+	releaseGrowth = 1 << 20
+	releaseInterval = time.Hour
+	m, timer := dropWithReleaseTimer(t, footprintConfig(20000))
+	deadline := time.Now().Add(10 * time.Second)
+	for m.len() != 0 || !m.isClosed() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d instances still open 10 s after the evaluator was dropped with its release timer armed", m.len())
+		}
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	before := calls.Load()
+	timer.Reset(time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	if n := calls.Load() - before; n != 0 {
+		t.Fatalf("the timer of a dropped evaluator released memory %d times", n)
+	}
+}
+
+// dropWithReleaseTimer loads config and an update of it on a Permissive
+// evaluator, so its release timer is armed, and drops it without Close,
+// returning its instance set and the timer.
+func dropWithReleaseTimer(t *testing.T, config string) (*ownedModules, *time.Timer) {
+	t.Helper()
+	e, err := NewFlagEvaluator(WithValidationMode(ValidationPermissive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []string{config, strings.Replace(config, `"flagSetId":"footprint"`, `"flagSetId":"footprint-2"`, 1)} {
+		if r := e.UpdateState(c); !r.Success {
+			t.Fatal(r.Error)
+		}
+		e.waitValidation()
+	}
+	e.validation.mu.Lock()
+	timer := e.validation.timer
+	e.validation.mu.Unlock()
+	if timer == nil {
+		t.Fatal("no release timer armed")
+	}
+	return e.modules, timer
+}
+
+// TestCloseDoesNotWaitForValidationRelease checks that Close returns while
+// the background validation returns memory to the OS (#376), and that the
+// worker exits afterwards.
+func TestCloseDoesNotWaitForValidationRelease(t *testing.T) {
+	stubRelease(t)
+	defer func(g uint64) { releaseGrowth = g }(releaseGrowth)
+	releaseGrowth = 1 << 20
+	started, unblock := make(chan struct{}), make(chan struct{})
+	releaseMemory = func() {
+		close(started)
+		<-unblock
+	}
+	e, err := NewFlagEvaluator(WithValidationMode(ValidationPermissive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := e.UpdateState(footprintConfig(20000)); !r.Success {
+		close(unblock)
+		t.Fatal(r.Error)
+	}
+	<-started
+	closed := make(chan struct{})
+	go func() {
+		e.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		close(unblock)
+		t.Fatal("Close waited for the background release")
+	}
+	close(unblock)
+	e.validation.wait()
+	if n := e.validationReleases.Load(); n != 1 {
+		t.Fatalf("%d validation releases, want 1", n)
 	}
 }

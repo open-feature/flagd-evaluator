@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"weak"
 )
 
 // ValidationMode selects whether a configuration is checked against the
@@ -138,12 +139,15 @@ type backgroundValidator struct {
 
 	// Return of the validations' garbage to the OS (#376; see releaseDue).
 	// garbage is the memory the validator instances of large jobs grew
-	// above the validator image since the last release; lastRelease is
-	// when that ran; timer, when set, restarts the worker once
-	// releaseInterval has passed since it.
+	// above the validator image since the last release; loadGarbage: a
+	// load left its release to the worker (takeOverRelease); timer, when
+	// set, restarts the worker once the evaluator's releaseInterval is
+	// over; releasing: the worker is returning memory to the OS, which
+	// stop does not wait for.
 	garbage     uint64
-	lastRelease time.Time
+	loadGarbage bool
 	timer       *time.Timer
+	releasing   bool
 
 	// beforeValidate, when set, runs on the worker before each validation
 	// (tests: hold a job in flight).
@@ -191,9 +195,13 @@ func (v *backgroundValidator) run() {
 		job := v.pending
 		v.pending = nil
 		if job == nil && !v.stopped && v.releaseDue() {
+			v.releasing = true
 			v.mu.Unlock()
 			releaseMemory()
 			v.e.validationReleases.Add(1)
+			v.mu.Lock()
+			v.releasing = false
+			v.mu.Unlock()
 			continue
 		}
 		if job == nil || v.stopped {
@@ -269,18 +277,26 @@ func (v *backgroundValidator) run() {
 // 8 updates: 385-515 MiB at the end, 85 after a release). As with a load
 // (releaseAfterLoad): once the instances of jobs on configurations of at
 // least minEstimatedConfig bytes grew by releaseGrowth above the validator
-// image, at most once per releaseInterval, unless WithoutMemoryRelease.
-// Within the interval it arms a timer that restarts the worker when the
-// interval is over, so the last jobs' garbage is returned too. The release
-// runs on the worker, never on the update path, and wait and stop include
-// it. Called with mu held; resets the garbage when it returns true.
+// image, or a load left its release to the worker, at most once per
+// releaseInterval of the evaluator, which loads share, unless
+// WithoutMemoryRelease. Within the interval it arms a timer that restarts
+// the worker when the interval is over, so the last jobs' garbage is
+// returned too; the timer holds the validator weakly, so an evaluator
+// dropped without Close is not kept reachable by it. The release runs on
+// the worker, never on the update path; wait includes it, stop does not.
+// Called with mu held; resets the garbage when it returns true.
 func (v *backgroundValidator) releaseDue() bool {
-	if v.e.noMemoryRelease || v.garbage < releaseGrowth {
+	if v.e.noMemoryRelease || !v.loadGarbage && v.garbage < releaseGrowth {
 		return false
 	}
-	if wait := releaseInterval - time.Since(v.lastRelease); !v.lastRelease.IsZero() && wait > 0 {
+	if wait := v.e.releases.take(); wait > 0 {
 		if v.timer == nil {
-			v.timer = time.AfterFunc(wait, v.wake)
+			w := weak.Make(v)
+			v.timer = time.AfterFunc(wait, func() {
+				if v := w.Value(); v != nil {
+					v.wake()
+				}
+			})
 		}
 		return false
 	}
@@ -288,8 +304,20 @@ func (v *backgroundValidator) releaseDue() bool {
 		v.timer.Stop()
 		v.timer = nil
 	}
-	v.garbage = 0
-	v.lastRelease = time.Now()
+	v.garbage, v.loadGarbage = 0, false
+	return true
+}
+
+// takeOverRelease takes over the release of a load (releasePending) while
+// a job is pending or running: the worker releases once its slot is
+// empty. It reports whether it did.
+func (v *backgroundValidator) takeOverRelease() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.stopped || !v.running && v.pending == nil {
+		return false
+	}
+	v.loadGarbage = true
 	return true
 }
 
@@ -325,9 +353,11 @@ func (v *backgroundValidator) report(w ValidationWarnings) {
 }
 
 // stop drops the pending job and waits for the worker to exit, or to be
-// compiling the validator module, after which it exits without validating;
-// the handler is not called afterwards. It reports whether the worker still
-// runs (compiling): the caller closes what it uses once wait returns.
+// compiling the validator module or returning memory to the OS (see
+// releaseDue), after which it exits without validating; the handler is
+// not called afterwards. It reports whether the worker still runs
+// (compiling or releasing): the caller closes what it uses once wait
+// returns.
 // Idempotent.
 func (v *backgroundValidator) stop() (running bool) {
 	v.mu.Lock()
@@ -338,7 +368,7 @@ func (v *backgroundValidator) stop() (running bool) {
 		v.timer.Stop()
 		v.timer = nil
 	}
-	for v.running && !v.compiling {
+	for v.running && !v.compiling && !v.releasing {
 		v.idle.Wait()
 	}
 	return v.running
