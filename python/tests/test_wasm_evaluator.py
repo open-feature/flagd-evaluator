@@ -455,13 +455,15 @@ class TestFlagdEnrichment:
         assert "validate_flags" not in exports
         assert "set_validation_mode" not in exports
         assert "validate_flags_since" not in exports
-        assert {"memory", "alloc", "dealloc", "load_flags", "evaluate_by_index_bin"} <= exports
+        assert {"memory", "alloc", "dealloc", "load_flags", "evaluate_by_index_bin", "take_load_reduced"} <= exports
 
     def test_the_validator_module_exports(self):
         engine = wasmtime.Engine()
         module = wasmtime.Module.from_file(engine, str(flagd_evaluator_wasm._VALIDATOR_PATH))
         exports = {e.name for e in module.exports}
-        assert {"memory", "alloc", "dealloc", "validate_flags", "validate_flags_since"} <= exports
+        assert {"memory", "alloc", "dealloc", "validate_flags"} <= exports
+        # #362: Strict validates what the load loaded; no token-based validation.
+        assert "validate_flags_since" not in exports
         # No evaluation export: it only validates.
         assert not exports & {"load_flags", "evaluate_by_index_bin", "set_validation_mode"}
 

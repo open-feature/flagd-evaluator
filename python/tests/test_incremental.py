@@ -229,32 +229,48 @@ def test_wasm_incremental_memory_error_is_not_swallowed(make_evaluator, monkeypa
 
 
 class _RecordingValidator:
-    """Wraps the evaluator's validator: records the token records each
-    Strict validation receives (#348)."""
+    """Wraps the evaluator's validator: records the bytes each Strict
+    validation receives (#362)."""
 
     def __init__(self, inner):
         self.inner = inner
-        self.known = []
+        self.validated = []
 
-    def validate(self, config_bytes, known=b""):
-        self.known.append(bytes(known))
-        return self.inner.validate(config_bytes, known)
+    def validate(self, config_bytes):
+        self.validated.append(bytes(config_bytes))
+        return self.inner.validate(config_bytes)
 
 
-def test_wasm_strict_incremental_validates_with_the_held_tokens(make_evaluator):
-    """Strict validates each update with validate_flags_since and the token
-    records held for the loaded configuration (validate_flags before the
-    first load); an invalid changed flag is rejected and the old state keeps
-    serving, a valid change then loads incrementally."""
+def test_wasm_strict_incremental_validates_only_what_it_loaded(make_evaluator, monkeypatch):
+    """Strict validates what each update loaded, before publishing (#362):
+    the whole configuration on the first load, only the changed flags (with
+    the non-flag members, take_load_reduced) on an incremental update. An
+    invalid changed flag is rejected with the validator's JSON, the old
+    state keeps serving with its tokens and no whole load runs; a valid
+    change then loads incrementally."""
     ev = wasm_evaluator(make_evaluator)
     recorder = _RecordingValidator(ev._validator)
     ev._validator = recorder
     ver = [0] * 50
     cfg = config(ver, set(), "admin", "s1")
-    assert ev.update_state(json.dumps(cfg))["success"]
-    assert recorder.known == [b""]
+    whole = json.dumps(cfg)
+    assert ev.update_state(whole)["success"]
+    assert recorder.validated == [whole.encode()]
     held = ev._tokens
     assert len(held) == 24 * 50
+
+    # Record each load from here on (whole: no token records); the
+    # rejection must run no whole load.
+    import flagd_evaluator_wasm
+
+    loads = []
+    real_load = flagd_evaluator_wasm._Instance.load
+
+    def load(inst, config_bytes, known=b""):
+        loads.append("incremental" if known else "whole")
+        return real_load(inst, config_bytes, known)
+
+    monkeypatch.setattr(flagd_evaluator_wasm._Instance, "load", load)
 
     broken = json.loads(json.dumps(cfg))
     broken["flags"]["flag-10"]["state"] = "BROKEN"
@@ -263,21 +279,26 @@ def test_wasm_strict_incremental_validates_with_the_held_tokens(make_evaluator):
     assert rejected["changedFlags"] == []
     report = json.loads(rejected["error"])
     assert report["valid"] is False and report["errors"], report
-    assert recorder.known[1] == held
+    # Validated: the changed flag only.
+    assert json.loads(recorder.validated[1])["flags"] == {"flag-10": broken["flags"]["flag-10"]}
+    assert loads == ["incremental"]
+    assert ev._incremental_errors == 0
     # The old state keeps serving, with its tokens.
     assert ev._tokens == held
     assert ev.evaluate("flag-10", {})["value"] == 1
     assert ev._incremental_loads == 0
 
     ver[10] += 1
-    got = ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))
+    changed = config(ver, set(), "admin", "s1")
+    got = ev.update_state(json.dumps(changed))
     assert got["success"], got["error"]
     assert got["changedFlags"] == ["flag-10"]
-    assert recorder.known[2] == held
+    assert len(recorder.validated) == 3
+    assert loads == ["incremental", "incremental"]
+    reduced = json.loads(recorder.validated[2])
+    assert reduced["flags"] == {"flag-10": changed["flags"]["flag-10"]}
+    assert {k: v for k, v in reduced.items() if k != "flags"} == {k: v for k, v in changed.items() if k != "flags"}
     assert ev._incremental_loads == 1
     assert ev.evaluate("flag-10", {})["value"] == 2
-    # The next validation gets the tokens of the configuration now loaded.
     assert ev._tokens != held
-    assert ev.update_state(json.dumps(config(ver, set(), "admin", "s1")))["changedFlags"] == []
-    assert recorder.known[3] == ev._tokens
 
