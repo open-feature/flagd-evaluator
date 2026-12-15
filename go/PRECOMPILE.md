@@ -35,7 +35,11 @@ module run it without a version, as in the Dockerfile below.
 It creates an evaluator through the same public API your application uses, closes it, and exits
 non-zero unless the entries this run needs are in `-dir` (wazero would otherwise fall back to
 compiling in memory without telling anyone). Other files in the directory, such as entries of
-older versions, do not count. It prints the entries and how long it took.
+older versions, do not count.
+
+The command compiles twice: into `-dir`, and into a scratch directory under `os.TempDir()` (about
+17 MiB, removed on exit) whose entry names tell it what `-dir` must hold. A build stage needs a
+writable `TMPDIR` (or `/tmp`) for it. It prints the entries and how long it took.
 
 Which modules to compile follows the validation mode (see [Validation](README.md#validation)):
 
@@ -99,9 +103,9 @@ ENTRYPOINT ["/app"]
 wazero v1.12.0 stores entries under `<dir>/wazero-<wazero version>-<GOARCH>-<GOOS>/`, and names
 each file by a SHA-256 over the module's content and **the CPU's feature flags** of the machine
 that compiled it (`fileCacheKey` in wazero's `internal/engine/wazevo/engine_cache.go`, with
-`platform.CpuFeatures` from `cpuid_amd64.go` and `cpuid_arm64.go`; on other architectures the
-flags are zero). The flags are few: on amd64 SSE4.1, BMI1 and ABM (LZCNT/POPCNT, BMI2), on arm64 ATOMICS
-(v1.12.0). The key changes only when one of those differs, and most x86-64 servers of the last
+`platform.CpuFeatures` from `cpuid_amd64.go` and `cpuid_arm64.go`; other architectures are
+unsupported, see above). The flags are few: on amd64 SSE4.1, BMI1 and ABM (set when BMI1, BMI2
+and POPCNT are all present), on arm64 ATOMICS (v1.12.0). The key changes only when one of those differs, and most x86-64 servers of the last
 decade have all three, so a cache built on one is likely to hit on another; arm64 hosts
 (Graviton-class, Apple) all match unless one lacks atomics. A different architecture or OS, or
 another wazero version, is always a different directory.
