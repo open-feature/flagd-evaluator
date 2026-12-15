@@ -149,9 +149,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * {@code load_flags_since} (#330): {@code (config_ptr, config_len, known_ptr, known_len)};
          * without records it is {@code load_flags}. Its reuse tokens come from
          * {@code take_load_tokens}; {@code load_flags_since_possible} tells whether it would load.
+         * {@code take_load_reduced} (#362) hands over what an incremental load or prepare loaded.
          */
         final ExportFunction loadFlagsSinceFunction;
         final ExportFunction takeLoadTokensFunction;
+        final ExportFunction takeLoadReducedFunction;
         final ExportFunction loadPossibleFunction;
         final ExportFunction allocFunction;
         final ExportFunction deallocFunction;
@@ -224,6 +226,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             this.image = generation.memory;
             this.loadFlagsSinceFunction = instance.export("load_flags_since");
             this.takeLoadTokensFunction = instance.export("take_load_tokens");
+            this.takeLoadReducedFunction = instance.export("take_load_reduced");
             this.loadPossibleFunction = instance.export("load_flags_since_possible");
             this.allocFunction = instance.export("alloc");
             this.deallocFunction = instance.export("dealloc");
@@ -296,6 +299,13 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
          * Read and changed under the update lock only. Set before publishing.
          */
         byte[] tokens = NO_TOKENS;
+        /**
+         * What the update that made this generation loaded, for Strict to validate before the
+         * publish: the reduced configuration of an incremental load or prepare
+         * ({@code take_load_reduced}, #362), or null after a whole one (the whole configuration is
+         * validated then). Cleared before publishing.
+         */
+        byte[] reduced;
         /**
          * Stateful mode: the image size (pages) and flag count of the last whole load, which bound
          * an incremental load's memory (see {@link FlagEvaluator#pageLimit}). Set before publishing.
@@ -569,8 +579,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private final Object validatorImageLock = new Object();
     // Validator instances created (warm-up included), for tests
     private final AtomicInteger validatorInstances = new AtomicInteger();
-    // Strict: the reuse-token records passed to the last validation (tests)
-    private volatile int lastValidatedKnownRecords = -1;
+    // Strict: test hook that receives the bytes each validation validates
+    private volatile Consumer<byte[]> strictValidated;
 
     /** Bytes of a reuse token record. */
     private static final int TOKEN_RECORD = 24;
@@ -746,7 +756,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /** The exports the validator module ({@code flagd_validator.wasm}) must have (#348). */
     static final List<String> VALIDATOR_EXPORTS =
-            List.of("memory", "alloc", "dealloc", "validate_flags", "validate_flags_since");
+            List.of("memory", "alloc", "dealloc", "validate_flags");
 
     /** The validator module's memory after a warm-up validation, and its page count. */
     private static final class ValidatorImage {
@@ -781,7 +791,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                 Instance instance = newValidatorInstance();
                 try {
                     checkValidatorModule(instance);
-                    if (!validateOn(instance, EMPTY_CONFIG, null).path("valid").asBoolean(false)) {
+                    if (!validateOn(instance, EMPTY_CONFIG).path("valid").asBoolean(false)) {
                         throw new IllegalStateException(
                                 "flagd_validator.wasm reported the empty configuration invalid");
                     }
@@ -843,9 +853,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return validatorInstances.get();
     }
 
-    /** Strict: the reuse-token records the last validation received; -1 before the first (tests). */
-    int lastValidatedKnownRecords() {
-        return lastValidatedKnownRecords;
+    /** Sets a hook that receives the bytes each Strict validation validates (tests). */
+    void onStrictValidate(Consumer<byte[]> hook) {
+        this.strictValidated = hook;
     }
 
     private static long saturatedNanos(Duration d) {
@@ -1144,9 +1154,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * keeps the current generation.
      *
      * <p>Validation runs on the separate validator module ({@code flagd_validator.wasm}, #348).
-     * {@link ValidationMode#STRICT} validates the configuration against the flag schema before
-     * the load (once a configuration is loaded, only the flags that changed, by the token records
-     * held for it) and
+     * {@link ValidationMode#STRICT} validates what the update loaded against the flag schema
+     * before publishing it (an incremental update only the changed flags and every non-flag
+     * member, {@code take_load_reduced}; a whole load the whole configuration) and
      * rejects it on a schema error, with the validator's JSON result as the error.
      * {@link ValidationMode#PERMISSIVE} loads it without the schema and validates it afterwards
      * on the evaluator's validation thread; schema errors go to the {@link Builder#validationWarningHandler(Consumer) warning
@@ -1202,15 +1212,10 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (configBytes.length > MAX_CONFIG_SIZE) {
                 throw new EvaluatorException("Config exceeds maximum size of " + MAX_CONFIG_SIZE + " bytes");
             }
-            // The reuse-token records of the flags held now: compile-cache mode's reuse records
-            // (the module prepares only the flags whose token is unknown) or stateful mode's load
-            // records (#330). Strict validates only the flags whose token is unknown; every held
-            // flag passed Strict validation when it was loaded. None before the first load.
+            // Compile-cache mode: the reuse-token records of the flags held now, so the module
+            // prepares only the flags whose token is unknown.
             String[] knownKeys = compileCache ? current.cache.reuse.keySet().toArray(new String[0]) : new String[0];
-            byte[] known = compileCache ? knownRecords(current.cache, knownKeys) : heldLoadRecords(current);
-            if (validationMode == ValidationMode.STRICT) {
-                strictValidate(configBytes, known);
-            }
+            byte[] known = compileCache ? knownRecords(current.cache, knownKeys) : NO_TOKENS;
             WasmInstance loader = null;
             Generation base = loaderBase();
             Generation next = null;
@@ -1242,6 +1247,16 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     // finally block retires the loader).
                     lastHousekeepingNanos = 0;
                     return new UpdateStateResult(true, null, new ArrayList<>());
+                }
+                // Strict (#362): load, then validate what was loaded, then publish. An incremental
+                // update validates only what it loaded (the changed flags and every non-flag
+                // member); every flag it kept passed this validation when it was loaded. A
+                // rejection throws here: the finally block discards the loader, the current
+                // generation and its tokens stay, and no whole load is tried.
+                byte[] reduced = next.reduced;
+                next.reduced = null;
+                if (validationMode == ValidationMode.STRICT) {
+                    strictValidate(reduced != null ? reduced : configBytes);
                 }
                 if (!compileCache) {
                     loader.generation = next; // it joins the pool below
@@ -1300,14 +1315,15 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Strict: validates the configuration on a throwaway validator instance, with the token
-     * records of the flags held now ({@code validate_flags_since}: only flags whose token is
-     * unknown, plus everything that is not a flag, are validated). Every held flag passed this
-     * validation when it was loaded. Rejects an invalid configuration with the validator's JSON
-     * verbatim as the error.
+     * Strict: validates {@code configBytes} ({@code validate_flags}: the whole configuration, or
+     * the reduced one an incremental update loaded) on a throwaway validator instance. Rejects
+     * an invalid configuration with the validator's JSON verbatim as the error.
      */
-    private void strictValidate(byte[] configBytes, byte[] known) throws EvaluatorException {
-        lastValidatedKnownRecords = known.length / PrepareResult.TOKEN_BYTES;
+    private void strictValidate(byte[] configBytes) throws EvaluatorException {
+        Consumer<byte[]> hook = strictValidated;
+        if (hook != null) {
+            hook.accept(configBytes);
+        }
         Instance instance;
         try {
             instance = spawnValidator(validatorImage());
@@ -1315,7 +1331,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throw new EvaluatorException("Failed to create a validator WASM instance", e);
         }
         try {
-            byte[] raw = validateRaw(instance, configBytes, known);
+            byte[] raw = validateRaw(instance, configBytes);
             JsonNode result;
             try {
                 result = OBJECT_MAPPER.readTree(raw);
@@ -1328,18 +1344,6 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         } finally {
             instance.close();
         }
-    }
-
-    /**
-     * Stateful mode: the load-token records the generation holds (one per flag, in index order),
-     * or none when it holds no consistent set (no configuration yet, or the next update loads whole).
-     */
-    private static byte[] heldLoadRecords(Generation gen) {
-        byte[] tokens = gen.tokens;
-        if (gen.cache.flagIndices == null || tokens.length != TOKEN_RECORD * gen.cache.flagIndices.size()) {
-            return NO_TOKENS;
-        }
-        return tokens;
     }
 
     /** The 24-byte reuse-token records of {@code keys} in {@code cache}, in that order. */
@@ -1480,7 +1484,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     private List<ValidationError> validate(PendingValidation pending) throws EvaluatorException {
         Instance instance = spawnValidator(validatorImage());
         try {
-            JsonNode result = validateOn(instance, pending.config, null);
+            JsonNode result = validateOn(instance, pending.config);
             if (result.path("valid").asBoolean(false)) {
                 return Collections.emptyList();
             }
@@ -1498,9 +1502,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /** {@link #validateRaw} parsed. */
-    private static JsonNode validateOn(Instance instance, byte[] configBytes, byte[] known)
-            throws EvaluatorException {
-        byte[] raw = validateRaw(instance, configBytes, known);
+    private static JsonNode validateOn(Instance instance, byte[] configBytes) throws EvaluatorException {
+        byte[] raw = validateRaw(instance, configBytes);
         try {
             return OBJECT_MAPPER.readTree(raw);
         } catch (Exception e) {
@@ -1509,38 +1512,21 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /**
-     * Calls the validator module on an instance: {@code validate_flags} when {@code known} is
-     * null, else {@code validate_flags_since} with those reuse-token records (none: the whole
-     * configuration). Returns the result JSON ({@code {"valid":bool,"errors":[...]}}).
+     * Calls the validator module's {@code validate_flags} on an instance. Returns the result JSON
+     * ({@code {"valid":bool,"errors":[...]}}).
      */
-    private static byte[] validateRaw(Instance instance, byte[] configBytes, byte[] known)
-            throws EvaluatorException {
+    private static byte[] validateRaw(Instance instance, byte[] configBytes) throws EvaluatorException {
         ExportFunction alloc = instance.export("alloc");
         ExportFunction dealloc = instance.export("dealloc");
         Memory memory = instance.memory();
-        long configPtr = 0;
-        long knownPtr = 0;
         try {
-            configPtr = alloc.apply(configBytes.length)[0];
+            long configPtr = alloc.apply(configBytes.length)[0];
             memory.write((int) configPtr, configBytes);
-            long packed;
-            if (known == null) {
-                packed = instance.export("validate_flags").apply(configPtr, configBytes.length)[0];
-            } else {
-                if (known.length > 0) {
-                    knownPtr = alloc.apply(known.length)[0];
-                    memory.write((int) knownPtr, known);
-                }
-                packed = instance.export("validate_flags_since")
-                        .apply(configPtr, configBytes.length, knownPtr, known.length)[0];
-            }
+            long packed = instance.export("validate_flags").apply(configPtr, configBytes.length)[0];
             byte[] resultBytes = memory.readBytes(ptr(packed), len(packed));
             dealloc.apply(ptr(packed), len(packed));
             // Freed on success only: after a failure (a trap) the instance is discarded, and a
             // dealloc on it would fail too and mask the original error.
-            if (knownPtr != 0) {
-                dealloc.apply(knownPtr, known.length);
-            }
             dealloc.apply(configPtr, configBytes.length);
             return resultBytes;
         } catch (RuntimeException e) {
@@ -1720,6 +1706,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             }
             long id = cur.id + 1;
             Generation next = mergeLoad(cur, loader, decode(response), response, loaded.records, id);
+            next.reduced = loaded.reduced;
             Incremental inc = new Incremental(loader, next);
             loader = null;
             return inc;
@@ -1906,15 +1893,37 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return Integer.compare(a.length() - i, b.length() - j);
     }
 
-    /** A {@code load_flags_since} response and the reuse token records of its flags (24 bytes each). */
+    /**
+     * A {@code load_flags_since} response, the reuse token records of its flags (24 bytes each)
+     * and, after an incremental load, the reduced configuration it loaded (else null).
+     */
     private static final class Loaded {
         final JsonNode response;
         final byte[] records;
+        final byte[] reduced;
 
-        Loaded(JsonNode response, byte[] records) {
+        Loaded(JsonNode response, byte[] records, byte[] reduced) {
             this.response = response;
             this.records = records;
+            this.reduced = reduced;
         }
+    }
+
+    /**
+     * Takes what the last successful incremental load or prepare loaded ({@code take_load_reduced},
+     * #362) and frees it in the instance: null after a whole one. Called after every successful load
+     * or prepare, in every mode, so no instance image holds it.
+     */
+    private static byte[] takeReduced(WasmInstance inst) {
+        long packed = inst.takeLoadReducedFunction.apply()[0];
+        if (packed == 0) {
+            return null;
+        }
+        int ptr = ptr(packed);
+        int len = len(packed);
+        byte[] reduced = inst.memory.readBytes(ptr, len);
+        inst.deallocFunction.apply(ptr, len);
+        return reduced;
     }
 
     /**
@@ -1958,6 +1967,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             inst.deallocFunction.apply(resultPtr, resultLen);
             JsonNode result = OBJECT_MAPPER.readTree(resultBytes);
             byte[] records = NO_TOKENS;
+            byte[] reduced = null;
             if (result.path("success").asBoolean(false)) {
                 long packed = inst.takeLoadTokensFunction.apply()[0];
                 int ptr = ptr(packed);
@@ -1966,8 +1976,9 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     records = inst.memory.readBytes(ptr, len);
                     inst.deallocFunction.apply(ptr, len);
                 }
+                reduced = takeReduced(inst);
             }
-            return new Loaded(result, records);
+            return new Loaded(result, records, reduced);
         } catch (Exception e) {
             throw new EvaluatorException("Failed to update state", e);
         } finally {
@@ -2757,7 +2768,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             throws EvaluatorException {
         Generation oldGen = current;
         CacheSnapshot old = oldGen.cache;
-        PrepareResult prepared = prepareOn(inst, configBytes, known);
+        Prepared prep = prepareOn(inst, configBytes, known);
+        PrepareResult prepared = prep.result;
         if (!prepared.isSuccess()) {
             throw new EvaluatorException(
                     prepared.getError() != null ? prepared.getError() : "prepare_flags returned success=false");
@@ -2880,6 +2892,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         Generation next = new Generation(gen, oldGen.memory, oldGen.pages, recyclePages,
                 oldGen.contextBufferPtr, oldGen.contextBufferSize, cache);
         next.prepPagesPerFlag = perFlag;
+        // Treated as a whole prepare (no compile cache yet): the whole configuration is validated.
+        next.reduced = incremental ? prep.reduced : null;
         next.result = new UpdateStateResult(true, null, changed);
 
         // The compiled hashes no flag uses any more: removed, or prepared with another payload.
@@ -2935,11 +2949,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         return changed;
     }
 
+    /** A {@code prepare_flags_since} response and, after an incremental prepare, what it loaded. */
+    private static final class Prepared {
+        final PrepareResult result;
+        final byte[] reduced;
+
+        Prepared(PrepareResult result, byte[] reduced) {
+            this.result = result;
+            this.reduced = reduced;
+        }
+    }
+
     /**
      * Calls {@code prepare_flags_since} on an instance with the reuse token records
-     * {@code known} (none: a whole prepare).
+     * {@code known} (none: a whole prepare); after a successful prepare, takes
+     * {@code take_load_reduced}.
      */
-    private static PrepareResult prepareOn(WasmInstance inst, byte[] configBytes, byte[] known)
+    private static Prepared prepareOn(WasmInstance inst, byte[] configBytes, byte[] known)
             throws EvaluatorException {
         long configPtr = inst.allocFunction.apply(configBytes.length)[0];
         long knownPtr = 0;
@@ -2954,7 +2980,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             int resultLen = len(packed);
             byte[] resultBytes = inst.memory.readBytes(resultPtr, resultLen);
             inst.deallocFunction.apply(resultPtr, resultLen);
-            return OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
+            PrepareResult result = OBJECT_MAPPER.readValue(resultBytes, PrepareResult.class);
+            return new Prepared(result, result.isSuccess() ? takeReduced(inst) : null);
         } catch (Exception e) {
             throw new EvaluatorException("Failed to update state", e);
         } finally {
