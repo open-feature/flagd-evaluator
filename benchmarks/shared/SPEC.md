@@ -10,6 +10,9 @@ scenarios, with exactly this flag config and these contexts, so numbers are comp
   .NET `UseCompileCache = false`, Java `FlagEvaluator.builder().compileCache(false)`); JS and Python
   have only this mode.
 - `evaluator-cache` — the same wrapper in compile-cache mode, the default in Go, Java and .NET.
+- Java has two artifacts, one per Endive backend, so its rows name the artifact:
+  `evaluator-redline`, `evaluator-redline-cache` (flagd-evaluator-java-redline) and
+  `evaluator-bytecode`, `evaluator-bytecode-cache` (flagd-evaluator-java-bytecode).
 - `flagd-core` — the PUBLISHED flagd-core library for that language, latest release, used through its
   public API exactly as the flagd in-process provider uses it:
   - Java:   dev.openfeature.contrib.tools:flagd-core (3.0.0)          [repo: ../java-sdk-contrib/tools/flagd-core]
