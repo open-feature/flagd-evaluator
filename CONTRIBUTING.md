@@ -59,8 +59,8 @@ cargo build --release
 
 A root [`justfile`](justfile) is the one entry point for every language. Install [just](https://github.com/casey/just)
 (`cargo install just --locked`) and run `just` to list the recipes: `build`, `build-wasm`, `check-wasm`,
-`test-rust`, `test-go`, `test-js`, `test-dotnet`, `test-java`, `test-python`, `test-python-wasm` (`test` runs all of
-them), `lint`, `fmt` and `fmt-check`. The recipes run the same commands as CI; CI calls the tools directly. The
+`test-rust`, `test-go`, `test-js`, `test-dotnet`, `test-java` (both Java artifacts; `test-java-redline`,
+`test-java-bytecode` for one), `test-python`, `test-python-wasm` (`test` runs all of them), `lint`, `fmt` and `fmt-check`. The recipes run the same commands as CI; CI calls the tools directly. The
 Makefiles in `go/`, `js/` and `dotnet/` remain as per-language shortcuts. `just fmt-check` includes
 `dotnet format whitespace`, so it needs the .NET SDK, and the test recipes need the `testbed` submodule and each
 language's toolchain.
@@ -121,12 +121,18 @@ UPDATE_GOLDEN=1 cargo test --test golden_results_tests
 ### Wrapper Tests
 
 ```bash
-cd java && ./mvnw verify                               # builds the WASM itself
+cd java && ./mvnw verify                               # both artifacts (redline, bytecode); builds the WASM itself
+cd java && ./mvnw verify -pl bytecode -am               # one artifact
 cd go && make test
 cd dotnet && make wasm test
 cd js && npm ci && make test
 cd python && uv sync --group dev && maturin develop && pytest tests/ -v --ignore=tests/test_wasm_evaluator.py
 ```
+
+The Java build has two modules, `java/redline` and `java/bytecode` (the two artifacts), that
+compile the same shared sources in `java/src`, each with its own `WasmRuntime`. Put Java changes in
+`java/src` unless they are backend specific. An IDE assigns a shared source folder to one of the
+modules only; that is enough to edit and run the tests of that artifact.
 
 See each wrapper's README for details.
 
