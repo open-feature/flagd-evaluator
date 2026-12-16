@@ -6,7 +6,7 @@ flagd-evaluator is a Rust feature flag evaluation engine that replaces per-langu
 - **Native bindings**: Python (PyO3)
 - **Rust library**: `FlagEvaluator`, for Rust consumers
 
-The integration per language is chosen by benchmark (see [BENCHMARKS.md](BENCHMARKS.md)); Python uses native bindings because they beat WASM through wasmtime-py by a wide margin.
+The integration per language is chosen by benchmark (see [BENCHMARKS.md](BENCHMARKS.md)); Python uses native bindings because they beat WASM through wasmtime-py by a wide margin. Java has two artifacts with the same package and API, one per Endive backend, because neither wins everywhere (#384, #388): `flagd-evaluator-java-redline` runs the modules as Redline (Cranelift) native code, built at build time for six platforms, with the generated JVM bytecode as the fallback; `flagd-evaluator-java-bytecode` runs only the generated JVM bytecode (functions split into JIT-sized methods, linear memory in a `byte[]`) and has no native code. Both compile the same Java sources (`java/src`) with their own `WasmRuntime`; switching is a dependency change.
 
 ## Design Principles
 

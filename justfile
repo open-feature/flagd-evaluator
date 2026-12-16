@@ -65,9 +65,17 @@ test-js: wasm-local js-deps
 test-dotnet: wasm-local
     cd dotnet && dotnet test dotnet.sln -c Release
 
-# Java: builds the module itself unless it is already built (here it is).
+# Java: both artifacts (flagd-evaluator-java-redline, flagd-evaluator-java-bytecode). Maven builds
+# the WASM itself unless it is already built (here it is).
 test-java: build-wasm
     cd java && ./mvnw clean verify -Dexec.skip=true
+
+# Java: one artifact only.
+test-java-redline: build-wasm
+    cd java && ./mvnw clean verify -Dexec.skip=true -pl redline -am
+
+test-java-bytecode: build-wasm
+    cd java && ./mvnw clean verify -Dexec.skip=true -pl bytecode -am
 
 # Python: the native (PyO3) bindings.
 test-python:

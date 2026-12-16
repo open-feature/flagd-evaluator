@@ -12,7 +12,7 @@ flagd-evaluator is a **Rust-based feature flag evaluation engine** that replaces
 just                                                                     # list every recipe (one entry point for all languages, see CONTRIBUTING.md)
 just build-wasm                                                          # reproducible build of both WASM modules (evaluator, validator), copied to both committed locations
 just lint && just fmt                                                    # clippy, go vet, tsc; rustfmt, gofmt, dotnet format
-just test-rust                                                           # also: test-go, test-js, test-dotnet, test-java, test-python (native bindings), test-python-wasm, test
+just test-rust                                                           # also: test-go, test-js, test-dotnet, test-java (both Java artifacts; test-java-redline, test-java-bytecode), test-python (native bindings), test-python-wasm, test
 cargo build                                                              # dev build
 ./scripts/build-wasm.sh                                                  # the WASM build alone (build-wasm also copies it)
 cargo test                                                               # all Rust tests
@@ -42,6 +42,7 @@ src/
 - **Binary results** — Evaluation exports return one `i32` code that the host rebuilds with the variant table; JSON-returning exports return a packed u64 (pointer upper 32 bits, length lower 32 bits)
 - **Host-side answers** — Static, disabled and unknown flags are answered by the wrappers without WASM; the host sends only each flag's `requiredContextKeys`
 - **Context enrichment** — The core adds `$flagd.flagKey` and `$flagd.timestamp` (no default `targetingKey`); hosts never send `$flagd`
+- **Two Java artifacts** — `flagd-evaluator-java-redline` (Redline native code) and `flagd-evaluator-java-bytecode` (JVM bytecode only), same package and API; both compile the shared `java/src` with their own `WasmRuntime` (`java/redline/`, `java/bytecode/`), and every shared test runs against both
 - **Golden results** — `tests/fixtures/evaluation-golden.jsonl` holds the core's results; every wrapper compares against it (regenerate with `UPDATE_GOLDEN=1 cargo test --test golden_results_tests`)
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the exports, result encoding, memory model and compile cache.
@@ -126,7 +127,7 @@ Launch multiple agents **in parallel** when their work is independent (e.g., res
 | Architecture, memory model, cross-language integration | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Build commands, code style, commit conventions, PR process | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Benchmark matrix, performance expectations, scale testing | [BENCHMARKS.md](BENCHMARKS.md) |
-| Java library (Endive) | [java/README.md](java/README.md) |
+| Java library (Endive; two artifacts: `-redline`, `-bytecode`) | [java/README.md](java/README.md) |
 | Go package (wazero) | [go/README.md](go/README.md) |
 | .NET library (Wasmtime) | [dotnet/README.md](dotnet/README.md) |
 | JavaScript package (Node.js WebAssembly) | [js/README.md](js/README.md) |

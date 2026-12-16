@@ -1033,7 +1033,11 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             return this;
         }
 
-        /** Run on the generated JVM bytecode, never on Redline native code. For tests. */
+        /**
+         * Run on the generated JVM bytecode, never on Redline native code. For tests. In the
+         * bytecode artifact every instance runs on the bytecode, so {@code true} and {@code false}
+         * are the same, and tests parameterized over it run the same configuration twice there.
+         */
         Builder bytecode(boolean bytecode) {
             this.bytecode = bytecode;
             return this;
