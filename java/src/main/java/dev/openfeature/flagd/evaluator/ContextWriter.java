@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -180,10 +181,22 @@ final class ContextWriter {
     int writePlanWalk(Plan plan, EvaluationContext ctx) {
         len = 0;
         put((byte) '{');
+        Map<String, Value> attributes = attributes(ctx);
         for (int i = 0; i < plan.keys.length; i++) {
-            field(plan, i, ctx);
+            field(plan, i, ctx, attributes);
         }
         return close();
+    }
+
+    /**
+     * The attributes of the SDK's {@code ImmutableContext} and {@code MutableContext} as a view,
+     * else null (#386). {@code ImmutableContext.getValue} clones the value (deep for structures)
+     * on every lookup; the view hands out the stored one, which is only read here. A
+     * {@code LayeredEvaluationContext} cannot be read past {@code getValue}: its layers are
+     * private.
+     */
+    private static Map<String, Value> attributes(EvaluationContext ctx) {
+        return ctx instanceof ImmutableContext || ctx instanceof MutableContext ? ctx.asUnmodifiableMap() : null;
     }
 
     /**
@@ -208,16 +221,20 @@ final class ContextWriter {
             found[n++] = tk;
         }
         Arrays.sort(found, 0, n);
+        Map<String, Value> attributes = attributes(ctx);
         for (int j = 0; j < n; j++) {
-            field(plan, found[j], ctx);
+            field(plan, found[j], ctx, attributes);
         }
         return close();
     }
 
-    /** Writes the plan's i-th key with its value and a comma, if the context has a value. */
-    private void field(Plan plan, int i, EvaluationContext ctx) {
+    /**
+     * Writes the plan's i-th key with its value and a comma, if the context has a value; looked
+     * up in {@code attributes} when given (see {@link #attributes}), else with {@code getValue}.
+     */
+    private void field(Plan plan, int i, EvaluationContext ctx, Map<String, Value> attributes) {
         String key = plan.keys[i];
-        Value value = ctx.getValue(key);
+        Value value = attributes != null ? attributes.get(key) : ctx.getValue(key);
         if (value != null) {
             put(plan.fieldNames[i]);
             value(value);

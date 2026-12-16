@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openfeature.sdk.ImmutableMetadata;
+import dev.openfeature.sdk.ProviderEvaluation;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -165,6 +166,37 @@ final class BinaryResult {
             result.setFlagMetadata(flag.flagMetadata);
         }
         return result;
+    }
+
+    /**
+     * The {@link ProviderEvaluation} of a typed resolution built straight from a code, for the
+     * common case only (#386): a variant, no error, no message, a reason other than ERROR, and a
+     * table value whose class is exactly {@code type} (Boolean, String, Integer, Double: immutable,
+     * so shared, never copied). Equal to what the general path (decode, then the typed
+     * conversion) builds for such a code. Returns null for anything else; the caller then takes
+     * the general path.
+     */
+    @SuppressWarnings("unchecked")
+    static <T> ProviderEvaluation<T> toProviderEvaluation(int code, Flag flag, Class<T> type) {
+        if ((code & (0x8000_0000 | HAS_MESSAGE | (FIELD_MASK << ERROR_SHIFT))) != 0) {
+            return null;
+        }
+        String reason = REASONS[(code >>> REASON_SHIFT) & FIELD_MASK];
+        if (reason == null || reason == REASONS[4]) {
+            return null;
+        }
+        int index = code & VARIANT_MASK;
+        if (index == NO_VARIANT || index >= flag.names.length) {
+            return null;
+        }
+        Object value = flag.values[index];
+        if (value == null || value.getClass() != type) {
+            return null;
+        }
+        ImmutableMetadata metadata = flag.flagMetadata != null && carriesMetadata(reason)
+                ? flag.flagMetadata : ImmutableMetadata.EMPTY;
+        return new ProviderEvaluation<>((T) value, flag.names[index], FlagEvaluator.normalizeReason(reason),
+                null, null, metadata);
     }
 
     static boolean hasMessage(int code) {
