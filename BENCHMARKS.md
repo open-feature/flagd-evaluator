@@ -260,6 +260,9 @@ one small program per wrapper, outside the repository; to repeat it:
   process's `VmHWM`.
 - The Java harness is compiled once against the API and run with each artifact's
   `benchmarks.jar` on the classpath, so `java-redline` and `java-bytecode` are separate rows.
+  Every run is a fresh JVM, so these numbers include JIT warm-up: they favour Redline, whose
+  module is native code from the start, while JMH's warmed-up L1 favours bytecode. Read both
+  before comparing the artifacts' load cost.
 - Fresh process per run, modes alternating, 2 rounds (3 before `946eed0`). Permissive's update time excludes its
   background validation; in JS that validation waits for the event loop, so a synchronous
   update loop measures it as Off.
