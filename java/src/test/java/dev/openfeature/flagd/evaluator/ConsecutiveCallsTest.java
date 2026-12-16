@@ -15,8 +15,9 @@ class ConsecutiveCallsTest {
     /**
      * One instance (poolMin = poolMax = 1) reuses its argument array across calls (#386):
      * consecutive calls with different flag indices, hashes and context lengths (including no
-     * context) give each call's own result, on both backends and in both modes. Expected: each
-     * call alone on a fresh evaluator.
+     * context) give each call's own result, on both backends (in the redline artifact; in the
+     * bytecode artifact both runs use the bytecode) and in both modes. Expected: each call alone on
+     * a fresh evaluator.
      */
     @Test
     void consecutiveCallsWithDifferentArgumentsOnOneInstance() {

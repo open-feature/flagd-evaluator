@@ -54,7 +54,9 @@ in both, and to native code in the redline artifact.
 
 The evaluator runs on native code when it can, and otherwise on the JVM bytecode generated from the
 same module, with the same results. Redline loads through Panama (FFM) on Java 25+ and jffi on Java
-11–24; the bytecode is used on other platforms or when no runner loads. On Java 24+ the JVM warns
+11–24; the bytecode is used on other platforms or when no runner loads. That fallback is not the
+bytecode artifact's code: its functions are not split and its memory is Endive's default, so its
+speed and memory use differ from `flagd-evaluator-java-bytecode` (results are the same). On Java 24+ the JVM warns
 about restricted native access on first use; start it with `--enable-native-access=ALL-UNNAMED` to
 silence that. WASM linear memory lives off-heap, so size containers by RSS, not just `-Xmx`. As
 native memory grows, Redline requests garbage collections with `System.gc()` (tune with
