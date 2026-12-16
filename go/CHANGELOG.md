@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.4.0](https://github.com/open-feature/flagd-evaluator/compare/go/v0.3.0...go/v0.4.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* the load response has a new per-flag field, requiredContextKeysOf, that hosts must resolve (all wrappers do); UpdateStateResponse::required_context_keys holds Arc<[String]> lists instead of Vec<String>.
+* **core:** the payload of a rule that datalogic's to_json printed differently (folded constants, {"var":["x"]} as {"var":"x"}) changes, and with it its hash: hosts recompile those flags once after upgrading.
+* the validator module no longer exports validate_flags_since. Strict reports the core's errors (limits, parse, $ref) before schema errors again, as before #361.
+* the evaluator module no longer validates and no longer exports set_validation_mode or validate_flags; hosts validate with flagd_validator.wasm.
+* **core:** the native evaluate_* methods take &Value instead of Value, and evaluate_flag_ref is removed (use evaluate_flag).
+
+### Features
+
+* **go:** precompile command and guide for the WASM modules ([#368](https://github.com/open-feature/flagd-evaluator/issues/368)) ([#370](https://github.com/open-feature/flagd-evaluator/issues/370)) ([cf19dc6](https://github.com/open-feature/flagd-evaluator/commit/cf19dc69cf147271e15150e4b2e1811f4f171dfa))
+* validation mode Off, and background validation for Permissive ([#341](https://github.com/open-feature/flagd-evaluator/issues/341)) ([#349](https://github.com/open-feature/flagd-evaluator/issues/349)) ([dcdce64](https://github.com/open-feature/flagd-evaluator/commit/dcdce642b846e340981b80d50eba704c03e1178b))
+
+
+### Bug Fixes
+
+* **core:** reject invalid rules in the unary shorthand, document the native stack ([#316](https://github.com/open-feature/flagd-evaluator/issues/316), [#313](https://github.com/open-feature/flagd-evaluator/issues/313)) ([#351](https://github.com/open-feature/flagd-evaluator/issues/351)) ([d13773a](https://github.com/open-feature/flagd-evaluator/commit/d13773a6abf8a6ef96678efd5b25928763f08fd9))
+* **schema:** check rules inside literal arrays in strict mode ([#358](https://github.com/open-feature/flagd-evaluator/issues/358)) ([14a1fa9](https://github.com/open-feature/flagd-evaluator/commit/14a1fa9b23d82c8fe31e4d98fdd99cbc2cc4df74))
+
+
+### Performance Improvements
+
+* **core,go,java,dotnet:** share compiled rules in the compile cache, byte budget ([#344](https://github.com/open-feature/flagd-evaluator/issues/344)) ([#346](https://github.com/open-feature/flagd-evaluator/issues/346)) ([a337784](https://github.com/open-feature/flagd-evaluator/commit/a33778454b40d6226c58dbd45b81df86d080c9c0))
+* **core,go,js,python:** incremental stateful update_state ([#330](https://github.com/open-feature/flagd-evaluator/issues/330)) ([#332](https://github.com/open-feature/flagd-evaluator/issues/332)) ([186ebcf](https://github.com/open-feature/flagd-evaluator/commit/186ebcfb070905644b0bab6831b7351d1444ae48))
+* **core,go:** incremental prepare, so a sync re-prepares only changed flags ([#274](https://github.com/open-feature/flagd-evaluator/issues/274)) ([#328](https://github.com/open-feature/flagd-evaluator/issues/328)) ([0d49f38](https://github.com/open-feature/flagd-evaluator/commit/0d49f38a1cabb079e32353a56ba86995fc217c43))
+* **core:** borrow the native evaluation context and view it in the arena ([#337](https://github.com/open-feature/flagd-evaluator/issues/337)) ([0038d0f](https://github.com/open-feature/flagd-evaluator/commit/0038d0f11d304c01a0099bff9de84578db42fdc0))
+* **core:** prepare payloads carry the parsed rule text, no to_json + reparse ([#365](https://github.com/open-feature/flagd-evaluator/issues/365)) ([#366](https://github.com/open-feature/flagd-evaluator/issues/366)) ([aef6261](https://github.com/open-feature/flagd-evaluator/commit/aef6261510b4a384f7901cc82a0e1b04ac73a2e2))
+* **core:** sorted lookups in wide evaluation contexts ([#357](https://github.com/open-feature/flagd-evaluator/issues/357)) ([#364](https://github.com/open-feature/flagd-evaluator/issues/364)) ([2b70229](https://github.com/open-feature/flagd-evaluator/commit/2b70229377c0d77c1f7d57ac42985fecf2bd99a0))
+* **core:** validate large targeting rules in a fraction of the time ([#350](https://github.com/open-feature/flagd-evaluator/issues/350)) ([69b669c](https://github.com/open-feature/flagd-evaluator/commit/69b669c4e68a41a8c11d98433267785d31c00ca3))
+* **go:** lazy loader reservation for prepares with reuse tokens ([#360](https://github.com/open-feature/flagd-evaluator/issues/360)) ([#373](https://github.com/open-feature/flagd-evaluator/issues/373)) ([c4944dd](https://github.com/open-feature/flagd-evaluator/commit/c4944ddfaa9c18e495fda709eb330c2c09148709))
+* **go:** reserve a loader's memory and release a large load's garbage ([#355](https://github.com/open-feature/flagd-evaluator/issues/355)) ([b4b1519](https://github.com/open-feature/flagd-evaluator/commit/b4b1519da8089016d23a551dabd736b4c8a11cda))
+* **go:** return a cold compilation's garbage to the OS ([#324](https://github.com/open-feature/flagd-evaluator/issues/324)) ([#325](https://github.com/open-feature/flagd-evaluator/issues/325)) ([c82d3a1](https://github.com/open-feature/flagd-evaluator/commit/c82d3a196cf430c85a62dfacbcf71403e562f8f1))
+* **go:** return Permissive's background validation garbage to the OS ([#376](https://github.com/open-feature/flagd-evaluator/issues/376)) ([#380](https://github.com/open-feature/flagd-evaluator/issues/380)) ([afdd0ce](https://github.com/open-feature/flagd-evaluator/commit/afdd0ce6f20b7d0da90e9acca10828c9c3c81977))
+* **go:** share one runtime and decoded module across shared-cache evaluators ([#326](https://github.com/open-feature/flagd-evaluator/issues/326)) ([#367](https://github.com/open-feature/flagd-evaluator/issues/367)) ([eb32d9d](https://github.com/open-feature/flagd-evaluator/commit/eb32d9d9a27e2ed15c55375959527a67cbb5c600))
+* split schema validation into its own WASM module ([#348](https://github.com/open-feature/flagd-evaluator/issues/348)) ([#361](https://github.com/open-feature/flagd-evaluator/issues/361)) ([27c9140](https://github.com/open-feature/flagd-evaluator/commit/27c9140604a89c5cf629b462d91809d8aef83a4f))
+* Strict validates what the load loaded, no second split ([#362](https://github.com/open-feature/flagd-evaluator/issues/362)) ([#363](https://github.com/open-feature/flagd-evaluator/issues/363)) ([b24b7eb](https://github.com/open-feature/flagd-evaluator/commit/b24b7eb557cc6ac7c7e39fda558bd388ec9bd6c0))
+* walk the smaller side when filtering the evaluation context ([#343](https://github.com/open-feature/flagd-evaluator/issues/343)) ([#347](https://github.com/open-feature/flagd-evaluator/issues/347)) ([9569c40](https://github.com/open-feature/flagd-evaluator/commit/9569c4060f8d86fd61c89d09ad63fb3c503ae1c3))
+* write each distinct required-key list once in the load response ([#365](https://github.com/open-feature/flagd-evaluator/issues/365)) ([#369](https://github.com/open-feature/flagd-evaluator/issues/369)) ([7395acf](https://github.com/open-feature/flagd-evaluator/commit/7395acfa5b34ebaa889241465ec6f10b6d839511))
+
 ## [0.3.0](https://github.com/open-feature/flagd-evaluator/compare/go/v0.2.0...go/v0.3.0) (2026-12-13)
 
 
