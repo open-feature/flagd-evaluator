@@ -56,8 +56,10 @@ import java.util.function.LongSupplier;
  * retired for idleness, so while the pool holds at most {@code min} instances, takes and returns
  * read no clock (#386): a return then publishes its instance without a stamp. Above the minimum a
  * return reserves the slot, stamps the time and then publishes. The time the pool last grew past
- * the minimum ({@code grownAt}) is the floor of every stamp: an instance returned unstamped is
- * treated as returned then, never as older, so it is evicted at most one idle timeout late.
+ * the minimum ({@code grownAt}) is the floor of every stamp: idle time counts from
+ * {@code max(stamp, grownAt)}. An instance that was free before the pool grew counts as idle
+ * only from the growth, so it is never evicted early; it can stay one idle timeout past the
+ * growth, however long it was free before.
  *
  * <p><b>Slow path under the lock.</b> A take that finds no free slot announces itself in
  * {@code waiters}, scans again and waits; while anyone waits, returns go to a handoff queue under
@@ -735,10 +737,16 @@ final class InstancePool<T> {
         return s - floor < 0 ? floor : s;
     }
 
-    /** Counts one more instance (lock held); records when the pool goes above the minimum. */
+    /**
+     * Counts one more instance (lock held); records when the pool goes above the minimum. Every
+     * free instance then counts as idle from that moment at the earliest, so the next sweep is
+     * due one idle timeout later ({@code nextSweep} went stale while nothing could be trimmed).
+     */
     private void grow() {
         if (size == min) {
-            grownAt = clock.getAsLong();
+            long now = clock.getAsLong();
+            grownAt = now;
+            nextSweep = now + idleTimeoutNanos;
         }
         size++;
     }
