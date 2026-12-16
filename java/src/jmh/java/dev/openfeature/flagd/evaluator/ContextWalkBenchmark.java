@@ -62,6 +62,12 @@ public class ContextWalkBenchmark {
         return writer.writePlanWalk(plan, ctx);
     }
 
+    /** The plan walk over an {@code ImmutableContext}, whose {@code getValue} clones (#386). */
+    @Benchmark
+    public int immutablePlanWalk() {
+        return writer.writePlanWalk(plan, invocation);
+    }
+
     @Benchmark
     public int contextWalk() {
         if (plan.byKey == null) {
