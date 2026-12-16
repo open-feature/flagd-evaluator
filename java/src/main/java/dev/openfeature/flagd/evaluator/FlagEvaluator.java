@@ -176,6 +176,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         final byte[] image;
         /** Set when a WASM call trapped: the instance is retired instead of returned. */
         boolean trapped;
+        /**
+         * The argument array of the four-argument evaluation exports ({@code evaluate_by_index_bin},
+         * {@code eval_cached_bin}), filled per call instead of a new varargs array (#386). Endive
+         * copies the arguments and keeps no reference; only the instance's owner uses it.
+         */
+        final long[] args4 = new long[4];
 
         // Binary-result exports (see BinaryResult)
         final ExportFunction evaluateByIndexBinFunction;
@@ -2446,6 +2452,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
     }
 
     /** {@link #evaluateFlag(Class, String, String)} with the value as decoded, not converted. */
+    @SuppressWarnings("unchecked")
     private EvaluationResult<Object> evaluateRaw(String flagKey, String contextJson) throws EvaluatorException {
         // Load cache snapshot (lock-free volatile read)
         CacheSnapshot snap = current.cache;
@@ -2465,7 +2472,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (entry == null) {
                 return flagNotFound(snap, flagKey);
             }
-            return evaluateCached(snap, flagKey, entry, null, contextBytes);
+            return (EvaluationResult<Object>) evaluateCached(snap, flagKey, entry, null, contextBytes, null);
         }
         if (contextBytes.length > MAX_CONTEXT_SIZE) {
             throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
@@ -2512,17 +2519,50 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * in WASM memory ({@code contextLen} bytes at {@code contextPtr}, normally the instance's
      * context buffer). A trap marks the instance for retirement.
      */
-    private <T> EvaluationResult<T> evaluateByIndex(FlagPlan plan, long contextPtr, int contextLen,
-                                                    WasmInstance inst) throws EvaluatorException {
+    @SuppressWarnings("unchecked")
+    private static <T> EvaluationResult<T> evaluateByIndex(FlagPlan plan, long contextPtr, int contextLen,
+                                                           WasmInstance inst) throws EvaluatorException {
+        return (EvaluationResult<T>) evaluateByIndex(plan, contextPtr, contextLen, inst, null);
+    }
+
+    /**
+     * {@link #evaluateByIndex(FlagPlan, long, int, WasmInstance)}, decoded with
+     * {@link #decoded}: a {@link ProviderEvaluation} of {@code direct} where it can take the
+     * result as is, else the {@link EvaluationResult}.
+     */
+    private static Object evaluateByIndex(FlagPlan plan, long contextPtr, int contextLen,
+                                          WasmInstance inst, Class<?> direct) throws EvaluatorException {
         try {
-            int code = (int) inst.evaluateByIndexBinFunction.apply(
-                    plan.index, contextPtr, contextLen, nowSeconds())[0];
-            return binaryResult(inst, code, plan.binary);
+            long[] args = inst.args4;
+            args[0] = plan.index;
+            args[1] = contextPtr;
+            args[2] = contextLen;
+            args[3] = nowSeconds();
+            int code = (int) inst.evaluateByIndexBinFunction.apply(args)[0];
+            return decoded(inst, code, plan.binary, direct);
         } catch (RuntimeException | StackOverflowError e) {
             inst.trapped = true;
             throw new EvaluatorException("Failed to evaluate flag by index: " + plan.index
                     + " (the WASM instance is retired)", e);
         }
+    }
+
+    /**
+     * The result of a binary evaluation code for a typed resolution: with {@code direct} set, the
+     * {@link ProviderEvaluation} built straight from the code and the variant table when the code
+     * needs nothing else (no message, no error, a value of exactly that type; see
+     * {@link BinaryResult#toProviderEvaluation}), skipping the {@link EvaluationResult} (#386);
+     * otherwise the decoded {@link EvaluationResult}. Called while the instance is held: the
+     * general path may read the code's message from it.
+     */
+    private static Object decoded(WasmInstance inst, int code, BinaryResult.Flag flag, Class<?> direct) {
+        if (direct != null && flag != null) {
+            ProviderEvaluation<?> evaluation = BinaryResult.toProviderEvaluation(code, flag, direct);
+            if (evaluation != null) {
+                return evaluation;
+            }
+        }
+        return binaryResult(inst, code, flag);
     }
 
     /**
@@ -2701,14 +2741,23 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         checkKey(flagKey);
         ensureOpen();
         try {
-            return coerceResult(type, evaluateRaw(flagKey, context));
+            // Without a direct type the result is always an EvaluationResult.
+            @SuppressWarnings("unchecked")
+            EvaluationResult<Object> raw = (EvaluationResult<Object>) evaluateRaw(flagKey, context, null);
+            return coerceResult(type, raw);
         } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
             return failure(e);
         }
     }
 
-    /** {@link #evaluateFlag(Class, String, EvaluationContext)} with the value as decoded, not converted. */
-    private EvaluationResult<Object> evaluateRaw(String flagKey, EvaluationContext context) throws EvaluatorException {
+    /**
+     * {@link #evaluateFlag(Class, String, EvaluationContext)} with the value as decoded, not
+     * converted. Binary results are decoded with {@link #decoded}: with {@code direct}
+     * set, the result is a {@link ProviderEvaluation} of that type where the code allows it, else
+     * (and for pre-evaluated, unknown and error results) an {@link EvaluationResult}.
+     */
+    private Object evaluateRaw(String flagKey, EvaluationContext context, Class<?> direct)
+            throws EvaluatorException {
         // Load cache snapshot (lock-free volatile read)
         CacheSnapshot snap = current.cache;
 
@@ -2724,7 +2773,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             if (entry == null) {
                 return flagNotFound(snap, flagKey);
             }
-            return evaluateCached(snap, flagKey, entry, context, null);
+            return evaluateCached(snap, flagKey, entry, context, null, direct);
         }
 
         // Unknown flags have no index: answered on the host
@@ -2753,7 +2802,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
             // argument); no default targetingKey.
             EvaluationContext ctx = (context != null) ? context : EMPTY_CONTEXT;
             int contextLen = writeContext(inst, plan, ctx);
-            return evaluateByIndex(plan, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen, inst);
+            return evaluateByIndex(plan, contextLen > 0 ? inst.contextBufferPtr : 0, contextLen, inst, direct);
         } finally {
             release(inst);
         }
@@ -3054,11 +3103,12 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
     /**
      * Compile-cache evaluation on a pooled instance. The context is either an
-     * {@link EvaluationContext} or, when that is null, raw JSON bytes.
+     * {@link EvaluationContext} or, when that is null, raw JSON bytes. The result is decoded with
+     * {@link #decoded} ({@code direct}: see there).
      */
-    private EvaluationResult<Object> evaluateCached(
+    private Object evaluateCached(
             CacheSnapshot snap, String flagKey, CompiledFlagEntry entry,
-            EvaluationContext context, byte[] rawContext) throws EvaluatorException {
+            EvaluationContext context, byte[] rawContext, Class<?> direct) throws EvaluatorException {
         if (rawContext != null && rawContext.length > MAX_CONTEXT_SIZE) {
             throw new InvalidContextException("Context exceeds maximum size of " + MAX_CONTEXT_SIZE + " bytes");
         }
@@ -3076,7 +3126,7 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
                     ? copyContextIn(inst, inst.context.copyOf(rawContext))
                     : fillContext(inst, snap, flagKey, context);
             return evaluateCachedOn(inst, snap, flagKey, entry, contextLen > 0 ? inst.contextBufferPtr : 0,
-                    contextLen);
+                    contextLen, direct);
         } finally {
             release(inst);
         }
@@ -3193,21 +3243,36 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * where the entry comes from (see {@link #noteCompiled}; null snap: not recorded). A trap
      * marks the instance for retirement.
      */
+    @SuppressWarnings("unchecked")
     private <T> EvaluationResult<T> evaluateCachedOn(WasmInstance inst, CacheSnapshot snap, String key,
             CompiledFlagEntry entry, long contextPtr, int contextLen) throws EvaluatorException {
+        return (EvaluationResult<T>) evaluateCachedOn(inst, snap, key, entry, contextPtr, contextLen, null);
+    }
+
+    /**
+     * {@link #evaluateCachedOn(WasmInstance, CacheSnapshot, String, CompiledFlagEntry, long, int)},
+     * decoded with {@link #decoded} ({@code direct}: see there).
+     */
+    private Object evaluateCachedOn(WasmInstance inst, CacheSnapshot snap, String key,
+            CompiledFlagEntry entry, long contextPtr, int contextLen, Class<?> direct) throws EvaluatorException {
         try {
             if (cacheFull(inst)) {
                 clearCache(inst);
             }
             long now = nowSeconds();
-            int code = (int) inst.evalCachedBinFunction.apply(entry.hash, contextPtr, contextLen, now)[0];
+            long[] args = inst.args4;
+            args[0] = entry.hash;
+            args[1] = contextPtr;
+            args[2] = contextLen;
+            args[3] = now;
+            int code = (int) inst.evalCachedBinFunction.apply(args)[0];
             if (code == BinaryResult.CACHE_MISS) {
                 code = compileOn(inst, entry, contextPtr, contextLen, now);
                 if (inst.compiled) {
                     noteCompiled(inst, snap, key, entry.hash);
                 }
             }
-            return binaryResult(inst, code, entry.binary);
+            return decoded(inst, code, entry.binary, direct);
         } catch (RuntimeException | StackOverflowError e) {
             inst.trapped = true;
             throw new EvaluatorException("Failed to evaluate flag (the WASM instance is retired)", e);
@@ -3660,22 +3725,24 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
      * yields a {@code TYPE_MISMATCH} error with the caller default, mirroring the flagd
      * provider specification.
      */
+    @SuppressWarnings("unchecked")
     private <T> ProviderEvaluation<T> resolveTyped(
             Class<T> type, String flagKey, T defaultValue, EvaluationContext ctx) {
         checkKey(flagKey);
         ensureOpen();
-        final EvaluationResult<Object> result;
+        final Object raw;
         try {
-            result = evaluateRaw(flagKey, ctx);
+            raw = evaluateRaw(flagKey, ctx, type);
         } catch (EvaluatorException | RuntimeException | StackOverflowError e) {
             EvaluationResult<Object> error = failure(e);
-            return ProviderEvaluation.<T>builder()
-                    .value(defaultValue)
-                    .reason("ERROR")
-                    .errorCode(mapErrorCode(error.getErrorCode()))
-                    .errorMessage(error.getErrorMessage())
-                    .build();
+            return evaluation(defaultValue, null, "ERROR", mapErrorCode(error.getErrorCode()),
+                    error.getErrorMessage(), ImmutableMetadata.EMPTY);
         }
+        // A binary result the variant table answers as is (#386).
+        if (raw instanceof ProviderEvaluation) {
+            return (ProviderEvaluation<T>) raw;
+        }
+        EvaluationResult<Object> result = (EvaluationResult<Object>) raw;
 
         // Already the reported reason: the core's FALLBACK is mapped to DEFAULT where results are
         // decoded, a resolve rule's reason is passed through as is.
@@ -3683,15 +3750,8 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
 
         // Engine-reported error: return the caller default with the mapped error code.
         if (result.getErrorCode() != null) {
-            ProviderEvaluation.ProviderEvaluationBuilder<T, ?, ?> builder = ProviderEvaluation.<T>builder()
-                    .value(defaultValue)
-                    .reason(reason != null ? reason : "ERROR")
-                    .errorCode(mapErrorCode(result.getErrorCode()))
-                    .errorMessage(result.getErrorMessage());
-            if (result.getFlagMetadata() != null) {
-                builder.flagMetadata(result.getFlagMetadata());
-            }
-            return builder.build();
+            return evaluation(defaultValue, null, reason != null ? reason : "ERROR",
+                    mapErrorCode(result.getErrorCode()), result.getErrorMessage(), orEmpty(result.getFlagMetadata()));
         }
 
         // Validate/convert the resolved value to the requested type.
@@ -3699,23 +3759,24 @@ public class FlagEvaluator implements AutoCloseable, Evaluator {
         try {
             value = coerceValue(result.getValue(), type);
         } catch (TypeMismatch e) {
-            return ProviderEvaluation.<T>builder()
-                    .value(defaultValue)
-                    .reason("ERROR")
-                    .errorCode(ErrorCode.TYPE_MISMATCH)
-                    .errorMessage(e.getMessage())
-                    .flagMetadata(metadataOf(result))
-                    .build();
+            // Null stays null here, as the builder kept an explicit null.
+            return evaluation(defaultValue, null, "ERROR", ErrorCode.TYPE_MISMATCH, e.getMessage(),
+                    metadataOf(result));
         }
 
-        ProviderEvaluation.ProviderEvaluationBuilder<T, ?, ?> builder = ProviderEvaluation.<T>builder()
-                .value(value != null ? value : defaultValue)
-                .variant(result.getVariant())
-                .reason(reason);
-        if (result.getFlagMetadata() != null) {
-            builder.flagMetadata(result.getFlagMetadata());
-        }
-        return builder.build();
+        return evaluation(value != null ? value : defaultValue, result.getVariant(), reason, null, null,
+                orEmpty(result.getFlagMetadata()));
+    }
+
+    /** A {@link ProviderEvaluation} through its all-arguments constructor: no builder per call. */
+    static <T> ProviderEvaluation<T> evaluation(T value, String variant, String reason, ErrorCode errorCode,
+                                                String errorMessage, ImmutableMetadata flagMetadata) {
+        return new ProviderEvaluation<>(value, variant, reason, errorCode, errorMessage, flagMetadata);
+    }
+
+    /** The metadata, or {@link ImmutableMetadata#EMPTY} (the builder's default) for none. */
+    static ImmutableMetadata orEmpty(ImmutableMetadata flagMetadata) {
+        return flagMetadata != null ? flagMetadata : ImmutableMetadata.EMPTY;
     }
 
     /**
