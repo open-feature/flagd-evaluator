@@ -128,7 +128,15 @@ class EvaluatorPoolTest {
             assertThatThrownBy(() -> evaluator.evaluateOutOfBounds("f"))
                     .isInstanceOf(EvaluatorException.class)
                     .hasMessageContaining("retired")
-                    .hasRootCauseMessage("out of bounds memory access");
+                    .rootCause()
+                    .satisfies(cause -> {
+                        if (WasmRuntime.backend().startsWith("redline-native")) {
+                            assertThat(cause).hasMessage("out of bounds memory access");
+                        } else {
+                            // The bytecode artifact's ByteArrayMemory appends the address and the limit.
+                            assertThat(cause).hasMessageStartingWith("out of bounds memory access");
+                        }
+                    });
             // The trapped instance is retired, not returned; the retiring thread spawned its
             // replacement, at the current generation.
             assertThat(evaluator.getPoolSize()).isEqualTo(1);

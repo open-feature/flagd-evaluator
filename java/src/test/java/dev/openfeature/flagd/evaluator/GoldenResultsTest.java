@@ -41,8 +41,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * flag files, the evaluator flag files, {@code tests/fixtures/binary-result-edge-flags.json},
  * plus an unknown key) is evaluated against no context and every context of the golden file, in
  * both evaluation modes (index and compile cache) and on both backends (Redline native code and
- * the bytecode fallback), on the instance that loaded the configuration and on one spawned from
- * the generation's memory copy, through the {@link EvaluationContext} and the raw-JSON entry points. The
+ * the bytecode fallback in the redline artifact; in the bytecode artifact both are the bytecode),
+ * on the instance that loaded the configuration and on one spawned from the generation's memory
+ * copy, through the {@link EvaluationContext} and the raw-JSON entry points. The
  * results must equal the core's field for field; metadata is compared as a map. The testbed
  * configurations need the flagd-testbed submodule ({@code git submodule update --init testbed});
  * without it, the test runs over the edge-case fixture alone locally and fails in CI (when the

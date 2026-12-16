@@ -1,39 +1,76 @@
-# flagd-evaluator-java
+# flagd-evaluator for Java
 
 Java library for [flagd-evaluator](https://github.com/open-feature/flagd-evaluator): the WASM module
 and the [Endive](https://github.com/bytecodealliance/endive) runtime in one artifact.
 `FlagEvaluator` implements the flagd-api `Evaluator` interface, so the flagd Java provider can use
 it directly.
 
+It comes as two artifacts, one per Endive backend. Both have the same package
+(`dev.openfeature.flagd.evaluator`), the same API and the same results; switching is a dependency
+change. Use one of them, not both.
+
+| Artifact | Runs the WASM module as | Jar | Extra runtime dependencies |
+|---|---|---:|---|
+| `flagd-evaluator-java-redline` | Native code (Endive Redline, Cranelift) for Linux, macOS and Windows on x86_64 and aarch64; the generated JVM bytecode elsewhere | ~37 MB | Redline runners, jffi |
+| `flagd-evaluator-java-bytecode` | Generated JVM bytecode only | ~4 MB | none |
+
+## Choosing an artifact
+
+Measured on JDK 21 (#384, [BENCHMARKS.md](../BENCHMARKS.md)):
+
+| | redline | bytecode |
+|---|---:|---:|
+| U2, one thread | 1.29M ops/s | 1.04M ops/s (0.81×) |
+| U7, 16 threads | 6.83M ops/s | 6.64M ops/s (0.97×) |
+| L1, load 1,000 flags | 29.8 ms | 10.0 ms |
+| RSS after a 10-minute 16-thread soak, after trimming | 809 MiB | 523 MiB |
+
+- **redline** for the lowest single-thread latency.
+- **bytecode** for less memory, faster configuration loads, a small jar and no native code (no
+  jffi, no Panama, no `--enable-native-access`, nothing platform specific).
+
 ## Installation
 
 Not published to Maven Central yet. Build it from source with `cd java && ./mvnw clean install`
-(needs JDK 11+ and Rust, see [Building and testing](#building-and-testing)); that installs the jar into your local Maven
-repository, where this coordinate resolves:
+(needs JDK 11+ and Rust, see [Building and testing](#building-and-testing)); that installs both jars
+into your local Maven repository, where these coordinates resolve:
 
 ```xml
 <dependency>
     <groupId>dev.openfeature</groupId>
-    <artifactId>flagd-evaluator-java</artifactId>
+    <artifactId>flagd-evaluator-java-redline</artifactId> <!-- or flagd-evaluator-java-bytecode -->
     <version>0.1.0-SNAPSHOT</version>
 </dependency>
 ```
 
-Runtime dependencies (versions in [`pom.xml`](pom.xml)): the OpenFeature SDK, `flagd-api`, Jackson,
-Endive (`run.endive:runtime`, `wasm`) and the experimental Endive Redline runners with jffi. The
-jar bundles the WASM module, compiled at build time to JVM bytecode and to native code for Linux,
-macOS and Windows on x86_64 and aarch64.
+Runtime dependencies of both (versions in [`pom.xml`](pom.xml)): the OpenFeature SDK, `flagd-api`,
+Jackson and Endive (`run.endive:runtime`, `wasm`). The redline artifact adds the experimental Endive
+Redline runners with jffi. Each jar bundles the WASM modules compiled at build time: to JVM bytecode
+in both, and to native code in the redline artifact.
 
-### Native code (Endive Redline)
+`WasmRuntime.backend()` names the backend in use: `redline-native (<runner>)` or `bytecode`.
+
+### redline: native code (Endive Redline)
 
 The evaluator runs on native code when it can, and otherwise on the JVM bytecode generated from the
-same module, with the same results. `WasmRuntime.backend()` says which one is in use. Redline loads
-through Panama (FFM) on Java 25+ and jffi on Java 11–24; the bytecode is used on other platforms or
-when no runner loads. On Java 24+ the JVM warns about restricted native access on first use; start
-it with `--enable-native-access=ALL-UNNAMED` to silence that. WASM linear memory lives off-heap, so
-size containers by RSS, not just `-Xmx`. As native memory grows, Redline requests garbage
-collections with `System.gc()` (tune with `-Dendive.redline.gcThreshold=<bytes>`;
-`-XX:+DisableExplicitGC` turns them off).
+same module, with the same results. Redline loads through Panama (FFM) on Java 25+ and jffi on Java
+11–24; the bytecode is used on other platforms or when no runner loads. That fallback is not the
+bytecode artifact's code: its functions are not split and its memory is Endive's default, so its
+speed and memory use differ from `flagd-evaluator-java-bytecode` (results are the same). On Java 24+ the JVM warns
+about restricted native access on first use; start it with `--enable-native-access=ALL-UNNAMED` to
+silence that. WASM linear memory lives off-heap, so size containers by RSS, not just `-Xmx`. As
+native memory grows, Redline requests garbage collections with `System.gc()` (tune with
+`-Dendive.redline.gcThreshold=<bytes>`; `-XX:+DisableExplicitGC` turns them off).
+
+### bytecode: JVM bytecode only
+
+The WASM modules are compiled to JVM bytecode at build time, with functions too large for the JIT
+split into smaller methods, and linear memory is a Java `byte[]` (`ByteArrayMemory`), so it counts
+against the heap: size `-Xmx` for it. The JIT compiles the large generated methods with C2, which
+frees most of its working memory afterwards but glibc keeps it; on JDK 21.0.1+ (or 17.0.9+) start the JVM with
+`-XX:TrimNativeHeapInterval=5000` to return it to the OS (~100–150 MiB under load, no measurable
+throughput cost). Known cost: the split methods allocate a small frame per call (~1.3 KB of garbage
+per evaluation) until Endive's splitter keeps a per-instance frame stack.
 
 ## Usage
 
@@ -136,8 +173,8 @@ FlagEvaluator evaluator = FlagEvaluator.builder()
     .build();
 ```
 
-An instance beyond `poolMin` costs memory only while it lives (its linear memory and, on Redline,
-its own copy of the native code) and is retired after `idleTimeout`. Set `poolMax` to cap that.
+An instance beyond `poolMin` costs memory only while it lives (its linear memory and, on Redline
+native code, its own copy of the native code) and is retired after `idleTimeout`. Set `poolMax` to cap that.
 
 Starting at full size costs that memory all the time: every instance stays resident, and with
 `poolMin` equal to `poolMax`, `idleTimeout` never shrinks the pool. In compile-cache mode an
@@ -327,13 +364,21 @@ wrapper is included.
 
 ```bash
 cd java
-./mvnw clean install
+./mvnw clean install                      # both artifacts
+./mvnw clean verify -pl bytecode -am      # one artifact (-pl redline for the other)
 ```
 
-The build runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh), copies both modules
-(`flagd_evaluator.wasm`, `flagd_validator.wasm`) into the classes, compiles each with the
-`endive-compiler-maven-plugin` (bytecode plus Redline native code),
-compiles the Java sources, runs the tests and packages the jar.
+Layout: [`pom.xml`](pom.xml) is the build parent (never published); [`redline/`](redline) and
+[`bytecode/`](bytecode) are the two artifacts. Both compile the shared sources in `src/`
+(`src/main/java`, the tests in `src/test/java`, the benchmarks in `src/jmh/java`) together with
+their own `WasmRuntime` (the only class that differs) and their own tests. Each publishes a
+flattened pom without a parent and a sources jar.
+
+The build runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh) once, copies both modules
+(`flagd_evaluator.wasm`, `flagd_validator.wasm`) into each artifact's classes, compiles each with the
+`endive-compiler-maven-plugin` (bytecode plus Redline native code for redline; bytecode with method
+splitting for bytecode), compiles the Java sources, runs the tests and packages the jars. All shared
+tests run against both artifacts.
 
 To reuse already built modules (`target/wasm32-unknown-unknown/release/flagd_evaluator.wasm` and
 `flagd_validator.wasm`) and skip the cargo build, pass `-Dexec.skip=true`. The wrapper needs a module from #328 or later
@@ -346,15 +391,15 @@ Notable tests: `GoldenResultsTest` compares every result with the core's golden 
 [ARCHITECTURE.md](../ARCHITECTURE.md#golden-results-per-wrapper)) in both modes;
 `FlagdEvaluatorComplianceTest` runs the flagd-api-testkit Gherkin suite in the default
 (compile-cache) mode and `FlagdEvaluatorStatefulComplianceTest` in stateful mode;
-`WasmBackendTest` covers the Redline and bytecode backends; `CompileCacheTest` compares the two
-modes.
+`WasmBackendTest` (redline) covers the Redline and bytecode backends, `BytecodeBackendTest`
+(bytecode) checks that there is no native runner; `CompileCacheTest` compares the two modes.
 
 ## Benchmarks
 
 The JMH benchmarks live in `src/jmh/java` and are compiled with the test sources, so neither they
-nor JMH, flagd-core or json-logic-java are part of the published jar. `./mvnw package` bundles
-them with the library and the test classpath into `target/benchmarks.jar` (not installed or
-deployed). Results are in [BENCHMARKS.md](../BENCHMARKS.md).
+nor JMH, flagd-core or json-logic-java are part of the published jars. `./mvnw package` bundles
+them with each artifact and its test classpath into `<artifact>/target/benchmarks.jar` (not
+installed or deployed). Results are in [BENCHMARKS.md](../BENCHMARKS.md).
 
 ```bash
 cd java
@@ -362,12 +407,14 @@ cd java
 
 # Unified cross-language comparison vs the published flagd-core (benchmarks/shared/SPEC.md):
 # UnifiedVerify, then ComparisonBenchmark (U1-U7, L1), RetainedMemory (M1) and CompileCacheMiss (MISS)
-# for evaluator, evaluator-cache and flagd-core -> benchmarks/results/java-<variant>.json
+# per artifact (evaluator-redline[-cache], evaluator-bytecode[-cache]) and for flagd-core
+# -> benchmarks/results/java-<variant>.json
 ../benchmarks/run-java.sh [variant]
 JMH_ARGS="-wi 1 -w 200ms -i 1 -r 200ms" ../benchmarks/run-java.sh smoke   # quick smoke run
+JAVA_ARTIFACTS=bytecode ../benchmarks/run-java.sh bytecode-only           # one artifact
 
-java -jar target/benchmarks.jar -l                    # list all benchmarks
-java -jar target/benchmarks.jar ComparisonBenchmark -prof gc
+java -jar redline/target/benchmarks.jar -l            # list all benchmarks
+java -jar bytecode/target/benchmarks.jar ComparisonBenchmark -prof gc
 ```
 
 | JMH class | What it measures |

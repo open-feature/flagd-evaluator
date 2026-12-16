@@ -1,5 +1,7 @@
 # Maven
 target/
+# flatten-maven-plugin: the published pom of each artifact
+.flattened-pom.xml
 
 # IDE
 *.ipr

@@ -8,7 +8,10 @@ There are two kinds of benchmarks:
   same flags, contexts and scenarios (U1–U7, L1, M1) in Rust, Go, Java, .NET, Python and JS,
   comparing each wrapper with the published flagd-core of that language. Go, Java and .NET are
   measured in both modes: `evaluator` is stateful mode, `evaluator-cache` the default
-  compile-cache mode. Run with `benchmarks/run-<lang>.sh`.
+  compile-cache mode. Java is measured once per artifact, so its rows name the Endive backend:
+  `evaluator-redline[-cache]` (`flagd-evaluator-java-redline`, Redline native code) and
+  `evaluator-bytecode[-cache]` (`flagd-evaluator-java-bytecode`, JVM bytecode only). Run with
+  `benchmarks/run-<lang>.sh`.
 - **Language-specific suites**: Criterion (Rust), JMH (Java), BenchmarkDotNet (.NET) and
   `go test -bench` (Go), following the matrix below. Python has only the unified suite.
 
@@ -312,12 +315,14 @@ live heap after loading 10k flags) come from a counting global allocator in the 
 that is only active outside the timed loops.
 
 ### Java
+Each artifact has its own JMH jar (`java/<artifact>/target/benchmarks.jar`, artifact `redline` or
+`bytecode`), with the same benchmarks; `run-java.sh` runs both (`JAVA_ARTIFACTS` selects).
 ```bash
 cd java
-./mvnw -DskipTests package
-java -jar target/benchmarks.jar                              # all benchmarks
-java -jar target/benchmarks.jar ConcurrencyBenchmark  # concurrent only
-java -jar target/benchmarks.jar -prof gc                     # with GC profiling
+./mvnw -DskipTests package                                   # both jars
+java -jar redline/target/benchmarks.jar                      # all benchmarks, Redline
+java -jar bytecode/target/benchmarks.jar ConcurrencyBenchmark  # concurrent only, bytecode
+java -jar redline/target/benchmarks.jar -prof gc             # with GC profiling
 ```
 
 ### Go
