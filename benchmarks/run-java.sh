@@ -19,6 +19,8 @@
 #   JMH_ARGS    extra JMH CLI args (appended; override annotations)
 #   SKIP_BUILD  =1 to reuse an existing java/target/benchmarks.jar
 #   JAVA        java executable (default: java on PATH)
+#   JVM_ARGS    extra JVM options for every java run (verify, JMH and its fork, M1, MISS), e.g. the
+#               WASM backend: JVM_ARGS="-Dflagd.evaluator.backend=bytecode -Dflagd.expectBackend=bytecode"
 set -euo pipefail
 
 VARIANT="${1:-current}"
@@ -27,6 +29,7 @@ JAVA_DIR="$ROOT/java"
 OUT_DIR="$ROOT/benchmarks/results"
 JAR="$JAVA_DIR/target/benchmarks.jar"
 JAVA="${JAVA:-java}"
+read -ra JVM_OPTS <<<"${JVM_ARGS:-}"
 RAW="$OUT_DIR/java-$VARIANT.jmh.json"
 OUT="$OUT_DIR/java-$VARIANT.json"
 WORK="$(mktemp -d)"
@@ -39,21 +42,21 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
 fi
 
 echo "==> Verifying expected values (both implementations)"
-"$JAVA" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.UnifiedVerify 2>/dev/null | tee "$WORK/verify.txt"
+"$JAVA" "${JVM_OPTS[@]}" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.UnifiedVerify 2>/dev/null | tee "$WORK/verify.txt"
 
 echo "==> JMH: U1-U7, L1 (-prof gc)"
 # shellcheck disable=SC2086
-"$JAVA" -jar "$JAR" '^dev\.openfeature\.flagd\.evaluator\.ComparisonBenchmark\.' \
+"$JAVA" "${JVM_OPTS[@]}" -jar "$JAR" '^dev\.openfeature\.flagd\.evaluator\.ComparisonBenchmark\.' \
   -prof gc -rf json -rff "$RAW" ${JMH_ARGS:-}
 
 echo "==> M1: retained memory after loading 10,000 flags (fresh JVM per impl)"
 for impl in evaluator evaluator-cache evaluator-cache-worst flagd-core; do
-  "$JAVA" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.RetainedMemory "$impl" 2>/dev/null \
+  "$JAVA" "${JVM_OPTS[@]}" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.RetainedMemory "$impl" 2>/dev/null \
     | tail -n 1 | tee "$WORK/m1-$impl.json"
 done
 
 echo "==> MISS: compile-cache miss vs hit latency (fresh JVM)"
-"$JAVA" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.CompileCacheMiss 2>/dev/null \
+"$JAVA" "${JVM_OPTS[@]}" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.CompileCacheMiss 2>/dev/null \
   | tail -n 1 | tee "$WORK/miss.json"
 
 # Version metadata

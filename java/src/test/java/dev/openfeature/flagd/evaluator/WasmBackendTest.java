@@ -1,6 +1,7 @@
 package dev.openfeature.flagd.evaluator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -33,6 +34,32 @@ class WasmBackendTest {
         System.out.println("wasm backend on Java " + System.getProperty("java.version") + ": " + backend);
         if (supportedOs && supportedArch) {
             assertThat(backend).startsWith("redline-native");
+        }
+    }
+
+    @Test
+    void backendPropertySelectsBytecode() throws Exception {
+        String previous = System.getProperty(WasmRuntime.BACKEND_PROPERTY);
+        try {
+            System.setProperty(WasmRuntime.BACKEND_PROPERTY, "bytecode");
+            assertThat(WasmRuntime.backend()).startsWith("bytecode");
+            assertThat(evaluateAll(WasmRuntime.createInstance()))
+                    .isEqualTo(evaluateAll(WasmRuntime.createBytecodeInstance()));
+            assertThat(WasmRuntime.createValidatorInstance()).isNotNull();
+
+            System.setProperty(WasmRuntime.BACKEND_PROPERTY, "redline");
+            assertThat(WasmRuntime.forceBytecode()).isFalse();
+
+            System.setProperty(WasmRuntime.BACKEND_PROPERTY, "native");
+            assertThatThrownBy(WasmRuntime::createInstance)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(WasmRuntime.BACKEND_PROPERTY);
+        } finally {
+            if (previous == null) {
+                System.clearProperty(WasmRuntime.BACKEND_PROPERTY);
+            } else {
+                System.setProperty(WasmRuntime.BACKEND_PROPERTY, previous);
+            }
         }
     }
 

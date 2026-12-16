@@ -63,6 +63,8 @@ public class ComparisonBenchmark {
 
         @Setup(Level.Trial)
         public void setup() throws Exception {
+            // Logs (and with -Dflagd.expectBackend enforces) the backend this fork runs on
+            UnifiedFixtures.evaluatorBackend();
             evaluator = UnifiedFixtures.create(impl);
             evaluator.setFlagsAndGetChangedKeys(UnifiedFixtures.flagsJson());
             empty = UnifiedFixtures.emptyContext();
@@ -89,6 +91,7 @@ public class ComparisonBenchmark {
         @Setup(Level.Trial)
         public void setup() throws Exception {
             config = UnifiedFixtures.generatedFlagsJson(1_000);
+            UnifiedFixtures.evaluatorBackend();
             evaluator = UnifiedFixtures.create(impl);
             evaluator.setFlagsAndGetChangedKeys(config);
             if (!Boolean.TRUE.equals(evaluator.resolveBooleanValue("flag-0", false,

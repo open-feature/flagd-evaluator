@@ -320,6 +320,17 @@ java -jar target/benchmarks.jar ConcurrencyBenchmark  # concurrent only
 java -jar target/benchmarks.jar -prof gc                     # with GC profiling
 ```
 
+The evaluator runs on Endive Redline native code where available (jffi below Java 25, Panama on
+25+) and otherwise on the generated JVM bytecode. The system property `flagd.evaluator.backend`
+(`redline`, the default, or `bytecode`) picks it; `-Dflagd.expectBackend=redline-native|bytecode`
+fails the run if a different backend is in use. Both apply to the JMH fork as well:
+
+```bash
+java -Dflagd.evaluator.backend=bytecode -jar target/benchmarks.jar ComparisonBenchmark -prof gc
+JVM_ARGS="-Dflagd.evaluator.backend=bytecode -Dflagd.expectBackend=bytecode" \
+  benchmarks/run-java.sh bytecode                            # unified harness on bytecode
+```
+
 ### Go
 ```bash
 cd go && make bench
