@@ -1,17 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Parent and aggregator of the two Java artifacts, one per Endive backend:
+
+    redline/   flagd-evaluator-java-redline   Redline (Cranelift) native code, bytecode fallback
+    bytecode/  flagd-evaluator-java-bytecode  generated JVM bytecode only, no native code
+
+  Both compile the shared sources in src/ (src/main/java, src/test/java, src/jmh/java) together
+  with their own WasmRuntime, so they have the same package and public API: switching is a
+  dependency change. This pom is never published: each artifact publishes a flattened pom
+  without a parent reference.
+-->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"
+         child.project.url.inherit.append.path="false">
 
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>dev.openfeature</groupId>
-    <artifactId>flagd-evaluator-java</artifactId>
+    <artifactId>flagd-evaluator-java-parent</artifactId>
     <version>0.1.0-SNAPSHOT</version>
-    <packaging>jar</packaging>
+    <packaging>pom</packaging>
 
-    <name>flagd-evaluator-java</name>
-    <description>Java library for flagd-evaluator with bundled WASM runtime</description>
+    <name>flagd-evaluator-java-parent</name>
+    <description>Build parent of the flagd-evaluator Java artifacts (not published)</description>
     <url>https://github.com/open-feature/flagd-evaluator</url>
 
     <licenses>
@@ -21,10 +33,19 @@
         </license>
     </licenses>
 
+    <modules>
+        <module>redline</module>
+        <module>bytecode</module>
+    </modules>
+
     <properties>
         <maven.compiler.source>11</maven.compiler.source>
         <maven.compiler.target>11</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <!-- The shared sources (src/) and the repository root, from a module's directory -->
+        <shared.dir>${project.basedir}/..</shared.dir>
+        <repo.root>${project.basedir}/../..</repo.root>
 
         <openfeature-sdk.version>1.23.0</openfeature-sdk.version>
         <flagd-api.version>1.0.0</flagd-api.version>
@@ -46,6 +67,9 @@
         <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
         <build-helper-maven-plugin.version>3.9.0</build-helper-maven-plugin.version>
         <maven-assembly-plugin.version>3.8.0</maven-assembly-plugin.version>
+        <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
+        <maven-deploy-plugin.version>3.1.4</maven-deploy-plugin.version>
+        <flatten-maven-plugin.version>1.7.3</flatten-maven-plugin.version>
     </properties>
 
     <!-- ===================== -->
@@ -75,7 +99,7 @@
     </dependencyManagement>
 
     <!-- ===================== -->
-    <!-- Dependencies -->
+    <!-- Dependencies of both artifacts (the Redline runner is added by redline/) -->
     <!-- ===================== -->
 
     <dependencies>
@@ -102,31 +126,6 @@
             <groupId>run.endive</groupId>
             <artifactId>wasm</artifactId>
             <version>${endive.version}</version>
-        </dependency>
-        <!-- Endive Redline (experimental): runs the Cranelift native code that the build-time
-             compiler bundles for six platforms. Endive picks the runner at runtime: Panama (FFM)
-             on Java 25+, jffi below; without a usable runner, or on another platform, it falls
-             back silently to the bytecode that is generated as well. -->
-        <dependency>
-            <groupId>run.endive</groupId>
-            <artifactId>redline-runner-experimental</artifactId>
-            <version>${endive.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>run.endive</groupId>
-            <artifactId>redline-runner-jffi-experimental</artifactId>
-            <version>${endive.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.github.jnr</groupId>
-            <artifactId>jffi</artifactId>
-            <version>${jffi.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.github.jnr</groupId>
-            <artifactId>jffi</artifactId>
-            <version>${jffi.version}</version>
-            <classifier>native</classifier>
         </dependency>
 
         <dependency>
@@ -211,40 +210,238 @@
     <!-- ===================== -->
 
     <build>
+        <pluginManagement>
+            <plugins>
+                <!-- Endive AOT (build-time compiler); each artifact configures its executions -->
+                <plugin>
+                    <groupId>run.endive</groupId>
+                    <artifactId>endive-compiler-maven-plugin</artifactId>
+                    <version>${endive.version}</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-deploy-plugin</artifactId>
+                    <version>${maven-deploy-plugin.version}</version>
+                </plugin>
+
+                <!-- Declared by both artifacts (redline/pom.xml, bytecode/pom.xml) -->
+                <!-- Compiler + JMH annotation processing -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>${maven-compiler-plugin.version}</version>
+                    <configuration>
+                        <source>11</source>
+                        <target>11</target>
+                        <annotationProcessorPaths>
+                            <path>
+                                <groupId>org.openjdk.jmh</groupId>
+                                <artifactId>jmh-generator-annprocess</artifactId>
+                                <version>${jmh.version}</version>
+                            </path>
+                        </annotationProcessorPaths>
+                    </configuration>
+                </plugin>
+
+                <!-- Surefire (unit tests only). The tests resolve the repository root as "..", so
+                     they run from this directory, as before the split. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>${maven-surefire-plugin.version}</version>
+                    <configuration>
+                        <workingDirectory>${shared.dir}</workingDirectory>
+                    </configuration>
+                </plugin>
+
+                <!-- Copy WASM -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-resources-plugin</artifactId>
+                    <version>${maven-resources-plugin.version}</version>
+                    <executions>
+                        <execution>
+                            <id>copy-wasm-module</id>
+                            <phase>generate-sources</phase>
+                            <goals>
+                                <goal>copy-resources</goal>
+                            </goals>
+                            <configuration>
+                                <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                <resources>
+                                    <resource>
+                                        <directory>${repo.root}/target/wasm32-unknown-unknown/release</directory>
+                                        <includes>
+                                            <include>flagd_evaluator.wasm</include>
+                                            <include>flagd_validator.wasm</include>
+                                        </includes>
+                                    </resource>
+                                </resources>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>copy-unified-bench-fixture</id>
+                            <phase>generate-test-resources</phase>
+                            <goals>
+                                <goal>copy-resources</goal>
+                            </goals>
+                            <configuration>
+                                <outputDirectory>${project.build.testOutputDirectory}/unified-bench</outputDirectory>
+                                <resources>
+                                    <resource>
+                                        <directory>${repo.root}/benchmarks/shared</directory>
+                                        <includes>
+                                            <include>flags.json</include>
+                                        </includes>
+                                    </resource>
+                                </resources>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+
+                <!-- Shared and generated sources -->
+                <plugin>
+                    <groupId>org.codehaus.mojo</groupId>
+                    <artifactId>build-helper-maven-plugin</artifactId>
+                    <version>${build-helper-maven-plugin.version}</version>
+                    <executions>
+                        <execution>
+                            <id>addSource</id>
+                            <phase>generate-sources</phase>
+                            <goals>
+                                <goal>add-source</goal>
+                            </goals>
+                            <configuration>
+                                <sources>
+                                    <source>${shared.dir}/src/main/java</source>
+                                    <source>${project.build.directory}/generated-sources/endive-compiler</source>
+                                </sources>
+                            </configuration>
+                        </execution>
+                        <!-- The shared tests, plus the JMH benchmarks and the unified-benchmark entry
+                             points: test sources, so neither they nor their dependencies end up in
+                             the published jar/pom -->
+                        <execution>
+                            <id>add-test-sources</id>
+                            <phase>generate-test-sources</phase>
+                            <goals>
+                                <goal>add-test-source</goal>
+                            </goals>
+                            <configuration>
+                                <sources>
+                                    <source>${shared.dir}/src/test/java</source>
+                                    <source>${shared.dir}/src/jmh/java</source>
+                                </sources>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>add-test-resources</id>
+                            <phase>generate-test-resources</phase>
+                            <goals>
+                                <goal>add-test-resource</goal>
+                            </goals>
+                            <configuration>
+                                <resources>
+                                    <resource>
+                                        <directory>${shared.dir}/src/test/resources</directory>
+                                    </resource>
+                                </resources>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+
+                <!-- Sources jar: the shared, own and generated sources of the artifact -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-source-plugin</artifactId>
+                    <version>${maven-source-plugin.version}</version>
+                    <executions>
+                        <execution>
+                            <id>attach-sources</id>
+                            <goals>
+                                <goal>jar-no-fork</goal>
+                            </goals>
+                        </execution>
+                    </executions>
+                    <configuration>
+                        <!-- Sources only: not the WASM, the generated classes or the native code
+                             that the Endive compiler adds as resources -->
+                        <excludeResources>true</excludeResources>
+                    </configuration>
+                </plugin>
+
+                <!-- Published pom without the parent: dependencies and metadata resolved into it, so
+                     exactly the two artifacts are published -->
+                <plugin>
+                    <groupId>org.codehaus.mojo</groupId>
+                    <artifactId>flatten-maven-plugin</artifactId>
+                    <version>${flatten-maven-plugin.version}</version>
+                    <configuration>
+                        <flattenMode>ossrh</flattenMode>
+                        <updatePomFile>true</updatePomFile>
+                    </configuration>
+                    <executions>
+                        <execution>
+                            <id>flatten</id>
+                            <phase>process-resources</phase>
+                            <goals>
+                                <goal>flatten</goal>
+                            </goals>
+                        </execution>
+                        <execution>
+                            <id>flatten-clean</id>
+                            <phase>clean</phase>
+                            <goals>
+                                <goal>clean</goal>
+                            </goals>
+                        </execution>
+                    </executions>
+                </plugin>
+
+                <!-- JMH fat JAR (target/benchmarks.jar, used by benchmarks/run-java.sh): main + test
+                     classes and the test classpath. Not attached, so never installed or deployed. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-assembly-plugin</artifactId>
+                    <version>${maven-assembly-plugin.version}</version>
+                    <executions>
+                        <execution>
+                            <id>benchmarks-jar</id>
+                            <phase>package</phase>
+                            <goals>
+                                <goal>single</goal>
+                            </goals>
+                            <configuration>
+                                <finalName>benchmarks</finalName>
+                                <appendAssemblyId>false</appendAssemblyId>
+                                <attach>false</attach>
+                                <descriptors>
+                                    <descriptor>${shared.dir}/src/jmh/assembly/benchmarks.xml</descriptor>
+                                </descriptors>
+                                <archive>
+                                    <manifest>
+                                        <mainClass>org.openjdk.jmh.Main</mainClass>
+                                    </manifest>
+                                </archive>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+
         <plugins>
 
-            <!-- Compiler + JMH annotation processing -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <version>${maven-compiler-plugin.version}</version>
-                <configuration>
-                    <source>11</source>
-                    <target>11</target>
-                    <annotationProcessorPaths>
-                        <path>
-                            <groupId>org.openjdk.jmh</groupId>
-                            <artifactId>jmh-generator-annprocess</artifactId>
-                            <version>${jmh.version}</version>
-                        </path>
-                    </annotationProcessorPaths>
-                </configuration>
-            </plugin>
-
-            <!-- Surefire (unit tests only) -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <version>${maven-surefire-plugin.version}</version>
-            </plugin>
-
-            <!-- Build WASM. -Dexec.skip=true skips it and uses the existing
-                 ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm and flagd_validator.wasm
-                 (CI and release do). -->
+            <!-- Build WASM, once per build (this pom only, not inherited). -Dexec.skip=true skips
+                 it and uses the existing ../target/wasm32-unknown-unknown/release/flagd_evaluator.wasm
+                 and flagd_validator.wasm (CI and release do). -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>${exec-maven-plugin.version}</version>
+                <inherited>false</inherited>
                 <executions>
                     <execution>
                         <id>build-wasm</id>
@@ -264,150 +461,14 @@
                 </executions>
             </plugin>
 
-            <!-- Copy WASM -->
+            <!-- This pom is a build parent only: never deployed -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-resources-plugin</artifactId>
-                <version>${maven-resources-plugin.version}</version>
-                <executions>
-                    <execution>
-                        <id>copy-wasm-module</id>
-                        <phase>generate-sources</phase>
-                        <goals>
-                            <goal>copy-resources</goal>
-                        </goals>
-                        <configuration>
-                            <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                            <resources>
-                                <resource>
-                                    <directory>${project.basedir}/../target/wasm32-unknown-unknown/release</directory>
-                                    <includes>
-                                        <include>flagd_evaluator.wasm</include>
-                                        <include>flagd_validator.wasm</include>
-                                    </includes>
-                                </resource>
-                            </resources>
-                        </configuration>
-                    </execution>
-                    <execution>
-                        <id>copy-unified-bench-fixture</id>
-                        <phase>generate-test-resources</phase>
-                        <goals>
-                            <goal>copy-resources</goal>
-                        </goals>
-                        <configuration>
-                            <outputDirectory>${project.build.testOutputDirectory}/unified-bench</outputDirectory>
-                            <resources>
-                                <resource>
-                                    <directory>${project.basedir}/../benchmarks/shared</directory>
-                                    <includes>
-                                        <include>flags.json</include>
-                                    </includes>
-                                </resource>
-                            </resources>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-
-            <!-- Endive AOT (build-time compiler) -->
-            <plugin>
-                <groupId>run.endive</groupId>
-                <artifactId>endive-compiler-maven-plugin</artifactId>
-                <version>${endive.version}</version>
-                <executions>
-                    <execution>
-                        <id>compiler-gen</id>
-                        <goals>
-                            <goal>compile</goal>
-                        </goals>
-                        <configuration>
-                            <wasmFile>${project.build.outputDirectory}/flagd_evaluator.wasm</wasmFile>
-                            <name>dev.openfeature.flagd.evaluator.CompiledEvaluator</name>
-                            <interpreterFallback>WARN</interpreterFallback>
-                            <!-- Also compile to native code (Cranelift) for all six platforms -->
-                            <redlineExperimental>true</redlineExperimental>
-                        </configuration>
-                    </execution>
-                    <!-- The schema validator, its own module (#348): loaded only by the modes that validate -->
-                    <execution>
-                        <id>compiler-gen-validator</id>
-                        <goals>
-                            <goal>compile</goal>
-                        </goals>
-                        <configuration>
-                            <wasmFile>${project.build.outputDirectory}/flagd_validator.wasm</wasmFile>
-                            <name>dev.openfeature.flagd.evaluator.CompiledValidator</name>
-                            <interpreterFallback>WARN</interpreterFallback>
-                            <redlineExperimental>true</redlineExperimental>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-
-            <!-- Add generated sources -->
-            <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>build-helper-maven-plugin</artifactId>
-                <version>${build-helper-maven-plugin.version}</version>
-                <executions>
-                    <execution>
-                        <id>addSource</id>
-                        <phase>generate-sources</phase>
-                        <goals>
-                            <goal>add-source</goal>
-                        </goals>
-                        <configuration>
-                            <sources>
-                                <source>${project.build.directory}/generated-sources/endive-compiler</source>
-                            </sources>
-                        </configuration>
-                    </execution>
-                    <!-- JMH benchmarks and the unified-benchmark entry points: test sources, so
-                         neither they nor their dependencies end up in the published jar/pom -->
-                    <execution>
-                        <id>add-jmh-source</id>
-                        <phase>generate-test-sources</phase>
-                        <goals>
-                            <goal>add-test-source</goal>
-                        </goals>
-                        <configuration>
-                            <sources>
-                                <source>${project.basedir}/src/jmh/java</source>
-                            </sources>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-
-            <!-- JMH fat JAR (target/benchmarks.jar, used by benchmarks/run-java.sh): main + test
-                 classes and the test classpath. Not attached, so never installed or deployed. -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-assembly-plugin</artifactId>
-                <version>${maven-assembly-plugin.version}</version>
-                <executions>
-                    <execution>
-                        <id>benchmarks-jar</id>
-                        <phase>package</phase>
-                        <goals>
-                            <goal>single</goal>
-                        </goals>
-                        <configuration>
-                            <finalName>benchmarks</finalName>
-                            <appendAssemblyId>false</appendAssemblyId>
-                            <attach>false</attach>
-                            <descriptors>
-                                <descriptor>src/jmh/assembly/benchmarks.xml</descriptor>
-                            </descriptors>
-                            <archive>
-                                <manifest>
-                                    <mainClass>org.openjdk.jmh.Main</mainClass>
-                                </manifest>
-                            </archive>
-                        </configuration>
-                    </execution>
-                </executions>
+                <artifactId>maven-deploy-plugin</artifactId>
+                <inherited>false</inherited>
+                <configuration>
+                    <skip>true</skip>
+                </configuration>
             </plugin>
 
         </plugins>

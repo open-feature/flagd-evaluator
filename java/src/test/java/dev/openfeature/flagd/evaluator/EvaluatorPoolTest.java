@@ -128,7 +128,9 @@ class EvaluatorPoolTest {
             assertThatThrownBy(() -> evaluator.evaluateOutOfBounds("f"))
                     .isInstanceOf(EvaluatorException.class)
                     .hasMessageContaining("retired")
-                    .hasRootCauseMessage("out of bounds memory access");
+                    .rootCause()
+                    // The bytecode artifact's ByteArrayMemory appends the address and the limit.
+                    .hasMessageStartingWith("out of bounds memory access");
             // The trapped instance is retired, not returned; the retiring thread spawned its
             // replacement, at the current generation.
             assertThat(evaluator.getPoolSize()).isEqualTo(1);
