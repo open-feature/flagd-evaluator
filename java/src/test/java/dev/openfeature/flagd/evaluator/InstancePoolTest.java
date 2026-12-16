@@ -758,6 +758,32 @@ class InstancePoolTest {
     }
 
     @Test
+    void anInstanceReturnedAtMinIsIdleOnlyFromWhenThePoolGrew() throws Exception {
+        Life life = new Life();
+        FakeClock clock = new FakeClock();
+        InstancePool<Item> pool = pool(life, 1, 2, clock);
+        Item first = pool.take();
+        pool.put(first); // at min: published without a stamp (#386)
+        clock.advance(IDLE * 2);
+        Item adopted = life.spawn();
+        pool.adopt(adopted); // above min from now on
+
+        // first was free all along, but counts as idle only from the growth: kept
+        clock.advance(IDLE / 2);
+        Item taken = pool.take();
+        assertThat(life.retired).as("not evicted early").hasValue(0);
+        assertThat(pool.size()).isEqualTo(2);
+        pool.put(taken);
+
+        // past the timeout after the growth: the other one goes (it was idle since the growth),
+        // the one just used stays
+        clock.advance(IDLE / 2 + 1);
+        assertThat(pool.take()).isSameAs(taken);
+        assertThat(pool.size()).isEqualTo(1);
+        assertThat(life.retired).hasValue(1);
+    }
+
+    @Test
     void recyclesAnOversizedInstanceOnReturn() throws Exception {
         Life life = new Life();
         InstancePool<Item> pool = pool(life, 1, 2, new FakeClock());

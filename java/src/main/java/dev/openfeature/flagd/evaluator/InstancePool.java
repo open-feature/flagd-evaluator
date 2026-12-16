@@ -42,8 +42,8 @@ import java.util.function.LongSupplier;
  * {@link #retireStale()} and its {@link #fill()}.
  *
  * <p><b>Fast path without a lock.</b> Free instances sit in {@code max} slots, each on its own
- * cache line; a take claims one with a compare-and-set, a return reserves an empty slot with a
- * compare-and-set, stamps the time and publishes the instance. Each thread remembers the slot it
+ * cache line; a take claims one with a compare-and-set, a return publishes the instance in an
+ * empty slot with one. Each thread remembers the slot it
  * last used and tries it first, so a thread that evaluates repeatedly usually gets back the
  * instance it returned (unless another thread used that slot meanwhile), with its native code and
  * linear memory still hot in the CPU caches, and threads with their own instances share no
@@ -51,6 +51,13 @@ import java.util.function.LongSupplier;
  * native code, so rotating through instances costs far more than the pool itself.) A single lock
  * was the old design: under 16 threads its convoy cost more than the evaluations it guarded
  * (#321).
+ *
+ * <p><b>Idle stamps only above the minimum.</b> Only instances beyond {@code min} are ever
+ * retired for idleness, so while the pool holds at most {@code min} instances, takes and returns
+ * read no clock (#386): a return then publishes its instance without a stamp. Above the minimum a
+ * return reserves the slot, stamps the time and then publishes. The time the pool last grew past
+ * the minimum ({@code grownAt}) is the floor of every stamp: an instance returned unstamped is
+ * treated as returned then, never as older, so it is evicted at most one idle timeout late.
  *
  * <p><b>Slow path under the lock.</b> A take that finds no free slot announces itself in
  * {@code waiters}, scans again and waits; while anyone waits, returns go to a handoff queue under
@@ -119,8 +126,16 @@ final class InstancePool<T> {
 
     /** Free instances: one slot per possible instance; null when empty, or {@link #RESERVED}. */
     private final AtomicReferenceArray<Object> slots;
-    /** When the instance in each slot was returned (clock nanos); written by the slot's reserver. */
+    /**
+     * When the instance in each slot was returned (clock nanos); written by the slot's reserver,
+     * and only above the minimum: read it through {@link #stampAt}.
+     */
     private final AtomicLongArray since;
+    /**
+     * When {@code size} last went above {@code min} (clock nanos); written under the lock. The
+     * floor of every stamp (see {@link #stampAt}).
+     */
+    private volatile long grownAt;
     /** The slot each thread last took from or returned to. */
     private final ThreadLocal<int[]> hint;
     /** Spreads the threads' first slots. */
@@ -174,7 +189,14 @@ final class InstancePool<T> {
         // Round-robin first slots (Thread.threadId() is not in the Java 11 target, and getId()
         // is deprecated); afterwards each thread follows its own instance.
         this.hint = ThreadLocal.withInitial(() -> new int[] {Math.floorMod(nextHint.getAndIncrement(), max)});
-        this.nextSweep = clock.getAsLong() + idleTimeoutNanos;
+        long now = clock.getAsLong();
+        // Stamps come from the clock, whose origin is arbitrary: start every slot at now, so an
+        // unstamped slot never looks younger than the floor.
+        for (int i = 0; i < max; i++) {
+            since.setOpaque(i * LONG_STRIDE, now);
+        }
+        this.grownAt = now;
+        this.nextSweep = now + idleTimeoutNanos;
     }
 
     /**
@@ -226,7 +248,9 @@ final class InstancePool<T> {
         if (closed) {
             throw new IllegalStateException("Instance pool is closed");
         }
-        sweepIfDue(clock.getAsLong());
+        if (size > min) {
+            sweepIfDue(clock.getAsLong());
+        }
         while (true) {
             T item = poll();
             if (item == null) {
@@ -277,7 +301,7 @@ final class InstancePool<T> {
                         if (size < min
                                 || (size < max && waitedSince >= 0
                                         && clock.getAsLong() - waitedSince >= growAfterNanos)) {
-                            size++;
+                            grow();
                             spawn = true;
                             break;
                         }
@@ -336,7 +360,7 @@ final class InstancePool<T> {
         try {
             full = size >= max;
             if (!full) {
-                size++;
+                grow();
             }
         } finally {
             lock.unlock();
@@ -367,8 +391,10 @@ final class InstancePool<T> {
         if (!lifecycle.reusable(item)) {
             return retireOwned(item);
         }
-        long now = clock.getAsLong();
-        int index = offer(item, now, hint.get());
+        // At or below the minimum nothing is retired for idleness: no clock, no stamp.
+        boolean stamp = size > min;
+        long now = stamp ? clock.getAsLong() : 0;
+        int index = stamp ? offer(item, now, hint.get()) : offerUnstamped(item, hint.get());
         if (index < 0) {
             return retireOwned(item);
         }
@@ -386,7 +412,9 @@ final class InstancePool<T> {
         if (waiters > 0 && slots.compareAndSet(index, item, null)) {
             return putLocked(item);
         }
-        sweepIfDue(now);
+        if (stamp) {
+            sweepIfDue(now);
+        }
         return false;
     }
 
@@ -673,6 +701,48 @@ final class InstancePool<T> {
         return -1;
     }
 
+    /**
+     * {@link #offer} without a stamp, for returns at or below the minimum: one compare-and-set
+     * publishes the instance (no reservation, since no stamp is written with it). The slot keeps
+     * an earlier stamp, which {@link #stampAt} raises to {@code grownAt}.
+     */
+    private int offerUnstamped(T item, int[] last) {
+        for (int scan = 0; scan < OFFER_SCANS; scan++) {
+            int start = last[0];
+            for (int k = 0; k < max; k++) {
+                int slot = start + k;
+                if (slot >= max) {
+                    slot -= max;
+                }
+                int index = slot * REF_STRIDE;
+                if (slots.get(index) == null && slots.compareAndSet(index, null, item)) {
+                    last[0] = slot;
+                    return index;
+                }
+            }
+            Thread.onSpinWait();
+        }
+        return -1;
+    }
+
+    /**
+     * The return time of the free instance in a slot: its stamp, but never before the pool last
+     * grew past the minimum (instances returned at or below it carry no stamp of their own).
+     */
+    private long stampAt(int slot) {
+        long s = since.getOpaque(slot * LONG_STRIDE);
+        long floor = grownAt;
+        return s - floor < 0 ? floor : s;
+    }
+
+    /** Counts one more instance (lock held); records when the pool goes above the minimum. */
+    private void grow() {
+        if (size == min) {
+            grownAt = clock.getAsLong();
+        }
+        size++;
+    }
+
     /** Runs {@link #evictIdle} when a free instance may have expired and the lock is free. */
     private void sweepIfDue(long now) {
         if (now - nextSweep < 0 || size <= min || !lock.tryLock()) {
@@ -733,7 +803,7 @@ final class InstancePool<T> {
             for (int i = 0; i < max; i++) {
                 T candidate = itemAt(i * REF_STRIDE);
                 if (candidate != null) {
-                    long s = since.getOpaque(i * LONG_STRIDE);
+                    long s = stampAt(i);
                     if (oldest < 0 || s - oldestSince < 0) {
                         oldest = i;
                         oldestSince = s;
@@ -755,7 +825,7 @@ final class InstancePool<T> {
             // Claimed: read its stamp again. A returner that reserved the now-empty slot since may
             // have stamped it, which only makes this look younger (kept): never older than its own
             // return.
-            long stamped = since.getOpaque(oldest * LONG_STRIDE);
+            long stamped = stampAt(oldest);
             if (now - stamped > idleTimeoutNanos) {
                 size--;
                 retired = add(retired, item);
@@ -769,7 +839,7 @@ final class InstancePool<T> {
         long next = now + idleTimeoutNanos;
         for (int i = 0; i < max; i++) {
             if (itemAt(i * REF_STRIDE) != null) {
-                long expires = since.getOpaque(i * LONG_STRIDE) + idleTimeoutNanos;
+                long expires = stampAt(i) + idleTimeoutNanos;
                 if (expires - next < 0) {
                     next = expires;
                 }
