@@ -24,7 +24,8 @@
 #   JAVA_ARTIFACTS  artifacts to benchmark (default: "redline bytecode")
 #   JAVA_IMPLS      JMH impls (default: "evaluator,evaluator-cache,flagd-core"); flagd-core runs
 #                   once, in the first artifact's JVM
-#   JMH_ARGS        extra JMH CLI args (appended; override annotations)
+#   JMH_ARGS        extra JMH CLI args (appended; override annotations). Not "-p impl=": JMH adds
+#                   repeated -p values to JAVA_IMPLS instead of replacing them; use JAVA_IMPLS
 #   SKIP_BUILD      =1 to reuse the existing java/<artifact>/target/benchmarks.jar
 #   JAVA            java executable (default: java on PATH)
 set -euo pipefail
@@ -42,12 +43,36 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT_DIR"
 
+die() { echo "run-java.sh: $*" >&2; exit 1; }
+
+for artifact in $ARTIFACTS; do
+  [[ "$artifact" == redline || "$artifact" == bytecode ]] \
+    || die "unknown artifact '$artifact' in JAVA_ARTIFACTS (expected: redline, bytecode)"
+done
+[[ -n "${ARTIFACTS// /}" ]] || die "JAVA_ARTIFACTS is empty (expected: redline, bytecode)"
+[[ " ${JMH_ARGS:-} " != *" -p impl="* ]] || die "set the implementations with JAVA_IMPLS, not JMH_ARGS=\"-p impl=...\""
+
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "==> Building WASM + JMH jars ($ARTIFACTS)"
   (cd "$JAVA_DIR" && ./mvnw -q -DskipTests package -am -pl "$(echo "$ARTIFACTS" | tr ' ' ',')")
 fi
+for artifact in $ARTIFACTS; do
+  [[ -f "$JAVA_DIR/$artifact/target/benchmarks.jar" ]] \
+    || die "missing java/$artifact/target/benchmarks.jar; build it (drop SKIP_BUILD=1)"
+done
 
 expected_backend() { [[ "$1" == redline ]] && echo redline-native || echo bytecode; }
+
+# Runs a step's JVM with its stderr kept aside; on failure prints it (e.g. the backend guard's
+# "expected wasm backend ... but got ..."), so the script does not stop without a reason.
+quiet() {
+  local err="$WORK/stderr.txt"
+  if ! "$@" 2>"$err"; then
+    echo "run-java.sh: failed: $*" >&2
+    tail -n 30 "$err" >&2
+    exit 1
+  fi
+}
 
 first=1
 for artifact in $ARTIFACTS; do
@@ -62,8 +87,9 @@ for artifact in $ARTIFACTS; do
   fi
 
   echo "==> [$artifact] Verifying expected values (evaluator and flagd-core)"
-  "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.UnifiedVerify 2>/dev/null \
-    | tee "$WORK/verify-$artifact.txt"
+  quiet "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.UnifiedVerify \
+    > "$WORK/verify-$artifact.txt"
+  cat "$WORK/verify-$artifact.txt"
 
   if [[ -n "$impls" ]]; then
     echo "==> [$artifact] JMH: U1-U7, L1 (-prof gc), impl=$impls"
@@ -77,13 +103,15 @@ for artifact in $ARTIFACTS; do
 
   echo "==> [$artifact] M1: retained memory after loading 10,000 flags (fresh JVM per impl)"
   for impl in $m1_impls; do
-    "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.RetainedMemory "$impl" 2>/dev/null \
-      | tail -n 1 | tee "$WORK/m1-$artifact-$impl.json"
+    quiet "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.RetainedMemory "$impl" \
+      > "$WORK/m1-$artifact-$impl.out"
+    tail -n 1 "$WORK/m1-$artifact-$impl.out" | tee "$WORK/m1-$artifact-$impl.json"
   done
 
   echo "==> [$artifact] MISS: compile-cache miss vs hit latency (fresh JVM)"
-  "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.CompileCacheMiss 2>/dev/null \
-    | tail -n 1 | tee "$WORK/miss-$artifact.json"
+  quiet "$JAVA" "$EXPECT" -cp "$JAR" dev.openfeature.flagd.evaluator.unified.CompileCacheMiss \
+    > "$WORK/miss-$artifact.out"
+  tail -n 1 "$WORK/miss-$artifact.out" | tee "$WORK/miss-$artifact.json"
   first=0
 done
 
