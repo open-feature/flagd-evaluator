@@ -5,6 +5,11 @@ on:
     branches: [main]
   # Any base branch, so stacked PRs get full CI too.
   pull_request:
+  # The merge queue runs CI on its temporary merge-group branch. Without this
+  # trigger the required `CI` check would never report and the queue would stall.
+  # `checks_requested` is the only activity type the event has.
+  merge_group:
+    types: [checks_requested]
 
 env:
   CARGO_TERM_COLOR: always
