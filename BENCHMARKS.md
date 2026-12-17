@@ -258,9 +258,37 @@ one small program per wrapper, outside the repository; to repeat it:
   otherwise. Time the constructor, the first `UpdateState` (a whole load) and each following
   update (30; 8 for `large`, alternating the two files); report the median update and the
   process's `VmHWM`.
-- Fresh process per run, modes alternating, 3 rounds. Permissive's update time excludes its
+- The Java harness is compiled once against the API and run with each artifact's
+  `benchmarks.jar` on the classpath, so `java-redline` and `java-bytecode` are separate rows.
+  Every run is a fresh JVM, so these numbers include JIT warm-up: they favour Redline, whose
+  module is native code from the start, while JMH's warmed-up L1 favours bytecode. Read both
+  before comparing the artifacts' load cost.
+- Fresh process per run, modes alternating, 2 rounds (3 before `946eed0`). Permissive's update time excludes its
   background validation; in JS that validation waits for the event loop, so a synchronous
   update loop measures it as Off.
+
+### Java soak
+
+A 10-minute run per Java artifact and for flagd-core (a small program outside the repository), to see whether throughput or memory drifts
+(results in [PERFORMANCE.md](PERFORMANCE.md#java-soak-10-minutes)). One JVM each, JDK 21, a fixed
+heap (`-Xms512m -Xmx512m`), `-XX:NativeMemoryTracking=summary` and
+`-Xlog:jit+compilation=debug`, with the artifact's `benchmarks.jar` on the classpath and
+`-Dflagd.expectBackend=redline-native|bytecode`:
+
+- One stateful evaluator (`UnifiedFixtures.create`) with the unified flags loaded; for flagd-core,
+  `FlagdCore`.
+- Alternating 10 s windows: U2 (`targeted-access`, small context, 1 thread) and U7 (large context,
+  16 threads), ops/s per window.
+- Every 30 s: `VmRSS` and `jcmd VM.native_memory summary` (Java Heap, GC, Code, Compiler, Arena
+  Chunk). After 10 minutes: 60 s idle, one sample, one `jcmd System.trim_native_heap`, one sample.
+  No periodic trim (`-XX:TrimNativeHeapInterval` unset).
+
+### Which languages a sweep re-measures
+
+An end-of-batch sweep re-measures the wrappers whose code (or the core's) changed since the
+previous full run (`git diff <previous> <target>`); the others are carried over in PERFORMANCE.md
+and marked *from `<previous>`, unchanged code*. `946eed0` re-measured Go and Java only, with
+2 rounds per measurement.
 
 ### Large rules (#336)
 
