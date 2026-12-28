@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "datalogic-rs"
-version = "5.9.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1eb6b0da363a2c4597072bce89525153ef72083206e0ad40322949a921c62db8"
+checksum = "cd0a213fdda06d296de941a1e82d921e9eba65c86c23c85b63bb8281c21599f3"
 dependencies = [
  "bumpalo",
  "datavalue-rs",
@@ -446,9 +446,9 @@ dependencies = [
 
 [[package]]
 name = "datavalue-rs"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd41c92539e39b6ba3fd008263512f600f9e0136c55bbee3657dfb16ef63dca"
+checksum = "ab026363a477503afa4eb127e96bb2f1e12dcb85285656378c35a934d99e79d3"
 dependencies = [
  "bumpalo",
  "fast-float2",
@@ -1480,9 +1480,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smart-default"
